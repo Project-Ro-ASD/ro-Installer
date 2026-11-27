@@ -1,0 +1,437 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Faz 1 boot-menu / dual-boot acceptance on a real UEFI (OVMF) VM.
+#
+# Exercises the packaged helper path users get: the RPM built from this tree is
+# installed into the live overlay, scripts/qemu-helper-driver.py speaks helper
+# protocol v2 to /usr/libexec/ro-installer-helper (probe-systems + install),
+# then the installed disk is booted and graded from the serial console:
+#   t1  empty disk, full install            -> GRUB menu hidden, system boots
+#   t2  full install + fake Windows disk 2  -> menu shown, "Windows" -> Shell>
+#   t3  fake Windows ESP + free space       -> free-space install, same as t2
+#   t4  t1 system: interrupted boot -> menu shown next boot; normal boot with a
+#       desktop session (>=150 s) -> menu hidden again
+# Every disk is a sparse raw image under outputs/vm/; nothing needs root.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/test-qemu-boot-menu.sh --scenario t1|t2|t3|t4 --iso PATH [options]
+
+Options:
+  --scenario NAME        t1, t2, t3 or t4 (see header of this script).
+  --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
+  --rpm PATH             ro-installer RPM to install into the live overlay.
+                         Default: rpm-outputs/latest-rpm-path.txt.
+  --memory MB            VM memory. Default: 3072.
+  --cpus N               VM CPU count. Default: 4.
+  --disk-size SIZE       Target disk size. Default: 64G.
+  --install-timeout SEC  Live install timeout. Default: 2400.
+  --session-wait SEC     t4: desktop session time before power-off. Default: 150.
+  -h, --help             Show help.
+
+Results: outputs/vm/bootmenu-<scenario>-<stamp>/ (serial-*.log, qga.log,
+driver.log, grubenv-*.txt, result.txt). Exit 0 only when every check passed.
+EOF
+}
+
+info() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
+fail() { info "[FATAL] $*"; exit 1; }
+
+SCENARIO=""
+ISO_PATH="${RO_ASD_TEST_ISO:-}"
+RPM_PATH=""
+MEMORY_MB=3072
+CPU_COUNT=4
+DISK_SIZE="64G"
+INSTALL_TIMEOUT=2400
+SESSION_WAIT=150
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --scenario) [[ $# -ge 2 ]] || fail "--scenario needs a value."; SCENARIO="$2"; shift 2 ;;
+    --iso) [[ $# -ge 2 ]] || fail "--iso needs a value."; ISO_PATH="$2"; shift 2 ;;
+    --rpm) [[ $# -ge 2 ]] || fail "--rpm needs a value."; RPM_PATH="$2"; shift 2 ;;
+    --memory) [[ $# -ge 2 ]] || fail "--memory needs a value."; MEMORY_MB="$2"; shift 2 ;;
+    --cpus) [[ $# -ge 2 ]] || fail "--cpus needs a value."; CPU_COUNT="$2"; shift 2 ;;
+    --disk-size) [[ $# -ge 2 ]] || fail "--disk-size needs a value."; DISK_SIZE="$2"; shift 2 ;;
+    --install-timeout) [[ $# -ge 2 ]] || fail "--install-timeout needs a value."; INSTALL_TIMEOUT="$2"; shift 2 ;;
+    --session-wait) [[ $# -ge 2 ]] || fail "--session-wait needs a value."; SESSION_WAIT="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "Unknown argument: $1" ;;
+  esac
+done
+
+case "${SCENARIO}" in
+  t1|t2|t3|t4) ;;
+  *) fail "--scenario must be one of t1, t2, t3, t4. Got: ${SCENARIO:-<none>}" ;;
+esac
+for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
+  [[ "${!numeric}" =~ ^[0-9]+$ ]] || fail "${numeric} must be numeric. Got: ${!numeric}"
+done
+[[ -n "${ISO_PATH}" ]] ||
+  fail "An external Compose-produced test ISO is required. Pass --iso PATH or set RO_ASD_TEST_ISO."
+[[ -f "${ISO_PATH}" && -r "${ISO_PATH}" ]] || fail "ISO not found or unreadable: ${ISO_PATH}"
+ISO_PATH="$(cd "$(dirname "${ISO_PATH}")" && pwd)/$(basename "${ISO_PATH}")"
+if [[ -z "${RPM_PATH}" && -f "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt" ]]; then
+  RPM_PATH="$(head -n 1 "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt")"
+fi
+[[ -n "${RPM_PATH}" && -f "${RPM_PATH}" ]] || fail "RPM not found; build with scripts/01-build-rpm.sh or pass --rpm PATH."
+
+for cmd in qemu-system-x86_64 python3 sfdisk mtype truncate; do
+  command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."
+done
+[[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
+OVMF_CODE=""
+for dir in /usr/share/edk2/ovmf /usr/share/OVMF /usr/share/edk2/ovmf/x64; do
+  if [[ -f "${dir}/OVMF_CODE.fd" && -f "${dir}/OVMF_VARS.fd" ]]; then
+    OVMF_CODE="${dir}/OVMF_CODE.fd"; OVMF_VARS="${dir}/OVMF_VARS.fd"; break
+  fi
+done
+[[ -n "${OVMF_CODE}" ]] || fail "OVMF_CODE.fd/OVMF_VARS.fd not found (edk2-ovmf)."
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+RUN_REL="outputs/vm/bootmenu-${SCENARIO}-${STAMP}"
+RUN_DIR="${REPO_ROOT}/${RUN_REL}"
+mkdir -p "${RUN_DIR}"
+chmod 700 "${RUN_DIR}"
+exec > >(tee -a "${RUN_DIR}/harness.log") 2>&1
+
+HOST_MOUNT=/run/ro-host
+GUEST_STAGE=/run/ro-test-stage
+QGA_SOCKET="${RUN_DIR}/qga.sock"
+QMP_SOCKET="${RUN_DIR}/qmp.sock"
+QGA_LOG="${RUN_DIR}/qga.log"
+RESULT="${RUN_DIR}/result.txt"
+VARS="${RUN_DIR}/OVMF_VARS.fd"
+DISK1="${RUN_DIR}/disk1.img"
+DISK2="${RUN_DIR}/disk2-windows.img"
+QEMU_PID=""
+FAILURES=0
+
+cleanup() {
+  if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+record() {
+  # record PASS|FAIL|INFO text
+  printf '%s %s\n' "$1" "$2" | tee -a "${RESULT}"
+  [[ "$1" != FAIL ]] || FAILURES=$((FAILURES + 1))
+}
+
+keys() { python3 "${REPO_ROOT}/linux/qmp_send_keys.py" --socket "${QMP_SOCKET}" "$@"; }
+qmp() {
+  python3 - "${QMP_SOCKET}" "$1" <<'PY'
+import json, socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.connect(sys.argv[1]); f = s.makefile('rw', buffering=1)
+    f.readline(); f.write(json.dumps({'execute': 'qmp_capabilities'}) + '\n'); f.readline()
+    f.write(json.dumps({'execute': sys.argv[2]}) + '\n'); print(f.readline().strip())
+PY
+}
+qga() { python3 "${REPO_ROOT}/linux/qga_client.py" --socket "${QGA_SOCKET}" "$@"; }
+guest() {
+  # guest TIMEOUT SCRIPT: run a root shell script in the guest, output to qga.log
+  local timeout="$1"; shift
+  printf '\n### guest %s\n%s\n' "$(date '+%T')" "$1" >> "${QGA_LOG}"
+  qga --timeout "${timeout}" exec /bin/sh -c "PATH=/usr/sbin:/usr/bin; export PATH; $1" >> "${QGA_LOG}" 2>&1
+}
+
+wait_serial() {
+  # wait_serial LOG REGEX TIMEOUT -> 0 when seen, 1 on timeout/QEMU exit
+  local log="$1" pattern="$2" timeout="$3" waited=0
+  while (( waited < timeout )); do
+    if [[ -f "${log}" ]] && grep -aqE "${pattern}" "${log}"; then return 0; fi
+    kill -0 "${QEMU_PID}" 2>/dev/null || return 1
+    sleep 1; waited=$((waited + 1))
+  done
+  return 1
+}
+
+wait_qemu_exit() {
+  local timeout="$1" waited=0
+  while kill -0 "${QEMU_PID}" 2>/dev/null; do
+    (( waited < timeout )) || return 1
+    sleep 1; waited=$((waited + 1))
+  done
+  wait "${QEMU_PID}" 2>/dev/null || true
+  QEMU_PID=""
+}
+
+start_qemu() {
+  # start_qemu SERIAL_LOG [extra args...]
+  local serial="$1"; shift
+  rm -f "${QGA_SOCKET}" "${QMP_SOCKET}"
+  local drives=(-drive "file=${DISK1},format=raw,if=virtio,cache=unsafe")
+  [[ ! -f "${DISK2}" ]] || drives+=(-drive "file=${DISK2},format=raw,if=virtio,cache=unsafe")
+  qemu-system-x86_64 -name "ro-bootmenu-${SCENARIO}" -enable-kvm -cpu host \
+    -m "${MEMORY_MB}" -smp "${CPU_COUNT}" \
+    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+    -drive "if=pflash,format=raw,file=${VARS}" \
+    "${drives[@]}" \
+    -fsdev "local,security_model=none,id=fsdev0,path=${REPO_ROOT}" \
+    -device virtio-9p-pci,id=fs0,fsdev=fsdev0,mount_tag=hostshare \
+    -net nic,model=virtio -net user -vga virtio -display none \
+    -device virtio-serial-pci,id=virtio_serial0 \
+    -chardev "socket,id=qga,path=${QGA_SOCKET},server=on,wait=off" \
+    -device virtserialport,bus=virtio_serial0.0,nr=1,chardev=qga,name=org.qemu.guest_agent.0 \
+    -serial "file:${serial}" -qmp "unix:${QMP_SOCKET},server=on,wait=off" \
+    "$@" > "${serial%.log}.qemu.log" 2>&1 &
+  QEMU_PID=$!
+  local waited=0
+  until [[ -S "${QMP_SOCKET}" ]]; do
+    sleep 1; waited=$((waited + 1))
+    (( waited < 30 )) || fail "QMP socket not ready."
+  done
+}
+
+read_grubenv() {
+  # read_grubenv LABEL: log boot_success/menu_auto_hide of the Ro-ASD ESP.
+  local label="$1" offset="" part
+  # The installed ESP is the one holding EFI/fedora (disk 1; t3 has two ESPs).
+  while read -r part; do
+    if MTOOLS_SKIP_CHECK=1 mtype -i "${DISK1}@@${part}" ::/EFI/fedora/grubenv > "${RUN_DIR}/grubenv-${label}.txt" 2>/dev/null; then
+      offset="${part}"; break
+    fi
+  done < <(python3 - "${DISK1}" <<'PY'
+import json, subprocess, sys
+table = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)
+sector = table['partitiontable'].get('sectorsize', 512)
+for part in table['partitiontable']['partitions']:
+    if part['type'].upper() == 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B':
+        print(part['start'] * sector)
+PY
+)
+  if [[ -z "${offset}" ]]; then
+    record FAIL "grubenv ${label}: EFI/fedora/grubenv not readable on disk 1"
+    return 1
+  fi
+  local values
+  values="$(grep -aE '^(boot_success|boot_indeterminate|menu_auto_hide|saved_entry)=' "${RUN_DIR}/grubenv-${label}.txt" | tr '\n' ' ')"
+  record INFO "grubenv ${label} (ESP offset ${offset}): ${values}"
+  GRUBENV_VALUES="${values}"
+}
+
+grubenv_has() { [[ " ${GRUBENV_VALUES} " == *" $1 "* ]]; }
+
+boot_live_and_install() {
+  local serial="${RUN_DIR}/serial-live.log"
+  info "Booting live ISO (SELinux permissive for the confined guest agent)."
+  start_qemu "${serial}" -cdrom "${ISO_PATH}" -boot once=d
+  wait_serial "${serial}" 'Start (Ro-ASD|Fedora)' 90 || fail "Live GRUB menu not seen on serial."
+  sleep 2
+  # Boot the default live entry from the GRUB prompt with enforcing=0: the
+  # Fedora qemu-ga SELinux domain cannot run mount/rpm/the helper otherwise.
+  keys --combo c; sleep 1
+  keys --text 'linux ($root)/boot/x86_64/loader/linux quiet root=live:CDLABEL=Fedora_Linux rd.live.image enforcing=0' --enter; sleep 1
+  keys --text 'initrd ($root)/boot/x86_64/loader/initrd' --enter; sleep 1
+  keys --text 'boot' --enter
+  qga --timeout 420 ready >> "${QGA_LOG}" 2>&1 || fail "Live guest agent not ready."
+  cp -f "${RPM_PATH}" "${RUN_DIR}/ro-installer.rpm"
+  local mode=full disk=/dev/vda expect=none
+  case "${SCENARIO}" in
+    t2) expect=windows ;;
+    t3) mode=free-space; expect=windows ;;
+  esac
+  # The helper refuses to run while any mount with unknown backing storage
+  # (the 9p share) exists, so stage everything in tmpfs and unmount first.
+  guest 300 "mkdir -p ${HOST_MOUNT} ${GUEST_STAGE} && mount -t 9p -o trans=virtio hostshare ${HOST_MOUNT} &&
+    cp ${HOST_MOUNT}/${RUN_REL}/ro-installer.rpm ${HOST_MOUNT}/scripts/qemu-helper-driver.py ${GUEST_STAGE}/ &&
+    umount ${HOST_MOUNT} &&
+    rpm -Uvh --force --nodeps ${GUEST_STAGE}/ro-installer.rpm &&
+    rpm -q ro-installer && ls -l /usr/libexec/ro-installer-helper /usr/libexec/ro_installer_systems.py &&
+    getenforce && lsblk -o NAME,SIZE,TYPE,PTTYPE,PARTTYPE" || fail "RPM install into the live overlay failed (see ${QGA_LOG})."
+  info "Running the helper driver (${mode}, expect systems: ${expect})."
+  local status=0
+  guest "${INSTALL_TIMEOUT}" "python3 -I ${GUEST_STAGE}/qemu-helper-driver.py --mode ${mode} --disk ${disk} \
+      --expect-systems ${expect} --log ${GUEST_STAGE}/driver.log" || status=$?
+  guest 120 "mount -t 9p -o trans=virtio hostshare ${HOST_MOUNT} && cp ${GUEST_STAGE}/driver.log ${HOST_MOUNT}/${RUN_REL}/ &&
+    mkdir -p ${HOST_MOUNT}/${RUN_REL}/guest-records && cp -r /var/log/ro-installer* /run/ro-installer* ${HOST_MOUNT}/${RUN_REL}/guest-records/ 2>/dev/null;
+    umount ${HOST_MOUNT}" || true
+  grep -a '^RO_DRIVER' "${QGA_LOG}" > "${RUN_DIR}/driver-qga.log" || true
+  if [[ ${status} -eq 0 ]]; then
+    record PASS "install: $(grep -a 'INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+  else
+    record FAIL "install: $(grep -aE 'FAIL|INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+    return 1
+  fi
+  record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+  if [[ "${SCENARIO}" == t4 ]]; then
+    prepare_session_fixture || return 1
+  fi
+  guest 60 "sync" || true
+  qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || true
+  wait_qemu_exit 180 || fail "Live VM did not power off."
+}
+
+prepare_session_fixture() {
+  # T4 needs a real desktop session on the installed system. Plasma Setup
+  # (first-boot OOBE) cannot be driven headless, so the harness stands in for
+  # the user finishing it: a test user with display-manager autologin.
+  # Only the disposable installed image is changed; product code is untouched.
+  info "Preparing the T4 desktop-session fixture on the installed root."
+  guest 180 "set -e; t=/run/ro-t4-target; mkdir -p \$t
+    root=\$(lsblk -nrpo NAME,PARTTYPE /dev/vda | awk 'tolower(\$2)==\"0fc63daf-8483-4772-8e79-3d69d8477de4\"{print \$1; exit}')
+    mount -o subvol=root \"\$root\" \$t
+    chroot \$t /usr/sbin/useradd -m -G wheel -c 'Ro T4 test' rot4
+    chroot \$t /usr/bin/passwd -d rot4
+    touch \$t/etc/plasma-setup-done
+    session=\$(ls \$t/usr/share/wayland-sessions/ | grep -m1 plasma || true)
+    for dm in plasmalogin sddm; do
+      mkdir -p \$t/etc/\$dm.conf.d
+      printf '[Autologin]\nUser=rot4\nSession=%s\nRelogin=false\n' \"\$session\" > \$t/etc/\$dm.conf.d/zz-ro-t4-autologin.conf
+    done
+    ls -la \$t/boot/grub2/grubenv
+    chroot \$t /usr/bin/systemctl get-default
+    ls \$t/usr/lib/systemd/user/grub-boot-success.* \$t/usr/lib/systemd/user/timers.target.wants/ 2>&1 | head -20
+    cat \$t/etc/plasmalogin.conf 2>/dev/null | head -30
+    # Label the new files now: an autorelabel boot would disturb the boot-1 reset.
+    setfiles -r \$t \$t/etc/selinux/targeted/contexts/files/file_contexts \$t/etc \$t/home || true
+    umount \$t" || { record FAIL "t4 session fixture could not be prepared (see ${QGA_LOG})"; return 1; }
+}
+
+boot_installed() {
+  # boot_installed LABEL: boot disk 1 until the guest agent answers.
+  local label="$1"
+  BOOT_SERIAL="${RUN_DIR}/serial-${label}.log"
+  info "Booting the installed disk (${label})."
+  start_qemu "${BOOT_SERIAL}" -boot order=c
+}
+
+menu_seen() { grep -aqE 'Press enter to boot the selected OS|Use the .* keys to (select|change the selection)|highlighted' "$1"; }
+
+wait_booted() {
+  # The installed system is up once its guest agent answers a real command.
+  local label="$1"
+  if qga --timeout 300 ready >> "${QGA_LOG}" 2>&1 &&
+      guest 60 "cat /proc/cmdline; head -n 2 /etc/os-release; systemctl is-system-running || true"; then
+    record PASS "${label}: installed system booted (guest agent answered)"
+    return 0
+  fi
+  record FAIL "${label}: installed system did not boot to the guest agent"
+  return 1
+}
+
+power_off() {
+  qga --timeout 30 submit /bin/sh -c 'sleep 1; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || qmp system_powerdown >/dev/null
+  wait_qemu_exit 240 || { qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true; }
+}
+
+check_hidden_boot() {
+  local label="$1"
+  read_grubenv "before-${label}" || true
+  boot_installed "${label}"
+  wait_booted "${label}" || return 1
+  if menu_seen "${BOOT_SERIAL}"; then
+    record FAIL "${label}: GRUB menu was drawn on serial (expected hidden)"
+  else
+    record PASS "${label}: no GRUB menu text on serial (menu hidden)"
+  fi
+}
+
+check_windows_entry() {
+  local label="$1"
+  read_grubenv "before-${label}" || true
+  boot_installed "${label}"
+  if ! wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then
+    record FAIL "${label}: GRUB menu not shown on serial (expected visible)"
+    return 1
+  fi
+  record PASS "${label}: GRUB menu shown on serial"
+  sleep 1
+  if grep -aq 'Windows' "${BOOT_SERIAL}"; then
+    record PASS "${label}: menu lists a \"Windows\" entry"
+  else
+    record FAIL "${label}: no \"Windows\" entry in the menu text"
+  fi
+  # 41_ro_other_systems is the last generator: End selects its entry.
+  keys --combo end; sleep 1
+  keys --combo ret
+  if wait_serial "${BOOT_SERIAL}" 'Shell>' 60; then
+    record PASS "${label}: \"Windows\" entry chainloaded the fake bootmgfw.efi (Shell> on serial)"
+  else
+    record FAIL "${label}: Shell> prompt not reached after selecting \"Windows\""
+  fi
+  qmp quit >/dev/null 2>&1 || true
+  wait_qemu_exit 30 || true
+}
+
+scenario_t4() {
+  # (a) boot 1: GRUB hands off, reset before any session -> boot 2 shows menu.
+  read_grubenv "before-boot1" || true
+  grubenv_has boot_success=1 && record PASS "boot1: installer left boot_success=1" ||
+    record FAIL "boot1: boot_success=1 missing after install"
+  boot_installed boot1
+  # GRUB's hidden countdown is ~1 s and the kernel needs seconds more: give it
+  # time to hand off, then reset long before the 2-minute session timer.
+  sleep 25
+  qmp system_reset >/dev/null; info "boot1: system_reset sent 25 s after power-on."
+  sleep 5; qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true
+  if menu_seen "${BOOT_SERIAL}"; then record FAIL "boot1: menu drawn on an install-fresh boot"; fi
+  read_grubenv "after-boot1-reset" || true
+  grubenv_has boot_success=0 && record PASS "boot1: GRUB save_env reset boot_success=0 on the ESP" ||
+    record FAIL "boot1: boot_success was not reset by GRUB (save_env on ESP)"
+  # (b) boot 2 must show the menu; then a normal boot with a desktop session.
+  boot_installed boot2
+  if wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then
+    record PASS "boot2: GRUB menu shown after the interrupted boot (T4a)"
+  else
+    record FAIL "boot2: GRUB menu not shown after the interrupted boot (T4a)"
+  fi
+  wait_booted boot2 || return 1
+  guest 300 "for i in \$(seq 1 60); do loginctl list-sessions --no-legend | grep -q rot4 && break; sleep 5; done; loginctl list-sessions --no-legend" ||
+    record FAIL "boot2: no rot4 desktop session appeared"
+  info "boot2: waiting ${SESSION_WAIT} s inside the desktop session."
+  sleep "${SESSION_WAIT}"
+  guest 60 "loginctl list-sessions --no-legend; ls -la /boot/grub2/grubenv; stat -c '%F' /boot/grub2/grubenv; readlink /boot/grub2/grubenv;
+    grub2-editenv list; systemctl --machine=rot4@ --user list-timers --all 2>/dev/null | grep -i grub || true;
+    journalctl -b --no-pager -o cat 2>/dev/null | grep -iE 'grub-boot-success|boot.?success|set-bootflag' | tail -n 20" || true
+  power_off
+  read_grubenv "after-boot2-session" || true
+  grubenv_has boot_success=1 && record PASS "boot2: session marked boot_success=1 on the ESP grubenv" ||
+    record FAIL "boot2: boot_success=1 not written to the ESP grubenv after the session"
+  check_hidden_boot boot3
+  guest 60 "ls -la /boot/grub2/grubenv; stat -c '%F' /boot/grub2/grubenv" || true
+  grep -aE "symbolic link|regular file" "${QGA_LOG}" | tail -n 2 | while read -r line; do record INFO "boot3 /boot/grub2/grubenv: ${line}"; done
+  power_off
+}
+
+info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
+record INFO "scenario=${SCENARIO} iso=${ISO_PATH} rpm=${RPM_PATH} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+cp -f "${OVMF_VARS}" "${VARS}"
+case "${SCENARIO}" in
+  t3) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" ;;
+  *) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+esac
+[[ "${SCENARIO}" != t2 ]] || "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK2}" --disk-size 2G
+
+if boot_live_and_install; then
+  case "${SCENARIO}" in
+    t1)
+      read_grubenv "after-install" || true
+      grubenv_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
+        record FAIL "install: menu_auto_hide=1 missing for a single-system install"
+      check_hidden_boot boot1 && power_off ;;
+    t2|t3)
+      read_grubenv "after-install" || true
+      grubenv_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
+        record PASS "install: no menu_auto_hide (visible policy)"
+      check_windows_entry boot1 ;;
+    t4) scenario_t4 ;;
+  esac
+fi
+
+if (( FAILURES == 0 )); then
+  record PASS "scenario ${SCENARIO}: all checks passed"
+  exit 0
+fi
+record FAIL "scenario ${SCENARIO}: ${FAILURES} check(s) failed; artifacts in ${RUN_DIR}"
+exit 1
