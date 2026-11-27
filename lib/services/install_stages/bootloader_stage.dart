@@ -1,3 +1,4 @@
+import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
@@ -23,6 +24,19 @@ CANDIDATES
 final bootloaderManualKernelInstallScript = bootloaderKernelInstallScript
     .replaceAll('kernel-install add', 'kernel-install --boot-path=/boot add');
 
+const otherSystemsScriptPath = '/mnt/etc/grub.d/41_ro_other_systems';
+const espGrubenvPath = '/boot/efi/EFI/fedora/grubenv';
+const grubenvLinkPath = '/mnt/boot/grub2/grubenv';
+const grubenvLinkTarget = '../efi/EFI/fedora/grubenv';
+
+/// Fedora menu auto-hide and boot-success pieces the hidden/visible menu needs.
+const bootMenuPrerequisites = [
+  '/mnt/etc/grub.d/12_menu_auto_hide',
+  '/mnt/etc/grub.d/10_reset_boot_success',
+  '/mnt/usr/bin/grub2-editenv',
+  '/mnt/usr/lib/systemd/user/grub-boot-success.timer',
+];
+
 const bootloaderDracutScript =
     'set -e\n$preparedKernelDiscoveryScript'
     r'''
@@ -44,7 +58,9 @@ CANDIDATES
 /// - /etc/default/grub dosyasını temiz bir şekilde yazar
 /// - dracut ile initramfs imajlarını yeniden oluşturur (grub'dan ÖNCE)
 /// - kernel-install ile BLS girdilerini üretir
-/// - ESP üzerindeki grub.cfg stub dosyasını /boot/grub2/grub.cfg'ye yönlendirir
+/// - korunan diğer sistemler için sabit chainload girdileri yazar (41_ro_other_systems)
+/// - ESP üzerindeki grub.cfg stub dosyasını /boot/grub2/grub.cfg'ye yönlendirir;
+///   GRUB prefix'i ESP'de kalır, böylece grubenv (save_env) FAT üzerinde yazılır
 /// - UEFI firmware kaydını shimx64.efi'ye yazar
 /// - grub2-mkconfig ile grub.cfg üretir
 ///
@@ -57,6 +73,17 @@ class BootloaderStage {
   Future<StageResult> execute(StageContext ctx) async {
     if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
       return StageResult.fail('EFI yazı koruması geçersiz.');
+    }
+    if (ctx.bootMenuHidden && ctx.retainedSystems.isNotEmpty) {
+      return StageResult.fail(
+        'Boot menu cannot be hidden while other systems are retained.',
+      );
+    }
+    final String otherSystemsScript;
+    try {
+      otherSystemsScript = renderOtherSystemsScript(ctx.retainedSystems);
+    } on ArgumentError {
+      return StageResult.fail('Retained system entries are invalid.');
     }
     if (!ctx.usesStandardStorage) {
       return StageResult.fail(
@@ -165,11 +192,25 @@ GRUB_TERMINAL_OUTPUT="console"
 GRUB_CMDLINE_LINUX="rhgb quiet"
 GRUB_DISABLE_RECOVERY="true"
 GRUB_ENABLE_BLSCFG=true
-GRUB_DISABLE_OS_PROBER=${ctx.state['partitionMethod'] != 'full' ? 'true' : 'false'}
+GRUB_DISABLE_OS_PROBER=true
 EOF
       ''',
     ], '/etc/default/grub yazılamadı.');
     if (grubDefaultsWrite != null) return grubDefaultsWrite;
+
+    for (final path in bootMenuPrerequisites) {
+      final missing = await _requireCommand(ctx, 'test', [
+        '-f',
+        path,
+      ], 'Önyükleme menüsü bileşeni eksik: $path');
+      if (missing != null) return missing;
+    }
+
+    // Static chainload entries for retained systems; os-prober stays disabled.
+    final otherSystemsWrite = ctx.retainedSystems.isEmpty
+        ? await _removeOtherSystemsScript(ctx)
+        : await _writeOtherSystemsScript(ctx, otherSystemsScript);
+    if (otherSystemsWrite != null) return otherSystemsWrite;
 
     // ── 7.3: Initramfs Yeniden Oluşturma (Dracut) — GRUB'DAN ÖNCE ──
     ctx.progress(
@@ -226,15 +267,19 @@ EOF
 
     final prefixUuid = cmdlineUuid;
 
+    if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
+      return StageResult.fail('EFI yazı koruması geçersiz.');
+    }
+    // $root is the ESP the firmware loaded GRUB from: prefix (and with it the
+    // bare load_env/save_env grubenv) stays on FAT, where save_env works.
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       '''
 cat > /mnt/boot/efi/EFI/fedora/grub.cfg << 'EOF'
 search --no-floppy --fs-uuid --set=dev $prefixUuid
-set prefix=(\$dev)/root/boot/grub2
-
+set prefix=(\$root)/EFI/fedora
 export prefix
-configfile \$prefix/grub.cfg
+configfile (\$dev)/root/boot/grub2/grub.cfg
 EOF
       ''',
     ], 'ESP grub.cfg yönlendirme dosyası yazılamadı.');
@@ -256,6 +301,32 @@ EOF
     ], 'grub2-mkconfig başarısız oldu.');
     if (grubMkconfigResult != null) return grubMkconfigResult;
     ctx.log('✓ GRUB konfigürasyonu üretildi.');
+
+    if (!ctx.isMock) {
+      final cfg = await ctx.commandRunner.run('cat', [
+        '/mnt/boot/grub2/grub.cfg',
+      ]);
+      if (!cfg.started || cfg.exitCode != 0) {
+        return StageResult.fail('Üretilen grub.cfg okunamadı.');
+      }
+      final errors = verifyOtherSystemsInGrubCfg(
+        cfg.stdout,
+        ctx.retainedSystems,
+      );
+      if (errors.isNotEmpty) {
+        for (final error in errors) {
+          ctx.log('HATA: $error');
+        }
+        return StageResult.fail(
+          'grub.cfg diğer sistem girdileri doğrulanamadı.',
+        );
+      }
+    }
+
+    // Written after grub2-mkconfig (which exports GRUB_GRUBENV_UPDATE=yes) so
+    // the strict key check below reflects the final environment block.
+    final grubenvResult = await _writeGrubenv(ctx);
+    if (grubenvResult != null) return grubenvResult;
 
     // ── 7.7: EFI firmware boot kaydı ──
     ctx.progress(
@@ -304,6 +375,99 @@ EOF
     return StageResult.ok(
       ctx.t('stage_result_bootloader_done', 'Bootloader kurulumu tamamlandı.'),
     );
+  }
+
+  Future<StageResult?> _writeOtherSystemsScript(
+    StageContext ctx,
+    String script,
+  ) async {
+    final write = await _requireCommand(ctx, 'sh', [
+      '-c',
+      "cat > $otherSystemsScriptPath << 'RO_OTHER_SYSTEMS_EOF'\n"
+          '${script}RO_OTHER_SYSTEMS_EOF\n',
+    ], 'Diğer sistemler menü betiği yazılamadı.');
+    if (write != null) return write;
+    return _requireCommand(ctx, 'chmod', [
+      '0755',
+      otherSystemsScriptPath,
+    ], 'Diğer sistemler menü betiği çalıştırılabilir yapılamadı.');
+  }
+
+  Future<StageResult?> _removeOtherSystemsScript(StageContext ctx) async {
+    final remove = await _requireCommand(ctx, 'rm', [
+      '-f',
+      otherSystemsScriptPath,
+    ], 'Eski diğer sistemler menü betiği silinemedi.');
+    if (remove != null) return remove;
+    return _requireCommand(ctx, 'sh', [
+      '-c',
+      '[ ! -e $otherSystemsScriptPath ] && [ ! -L $otherSystemsScriptPath ]',
+    ], 'Eski diğer sistemler menü betiği hâlâ mevcut.');
+  }
+
+  Future<StageResult?> _writeGrubenv(StageContext ctx) async {
+    if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
+      return StageResult.fail('EFI yazı koruması geçersiz.');
+    }
+    final expected = {
+      'boot_success=1',
+      if (ctx.bootMenuHidden) 'menu_auto_hide=1',
+    };
+    for (final args in [
+      ['create'],
+      ['set', 'boot_success=1'],
+      if (ctx.bootMenuHidden) ['set', 'menu_auto_hide=1'],
+    ]) {
+      final failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'grub2-editenv',
+        espGrubenvPath,
+        ...args,
+      ], 'grubenv yazılamadı.');
+      if (failure != null) return failure;
+    }
+    var failure = await _requireCommand(ctx, 'rm', [
+      '-f',
+      grubenvLinkPath,
+    ], '/boot/grub2/grubenv kaldırılamadı.');
+    if (failure != null) return failure;
+    failure = await _requireCommand(ctx, 'ln', [
+      '-s',
+      grubenvLinkTarget,
+      grubenvLinkPath,
+    ], '/boot/grub2/grubenv bağlantısı oluşturulamadı.');
+    if (failure != null) return failure;
+    if (ctx.isMock) return null;
+
+    final list = await ctx.commandRunner.run('chroot', [
+      '/mnt',
+      'grub2-editenv',
+      espGrubenvPath,
+      'list',
+    ]);
+    final keys = list.stdout
+        .split('\n')
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+    if (!list.started ||
+        list.exitCode != 0 ||
+        keys.length != expected.length ||
+        !expected.containsAll(keys)) {
+      ctx.log('HATA: grubenv içeriği beklenmedik: ${keys.join(', ')}');
+      return StageResult.fail('grubenv doğrulanamadı.');
+    }
+    final link = await ctx.commandRunner.run('readlink', [grubenvLinkPath]);
+    if (!link.started ||
+        link.exitCode != 0 ||
+        link.stdout.trim() != grubenvLinkTarget) {
+      return StageResult.fail('/boot/grub2/grubenv bağlantısı doğrulanamadı.');
+    }
+    ctx.log(
+      '✓ grubenv ESP üzerinde (menü: '
+      '${ctx.bootMenuHidden ? 'gizli' : 'görünür'}).',
+    );
+    return null;
   }
 
   Future<StageResult?> _requireCommand(

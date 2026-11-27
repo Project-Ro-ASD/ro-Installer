@@ -1,14 +1,23 @@
 import 'dart:io';
 
 import 'package:test/test.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
+import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 
-StageContext makeContext(Map<String, dynamic> state, FakeCommandRunner runner) {
+StageContext makeContext(
+  Map<String, dynamic> state,
+  FakeCommandRunner runner, {
+  List<DetectedSystem> retainedSystems = const [],
+  bool bootMenuHidden = false,
+}) {
   return StageContext(
     state: state,
+    retainedSystems: retainedSystems,
+    bootMenuHidden: bootMenuHidden,
     log: (_) {},
     onProgress: (_, _) {},
     commandRunner: runner,
@@ -31,6 +40,9 @@ void mountResponses(
   String esp = '/dev/sda1',
   String root = 'btrfs   /root',
   int bootExit = 1,
+  String grubenv = 'boot_success=1\n',
+  String grubenvLink = '../efi/EFI/fedora/grubenv',
+  String grubCfg = '',
 }) {
   fake.addResponse('findmnt', [
     '-rn',
@@ -56,7 +68,41 @@ void mountResponses(
     'UUID',
     '/mnt',
   ], stdout: 'root-uuid-1234');
+  fake.addResponse('chroot', grubenvListArgs, stdout: grubenv);
+  fake.addResponse('readlink', [
+    '/mnt/boot/grub2/grubenv',
+  ], stdout: '$grubenvLink\n');
+  fake.addResponse('cat', ['/mnt/boot/grub2/grub.cfg'], stdout: grubCfg);
 }
+
+const grubenvListArgs = [
+  '/mnt',
+  'grub2-editenv',
+  '/boot/efi/EFI/fedora/grubenv',
+  'list',
+];
+
+const winGuid = '11111111-2222-3333-4444-555555555555';
+
+DetectedSystem windows() => DetectedSystem.fromJson({
+  'kind': 'windows',
+  'label': 'Windows',
+  'disk': '/dev/nvme0n1',
+  'partitionNumber': 1,
+  'partitionGuid': winGuid,
+  'espUuid': 'ABCD-1234',
+  'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
+});
+
+String grubCfgFor(List<DetectedSystem> systems) =>
+    '### BEGIN /etc/grub.d/30_os-prober ###\n'
+    '### END /etc/grub.d/30_os-prober ###\n'
+    '### BEGIN /etc/grub.d/41_ro_other_systems ###\n'
+    '${renderOtherSystemsScript(systems).split('\n').skip(2).join('\n')}'
+    '### END /etc/grub.d/41_ro_other_systems ###\n';
+
+List<String> commandLines(FakeCommandRunner fake) =>
+    fake.commandLog.map((c) => c.commandLine).toList();
 
 /// Runs production shell scripts against an isolated prepared-target fixture.
 /// Only target paths are redirected; discovery and loops are executed by sh.
@@ -304,8 +350,8 @@ void main() {
         stub,
         contains('search --no-floppy --fs-uuid --set=dev root-uuid-1234'),
       );
-      expect(stub, contains(r'set prefix=($dev)/root/boot/grub2'));
-      expect(stub, contains(r'configfile $prefix/grub.cfg'));
+      expect(stub, contains(r'set prefix=($root)/EFI/fedora'));
+      expect(stub, contains(r'configfile ($dev)/root/boot/grub2/grub.cfg'));
       expect(
         index(bootloaderDracutScript),
         greaterThan(index('/mnt/etc/kernel/cmdline')),
@@ -474,6 +520,317 @@ void main() {
         false,
       );
       expect(fake.wasCommandCalled('efibootmgr'), false);
+    });
+  });
+
+  group('BootloaderStage other systems and menu', () {
+    Future<bool> run(
+      FakeCommandRunner fake, {
+      Map<String, dynamic> state = const {},
+      List<DetectedSystem> systems = const [],
+      bool hidden = false,
+    }) async => (await const BootloaderStage().execute(
+      makeContext(
+        Map.of(state),
+        fake,
+        retainedSystems: systems,
+        bootMenuHidden: hidden,
+      ),
+    )).success;
+
+    for (final state in [
+      <String, dynamic>{},
+      {'partitionMethod': 'full', 'fileSystem': 'btrfs'},
+    ]) {
+      test('writes OS_PROBER=true in every mode ($state)', () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        expect(await run(fake, state: state), true);
+        final defaults = commandLines(
+          fake,
+        ).singleWhere((c) => c.contains('/mnt/etc/default/grub'));
+        expect(defaults, contains('GRUB_DISABLE_OS_PROBER=true\n'));
+        expect(defaults, isNot(contains('GRUB_DISABLE_OS_PROBER=false')));
+        expect(defaults, contains('GRUB_TIMEOUT=5\n'));
+        expect(defaults, isNot(contains('GRUB_TIMEOUT_STYLE')));
+      });
+    }
+
+    test('bootloader source has no mode-dependent os-prober value', () {
+      final source = File(
+        'lib/services/install_stages/bootloader_stage.dart',
+      ).readAsStringSync();
+      expect(source, contains('GRUB_DISABLE_OS_PROBER=true\n'));
+      expect(source, isNot(contains("'false'")));
+    });
+
+    test('hidden menu sets menu_auto_hide', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake, grubenv: 'menu_auto_hide=1\nboot_success=1\n');
+      expect(await run(fake, hidden: true), true);
+      final lines = commandLines(fake);
+      const env = 'chroot /mnt grub2-editenv /boot/efi/EFI/fedora/grubenv';
+      final create = lines.indexOf('$env create');
+      final success = lines.indexOf('$env set boot_success=1');
+      final hide = lines.indexOf('$env set menu_auto_hide=1');
+      final list = lines.indexOf('$env list');
+      expect(create, greaterThanOrEqualTo(0));
+      expect(success, greaterThan(create));
+      expect(hide, greaterThan(create));
+      expect(list, greaterThan(hide));
+      expect(list, greaterThan(success));
+      expect(
+        lines.indexWhere((c) => c.startsWith('efibootmgr')),
+        greaterThan(list),
+      );
+    });
+
+    test('visible menu omits menu_auto_hide', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake);
+      expect(await run(fake), true);
+      final joined = commandLines(fake).join('\n');
+      expect(
+        joined,
+        contains(
+          'grub2-editenv /boot/efi/EFI/fedora/grubenv set boot_success=1',
+        ),
+      );
+      expect(joined, isNot(contains('menu_auto_hide=')));
+    });
+
+    for (final entry in {
+      'visible env carries menu_auto_hide': (
+        false,
+        'menu_auto_hide=1\nboot_success=1\n',
+      ),
+      'hidden env lacks menu_auto_hide': (true, 'boot_success=1\n'),
+      'missing boot_success': (false, ''),
+      'unexpected saved_entry': (false, 'boot_success=1\nsaved_entry=x\n'),
+      'boot_success wrong value': (false, 'boot_success=0\n'),
+    }.entries) {
+      test('grubenv list mismatch fails: ${entry.key}', () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake, grubenv: entry.value.$2);
+        expect(await run(fake, hidden: entry.value.$1), false);
+        expect(fake.wasCommandCalled('efibootmgr'), false);
+      });
+    }
+
+    test('grubenv list command failure fails', () async {
+      final fake = FakeCommandRunner();
+      fake.addResponse('chroot', grubenvListArgs, exitCode: 1);
+      mountResponses(fake);
+      expect(await run(fake), false);
+    });
+
+    for (final path in [
+      '/mnt/etc/grub.d/12_menu_auto_hide',
+      '/mnt/etc/grub.d/10_reset_boot_success',
+      '/mnt/usr/bin/grub2-editenv',
+      '/mnt/usr/lib/systemd/user/grub-boot-success.timer',
+    ]) {
+      test('fails when ${path.split('/').last} missing', () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        fake.addResponse('test', ['-f', path], exitCode: 1);
+        expect(await run(fake), false);
+        expect(fake.wasCalledWith('test', ['-f', path]), true);
+        expect(fake.wasCommandCalled('efibootmgr'), false);
+        expect(
+          commandLines(fake).any((c) => c.contains('grub2-mkconfig')),
+          false,
+        );
+      });
+    }
+
+    test('stub prefix points to ESP', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake);
+      expect(await run(fake), true);
+      final stub = commandLines(
+        fake,
+      ).singleWhere((c) => c.contains('> /mnt/boot/efi/EFI/fedora/grub.cfg'));
+      expect(
+        stub,
+        contains(
+          "cat > /mnt/boot/efi/EFI/fedora/grub.cfg << 'EOF'\n"
+          'search --no-floppy --fs-uuid --set=dev root-uuid-1234\n'
+          r'set prefix=($root)/EFI/fedora'
+          '\n'
+          'export prefix\n'
+          r'configfile ($dev)/root/boot/grub2/grub.cfg'
+          '\nEOF',
+        ),
+      );
+      expect(stub.split('\n').where((l) => l.isNotEmpty).length, 6);
+      expect(
+        stub,
+        isNot(
+          contains(
+            r'($dev)/root/boot/grub2'
+            '\n',
+          ),
+        ),
+      );
+    });
+
+    test('grubenv symlink created relative', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake);
+      expect(await run(fake), true);
+      final lines = commandLines(fake);
+      final rm = lines.indexOf('rm -f /mnt/boot/grub2/grubenv');
+      final ln = lines.indexOf(
+        'ln -s ../efi/EFI/fedora/grubenv /mnt/boot/grub2/grubenv',
+      );
+      expect(rm, greaterThanOrEqualTo(0));
+      expect(ln, greaterThan(rm));
+      expect(
+        ln,
+        greaterThan(
+          lines.indexOf(
+            'chroot /mnt grub2-editenv /boot/efi/EFI/fedora/grubenv create',
+          ),
+        ),
+      );
+      expect(
+        lines.indexOf('readlink /mnt/boot/grub2/grubenv'),
+        greaterThan(ln),
+      );
+    });
+
+    test('grubenv symlink target mismatch fails', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake, grubenvLink: '/boot/efi/EFI/fedora/grubenv');
+      expect(await run(fake), false);
+      expect(fake.wasCommandCalled('efibootmgr'), false);
+    });
+
+    test('grubenv is written after grub2-mkconfig', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake);
+      expect(await run(fake), true);
+      final lines = commandLines(fake);
+      expect(
+        lines.indexOf(
+          'chroot /mnt grub2-editenv /boot/efi/EFI/fedora/grubenv create',
+        ),
+        greaterThan(lines.indexWhere((c) => c.contains('grub2-mkconfig'))),
+      );
+    });
+
+    test('writes chainload script for retained systems', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake, grubCfg: grubCfgFor([windows()]));
+      expect(await run(fake, systems: [windows()]), true);
+      final lines = commandLines(fake);
+      final write = lines.indexWhere(
+        (c) => c.contains('> /mnt/etc/grub.d/41_ro_other_systems'),
+      );
+      expect(write, greaterThanOrEqualTo(0));
+      expect(lines[write], contains(renderOtherSystemsScript([windows()])));
+      // The production heredoc, run by a real sh, writes the script verbatim.
+      final dir = Directory.systemTemp.createTempSync('ro-41-write-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final command =
+          fake.commandLog[fake.commandLog.indexWhere(
+            (c) =>
+                c.commandLine.contains('> /mnt/etc/grub.d/41_ro_other_systems'),
+          )];
+      final redirected = command.args[1].replaceAll(
+        otherSystemsScriptPath,
+        '${dir.path}/41',
+      );
+      expect((await Process.run('sh', ['-c', redirected])).exitCode, 0);
+      expect(
+        File('${dir.path}/41').readAsStringSync(),
+        renderOtherSystemsScript([windows()]),
+      );
+      final chmod = lines.indexOf(
+        'chmod 0755 /mnt/etc/grub.d/41_ro_other_systems',
+      );
+      expect(chmod, greaterThan(write));
+      expect(
+        lines.indexWhere((c) => c.contains('grub2-mkconfig')),
+        greaterThan(chmod),
+      );
+      expect(
+        lines.indexOf('cat /mnt/boot/grub2/grub.cfg'),
+        greaterThan(lines.indexWhere((c) => c.contains('grub2-mkconfig'))),
+      );
+    });
+
+    test('fails when grub.cfg lacks ro-os entry', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake, grubCfg: grubCfgFor([]));
+      expect(await run(fake, systems: [windows()]), false);
+      expect(fake.wasCommandCalled('efibootmgr'), false);
+    });
+
+    test('fails when grub.cfg contains an os-prober entry', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(
+        fake,
+        grubCfg:
+            '### BEGIN /etc/grub.d/30_os-prober ###\n'
+            "menuentry 'Windows Boot Manager' {\n}\n"
+            '### END /etc/grub.d/30_os-prober ###\n',
+      );
+      expect(await run(fake), false);
+      expect(fake.wasCommandCalled('efibootmgr'), false);
+    });
+
+    test('grub.cfg read failure fails', () async {
+      final fake = FakeCommandRunner();
+      fake.addResponse('cat', ['/mnt/boot/grub2/grub.cfg'], exitCode: 1);
+      mountResponses(fake);
+      expect(await run(fake), false);
+    });
+
+    test(
+      'no retained systems removes stale script and verifies absence',
+      () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        expect(await run(fake), true);
+        final lines = commandLines(fake);
+        final rm = lines.indexOf('rm -f /mnt/etc/grub.d/41_ro_other_systems');
+        expect(rm, greaterThanOrEqualTo(0));
+        final absent = lines.indexWhere(
+          (c) =>
+              c.startsWith('sh -c') &&
+              c.contains('! -e /mnt/etc/grub.d/41_ro_other_systems') &&
+              c.contains('! -L /mnt/etc/grub.d/41_ro_other_systems'),
+        );
+        expect(absent, greaterThan(rm));
+        expect(
+          lines.any((c) => c.contains('> /mnt/etc/grub.d/41_ro_other_systems')),
+          false,
+        );
+      },
+    );
+
+    test('stale script that cannot be removed fails', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake);
+      fake.addResponse('sh', [
+        '-c',
+        '[ ! -e /mnt/etc/grub.d/41_ro_other_systems ] && '
+            '[ ! -L /mnt/etc/grub.d/41_ro_other_systems ]',
+      ], exitCode: 1);
+      expect(await run(fake), false);
+      expect(
+        commandLines(fake).any((c) => c.contains('grub2-mkconfig')),
+        false,
+      );
+    });
+
+    test('hidden menu with retained systems is refused', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake);
+      expect(await run(fake, systems: [windows()], hidden: true), false);
+      expect(fake.wasCommandCalled('chroot'), false);
     });
   });
 }

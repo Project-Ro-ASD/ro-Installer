@@ -1,0 +1,161 @@
+import '../../models/detected_systems.dart';
+import '../helper_protocol.dart';
+
+/// Plain fields of one retained system, as consumed by the menu renderer.
+typedef OtherSystemFields = ({
+  String kind,
+  String label,
+  String disk,
+  int partitionNumber,
+  String partitionGuid,
+  String espUuid,
+  String loaderPath,
+});
+
+const otherSystemsScriptHeader = '#!/bin/sh\nexec tail -n +3 "\$0"\n';
+const _osProberBegin = '### BEGIN /etc/grub.d/30_os-prober ###';
+const _osProberEnd = '### END /etc/grub.d/30_os-prober ###';
+
+OtherSystemFields _fieldsOf(DetectedSystem s) => (
+  kind: s.kind,
+  label: s.label,
+  disk: s.disk,
+  partitionNumber: s.partitionNumber,
+  partitionGuid: s.partitionGuid,
+  espUuid: s.espUuid,
+  loaderPath: s.loaderPath,
+);
+
+bool _safeMenuText(String value) {
+  if (value.isEmpty) return false;
+  for (final rune in value.runes) {
+    if (rune < 0x20 || (rune >= 0x7f && rune <= 0x9f) || rune == 0x27) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void _check(OtherSystemFields s) {
+  if ((s.kind != 'windows' && s.kind != 'linux') ||
+      !DetectedSystem.validLabel(s.label) ||
+      !DeviceIdentity.pathPattern.hasMatch(s.disk) ||
+      !DetectedSystem.validPartitionNumber(s.partitionNumber) ||
+      !DetectedSystem.validPartitionGuid(s.partitionGuid) ||
+      !DetectedSystem.validEspUuid(s.espUuid) ||
+      !DetectedSystem.validLoaderPath(s.loaderPath)) {
+    throw ArgumentError('Refusing to render an invalid retained system.');
+  }
+}
+
+List<String> _labels(List<OtherSystemFields> systems) {
+  final used = <String>{};
+  final labels = <String>[];
+  for (final s in systems) {
+    _check(s);
+    var name = s.label;
+    if (used.contains(name)) name = '${s.label} (${s.disk.split('/').last})';
+    if (used.contains(name)) name = '$name #${s.partitionNumber}';
+    if (used.contains(name) || !_safeMenuText(name)) {
+      throw ArgumentError('Cannot derive a unique menu label for ${s.label}.');
+    }
+    used.add(name);
+    labels.add(name);
+  }
+  return labels;
+}
+
+/// Menu ids: `ro-os-<partitionGuid>`; further systems on the same ESP get
+/// `-2`, `-3`, ... in list order so every id stays unique.
+List<String> _ids(List<OtherSystemFields> systems) {
+  final seen = <String, int>{};
+  return [
+    for (final s in systems)
+      () {
+        _check(s);
+        final n = seen[s.partitionGuid] = (seen[s.partitionGuid] ?? 0) + 1;
+        return n == 1
+            ? 'ro-os-${s.partitionGuid}'
+            : 'ro-os-${s.partitionGuid}-$n';
+      }(),
+  ];
+}
+
+/// De-duplicated display labels in [systems] order.
+List<String> menuLabels(List<DetectedSystem> systems) =>
+    _labels(systems.map(_fieldsOf).toList());
+
+/// GRUB menu ids in [systems] order.
+List<String> menuIds(List<DetectedSystem> systems) =>
+    _ids(systems.map(_fieldsOf).toList());
+
+/// `/etc/grub.d/41_ro_other_systems` content: static chainload entries.
+String renderOtherSystemsScript(List<DetectedSystem> systems) =>
+    renderOtherSystemsScriptFromFields(systems.map(_fieldsOf).toList());
+
+/// Lower-level renderer; re-validates every field and throws [ArgumentError]
+/// instead of emitting anything unsafe.
+String renderOtherSystemsScriptFromFields(List<OtherSystemFields> systems) {
+  final labels = _labels(systems);
+  final ids = _ids(systems);
+  final out = StringBuffer(otherSystemsScriptHeader);
+  for (var i = 0; i < systems.length; i++) {
+    final s = systems[i];
+    final klass = s.kind == 'windows' ? 'windows' : 'gnu-linux';
+    out
+      ..write("menuentry '${labels[i]}' --class $klass --class os ")
+      ..write('--id ${ids[i]} {\n')
+      ..write('\tinsmod part_gpt\n')
+      ..write('\tinsmod fat\n')
+      ..write('\tsearch --no-floppy --fs-uuid --set=root ${s.espUuid}\n')
+      ..write('\tchainloader ${s.loaderPath}\n')
+      ..write('}\n');
+  }
+  return out.toString();
+}
+
+/// Checks a generated `grub.cfg`; returns error messages (empty = passed).
+List<String> verifyOtherSystemsInGrubCfg(
+  String grubCfg,
+  List<DetectedSystem> systems,
+) {
+  final errors = <String>[];
+  final lines = grubCfg.split('\n').map((l) => l.trim()).toList();
+  final ids = menuIds(systems);
+  final idPattern = RegExp(r'--id (ro-os-[0-9a-f-]+) \{$');
+  for (var i = 0; i < systems.length; i++) {
+    final count = lines
+        .where(
+          (l) => l.startsWith('menuentry ') && l.endsWith('--id ${ids[i]} {'),
+        )
+        .length;
+    if (count != 1) {
+      errors.add('Menu entry ${ids[i]} found $count times (expected 1).');
+    }
+    final search =
+        'search --no-floppy --fs-uuid --set=root ${systems[i].espUuid}';
+    if (!lines.contains(search)) {
+      errors.add('Missing ESP search line: $search');
+    }
+  }
+  for (final l in lines) {
+    final match = idPattern.firstMatch(l);
+    if (l.startsWith('menuentry ') &&
+        match != null &&
+        !ids.contains(match.group(1))) {
+      errors.add('Unexpected menu entry ${match.group(1)}.');
+    }
+  }
+  var inProber = false;
+  for (final l in lines) {
+    if (l == _osProberBegin) {
+      inProber = true;
+    } else if (l == _osProberEnd) {
+      inProber = false;
+    } else if (inProber && l.startsWith('menuentry')) {
+      errors.add('30_os-prober block contains a menuentry.');
+    }
+  }
+  if (inProber) errors.add('30_os-prober block is not terminated.');
+  return errors;
+}

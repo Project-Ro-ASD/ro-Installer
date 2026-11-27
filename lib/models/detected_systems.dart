@@ -38,7 +38,8 @@ final class DetectedSystem {
   static bool validPartitionNumber(Object? value) =>
       value is int && value >= 1 && value <= 128;
 
-  static bool _validLabel(String value) {
+  /// True for a display label that is safe inside a GRUB single-quoted string.
+  static bool validLabel(String value) {
     final length = value.runes.length;
     if (length < 1 || length > 64) return false;
     for (final rune in value.runes) {
@@ -49,10 +50,17 @@ final class DetectedSystem {
     return true;
   }
 
-  static bool _validLoader(String value) =>
+  /// True for an `/EFI/...efi` loader path without traversal.
+  static bool validLoaderPath(String value) =>
       _loaderPattern.hasMatch(value) &&
       !value.contains('//') &&
       !value.split('/').contains('..');
+
+  /// True for a FAT volume serial such as `ABCD-1234`.
+  static bool validEspUuid(String value) => _espUuidPattern.hasMatch(value);
+
+  /// True for a lower-case GPT partition GUID.
+  static bool validPartitionGuid(String value) => _guidPattern.hasMatch(value);
 
   factory DetectedSystem.fromJson(Object? input) {
     if (input is! Map<String, dynamic> || !exactFields(input, _fields)) {
@@ -68,16 +76,16 @@ final class DetectedSystem {
     if (kind is! String ||
         (kind != 'windows' && kind != 'linux') ||
         label is! String ||
-        !_validLabel(label) ||
+        !validLabel(label) ||
         disk is! String ||
         !DeviceIdentity.pathPattern.hasMatch(disk) ||
         !validPartitionNumber(number) ||
         guid is! String ||
-        !_guidPattern.hasMatch(guid) ||
+        !validPartitionGuid(guid) ||
         esp is! String ||
-        !_espUuidPattern.hasMatch(esp) ||
+        !validEspUuid(esp) ||
         loader is! String ||
-        !_validLoader(loader)) {
+        !validLoaderPath(loader)) {
       throw const FormatException('Invalid detected system');
     }
     return DetectedSystem._(
