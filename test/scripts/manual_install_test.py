@@ -119,6 +119,25 @@ print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),fl
         system=ReadSystem();system.systems=self.occupied(disk='/dev/sdz',partitionNumber=2,partitionGuid='99999999-9999-4999-8999-999999999999')
         with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'):
             self.assertIn('plan',helper.handle(helper.parse_request(json.dumps(read).encode(),2),system))
+    def test_manual_format_of_unreadable_esp_rejected(self):
+        scan=legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':1}])
+        def refused(action,*args):
+            with self.assertRaises(helper.HelperError) as caught:action(*args)
+            self.assertEqual((caught.exception.code,caught.exception.message),('INVALID_REQUEST','ESP could not be inspected and cannot be formatted.'))
+        data=request(0);data['confirmedPlan']['esp']['formatOnInstall']=True
+        system=System(0);system.gpt_snapshot=mock.Mock(side_effect=AssertionError('refusal precedes GPT admission'))
+        refused(self.handle_with,data,system,scan)
+        read=probe_request();read['esp']={**read['esp'],'formatOnInstall':True}
+        system=ReadSystem();system.systems=scan
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'):
+            refused(helper.handle,helper.parse_request(json.dumps(read).encode(),2),system)
+        self.assertEqual(system.manual_calls,0)
+        # Reusing an unreadable ESP without formatting stays allowed; another unreadable ESP never blocks.
+        result,backend=self.handle_with(request(0),System(0),scan);self.assertEqual(result,{'installed':True})
+        self.assertEqual(json.loads(helper.backend_payload(*backend.call_args.args[:2]))['bootMenu'],'visible')
+        system=ReadSystem();system.systems=legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':7}])
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'):
+            self.assertIn('plan',helper.handle(helper.parse_request(json.dumps(read).encode(),2),system))
     def test_manual_reuse_of_occupied_esp_allowed(self):
         scan=self.occupied()
         result,backend=self.handle_with(request(0),System(0),scan)

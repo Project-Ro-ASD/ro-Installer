@@ -239,11 +239,12 @@ class SystemsBindingTests(unittest.TestCase):
     def test_real_worker_transport_limits_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as td:
             script=Path(td)/'worker.py'
-            def run(body,timeout=None):
+            def run(body,timeout=None,tool_timeout=None):
                 lease=os.open(td,os.O_RDONLY)
                 try:
                     script.write_text('import json,os,sys\nLEASE=%d\n'%lease+body)
-                    with mock.patch.object(helper,'SYSTEMS_ARGV',(sys.executable,'-I',str(script))),mock.patch.object(helper,'TOOL_TIMEOUT',timeout or helper.TOOL_TIMEOUT):
+                    with mock.patch.object(helper,'SYSTEMS_ARGV',(sys.executable,'-I',str(script))),mock.patch.object(helper,'SYSTEMS_TIMEOUT',timeout or helper.SYSTEMS_TIMEOUT), \
+                         mock.patch.object(helper,'TOOL_TIMEOUT',tool_timeout or helper.TOOL_TIMEOUT):
                         system=helper.System();system.lease_fd=lease
                         return system.probe_systems({'/dev/sdb','/dev/sda'})
                 finally:os.close(lease)
@@ -254,6 +255,9 @@ class SystemsBindingTests(unittest.TestCase):
             self.error('AMBIGUOUS_TOPOLOGY',run,'sys.exit(3)\n')
             self.error('SYSTEM_ERROR',run,'sys.exit(2)\n')
             self.error('SYSTEM_ERROR',run,'import time;time.sleep(5)\n',timeout=0.3)
+            # The worker has its own deadline; the short tool deadline never applies to it.
+            self.assertEqual((helper.SYSTEMS_TIMEOUT,helper.TOOL_TIMEOUT),(30,5))
+            self.assertEqual(run('import time;time.sleep(0.4)\nprint('+repr(json.dumps(good))+')\n',tool_timeout=0.05),good)
             self.error('AMBIGUOUS_TOPOLOGY',run,'sys.stdout.write("x"*(1024*1024+10))\n')
             self.error('AMBIGUOUS_TOPOLOGY',run,'print("{")\n')
             self.error('AMBIGUOUS_TOPOLOGY',run,'print(\'{"a":1,"a":2}\')\n')
@@ -300,12 +304,46 @@ class SystemsBindingTests(unittest.TestCase):
         cases=[(legacy.systems_output(),[],'hidden'),
                (legacy.systems_output([{**WINDOWS,'disk':'/dev/vda'}]),[],'hidden'),
                (legacy.systems_output([WINDOWS]),[WINDOWS],'visible'),
-               (legacy.systems_output([],[{'disk':'/dev/sdc','partitionNumber':1}]),[],'visible')]
+               (legacy.systems_output([],[{'disk':'/dev/sdc','partitionNumber':1}]),[],'visible'),
+               (legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':1}]),[],'hidden'),
+               (legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':1},{'disk':'/dev/sdc','partitionNumber':1}]),[],'visible')]
         for scan,retained,menu in cases:
             with self.subTest(menu=menu,scan=scan):
                 system=legacy.FakeSystem();system.systems=scan
                 payload=self.full(system)
                 self.assertEqual((payload['retainedSystems'],payload['bootMenu']),(retained,menu))
+    def test_boot_menu_keeps_target_disk_unreadable_outside_full_mode(self):
+        scan=legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':1}])
+        request=helper.Request('install-free-space','/dev/vda',protocol_version=2)
+        self.assertEqual(helper.bind_retained(request,scan,'free_space').boot_menu,'visible')
+        self.assertEqual(helper.bind_retained(request,scan,'manual').boot_menu,'visible')
+        self.assertEqual(helper.bind_retained(request,scan,'full').boot_menu,'hidden')
+    def test_only_live_medium_disks_are_excluded_from_scan(self):
+        system=legacy.FakeSystem()
+        system.add_child(system.data['blockdevices'][0],'/dev/vda1','252:1',mount='/mnt/data')
+        self.probe(system)
+        self.assertEqual(system.system_probes[0][0],{'/dev/sda'})
+        self.assertIn('252:0',helper.Topology(system).protected_devices())
+        kiwi=legacy.KiwiLiveSystem();self.probe(kiwi)
+        self.assertEqual(kiwi.system_probes[0][0],set())  # ISO on sr0; zram swap is not the medium.
+        kiwi=legacy.KiwiLiveSystem();kiwi.loop_devices['7:0']='253:0'
+        kiwi.mountinfo+='36 31 253:0 / /media/source ro - ext4 /dev/vda ro\n'
+        self.probe(kiwi);self.assertEqual(kiwi.system_probes[0][0],{'/dev/vda'})
+        kiwi=legacy.KiwiLiveSystem();kiwi.mountinfo+='36 31 253:0 / /mnt/data rw - ext4 /dev/vda rw\n'
+        self.probe(kiwi);self.assertEqual(kiwi.system_probes[0][0],set())
+    def test_oversized_inventory_and_systems_fail_before_backend_start(self):
+        import copy,free_space_install_test as free
+        f=free.fixture();snapshot=copy.deepcopy(f['snapshot']);row=snapshot['partitions'][0]
+        snapshot['partitions']=[dict(row,number=i+1) for i in range(30)]
+        request=helper.parse_request(json.dumps(free.public_request()).encode(),2)
+        request=helper.dataclasses.replace(request,confirmed_plan=f['approval'],source_snapshot=snapshot)
+        system=free.System();device=helper.validate_device(system,'/dev/vda')
+        self.assertLessEqual(len(helper.backend_payload(helper.bind_retained(request,legacy.systems_output(),'free_space'),device)),helper.MAX_MESSAGE_BYTES)
+        effective=helper.bind_retained(request,legacy.systems_output([long_system(i) for i in range(4)]),'free_space')
+        with mock.patch.object(helper.subprocess,'Popen') as spawn:
+            error=self.error('INVALID_REQUEST',helper.run_backend,effective,device,system,lambda _:None)
+            spawn.assert_not_called()
+        self.assertEqual(error.message,'Too many partitions and detected systems for one installation.')
     def test_payload_with_16_systems_fits_message_limit(self):
         import free_space_install_test as free,manual_install_test as manual
         systems=[long_system(i) for i in range(16)]

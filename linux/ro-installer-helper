@@ -24,6 +24,7 @@ PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 16384
 REQUEST_TIMEOUT = 5
 TOOL_TIMEOUT = 5
+SYSTEMS_TIMEOUT = 30
 MAX_TOPOLOGY_BYTES = 1024 * 1024
 LOCK_DIRECTORY = "/run/ro-installer"
 CHILD_ENV = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C", "HOME": "/root"}
@@ -341,12 +342,18 @@ def normalize_systems_scan(value, live_disks):
     return {'systems':systems, 'unreadable':missing, 'systemsFingerprint':value['systemsFingerprint']}
 
 
-def live_system_disks(system):
-    # The live medium is whatever backs the running system: the same protected
-    # set validate_device refuses as a target (mounts, loop/overlay backing, swap).
+def live_medium_disks(system):
+    # Only the medium the live system runs from: whole disks backing "/" (overlay ->
+    # loop -> squashfs/erofs -> medium) or a mount under /run/initramfs. Other disks
+    # with mounted filesystems are still scanned; the worker reads them in its own namespace.
     try:
-        topology = Topology(system)
-        disks = {topology.nodes[number]['name'] for number in topology.protected_devices() if topology.nodes[number]['type'] == 'disk'}
+        topology = Topology(system); numbers = set()
+        for mount in topology.mounts:
+            if mount.target in ('/', '/run/initramfs') or mount.target.startswith('/run/initramfs/'):
+                backing = topology.backing_mount(mount)
+                if mount.target == '/' and not backing:fail('AMBIGUOUS_TOPOLOGY', 'Root backing storage is unresolved.')
+                numbers.update(backing)
+        disks = {topology.nodes[number]['name'] for number in numbers if topology.nodes[number]['type'] == 'disk'}
     except FileNotFoundError:
         fail('AMBIGUOUS_TOPOLOGY', 'Required topology data disappeared.')
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -357,7 +364,7 @@ def live_system_disks(system):
 
 
 def systems_scan(system):
-    live = live_system_disks(system)
+    live = live_medium_disks(system)
     value = system.probe_systems(live)
     try:return normalize_systems_scan(value, live)
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
@@ -380,14 +387,18 @@ def admitted_systems(request, system):
 
 def bind_retained(request, scan, mode):
     retained = retained_systems(scan, mode, request.disk)
+    # A full-disk install wipes the target, so its unreadable ESPs cannot hold a kept system.
+    unknown = [row for row in scan['unreadable'] if mode != 'full' or row['disk'] != request.disk]
     return dataclasses.replace(request, retained_systems=retained,
-                               boot_menu='hidden' if not retained and not scan['unreadable'] else 'visible')
+                               boot_menu='hidden' if not retained and not unknown else 'visible')
 
 
 def refuse_occupied_esp(scan, disk, number, guid):
     if any(row['disk'] == disk and row['partitionNumber'] == number or guid is not None and row['partitionGuid'] == guid
            for row in scan['systems']):
         fail('INVALID_REQUEST', 'ESP contains another operating system.')
+    if any(row['disk'] == disk and row['partitionNumber'] == number for row in scan['unreadable']):
+        fail('INVALID_REQUEST', 'ESP could not be inspected and cannot be formatted.')
 
 
 def normalize_ntfs_inspection(value, snapshot, source):
@@ -556,7 +567,7 @@ class System:
         except OSError:
             fail('SYSTEM_ERROR', 'System detection could not start.')
         streams = [process.stdout, process.stderr]; output = bytearray(); total = 0
-        deadline = time.monotonic() + TOOL_TIMEOUT
+        deadline = time.monotonic() + SYSTEMS_TIMEOUT
         try:
             while streams:
                 remaining = deadline - time.monotonic()
@@ -1114,7 +1125,7 @@ def backend_payload(request, confirmed):
     if request.source_snapshot is not None:payload['sourceSnapshot']=request.source_snapshot
     if request.boot_menu is not None:payload['retainedSystems']=request.retained_systems;payload['bootMenu']=request.boot_menu
     encoded=json.dumps(payload,separators=(',',':')).encode()+b'\n'
-    if len(encoded)>MAX_MESSAGE_BYTES:fail('INVALID_REQUEST','Approved backend plan exceeds the message limit.')
+    if len(encoded)>MAX_MESSAGE_BYTES:fail('INVALID_REQUEST','Too many partitions and detected systems for one installation.')
     return encoded
 
 
