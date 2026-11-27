@@ -19,6 +19,7 @@ SCHEMA_VERSION = 1
 MAX_SYSTEMS = 16
 MAX_CANDIDATES = 64
 MAX_ENTRIES = 64
+MOUNT_BASE = '/run/ro-installer-systems'
 MAX_OUTPUT = 1024 * 1024
 TIMEOUT = 20
 ESP_GUID = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
@@ -42,20 +43,28 @@ LINUX_NAMES = {
 }
 
 
+class LimitError(ValueError):
+    """More systems or unreadable ESPs than the contract allows (CLI exit 3)."""
+
+
+class Unreadable(Exception):
+    """The ESP tree could not be listed completely; never reported as 'no systems'."""
+
+
 def _entries(path):
-    """At most MAX_ENTRIES (name, lstat mode) pairs, sorted; symlinks are never followed."""
+    """Sorted (name, lstat mode) pairs; symlinks are never followed. Any listing or
+    lstat failure, or more than MAX_ENTRIES entries, raises Unreadable."""
     result = []
     try:
         with os.scandir(path) as it:
             for entry in it:
-                if len(result) >= MAX_ENTRIES:
+                if len(result) >= MAX_ENTRIES + 1:
                     break
-                try:
-                    result.append((entry.name, os.lstat(entry.path).st_mode))
-                except OSError:
-                    continue
+                result.append((entry.name, os.lstat(entry.path).st_mode))
     except OSError:
-        return []
+        raise Unreadable()
+    if len(result) > MAX_ENTRIES:
+        raise Unreadable()
     return sorted(result)
 
 
@@ -112,7 +121,7 @@ def classify_esp_tree(root):
                               'loaderPath': '/%s/%s/%s' % (efi_name, name, relative)})
                 break
     if len(found) > MAX_SYSTEMS:
-        raise ValueError('Too many systems')
+        raise LimitError('Too many systems')
     return sorted(found, key=lambda item: item['loaderPath'])
 
 
@@ -186,20 +195,23 @@ def _blkid(runner, device):
     return values['UUID']
 
 
-def _read_esp(runner, candidate):
+def _read_esp(runner, candidate, base):
     """Return (uuid, systems) or None when the ESP cannot be read safely."""
     uuid = _blkid(runner, candidate['device'])
     if uuid is None:
         return None
-    target = tempfile.mkdtemp(prefix='ro-esp-')
+    target = tempfile.mkdtemp(prefix='ro-esp-', dir=base)
     mounted = False
     try:
-        rc, _ = runner((MOUNT, '-t', 'vfat', '-o', 'ro,nosuid,nodev,noexec,nosymfollow', '--',
+        rc, _ = runner((MOUNT, '-t', 'vfat', '-o', 'ro,nosuid,nodev,noexec,noatime,umask=077', '--',
                         candidate['device'], target))
         if rc != 0:
             return None
         mounted = True
-        found = classify_esp_tree(Path(target))
+        try:
+            found = classify_esp_tree(Path(target))
+        except Unreadable:
+            found = None
     finally:
         if mounted:
             rc, _ = runner((UMOUNT, target))
@@ -209,17 +221,17 @@ def _read_esp(runner, candidate):
             os.rmdir(target)
         except OSError:
             pass
-    return uuid, found
+    return None if found is None else (uuid, found)
 
 
-def probe(runner, live_disks):
+def probe(runner, live_disks, mount_base):
     rc, raw = runner(LSBLK_ARGV)
     if rc != 0 or len(raw) > MAX_OUTPUT:
         raise ValueError('lsblk failed')
     candidates = select_candidates(json.loads(raw), '', set(live_disks))
     systems, unreadable = [], []
     for candidate in candidates:
-        result = _read_esp(runner, candidate)
+        result = _read_esp(runner, candidate, mount_base)
         if result is None:
             unreadable.append({'disk': candidate['disk'], 'partitionNumber': candidate['partitionNumber']})
             continue
@@ -229,13 +241,13 @@ def probe(runner, live_disks):
                             'partitionNumber': candidate['partitionNumber'],
                             'partitionGuid': candidate['partitionGuid'], 'espUuid': uuid,
                             'loaderPath': item['loaderPath']})
-    if len(systems) > MAX_SYSTEMS:
-        raise ValueError('Too many systems')
+    if len(systems) > MAX_SYSTEMS or len(unreadable) > MAX_SYSTEMS:
+        raise LimitError('Too many systems')
     return {'schemaVersion': SCHEMA_VERSION, 'systems': systems, 'unreadable': unreadable,
             'systemsFingerprint': fingerprint(systems, unreadable)}
 
 
-def main(argv=None, runner=None):
+def main(argv=None, runner=None, mount_base=None):
     argv = sys.argv if argv is None else argv
     try:
         if runner is None:
@@ -248,13 +260,21 @@ def main(argv=None, runner=None):
         if (not isinstance(live, list) or len(live) > 64
                 or any(not isinstance(d, str) or not SAFE_DISK.fullmatch(d) for d in live)):
             return 2
-        raw = json.dumps(probe(runner, set(live)), separators=(',', ':'))
+        if mount_base is None:
+            mount_base = MOUNT_BASE
+            os.makedirs(mount_base, mode=0o700, exist_ok=True)
+        info = os.lstat(mount_base)
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+            return 2
+        raw = json.dumps(probe(runner, set(live), str(mount_base)), separators=(',', ':'))
         if len(raw.encode()) > MAX_OUTPUT:
             return 2
         sys.stdout.write(raw + '\n')
         return 0
     except SystemExit:
         raise
+    except LimitError:
+        return 3
     except Exception:
         return 2  # No filenames, device data or exception text leave the worker.
 

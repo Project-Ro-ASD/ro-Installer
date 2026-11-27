@@ -3,9 +3,11 @@
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 import installer_helper_test as legacy
 
@@ -84,11 +86,31 @@ class Classify(unittest.TestCase):
             self.classify(*files)
         self.assertEqual(len(self.classify(*files[:16])), 16)
 
-    def test_entry_read_cap_64(self):
+    def test_entry_overflow_is_unreadable_signal(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for n in range(70):
+            for n in range(65):
                 touch(tmp, f'EFI/aa{n:03d}/x.txt')
-            self.assertEqual(len(systems._entries(Path(tmp, 'EFI'))), 64)
+            with self.assertRaises(systems.Unreadable):
+                systems.classify_esp_tree(Path(tmp))
+            Path(tmp, 'EFI/aa064').rename(Path(tmp, 'EFI/gone'))
+            Path(tmp, 'EFI/gone/x.txt').unlink()
+            Path(tmp, 'EFI/gone').rmdir()
+            self.assertEqual(systems.classify_esp_tree(Path(tmp)), [])  # exactly 64 is fine
+
+    def test_listing_failure_is_unreadable_not_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            touch(tmp, 'EFI/ubuntu/shimx64.efi')
+            with mock.patch.object(systems.os, 'scandir', side_effect=OSError(5, 'EIO')):
+                with self.assertRaises(systems.Unreadable):
+                    systems.classify_esp_tree(Path(tmp))
+        with tempfile.TemporaryDirectory() as tmp:
+            touch(tmp, 'EFI/ubuntu/shimx64.efi')
+            with mock.patch.object(systems.os, 'lstat', side_effect=OSError(5, 'EIO')):
+                with self.assertRaises(systems.Unreadable):
+                    systems.classify_esp_tree(Path(tmp))
+
+    def test_missing_efi_dir_still_legitimately_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(systems.classify_esp_tree(Path(tmp)), [])
 
 
@@ -122,8 +144,10 @@ class Candidates(unittest.TestCase):
 
 class FakeRunner:
     """Records argv; mount populates the mount dir from a per-device tree."""
-    def __init__(self, trees, blkid=None, mount_rc=None, umount_rc=0):
+    def __init__(self, trees, blkid=None, mount_rc=None, umount_rc=0, lsblk=None, mount_hook=None):
         self.trees = trees
+        self.lsblk = lsblk
+        self.mount_hook = mount_hook
         self.blkid = blkid if blkid is not None else {}
         self.mount_rc = mount_rc or {}
         self.umount_rc = umount_rc
@@ -134,27 +158,41 @@ class FakeRunner:
         self.calls.append(tuple(argv))
         name = Path(argv[0]).name
         if name == 'lsblk':
-            return 0, FIXTURE.read_text()
+            return 0, self.lsblk if self.lsblk is not None else FIXTURE.read_text()
         if name == 'blkid':
             return self.blkid.get(argv[-1], (0, 'TYPE=vfat\nUUID=AAAA-0001\n'))
         if name == 'mount':
             device, target = argv[-2], argv[-1]
             rc = self.mount_rc.get(device, 0)
+            if rc == 0 and self.mount_hook:
+                self.mount_hook(device, target)
             if rc == 0:
                 for rel in self.trees.get(device, []):
                     touch(target, rel)
             return rc, ''
         if name == 'umount':
+            if self.umount_rc == 0:  # a real umount hides the files again
+                for child in os.listdir(argv[-1]):
+                    shutil.rmtree(os.path.join(argv[-1], child))
             return self.umount_rc, ''
         raise AssertionError(argv)
 
 
 class Probe(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = self._tmp.name
+        os.chmod(self.base, 0o700)
+
+    def leftovers(self):
+        return os.listdir(self.base)
+
     def test_probe_reports_systems_and_unreadable(self):
         runner = FakeRunner({'/dev/sda1': ['EFI/Microsoft/Boot/bootmgfw.efi', 'EFI/ubuntu/shimx64.efi'],
                              '/dev/nvme0n1p1': ['EFI/fedora/shimx64.efi']},
                             mount_rc={'/dev/sdb1': 32})
-        out = systems.probe(runner, set())
+        out = systems.probe(runner, set(), self.base)
         self.assertEqual(out['schemaVersion'], 1)
         self.assertEqual([(s['disk'], s['kind']) for s in out['systems']],
                          [('/dev/nvme0n1', 'linux'), ('/dev/sda', 'windows'), ('/dev/sda', 'linux')])
@@ -166,13 +204,15 @@ class Probe(unittest.TestCase):
 
     def test_already_mounted_esp_read_via_namespace(self):
         runner = FakeRunner({}, mount_rc={'/dev/sda1': 32, '/dev/nvme0n1p1': 32, '/dev/sdb1': 32})
-        out = systems.probe(runner, set())
+        out = systems.probe(runner, set(), self.base)
         self.assertEqual(out['systems'], [])
         self.assertEqual(len(out['unreadable']), 3)
         mounts = [c for c in runner.calls if c[0].endswith('mount') and not c[0].endswith('umount')]
         self.assertTrue(mounts)
         for call in mounts:
-            self.assertIn('ro', call[call.index('-o') + 1].split(','))
+            self.assertEqual(call[:5], ('/usr/bin/mount', '-t', 'vfat', '-o',
+                                        'ro,nosuid,nodev,noexec,noatime,umask=077'))
+            self.assertTrue(call[-1].startswith(self.base + '/ro-esp-'))
         self.assertFalse([c for c in runner.calls if c[0].endswith('umount')])
 
     def test_non_vfat_or_missing_uuid_unreadable(self):
@@ -180,7 +220,7 @@ class Probe(unittest.TestCase):
                             blkid={'/dev/sda1': (0, 'TYPE=ntfs\nUUID=AAAA-0001\n'),
                                    '/dev/nvme0n1p1': (0, 'TYPE=vfat\n'),
                                    '/dev/sdb1': (2, '')})
-        out = systems.probe(runner, set())
+        out = systems.probe(runner, set(), self.base)
         self.assertEqual(out['systems'], [])
         self.assertEqual(len(out['unreadable']), 3)
         self.assertFalse([c for c in runner.calls if c[0].endswith('mount')])
@@ -188,27 +228,76 @@ class Probe(unittest.TestCase):
     def test_umount_failure_exits_2(self):
         runner = FakeRunner({}, umount_rc=1)
         with self.assertRaises(SystemExit) as caught:
-            systems.probe(runner, set())
+            systems.probe(runner, set(), self.base)
         self.assertEqual(caught.exception.code, 2)
 
     def test_total_over_16_raises(self):
+        # LimitError is a ValueError
         runner = FakeRunner({'/dev/sda1': [f'EFI/a{n}/shimx64.efi' for n in range(10)],
                              '/dev/nvme0n1p1': [f'EFI/b{n}/shimx64.efi' for n in range(7)]})
         with self.assertRaises(ValueError):
-            systems.probe(runner, set())
+            systems.probe(runner, set(), self.base)
 
     def test_mount_dir_removed(self):
         runner = FakeRunner({'/dev/sda1': ['EFI/ubuntu/shimx64.efi']})
-        systems.probe(runner, set())
-        target = [c for c in runner.calls if c[0].endswith('/mount')][0][-1]
-        self.assertFalse(os.path.exists(target))
+        systems.probe(runner, set(), self.base)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_mount_options_exact(self):
+        runner = FakeRunner({'/dev/sda1': []})
+        systems.probe(runner, set(), self.base)
+        call = [c for c in runner.calls if c[0] == '/usr/bin/mount'][0]
+        self.assertEqual(call[1:5], ('-t', 'vfat', '-o', 'ro,nosuid,nodev,noexec,noatime,umask=077'))
+
+    def test_unreadable_tree_after_mount_goes_to_unreadable_and_unmounts(self):
+        def break_tree(device, target):
+            if device == '/dev/sda1':
+                touch(target, 'EFI/ubuntu/shimx64.efi')
+        runner = FakeRunner({'/dev/nvme0n1p1': ['EFI/fedora/shimx64.efi']}, mount_hook=break_tree)
+        real = systems.os.scandir
+        def flaky(path):
+            if os.path.exists(os.path.join(str(path), 'EFI', 'ubuntu')):
+                raise OSError(5, 'EIO')
+            return real(path)
+        with mock.patch.object(systems.os, 'scandir', side_effect=flaky):
+            out = systems.probe(runner, set(), self.base)
+        self.assertEqual([s['disk'] for s in out['systems']], ['/dev/nvme0n1'])
+        self.assertIn({'disk': '/dev/sda', 'partitionNumber': 1}, out['unreadable'])
+        self.assertEqual(len([c for c in runner.calls if c[0] == '/usr/bin/umount']), 3)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_overflowing_esp_is_unreadable(self):
+        runner = FakeRunner({'/dev/sda1': [f'EFI/d{n:03d}/x' for n in range(65)]})
+        out = systems.probe(runner, set(), self.base)
+        self.assertIn({'disk': '/dev/sda', 'partitionNumber': 1}, out['unreadable'])
+        self.assertEqual(out['systems'], [])
+
+    def test_missing_efi_dir_is_readable_empty(self):
+        runner = FakeRunner({'/dev/sda1': ['notefi/file']})
+        out = systems.probe(runner, set(), self.base)
+        self.assertNotIn({'disk': '/dev/sda', 'partitionNumber': 1}, out['unreadable'])
+
+    def test_unreadable_over_16_raises_limit(self):
+        parts = [{"name": f"sda{n}", "path": f"/dev/sda{n}", "type": "part", "pkname": "sda", "pttype": "gpt",
+                  "parttype": ESP_GUID, "partuuid": f"00000000-0000-4000-8000-{n:012d}", "partn": n}
+                 for n in range(1, 18)]
+        lsblk = json.dumps({"blockdevices": [{"name": "sda", "path": "/dev/sda", "type": "disk",
+                                              "pttype": "gpt", "children": parts}]})
+        runner = FakeRunner({}, mount_rc={p['path']: 32 for p in parts}, lsblk=lsblk)
+        with self.assertRaises(systems.LimitError):
+            systems.probe(runner, set(), self.base)
 
 
 class Cli(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        os.chmod(self._tmp.name, 0o700)
+
     def run_main(self, argv, runner):
         buffer = io.StringIO()
         with redirect_stdout(buffer):
-            code = systems.main(argv, runner=runner)
+            code = systems.main(argv, runner=runner, mount_base=self._tmp.name)
         return code, buffer.getvalue()
 
     def test_cli_output_schema(self):
@@ -233,7 +322,20 @@ class Cli(unittest.TestCase):
         runner = FakeRunner({'/dev/sda1': [f'EFI/a{n}/shimx64.efi' for n in range(10)],
                              '/dev/nvme0n1p1': [f'EFI/b{n}/shimx64.efi' for n in range(7)]})
         code, raw = self.run_main(['x', '--probe', '[]'], runner)
-        self.assertEqual((code, raw), (2, ''))
+        self.assertEqual((code, raw), (3, ''))
+
+    def test_cli_unreadable_over_limit_exits_3(self):
+        parts = [{"name": f"sda{n}", "path": f"/dev/sda{n}", "type": "part", "pkname": "sda", "pttype": "gpt",
+                  "parttype": ESP_GUID, "partuuid": f"00000000-0000-4000-8000-{n:012d}", "partn": n}
+                 for n in range(1, 18)]
+        lsblk = json.dumps({"blockdevices": [{"name": "sda", "path": "/dev/sda", "type": "disk",
+                                              "pttype": "gpt", "children": parts}]})
+        runner = FakeRunner({}, mount_rc={p['path']: 32 for p in parts}, lsblk=lsblk)
+        self.assertEqual(self.run_main(['x', '--probe', '[]'], runner), (3, ''))
+
+    def test_cli_other_failure_exits_2(self):
+        runner = FakeRunner({}, lsblk='not json')
+        self.assertEqual(self.run_main(['x', '--probe', '[]'], runner), (2, ''))
 
     def test_source_conventions(self):
         text = (legacy.ROOT / 'linux/ro_installer_systems.py').read_text()
