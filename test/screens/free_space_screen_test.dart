@@ -171,6 +171,7 @@ void main() {
       state.updateDiskParams('/dev/vda', 'btrfs', 'free_space');
       state.selectFreeSpacePlan(plan);
       state.confirmFreeSpacePlan(plan, state.diskSelectionRevision);
+      state.confirmedSystemsFingerprint = 'ab' * 32;
       final process = f.FakeHelperProcess(
         f.messages([
           {
@@ -222,6 +223,7 @@ void main() {
       expect(request['operation'], 'install-free-space');
       expect(request['confirmedPlan'], plan.intentJson);
       expect(request['confirmDestructive'], true);
+      expect(request['confirmedSystemsFingerprint'], 'ab' * 32);
       expect(request.containsKey('sourceSnapshot'), false);
       expect(request.containsKey('allocationGuids'), false);
       expect(tester.takeException(), isNull);

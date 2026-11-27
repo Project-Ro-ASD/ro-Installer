@@ -2,6 +2,7 @@ import '../models/approved_manual_plan.dart';
 import 'install_observation.dart';
 import 'copy_progress.dart';
 import '../models/approved_full_disk_plan.dart';
+import '../models/detected_systems.dart';
 import '../models/approved_free_space_plan.dart';
 import 'session_command_runner.dart';
 import 'dart:async';
@@ -373,7 +374,12 @@ class InstallService {
       final disk = state['selectedDisk'] as String;
       await mountSession.validateTarget(disk);
       // ── Ortak bağlam (context) nesnesi oluştur ──
+      final retained = state['_retainedSystems'];
       final ctx = StageContext(
+        retainedSystems: retained is List<DetectedSystem>
+            ? List.unmodifiable(retained)
+            : const [],
+        bootMenuHidden: state['_bootMenuHidden'] == true,
         state: state,
         log: log,
         onProgress: onProgress,

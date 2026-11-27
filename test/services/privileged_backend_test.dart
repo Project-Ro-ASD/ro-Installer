@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:ro_installer/services/copy_progress.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'package:test/test.dart';
 import 'package:ro_installer/services/privileged_backend.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
@@ -22,6 +23,17 @@ Map<String, dynamic> get request => {
   'operation': 'install-full-disk',
   'disk': identity.path,
   'expectedDevice': identity.expected,
+  'retainedSystems': <Object?>[],
+  'bootMenu': 'hidden',
+};
+Map<String, dynamic> get windows => {
+  'kind': 'windows',
+  'label': 'Windows Boot Manager',
+  'disk': '/dev/nvme0n1',
+  'partitionNumber': 1,
+  'partitionGuid': '8a1b2c3d-0000-4000-8000-0123456789ab',
+  'espUuid': 'ABCD-1234',
+  'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
 };
 Map<String, dynamic> get gate => {
   'protocolVersion': 1,
@@ -66,6 +78,108 @@ class BridgeEngine extends InstallService {
 }
 
 void main() {
+  test('retained systems and boot menu reach engine state typed', () async {
+    for (final hidden in [true, false]) {
+      final engine = BridgeEngine();
+      expect(
+        await runPrivilegedBackend(
+          input([
+            {
+              ...request,
+              'retainedSystems': hidden ? <Object?>[] : [windows],
+              'bootMenu': hidden ? 'hidden' : 'visible',
+            },
+            gate,
+          ]),
+          (_) {},
+          service: engine,
+          rootCheck: () async => true,
+        ),
+        0,
+      );
+      final retained = engine.state!['_retainedSystems'] as List;
+      expect(
+        retained.map((v) => (v as DetectedSystem).toJson()),
+        hidden ? isEmpty : [windows],
+      );
+      expect(engine.state!['_bootMenuHidden'], hidden);
+    }
+    // unreadable ESPs force a visible menu even with nothing retained
+    final engine = BridgeEngine();
+    expect(
+      await runPrivilegedBackend(
+        input([
+          {...request, 'bootMenu': 'visible'},
+          gate,
+        ]),
+        (_) {},
+        service: engine,
+        rootCheck: () async => true,
+      ),
+      0,
+    );
+    expect(engine.state!['_bootMenuHidden'], false);
+  });
+  test(
+    'missing, malformed or inconsistent boot menu data fails closed',
+    () async {
+      final missingSystems = Map.of(request)..remove('retainedSystems');
+      final missingMenu = Map.of(request)..remove('bootMenu');
+      for (final invalid in <Map<String, dynamic>>[
+        missingSystems,
+        missingMenu,
+        {...request, 'bootMenu': 'Hidden'},
+        {...request, 'bootMenu': true},
+        {...request, 'retainedSystems': 'x'},
+        {...request, 'retainedSystems': null},
+        {
+          ...request,
+          'bootMenu': 'hidden',
+          'retainedSystems': [windows],
+        },
+        {
+          ...request,
+          'bootMenu': 'visible',
+          'retainedSystems': [
+            {...windows, 'loaderPath': '/EFI/../x.efi'},
+          ],
+        },
+        {
+          ...request,
+          'bootMenu': 'visible',
+          'retainedSystems': [
+            {...windows, 'kind': 'macos'},
+          ],
+        },
+        {
+          ...request,
+          'bootMenu': 'visible',
+          'retainedSystems': [
+            {...windows, 'extra': 1},
+          ],
+        },
+        {
+          ...request,
+          'bootMenu': 'visible',
+          'retainedSystems': List.filled(17, windows),
+        },
+      ]) {
+        final engine = BridgeEngine();
+        final events = <Map<String, dynamic>>[];
+        expect(
+          await runPrivilegedBackend(
+            input([invalid, gate]),
+            events.add,
+            service: engine,
+            rootCheck: () async => true,
+          ),
+          9,
+          reason: '$invalid',
+        );
+        expect(engine.state, isNull);
+      }
+    },
+  );
   test(
     'approved plan is bound through backend request and mutation handshake',
     () async {
@@ -295,6 +409,8 @@ void main() {
         'partitionMethod': 'full',
         'fileSystem': 'btrfs',
         'selectedLanguage': 'en',
+        '_retainedSystems': isEmpty,
+        '_bootMenuHidden': true,
       });
       expect(events.last, {
         'protocolVersion': 1,

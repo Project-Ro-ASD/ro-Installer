@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/disk_service.dart';
 import '../services/helper_protocol.dart';
 import '../models/approved_full_disk_plan.dart';
+import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
 import '../models/manual_installation_plan.dart';
 import '../l10n/installer_translation_catalog.dart';
@@ -50,11 +51,24 @@ class InstallerState extends ChangeNotifier {
   set confirmedDevice(DeviceIdentity? value) {
     _diskSelectionRevision++;
     _confirmedDevice = value;
+    _confirmedSystemsFingerprint = null;
     _confirmedPlan = null;
     _freeSpaceProposal = null;
     _confirmedFreeSpacePlan = null;
     _manualProposal = null;
     _confirmedManualPlan = null;
+  }
+
+  /// Fingerprint of the detected systems the user confirmed. Nothing sets it
+  /// yet; the confirmation flow that fills it is a later task, and until then
+  /// the install screen fails closed with MISSING_CONFIRMATION.
+  String? _confirmedSystemsFingerprint;
+  String? get confirmedSystemsFingerprint => _confirmedSystemsFingerprint;
+  set confirmedSystemsFingerprint(String? value) {
+    if (value != null && !DetectedSystems.validFingerprint(value)) {
+      throw ArgumentError.value(value, 'value', 'Invalid systems fingerprint');
+    }
+    _confirmedSystemsFingerprint = value;
   }
 
   ApprovedFullDiskPlan? _confirmedPlan;
@@ -127,6 +141,7 @@ class InstallerState extends ChangeNotifier {
   void clearConfirmation() {
     _diskSelectionRevision++;
     _confirmedDevice = null;
+    _confirmedSystemsFingerprint = null;
     _confirmedPlan = null;
     _freeSpaceProposal = null;
     _confirmedFreeSpacePlan = null;

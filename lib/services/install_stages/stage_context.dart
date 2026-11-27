@@ -4,6 +4,7 @@ import '../copy_progress.dart';
 import '../helper_protocol.dart';
 import '../../models/approved_full_disk_plan.dart';
 import '../../models/approved_free_space_plan.dart';
+import '../../models/detected_systems.dart';
 import 'dart:convert';
 import '../command_runner.dart';
 import '../mount_session.dart';
@@ -38,6 +39,8 @@ class StageContext {
     this.approvedPlan,
     this.approvedFreeSpacePlan,
     this.approvedManualPlan,
+    this.retainedSystems = const [],
+    this.bootMenuHidden = false,
   });
 
   /// Kurulum yapılandırma verisi (disk, storage layout, Installer UI language hint)
@@ -74,6 +77,14 @@ class StageContext {
   final ApprovedFullDiskPlan? approvedPlan;
   final ApprovedFreeSpacePlan? approvedFreeSpacePlan;
   final ApprovedManualPlan? approvedManualPlan;
+
+  /// Operating systems that survive this installation (helper-validated).
+  /// The backend always supplies this; the default only serves tests and the
+  /// helper-less automatic profile path, which retain nothing.
+  final List<DetectedSystem> retainedSystems;
+
+  /// Whether the boot menu may stay hidden (no retained or unknown systems).
+  final bool bootMenuHidden;
   CreatedManualLayout? _createdManualLayout;
   CreatedManualLayout? get createdManualLayout => _createdManualLayout;
   bool get reusesEsp => approvedManualPlan?.plan.esp.formatOnInstall == false;

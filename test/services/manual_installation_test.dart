@@ -418,6 +418,8 @@ void main() {
       'operation': 'install-manual',
       'disk': '/dev/vda',
       'expectedDevice': plan.plan.snapshot.device.expected,
+      'retainedSystems': <Object?>[],
+      'bootMenu': 'hidden',
       'sourceSnapshot': plan.plan.snapshot.json,
       'confirmedPlan': plan.approval,
     };
@@ -470,14 +472,15 @@ void main() {
       await HelperClient(
         protocolVersion: 2,
         start: (_, _) async => process,
-      ).installManualPlan(plan, (_, _) {});
+      ).installManualPlan(plan, (_, _) {}, systemsFingerprint: 'cd' * 32);
       final value = jsonDecode(process.sent);
       expect(value['confirmedPlan'], plan.intentJson);
+      expect(value['confirmedSystemsFingerprint'], 'cd' * 32);
       expect(value.containsKey('sourceSnapshot'), false);
       await expectLater(
         HelperClient(
           start: (_, _) async => throw StateError('must not start'),
-        ).installManualPlan(plan, (_, _) {}),
+        ).installManualPlan(plan, (_, _) {}, systemsFingerprint: 'cd' * 32),
         throwsA(h.helperError('INVALID_REQUEST')),
       );
     },

@@ -9,6 +9,7 @@ import 'helper_protocol.dart';
 import 'copy_progress.dart';
 import '../models/approved_full_disk_plan.dart';
 import '../models/gpt_disk_snapshot.dart';
+import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
 import 'session_report.dart';
 
@@ -106,6 +107,35 @@ class HelperClient {
     DeviceIdentity identity,
     void Function(double, String) onProgress,
   ) => installWithReport(identity, onProgress);
+
+  /// Read-only scan of EFI System Partitions for installed operating systems.
+  Future<DetectedSystems> probeSystems() async {
+    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'probe-systems',
+    });
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'systems',
+        'unreadable',
+        'systemsFingerprint',
+      })) {
+        throw const FormatException();
+      }
+      return DetectedSystems.fromJson({
+        'systems': result['systems'],
+        'unreadable': result['unreadable'],
+        'systemsFingerprint': result['systemsFingerprint'],
+      });
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
 
   Future<GptDiskSnapshot> probeFreeSpace(String disk) async {
     if (protocolVersion != 2 || !DeviceIdentity.pathPattern.hasMatch(disk)) {
@@ -283,8 +313,10 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
         uiLanguage != null && !installerUiLanguages.contains(uiLanguage)) {
       throw const HelperException('INVALID_REQUEST');
     }
@@ -296,6 +328,7 @@ class HelperClient {
         'expectedDevice': plan.snapshot.device.expected,
         'confirmDestructive': true,
         'confirmedPlan': plan.intentJson,
+        'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
       },
@@ -322,8 +355,13 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     ApprovedFullDiskPlan? confirmedPlan,
+    String? systemsFingerprint,
   }) async {
-    if ((confirmedPlan != null &&
+    // Protocol 2 binds the install to the confirmed detected systems; v1 has no such field.
+    if ((protocolVersion == 2) != (systemsFingerprint != null) ||
+        (systemsFingerprint != null &&
+            !DetectedSystems.validFingerprint(systemsFingerprint)) ||
+        (confirmedPlan != null &&
             (protocolVersion != 2 ||
                 !samePlanValue(confirmedPlan.device.json, identity.json))) ||
         (onCopyProgress != null && protocolVersion != 2) ||
@@ -336,6 +374,7 @@ class HelperClient {
       {
         ...identity.installRequest,
         'protocolVersion': protocolVersion,
+        'confirmedSystemsFingerprint': ?systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
         if (confirmedPlan != null) 'confirmedPlan': confirmedPlan.json,
@@ -362,8 +401,10 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
         plan.snapshot.partitions.length > 30 ||
         (uiLanguage != null && !installerUiLanguages.contains(uiLanguage))) {
       throw const HelperException('INVALID_REQUEST');
@@ -376,6 +417,7 @@ class HelperClient {
         'expectedDevice': plan.snapshot.device.expected,
         'confirmDestructive': true,
         'confirmedPlan': plan.intentJson,
+        'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
       },

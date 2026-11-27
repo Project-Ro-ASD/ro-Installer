@@ -285,6 +285,12 @@ class _InstallingScreenState extends State<InstallingScreen>
       final manualPlan = state.confirmedManualPlan;
       final plan = state.confirmedPlan;
       final freePlan = state.confirmedFreeSpacePlan;
+      // Protocol 2 installs are bound to the detected systems the user
+      // confirmed; without that confirmation nothing may start.
+      final systemsFingerprint = state.confirmedSystemsFingerprint;
+      if (client.protocolVersion == 2 && systemsFingerprint == null) {
+        throw const HelperException('MISSING_CONFIRMATION');
+      }
       if (isManual) {
         if (client.protocolVersion != 2 ||
             manualPlan == null ||
@@ -328,6 +334,7 @@ class _InstallingScreenState extends State<InstallingScreen>
         await client.installManualPlan(
           manualPlan!,
           progressChanged,
+          systemsFingerprint: systemsFingerprint!,
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
@@ -336,6 +343,7 @@ class _InstallingScreenState extends State<InstallingScreen>
         await client.installFreeSpace(
           freePlan!,
           progressChanged,
+          systemsFingerprint: systemsFingerprint!,
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
@@ -348,6 +356,7 @@ class _InstallingScreenState extends State<InstallingScreen>
           progressChanged,
           uiLanguage: state.selectedLanguage,
           confirmedPlan: plan,
+          systemsFingerprint: systemsFingerprint,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
         );

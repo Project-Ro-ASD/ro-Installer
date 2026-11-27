@@ -5,6 +5,7 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
 import 'package:ro_installer/services/session_report.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'helper_client_test.dart' as f;
 
 Map<String, dynamic> fixture() =>
@@ -26,7 +27,96 @@ Map<String, dynamic> report(dynamic value) => {
   'status': 'available',
   'report': value,
 };
+final fp = 'ab' * 32;
+Map<String, dynamic> systemsResult([Map<String, dynamic> extra = const {}]) => {
+  'protocolVersion': 2,
+  'type': 'result',
+  'operation': 'probe-systems',
+  'ok': true,
+  'systems': [
+    {
+      'kind': 'windows',
+      'label': 'Windows Boot Manager',
+      'disk': '/dev/nvme0n1',
+      'partitionNumber': 1,
+      'partitionGuid': '8a1b2c3d-0000-4000-8000-0123456789ab',
+      'espUuid': 'ABCD-1234',
+      'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
+    },
+  ],
+  'unreadable': [
+    {'disk': '/dev/sda', 'partitionNumber': 2},
+  ],
+  'systemsFingerprint': fp,
+  ...extra,
+};
 void main() {
+  test('probeSystems sends the fixed v2 request and parses strictly', () async {
+    final process = f.FakeHelperProcess(f.messages([systemsResult()]));
+    final value = await HelperClient(
+      protocolVersion: 2,
+      start: (_, args) async {
+        expect(args.last, '--protocol=2');
+        return process;
+      },
+    ).probeSystems();
+    expect(jsonDecode(process.sent), {
+      'protocolVersion': 2,
+      'operation': 'probe-systems',
+    });
+    expect(value, isA<DetectedSystems>());
+    expect(value.fingerprint, fp);
+    expect(value.systems.single.espUuid, 'ABCD-1234');
+    expect(value.unreadable.single.partitionNumber, 2);
+  });
+  test('probeSystems refuses v1 and malformed results', () async {
+    await expectLater(
+      HelperClient(
+        start: (_, _) async => throw StateError('must not start'),
+      ).probeSystems(),
+      throwsA(f.helperError('INVALID_REQUEST')),
+    );
+    for (final bad in <Map<String, dynamic>>[
+      systemsResult({'extra': 1}),
+      systemsResult({'systemsFingerprint': 'AB' * 32}),
+      systemsResult({'systems': 'x'}),
+      (systemsResult()..remove('unreadable')),
+    ]) {
+      await expectLater(
+        HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async => f.FakeHelperProcess(f.messages([bad])),
+        ).probeSystems(),
+        throwsA(f.helperError('PROTOCOL_ERROR')),
+      );
+    }
+  });
+  test(
+    'v2 full-disk install carries the confirmed systems fingerprint',
+    () async {
+      final process = f.FakeHelperProcess(f.messages([terminal()]));
+      await HelperClient(
+        protocolVersion: 2,
+        start: (_, _) async => process,
+      ).installWithReport(f.identity, (_, _) {}, systemsFingerprint: fp);
+      expect(jsonDecode(process.sent)['confirmedSystemsFingerprint'], fp);
+      for (final bad in <String?>[null, '', 'AB' * 32, 'a' * 63, 'a' * 65]) {
+        await expectLater(
+          HelperClient(
+            protocolVersion: 2,
+            start: (_, _) async => throw StateError('must not start'),
+          ).installWithReport(f.identity, (_, _) {}, systemsFingerprint: bad),
+          throwsA(f.helperError('INVALID_REQUEST')),
+        );
+      }
+      await expectLater(
+        HelperClient(
+          start: (_, _) async => throw StateError('must not start'),
+        ).installWithReport(f.identity, (_, _) {}, systemsFingerprint: fp),
+        throwsA(f.helperError('INVALID_REQUEST')),
+      );
+    },
+  );
   test(
     'v2 sends immutable approval; v1 or mismatching disk never launches helper',
     () async {
@@ -35,7 +125,12 @@ void main() {
       await HelperClient(
         protocolVersion: 2,
         start: (_, _) async => process,
-      ).installWithReport(f.identity, (_, _) {}, confirmedPlan: plan);
+      ).installWithReport(
+        f.identity,
+        (_, _) {},
+        confirmedPlan: plan,
+        systemsFingerprint: fp,
+      );
       expect(jsonDecode(process.sent)['confirmedPlan'], plan.json);
       for (final version in [1, 2]) {
         final wrong = DeviceIdentity(
@@ -82,10 +177,12 @@ void main() {
           f.identity,
           (_, _) {},
           uiLanguage: language,
+          systemsFingerprint: fp,
         );
         expect(jsonDecode(process.sent), {
           ...f.identity.installRequest,
           'protocolVersion': 2,
+          'confirmedSystemsFingerprint': fp,
           'uiLanguage': ?language,
         });
       }
@@ -146,6 +243,7 @@ void main() {
       final future = client.installWithReport(
         f.identity,
         (_, _) {},
+        systemsFingerprint: fp,
         onReport: (r, status) {
           statuses.add(status);
           expect(r, isNotNull);
@@ -206,6 +304,7 @@ void main() {
       final future = client.installWithReport(
         f.identity,
         (_, _) {},
+        systemsFingerprint: fp,
         onReport: (r, status) => statuses.add(status),
       );
       if (const ['missing', 'invalid'].contains(mode)) {
@@ -230,7 +329,11 @@ void main() {
       ),
     );
     final progress = <double>[];
-    await client.installWithReport(f.identity, (p, _) => progress.add(p));
+    await client.installWithReport(
+      f.identity,
+      (p, _) => progress.add(p),
+      systemsFingerprint: fp,
+    );
     expect(progress, [0.5]);
   });
   test(

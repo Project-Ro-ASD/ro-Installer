@@ -319,6 +319,8 @@ void main() {
         'operation': 'install-free-space',
         'disk': device.path,
         'expectedDevice': device.expected,
+        'retainedSystems': <Object?>[],
+        'bootMenu': 'hidden',
         'sourceSnapshot': a.plan.snapshot.json,
         'confirmedPlan': a.approval,
       };

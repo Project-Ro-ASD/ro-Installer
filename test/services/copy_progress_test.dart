@@ -171,6 +171,7 @@ void main() {
       await client.installWithReport(
         f.identity,
         (_, _) {},
+        systemsFingerprint: v2.fp,
         onCopyProgress: (value) {
           calls++;
           expect(value.bytesProcessed, 4096);
@@ -211,7 +212,12 @@ void main() {
           HelperClient(
             protocolVersion: 2,
             start: (_, _) async => process,
-          ).installWithReport(f.identity, (_, _) {}, onCopyProgress: (_) {}),
+          ).installWithReport(
+            f.identity,
+            (_, _) {},
+            systemsFingerprint: v2.fp,
+            onCopyProgress: (_) {},
+          ),
           throwsA(f.helperError('PROTOCOL_ERROR')),
         );
       }
@@ -222,7 +228,7 @@ void main() {
         HelperClient(
           protocolVersion: 2,
           start: (_, _) async => process,
-        ).installWithReport(f.identity, (_, _) {}),
+        ).installWithReport(f.identity, (_, _) {}, systemsFingerprint: v2.fp),
         throwsA(f.helperError('PROTOCOL_ERROR')),
       );
     },

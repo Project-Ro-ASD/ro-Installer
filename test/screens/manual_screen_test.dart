@@ -296,6 +296,7 @@ void main() {
         );
         state.selectManualPlan(plan);
         state.confirmManualPlan(plan, state.diskSelectionRevision);
+        state.confirmedSystemsFingerprint = 'ab' * 32;
         final process = f.FakeHelperProcess(
           f.messages([
             {
@@ -344,6 +345,7 @@ void main() {
         final request = jsonDecode(process.sent);
         expect(request['operation'], 'install-manual');
         expect(request['confirmedPlan'], plan.intentJson);
+        expect(request['confirmedSystemsFingerprint'], 'ab' * 32);
         expect(request.containsKey('manualPartitions'), false);
         await tester.pumpWidget(const SizedBox());
         await tester.pump(const Duration(seconds: 10));
