@@ -232,29 +232,46 @@ def untrack(process):
     with POPEN_LOCK:POPEN_PIDS.discard(process.pid)
 
 
+def zombie_child(pid):
+    # (is a zombie, is a direct child of this supervisor); racy, so callers fail closed.
+    try:
+        fields=Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+        return fields[0]=='Z' and int(fields[1])==os.getpid()
+    except (OSError,ValueError,IndexError):
+        return False
+
+
 def reap_exited_orphans(exclude=()):
     # As subreaper, exited orphans (dracut leaves a finished cat) stay zombies
     # until waited. They are not leaks: reap them. Zombies whose parent is a
     # live descendant are left alone; that parent is killed and counts.
-    me=os.getpid()
+    # Untracked Popens (gate helpers such as lsblk) are only safe because every
+    # caller holds Supervisor.serial, which also serializes those Popens.
     with POPEN_LOCK:
-        skip=set(exclude)|POPEN_PIDS
-        for pid in descendants(me)-skip:
-            try:
-                fields=Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
-                if fields[0]=='Z' and int(fields[1])==me:os.waitpid(pid,os.WNOHANG)
-            except (OSError,ValueError,IndexError):pass
+        for pid in descendants(os.getpid())-set(exclude)-POPEN_PIDS:
+            if zombie_child(pid):
+                try:os.waitpid(pid,os.WNOHANG)
+                except OSError:pass
 
 
-def kill_owned_children(exclude=()):
+def kill_owned_children(exclude=(),reap=True):
     # pidfds avoid signalling a reused PID. Only this supervisor's descendants.
+    # reap=False is for the final sweep, which runs while client threads may
+    # still hold untracked Popens: it only kills, the later waitpid loop reaps.
     killed=False
-    reap_exited_orphans(exclude)
+    if reap:reap_exited_orphans(exclude)
     for pid in descendants(os.getpid()) - set(exclude):
         try:
             fd = os.pidfd_open(pid)
             try:
                 if pid in descendants(os.getpid()):
+                    # An orphan that exited since the reap pass is no leak.
+                    if reap and zombie_child(pid):
+                        with POPEN_LOCK:
+                            if pid not in POPEN_PIDS:
+                                try:os.waitpid(pid,os.WNOHANG)
+                                except OSError:pass
+                                continue
                     signal.pidfd_send_signal(fd, signal.SIGKILL)
                     killed=True
             finally:
@@ -262,6 +279,15 @@ def kill_owned_children(exclude=()):
         except ProcessLookupError:
             pass
     return killed
+
+
+def live_descendants(lock,exclude=()):
+    # Descendants other than exited orphans. Without the serial lock a command
+    # is running, so descendants exist anyway: skip reaping and fail closed.
+    if lock.acquire(blocking=False):
+        try:reap_exited_orphans(exclude)
+        finally:lock.release()
+    return descendants(os.getpid())-set(exclude)
 
 
 def safe_target_path():
@@ -357,6 +383,7 @@ class Supervisor:
                             raise RuntimeError('target identity changed')
                         emit({'device':identity.public()})
                     elif op == 'idle' and set(request) == {'op'}:
+                        reap_exited_orphans((self.engine.pid,))
                         emit({'idle':descendants(os.getpid()) == {self.engine.pid}})
                     elif op == 'ntfs-transaction' and set(request) == {'op','approvedPlan'}:
                         self.ntfs_transaction(request['approvedPlan'], emit)
@@ -577,7 +604,7 @@ class Supervisor:
                     self.engine.kill();self.engine.wait();status=9
             with self.storage_condition:
                 leaked=self.storage_active
-            leaked=leaked or bool(descendants(os.getpid()))
+            leaked=leaked or bool(live_descendants(self.serial))
         finally:
             with self.storage_condition:
                 self.storage_accepting=False
@@ -586,7 +613,10 @@ class Supervisor:
             server.join()
             with self.storage_condition:
                 while self.storage_active: self.storage_condition.wait()
-            kill_owned_children()
+            # No reaping here: client threads may still own untracked Popens.
+            # Not taking self.serial avoids waiting on a running command, which
+            # this sweep must kill; the waitpid loop below reaps after the join.
+            kill_owned_children(reap=False)
             for thread in self.threads:thread.join()
             while True:
                 try:os.waitpid(-1,0)

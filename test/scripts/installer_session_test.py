@@ -173,6 +173,69 @@ print(json.dumps({'emitted': emitted, 'leftover': leftover}))
         # Killed, so at most an unreaped zombie remains; nothing is running.
         self.assertEqual(set(report['leftover'])-{'Z'},set())
 
+    HELPER_DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, subprocess, sys, threading, time
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+def state(pid):
+    try:return open(f'/proc/{pid}/stat').read().rpartition(')')[2].split()[0]
+    except OSError:return None
+def orphan_zombie():
+    # The middle shell exits at once, leaving a short-lived orphan of ours.
+    middle = subprocess.Popen(['sh', '-c', 'sleep 0.1 & echo $!'], stdout=subprocess.PIPE, text=True)
+    pid = int(middle.stdout.readline()); middle.wait(); middle.stdout.close()
+    deadline = time.monotonic() + 5
+    while state(pid) != 'Z' and time.monotonic() < deadline:time.sleep(.02)
+    return pid
+out = {}
+if sys.argv[2] == 'tracked':
+    child = module.track(subprocess.Popen(['true']))
+    deadline = time.monotonic() + 5
+    while state(child.pid) != 'Z' and time.monotonic() < deadline:time.sleep(.02)
+    module.reap_exited_orphans()
+    out['tracked_state'] = state(child.pid)
+    out['wait'] = child.wait()
+    module.untrack(child)
+else:
+    engine = module.track(subprocess.Popen(['sleep', '30']))
+    pid = orphan_zombie()
+    out['before'] = state(pid)
+    # idle op check: with the exited orphan reaped only the engine remains.
+    module.reap_exited_orphans((engine.pid,))
+    out['idle'] = module.descendants(os.getpid()) == {engine.pid}
+    pid = orphan_zombie()
+    # end-of-session check: no live descendants besides the engine.
+    out['live'] = sorted(module.live_descendants(threading.Lock(), (engine.pid,)))
+    out['orphan_gone'] = state(pid) is None
+    engine.kill(); engine.wait()
+print(json.dumps(out))
+"""
+
+    def run_helper(self,mode):
+        result=subprocess.run([sys.executable,'-I','-c',self.HELPER_DRIVER,str(ROOT/'linux/ro-installer-session'),mode],
+            capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_zombie_under_live_foreign_parent_is_still_a_leak(self):
+        report=self.run_driver('(sleep 0.1 & exec sleep 30) >/dev/null 2>&1 & sleep 0.6; exit 0')
+        self.assertIn({'started':True,'exitCode':-125},report['emitted'])
+        self.assertEqual(set(report['leftover'])-{'Z'},set())
+
+    def test_tracked_popen_zombie_is_never_reaped(self):
+        report=self.run_helper('tracked')
+        self.assertEqual(report['tracked_state'],'Z')
+        self.assertEqual(report['wait'],0)
+
+    def test_idle_and_final_leak_checks_ignore_exited_orphans(self):
+        report=self.run_helper('idle')
+        self.assertEqual(report['before'],'Z')
+        self.assertTrue(report['idle'])
+        self.assertEqual(report['live'],[])
+        self.assertTrue(report['orphan_gone'])
+
 class TransportLeaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
