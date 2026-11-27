@@ -571,6 +571,7 @@ def verify_kernel_layout(snapshot):
         raise ValueError('Kernel device changed')
     actual={}
     for child in directory.iterdir():
+        if child.is_symlink() or not child.is_dir():continue  # sysfs disk dirs also hold files (uevent, size) and links (bdi, device)
         try:number=int((child/'partition').read_text())
         except FileNotFoundError:continue
         start=int((child/'start').read_text());size=int((child/'size').read_text())

@@ -66,16 +66,19 @@ class OsProxy:
 
 
 class SysPath:
-    def __init__(self,path,files,children):self.path=path;self.files=files;self.children=children
+    def __init__(self,path,files,children,links=()):self.path=path;self.files=files;self.children=children;self.links=links
     def __str__(self):return self.path
     def resolve(self,strict=True):return self
-    def __truediv__(self,name):return SysPath(self.path+'/'+name,self.files,self.children)
+    def __truediv__(self,name):return SysPath(self.path+'/'+name,self.files,self.children,self.links)
     def read_text(self):
+        if self.path.rsplit('/',1)[0] in self.files:raise NotADirectoryError(self.path)  # like sysfs: a file has no children
         if self.path not in self.files:raise FileNotFoundError(self.path)
         if isinstance(self.files[self.path],Exception):raise self.files[self.path]
         return self.files[self.path]
     def exists(self):return self.path in self.files
-    def iterdir(self):return iter(SysPath(self.path+'/'+name,self.files,self.children) for name in self.children)
+    def is_symlink(self):return self.path in getattr(self,'links',())
+    def is_dir(self):return self.path not in self.files and not self.is_symlink()
+    def iterdir(self):return iter(SysPath(self.path+'/'+name,self.files,self.children,self.links) for name in self.children)
 
 
 class GptBytesTests(unittest.TestCase):
@@ -181,6 +184,21 @@ class WorkerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):gpt.verify_kernel_layout(snapshot)
                 files[root+'/vda1/partition']=PermissionError('read denied')
                 with self.assertRaises(PermissionError):gpt.verify_kernel_layout(snapshot)
+    def test_real_sysfs_disk_files_and_symlinks_are_skipped_but_partition_errors_propagate(self):
+        snapshot=Image().snapshot();root='/sys/devices/mock/block/vda';files={root+'/dev':'252:0',root+'/uevent':'MAJOR=252',root+'/size':'2097152'};children=[]
+        for p in snapshot['partitions']:
+            name='vda'+str(p['number']);children.append(name);base=root+'/'+name
+            files[base+'/partition']=str(p['number']);files[base+'/start']=str(p['startSector'])
+            files[base+'/size']=str(p['endSector']-p['startSector']+1)
+        children+=['uevent','size','dev','bdi','queue']
+        links=(root+'/bdi',)
+        with mock.patch.object(gpt,'Path',side_effect=lambda *args:SysPath(root,files,children,links)):
+            gpt.verify_kernel_layout(snapshot)
+            files[root+'/vda1/start']=str(int(files[root+'/vda1/start'])+1)
+            with self.assertRaises(ValueError):gpt.verify_kernel_layout(snapshot)
+            files[root+'/vda1/start']=str(int(files[root+'/vda1/start'])-1)
+            files[root+'/vda1/partition']=IsADirectoryError('is a directory')
+            with self.assertRaises(IsADirectoryError):gpt.verify_kernel_layout(snapshot)
     def test_sector_change_after_reads_rejects_and_releases_the_block_fd(self):
         proxy=OsProxy();proxy.open=mock.Mock(return_value=17);proxy.close=mock.Mock();image=Image()
         with mock.patch.object(gpt,'os',proxy),mock.patch.object(gpt,'fd_geometry',side_effect=[512,4096]),mock.patch.object(gpt,'verified_snapshot',return_value=image.snapshot()),mock.patch.object(gpt,'verify_kernel_layout'):
