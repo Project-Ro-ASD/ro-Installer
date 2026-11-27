@@ -123,6 +123,42 @@ void main() {
       );
     });
 
+    test('same label on the same disk and ESP falls back to list index', () {
+      final systems = [
+        system(kind: 'linux', label: 'Linux', loaderPath: '/EFI/a/shimx64.efi'),
+        system(kind: 'linux', label: 'Linux', loaderPath: '/EFI/b/shimx64.efi'),
+        system(kind: 'linux', label: 'Linux', loaderPath: '/EFI/c/shimx64.efi'),
+        system(kind: 'linux', label: 'Linux', loaderPath: '/EFI/d/shimx64.efi'),
+      ];
+      expect(menuLabels(systems), [
+        'Linux',
+        'Linux (nvme0n1)',
+        'Linux (nvme0n1) #1',
+        'Linux (nvme0n1) #1 #4',
+      ]);
+      final script = renderOtherSystemsScript(systems);
+      expect(script, contains("menuentry 'Linux (nvme0n1) #1 #4' --class"));
+    });
+
+    test('index fallback skips labels that already use it', () {
+      expect(
+        menuLabels([
+          system(label: 'Windows'),
+          system(label: 'Windows (nvme0n1)'),
+          system(label: 'Windows (nvme0n1) #1'),
+          system(label: 'Windows (nvme0n1) #1 #5'),
+          system(label: 'Windows'),
+        ]),
+        [
+          'Windows',
+          'Windows (nvme0n1)',
+          'Windows (nvme0n1) #1',
+          'Windows (nvme0n1) #1 #5',
+          'Windows (nvme0n1) #1 #10',
+        ],
+      );
+    });
+
     test('systems sharing one ESP get distinct menu ids', () {
       final systems = [
         system(),
@@ -205,6 +241,45 @@ void main() {
     test('verify detects duplicated entry', () {
       final errors = verifyOtherSystemsInGrubCfg(
         cfgWith(windowsEntry + windowsEntry),
+        [system()],
+      );
+      expect(errors, isNotEmpty);
+    });
+
+    test('verify requires the search line inside its own entry', () {
+      final systems = [
+        system(),
+        system(
+          kind: 'linux',
+          label: 'Ubuntu',
+          disk: '/dev/sda',
+          partitionGuid: otherGuid,
+          espUuid: 'BEEF-0001',
+          loaderPath: '/EFI/ubuntu/shimx64.efi',
+        ),
+      ];
+      final body = renderOtherSystemsScript(
+        systems,
+      ).split('\n').skip(2).join('\n');
+      expect(verifyOtherSystemsInGrubCfg(cfgWith(body), systems), []);
+      // Swap the search lines: each one now only exists in the other block.
+      final swapped = body
+          .replaceAll('--set=root ABCD-1234', '--set=root TMP')
+          .replaceAll('--set=root BEEF-0001', '--set=root ABCD-1234')
+          .replaceAll('--set=root TMP', '--set=root BEEF-0001');
+      final errors = verifyOtherSystemsInGrubCfg(cfgWith(swapped), systems);
+      expect(errors.length, 2);
+      expect(errors.join('\n'), contains('ro-os-$winGuid'));
+      expect(errors.join('\n'), contains('ro-os-$otherGuid'));
+    });
+
+    test('verify rejects a search line placed after the entry block', () {
+      final moved = windowsEntry.replaceFirst(
+        '\tsearch --no-floppy --fs-uuid --set=root ABCD-1234\n',
+        '',
+      );
+      final errors = verifyOtherSystemsInGrubCfg(
+        cfgWith('${moved}search --no-floppy --fs-uuid --set=root ABCD-1234\n'),
         [system()],
       );
       expect(errors, isNotEmpty);

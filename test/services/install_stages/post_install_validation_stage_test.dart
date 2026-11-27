@@ -179,9 +179,10 @@ class TechnicalTarget {
     write(
       'boot/efi/EFI/fedora/grub.cfg',
       'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
-          r'set prefix=($dev)/root/boot/grub2'
+          r'set prefix=($root)/EFI/fedora'
           '\n'
-          r'configfile $prefix/grub.cfg'
+          'export prefix\n'
+          r'configfile ($dev)/root/boot/grub2/grub.cfg'
           '\n',
     );
     executable('findmnt', r'''
@@ -1099,11 +1100,56 @@ void main() {
         0,
       );
     });
+    test('GRUB ESP stub with blank lines passes', () async {
+      target.replace(
+        'boot/efi/EFI/fedora/grub.cfg',
+        'export prefix\n',
+        '\nexport prefix\n\n',
+      );
+      expect(
+        (await target.run(
+          postInstallGrubStubValidationScript,
+          args: [rootUuid],
+        )).exitCode,
+        0,
+      );
+    });
+    test('GRUB rejects the previous Btrfs-prefix stub', () async {
+      target.write(
+        'boot/efi/EFI/fedora/grub.cfg',
+        'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
+            r'set prefix=($dev)/root/boot/grub2'
+            '\n\nexport prefix\n'
+            r'configfile $prefix/grub.cfg'
+            '\n',
+      );
+      expect(
+        (await target.run(
+          postInstallGrubStubValidationScript,
+          args: [rootUuid],
+        )).exitCode,
+        isNot(0),
+      );
+    });
     for (final change in {
       'wrong UUID': [rootUuid, 'wrong-uuid'],
-      'old prefix': ['/root/boot/grub2', '/@/boot/grub2'],
-      'wrong prefix': ['/root/boot/grub2', '/boot/grub2'],
-      'missing redirect': [r'configfile $prefix/grub.cfg', ''],
+      'old root prefix': [r'($root)/EFI/fedora', r'($dev)/root/boot/grub2'],
+      'Btrfs @ path': ['/root/boot/grub2/grub.cfg', '/@/boot/grub2/grub.cfg'],
+      'wrong prefix': ['/EFI/fedora', '/EFI/Fedora'],
+      'old redirect': [
+        r'configfile ($dev)/root/boot/grub2/grub.cfg',
+        r'configfile $prefix/grub.cfg',
+      ],
+      'missing redirect': [r'configfile ($dev)/root/boot/grub2/grub.cfg', ''],
+      'missing export': ['export prefix\n', ''],
+      'missing search': ['search --no-floppy', '#search --no-floppy'],
+      'duplicated export': [
+        'export prefix\n',
+        'export prefix\nexport prefix\n',
+      ],
+      'set=root search': ['--set=dev', '--set=root'],
+      'trailing space': ['export prefix\n', 'export prefix \n'],
+      'extra command': ['export prefix\n', 'export prefix\nload_env\n'],
     }.entries) {
       test('GRUB rejects ${change.key}', () async {
         target.replace(

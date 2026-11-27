@@ -51,13 +51,25 @@ void _check(OtherSystemFields s) {
 List<String> _labels(List<OtherSystemFields> systems) {
   final used = <String>{};
   final labels = <String>[];
-  for (final s in systems) {
+  for (var i = 0; i < systems.length; i++) {
+    final s = systems[i];
     _check(s);
     var name = s.label;
     if (used.contains(name)) name = '${s.label} (${s.disk.split('/').last})';
     if (used.contains(name)) name = '$name #${s.partitionNumber}';
-    if (used.contains(name) || !_safeMenuText(name)) {
-      throw ArgumentError('Cannot derive a unique menu label for ${s.label}.');
+    if (used.contains(name)) {
+      // Last resort (same label on the same disk and ESP): 1-based list index,
+      // stepping by the list length should a label already end that way.
+      final base = name;
+      var k = i + 1;
+      name = '$base #$k';
+      while (used.contains(name)) {
+        k += systems.length;
+        name = '$base #$k';
+      }
+    }
+    if (!_safeMenuText(name)) {
+      throw ArgumentError('Unsafe menu label for ${s.label}.');
     }
     used.add(name);
     labels.add(name);
@@ -124,18 +136,20 @@ List<String> verifyOtherSystemsInGrubCfg(
   final ids = menuIds(systems);
   final idPattern = RegExp(r'--id (ro-os-[0-9a-f-]+) \{$');
   for (var i = 0; i < systems.length; i++) {
-    final count = lines
-        .where(
-          (l) => l.startsWith('menuentry ') && l.endsWith('--id ${ids[i]} {'),
-        )
-        .length;
+    bool isEntry(String l) =>
+        l.startsWith('menuentry ') && l.endsWith('--id ${ids[i]} {');
+    final count = lines.where(isEntry).length;
     if (count != 1) {
       errors.add('Menu entry ${ids[i]} found $count times (expected 1).');
+      continue;
     }
+    // The ESP search must sit inside this entry's own block.
+    final start = lines.indexWhere(isEntry);
+    final end = lines.indexOf('}', start + 1);
     final search =
         'search --no-floppy --fs-uuid --set=root ${systems[i].espUuid}';
-    if (!lines.contains(search)) {
-      errors.add('Missing ESP search line: $search');
+    if (end < 0 || !lines.sublist(start + 1, end).contains(search)) {
+      errors.add('Missing ESP search line in ${ids[i]}: $search');
     }
   }
   for (final l in lines) {

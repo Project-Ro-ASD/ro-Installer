@@ -235,13 +235,18 @@ set -e
 root_uuid="$1"
 stub=/mnt/boot/efi/EFI/fedora/grub.cfg
 test -r "$stub"
+# The ESP stub must be exactly these four lines (blank lines ignored), in order:
+# prefix stays on the ESP so GRUB's bare load_env/save_env use the FAT grubenv.
 awk -v search="search --no-floppy --fs-uuid --set=dev $root_uuid" '
-  $1 == "search" { searches++; if ($0 != search) bad=1 }
-  $1 == "set" && $2 ~ /^prefix=/ {
-    prefixes++; if ($0 != "set prefix=($dev)/root/boot/grub2") bad=1
+  BEGIN {
+    want[1] = search
+    want[2] = "set prefix=($root)/EFI/fedora"
+    want[3] = "export prefix"
+    want[4] = "configfile ($dev)/root/boot/grub2/grub.cfg"
   }
-  $1 == "configfile" { redirects++; if ($0 != "configfile $prefix/grub.cfg") bad=1 }
-  END { exit bad || searches != 1 || prefixes != 1 || redirects != 1 }
+  /^[[:space:]]*$/ { next }
+  { n++; if (n > 4 || $0 != want[n]) bad=1 }
+  END { exit bad || n != 4 }
 ' "$stub"
 if grep -Fq '/@/boot/grub2' "$stub"; then exit 1; fi
 test -s /mnt/boot/grub2/grub.cfg
