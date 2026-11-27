@@ -134,6 +134,45 @@ class NamespaceTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(),'True')
 
 
+class SubreaperCommandTests(unittest.TestCase):
+    DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, sys, time
+from types import SimpleNamespace
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+fake = SimpleNamespace(lease=os.open('/dev/null', os.O_RDONLY), engine=SimpleNamespace(pid=-1), recorder=None)
+emitted = []
+script = sys.argv[2]
+module.Supervisor.command(fake, {'op': 'command', 'command': 'sh', 'args': ['-c', script], 'stdin': None, 'timeoutMs': None}, emitted.append)
+time.sleep(.3)
+leftover = []
+for pid in module.descendants(os.getpid()):
+    status = open(f'/proc/{pid}/status').read()
+    leftover.append(status.split('State:')[1].split()[0])
+print(json.dumps({'emitted': emitted, 'leftover': leftover}))
+"""
+
+    def run_driver(self,script):
+        result=subprocess.run([sys.executable,'-I','-c',self.DRIVER,str(ROOT/'linux/ro-installer-session'),script],
+            capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_exited_orphan_zombie_is_reaped_not_a_leak(self):
+        # The orphaned sleep exits while the command still runs, so it is a
+        # zombie child of the subreaper when the command returns (dracut's cat).
+        report=self.run_driver('(sleep 0.1 >/dev/null 2>&1 & exit 0); sleep 0.6; exit 0')
+        self.assertIn({'started':True,'exitCode':0},report['emitted'])
+        self.assertEqual(report['leftover'],[])
+
+    def test_running_orphan_is_killed_and_reported_as_leak(self):
+        report=self.run_driver('sleep 30 >/dev/null 2>&1 & exit 0')
+        self.assertIn({'started':True,'exitCode':-125},report['emitted'])
+        # Killed, so at most an unreaped zombie remains; nothing is running.
+        self.assertEqual(set(report['leftover'])-{'Z'},set())
+
 class TransportLeaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
