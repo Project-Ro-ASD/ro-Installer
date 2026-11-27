@@ -5,10 +5,12 @@ import '../services/disk_service.dart';
 import '../services/helper_client.dart';
 import '../services/helper_protocol.dart';
 import '../models/approved_full_disk_plan.dart';
+import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
 import '../state/installer_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/nebula_ui.dart';
+import '../widgets/helper_error_text.dart';
 import '../widgets/manual_plan_editor.dart';
 
 class DiskSelectionScreen extends StatefulWidget {
@@ -29,6 +31,36 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
   bool _freeLimit = false;
   List<FreeSpaceInstallationPlan> _freePlans = [];
   int? _freeRevision;
+
+  // The one scan the user sees; its fingerprint is what gets confirmed.
+  DetectedSystems? _systems;
+  bool _systemsLoading = false;
+  bool _systemsFailed = false;
+  int _systemsToken = 0;
+
+  Future<void> _probeSystems(InstallerState state) async {
+    final token = ++_systemsToken;
+    state.confirmedSystemsFingerprint = null;
+    setState(() {
+      _systems = null;
+      _systemsFailed = false;
+      _systemsLoading = true;
+    });
+    DetectedSystems? scan;
+    var failed = false;
+    try {
+      scan = await (widget.helperClient ?? HelperClient(protocolVersion: 2))
+          .probeSystems();
+    } on HelperException {
+      failed = true;
+    }
+    if (!mounted || token != _systemsToken) return;
+    setState(() {
+      _systems = scan;
+      _systemsFailed = failed;
+      _systemsLoading = false;
+    });
+  }
 
   Future<void> _scanFreeSpace(InstallerState state) async {
     if (_scanningFree ||
@@ -143,7 +175,10 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
     );
   }
 
-  Future<void> _confirmFreeSpace(InstallerState state) async {
+  Future<void> _confirmFreeSpace(
+    InstallerState state,
+    DetectedSystems scan,
+  ) async {
     final plan = state.selectedFreeSpacePlan;
     if (plan == null ||
         _isConfirming ||
@@ -172,12 +207,18 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
     );
     if (!mounted) return;
     setState(() => _isConfirming = false);
-    if (confirmed == true && state.confirmFreeSpacePlan(plan, revision)) {
+    if (confirmed == true &&
+        identical(scan, _systems) &&
+        state.confirmFreeSpacePlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
       state.nextStep();
     }
   }
 
-  Future<void> _confirmManual(InstallerState state) async {
+  Future<void> _confirmManual(
+    InstallerState state,
+    DetectedSystems scan,
+  ) async {
     final plan = state.selectedManualPlan;
     if (plan == null || _isConfirming) return;
     final revision = state.diskSelectionRevision;
@@ -217,14 +258,16 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
       );
       if (mounted &&
           accepted == true &&
+          identical(scan, _systems) &&
           state.confirmManualPlan(plan, revision)) {
+        state.confirmedSystemsFingerprint = scan.fingerprint;
         state.nextStep();
       }
     } on HelperException catch (error) {
       if (mounted && revision == state.diskSelectionRevision) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('${state.t('helper_error')} (${error.code})')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(helperErrorText(state, error))));
       }
     } finally {
       if (mounted) setState(() => _isConfirming = false);
@@ -239,6 +282,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
     required String confirmLabel,
     required String cancelLabel,
     bool showCancel = true,
+    Widget? extra,
   }) {
     return showDialog<bool>(
       context: context,
@@ -282,6 +326,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                         height: 1.45,
                       ),
                     ),
+                    if (extra != null) ...[const SizedBox(height: 14), extra],
                     const SizedBox(height: 22),
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -345,6 +390,9 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
 
       _isLoading = false;
     });
+    if (discovery.succeeded && diskList.isNotEmpty) {
+      await _probeSystems(state);
+    }
   }
 
   Future<void> _confirmAndContinue(InstallerState state) async {
@@ -358,7 +406,14 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
       return;
     }
 
-    if (_isConfirming || _isLoading || _discovery?.succeeded != true) return;
+    final scan = _systems;
+    if (_isConfirming ||
+        _isLoading ||
+        _systemsLoading ||
+        scan == null ||
+        _discovery?.succeeded != true) {
+      return;
+    }
     final selectedPath = state.selectedDisk;
     final isLive = state.selectedDiskDetails!['isLive'] == true;
     final isSafe = state.selectedDiskDetails!['isSafe'] == true;
@@ -378,11 +433,11 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
     }
 
     if (partitionMethod == 'manual') {
-      await _confirmManual(state);
+      await _confirmManual(state, scan);
       return;
     }
     if (partitionMethod == 'free_space') {
-      await _confirmFreeSpace(state);
+      await _confirmFreeSpace(state, scan);
       return;
     }
     if (partitionMethod != 'full') {
@@ -429,10 +484,18 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
           ? state.t('disk_safe_confirm_action')
           : state.t('disk_danger_confirm_action'),
       cancelLabel: state.t('cancel'),
+      extra: _ErasedSystemsList(
+        state: state,
+        systems: _erasedSystems(scan, state),
+      ),
     );
 
     if (mounted) setState(() => _isConfirming = false);
-    if (confirmed == true && mounted && state.confirmPlan(plan, revision)) {
+    if (confirmed == true &&
+        mounted &&
+        identical(scan, _systems) &&
+        state.confirmPlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
       state.nextStep();
     }
   }
@@ -475,9 +538,21 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
               : null,
         );
 
+        final systemsCard = _DetectedSystemsCard(
+          state: state,
+          scan: _systems,
+          loading: _systemsLoading,
+          failed: _systemsFailed,
+          onRescan: _isConfirming || _systemsLoading
+              ? null
+              : () => _probeSystems(state),
+        );
+        final showSystems =
+            _systemsLoading || _systemsFailed || _systems != null;
         final compactControls = Column(
           children: [
             strategyPanel,
+            if (showSystems) ...[const SizedBox(height: 18), systemsCard],
             const SizedBox(height: 18),
             _StorageSummaryPanel(state: state),
             const SizedBox(height: 18),
@@ -515,7 +590,17 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                     const SizedBox(width: 16),
                     Expanded(
                       flex: 5,
-                      child: SingleChildScrollView(child: strategyPanel),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          children: [
+                            strategyPanel,
+                            if (showSystems) ...[
+                              SizedBox(height: denseDesktop ? 12 : 18),
+                              systemsCard,
+                            ],
+                          ],
+                        ),
+                      ),
                     ),
                     const SizedBox(width: 16),
                     Expanded(
@@ -557,6 +642,8 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                   icon: Icons.arrow_forward_rounded,
                   onPressed:
                       _isLoading ||
+                          _systemsLoading ||
+                          _systems == null ||
                           _scanningFree ||
                           (state.partitionMethod == 'manual' &&
                               state.selectedManualPlan == null) ||
@@ -1484,4 +1571,130 @@ String _diskSizeLabel(dynamic sizeBytes) {
   final size = sizeBytes is int ? sizeBytes.toDouble() : 0.0;
   final sizeGb = size / (1024 * 1024 * 1024);
   return '${sizeGb.toStringAsFixed(1)} GB';
+}
+
+/// Systems on the target disk that a full-disk install erases. Mirrors the
+/// helper: only full mode erases, and only systems on the target disk.
+List<DetectedSystem> _erasedSystems(
+  DetectedSystems scan,
+  InstallerState state,
+) => state.partitionMethod == 'full'
+    ? [
+        for (final system in scan.systems)
+          if (system.disk == state.selectedDisk) system,
+      ]
+    : const [];
+
+class _ErasedSystemsList extends StatelessWidget {
+  const _ErasedSystemsList({required this.state, required this.systems});
+  final InstallerState state;
+  final List<DetectedSystem> systems;
+
+  @override
+  Widget build(BuildContext context) {
+    if (systems.isEmpty) return const SizedBox.shrink();
+    final style = Theme.of(
+      context,
+    ).textTheme.bodyMedium?.copyWith(color: Colors.redAccent, height: 1.45);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(state.t('systems_erased'), style: style),
+        for (final system in systems) Text(system.label, style: style),
+      ],
+    );
+  }
+}
+
+class _DetectedSystemsCard extends StatelessWidget {
+  const _DetectedSystemsCard({
+    required this.state,
+    required this.scan,
+    required this.loading,
+    required this.failed,
+    required this.onRescan,
+  });
+
+  final InstallerState state;
+  final DetectedSystems? scan;
+  final bool loading;
+  final bool failed;
+  final VoidCallback? onRescan;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: context.installerVisuals.mutedForeground,
+      height: 1.45,
+    );
+    final result = scan;
+    final children = <Widget>[];
+    if (result != null) {
+      final target = state.partitionMethod == 'full' ? state.selectedDisk : '';
+      final erased = _erasedSystems(result, state);
+      final kept = [
+        for (final system in result.systems)
+          if (!erased.contains(system)) system,
+      ];
+      // In full mode the target disk is wiped, so its unreadable ESPs are moot.
+      final unreadable = [
+        for (final entry in result.unreadable)
+          if (target.isEmpty || entry.disk != target) entry,
+      ];
+      if (erased.isNotEmpty) {
+        children.add(_ErasedSystemsList(state: state, systems: erased));
+        children.add(const SizedBox(height: 8));
+      }
+      if (kept.isNotEmpty) {
+        children.add(Text(state.t('systems_kept'), style: muted));
+        for (final system in kept) {
+          children.add(Text(system.label, style: theme.textTheme.bodyMedium));
+        }
+        children.add(const SizedBox(height: 8));
+      }
+      if (kept.isEmpty && unreadable.isEmpty) {
+        children.add(Text(state.t('systems_none'), style: muted));
+      } else {
+        if (unreadable.isNotEmpty) {
+          children.add(Text(state.t('systems_unreadable'), style: muted));
+        }
+        children.add(Text(state.t('systems_menu_visible'), style: muted));
+      }
+      if (kept.any((system) => system.kind == 'windows')) {
+        children.add(const SizedBox(height: 8));
+        children.add(Text(state.t('systems_bitlocker_note'), style: muted));
+      }
+    } else if (failed) {
+      children.add(Text(state.t('systems_probe_failed'), style: muted));
+    } else {
+      children.add(
+        const SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
+    }
+    return NebulaPanel(
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: NebulaSectionLabel(state.t('systems_title'))),
+              TextButton.icon(
+                onPressed: onRescan,
+                icon: const Icon(Icons.refresh_rounded, size: 16),
+                label: Text(state.t('systems_rescan')),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ...children,
+        ],
+      ),
+    );
+  }
 }

@@ -45,8 +45,12 @@ class _NativeHelperProcess implements HelperProcess {
 }
 
 class HelperException implements Exception {
-  const HelperException(this.code);
+  const HelperException(this.code, [this.message]);
   final String code;
+
+  /// Helper-supplied message (already length-validated), if any. Only used to
+  /// tell apart refusals that share one code; never shown verbatim.
+  final String? message;
   @override
   String toString() => 'Installer helper: $code';
 }
@@ -625,7 +629,10 @@ class HelperClient {
         result['ok'] == false || status == 0 ? reportStatus : 'unavailable',
       );
       if (result['ok'] == false) {
-        throw HelperException(result['error']['code']);
+        throw HelperException(
+          result['error']['code'],
+          result['error']['message'],
+        );
       }
       if (status != 0) throw const HelperException('HELPER_FAILED');
       return result;

@@ -505,5 +505,17 @@
   "manual_no_target": "Aucune cible admissible",
   "manual_start": "Début (MiB)",
   "manual_size": "Taille (MiB)",
-  "manual_invalid": "Choisir deux cibles sans chevauchement. Les nouvelles plages doivent tenir dans un espace indiqué ; EFI ≥512 MiB et racine ≥40 GiB."
+  "manual_invalid": "Choisir deux cibles sans chevauchement. Les nouvelles plages doivent tenir dans un espace indiqué ; EFI ≥512 MiB et racine ≥40 GiB.",
+  "systems_title": "Systèmes trouvés sur cet ordinateur",
+  "systems_kept": "Conservé et ajouté au menu de démarrage",
+  "systems_erased": "Sera supprimé car ce disque est effacé",
+  "systems_none": "Aucun autre système trouvé. Le menu de démarrage sera masqué ; appuyez sur Échap au démarrage pour l'afficher.",
+  "systems_unreadable": "Certaines partitions EFI n'ont pas pu être lues ; le menu de démarrage restera visible par sécurité.",
+  "systems_menu_visible": "Menu de démarrage : affiché à chaque démarrage (5 s)",
+  "systems_bitlocker_note": "Si vous utilisez BitLocker, gardez votre clé de récupération à portée de main.",
+  "systems_rescan": "Analyser à nouveau",
+  "systems_changed": "Les disques ont changé depuis l'analyse. Analysez à nouveau et confirmez de nouveau.",
+  "systems_probe_failed": "Les disques n'ont pas pu être analysés pour détecter d'autres systèmes. Analysez à nouveau pour continuer.",
+  "manual_esp_has_os": "Cette partition EFI contient un autre système d'exploitation et ne peut pas être formatée.",
+  "manual_esp_unreadable": "Cette partition EFI n'a pas pu être inspectée et ne peut pas être formatée."
 }

@@ -505,5 +505,17 @@
   "manual_no_target": "Uygun hedef yok",
   "manual_start": "Başlangıç (MiB)",
   "manual_size": "Boyut (MiB)",
-  "manual_invalid": "Çakışmayan iki hedef seçin. Yeni aralıklar listelenen boşluğa sığmalı; EFI ≥512 MiB, root ≥40 GiB olmalı."
+  "manual_invalid": "Çakışmayan iki hedef seçin. Yeni aralıklar listelenen boşluğa sığmalı; EFI ≥512 MiB, root ≥40 GiB olmalı.",
+  "systems_title": "Bu bilgisayarda bulunan sistemler",
+  "systems_kept": "Korunacak, açılış menüsüne eklenecek",
+  "systems_erased": "Bu disk silineceği için kaldırılacak",
+  "systems_none": "Başka sistem bulunamadı. Açılış menüsü gizli olacak; göstermek için açılışta Esc'ye basın.",
+  "systems_unreadable": "Bazı EFI bölümleri okunamadı; açılış menüsü güvenlik için görünür kalacak.",
+  "systems_menu_visible": "Açılış menüsü: her açılışta görünecek (5 sn)",
+  "systems_bitlocker_note": "BitLocker kullanıyorsanız kurtarma anahtarınızı hazır bulundurun.",
+  "systems_rescan": "Yeniden tara",
+  "systems_changed": "Taramadan sonra diskler değişti. Yeniden tarayıp tekrar onaylayın.",
+  "systems_probe_failed": "Diskler diğer sistemler için taranamadı. Devam etmek için yeniden tarayın.",
+  "manual_esp_has_os": "Bu EFI bölümünde başka bir işletim sistemi var, biçimlendirilemez.",
+  "manual_esp_unreadable": "Bu EFI bölümü incelenemedi, biçimlendirilemez."
 }

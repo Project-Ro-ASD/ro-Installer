@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:ro_installer/models/detected_systems.dart';
+import 'package:ro_installer/services/helper_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
@@ -142,6 +144,7 @@ void main() {
             home: Scaffold(
               body: DiskSelectionScreen(
                 diskService: DiskService(commandRunner: runner),
+                helperClient: _NoSystemsClient(),
               ),
             ),
           ),
@@ -265,4 +268,14 @@ InstallerTranslationCatalog _catalog() {
       ),
     ],
   );
+}
+
+class _NoSystemsClient extends HelperClient {
+  _NoSystemsClient() : super(protocolVersion: 2);
+  @override
+  Future<DetectedSystems> probeSystems() async => DetectedSystems.fromJson({
+    'systems': [],
+    'unreadable': [],
+    'systemsFingerprint': 'ab' * 32,
+  });
 }

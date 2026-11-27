@@ -505,5 +505,17 @@
   "manual_no_target": "Nenhum destino adequado",
   "manual_start": "Início (MiB)",
   "manual_size": "Tamanho (MiB)",
-  "manual_invalid": "Escolha dois destinos sem sobreposição. Os novos intervalos devem caber no espaço indicado; EFI ≥512 MiB e raiz ≥40 GiB."
+  "manual_invalid": "Escolha dois destinos sem sobreposição. Os novos intervalos devem caber no espaço indicado; EFI ≥512 MiB e raiz ≥40 GiB.",
+  "systems_title": "Systems found on this computer",
+  "systems_kept": "Kept and added to the boot menu",
+  "systems_erased": "Will be removed because this disk is erased",
+  "systems_none": "No other system found. The boot menu will be hidden; press Esc during startup to show it.",
+  "systems_unreadable": "Some EFI partitions could not be read; the boot menu will stay visible for safety.",
+  "systems_menu_visible": "Boot menu: shown at every startup (5 s)",
+  "systems_bitlocker_note": "If you use BitLocker, keep your recovery key at hand.",
+  "systems_rescan": "Rescan",
+  "systems_changed": "The disks changed since the scan. Rescan and confirm again.",
+  "systems_probe_failed": "Disks could not be scanned for other systems. Rescan to continue.",
+  "manual_esp_has_os": "This EFI partition contains another operating system and cannot be formatted.",
+  "manual_esp_unreadable": "This EFI partition could not be inspected and cannot be formatted."
 }

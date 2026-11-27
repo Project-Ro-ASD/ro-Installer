@@ -9,6 +9,7 @@ import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/screens/disk_selection_screen.dart';
 import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/command_runner.dart';
@@ -26,16 +27,24 @@ Map<String, dynamic> snapshotJson() =>
 
 class Probe extends HelperClient {
   Probe() : super(protocolVersion: 2);
+  @override
+  Future<DetectedSystems> probeSystems() async => DetectedSystems.fromJson({
+    'systems': [],
+    'unreadable': [],
+    'systemsFingerprint': 'ab' * 32,
+  });
   Future<GptDiskSnapshot>? pending;
   GptDiskSnapshot value = GptDiskSnapshot.fromJson(snapshotJson());
   final calls = <String>[];
   Future<ManualInstallationPlan>? validation;
   bool rejectValidation = false;
+  HelperException? validationError;
   @override
   Future<ManualInstallationPlan> validateManualPlan(
     ManualInstallationPlan plan,
   ) async {
     calls.add('validate');
+    if (validationError != null) throw validationError!;
     if (rejectValidation) throw const HelperException('DEVICE_CHANGED');
     return validation ?? plan;
   }
@@ -185,6 +194,25 @@ void main() {
     expect(state.currentStep, 1);
     expect(state.confirmedManualPlan, isNull);
   });
+  for (final entry in {
+    'ESP contains another operating system.': 'manual_esp_has_os',
+    'ESP could not be inspected and cannot be formatted.':
+        'manual_esp_unreadable',
+  }.entries) {
+    testWidgets('manual ESP refusal "${entry.value}" is explained', (
+      tester,
+    ) async {
+      final probe = Probe()
+        ..validationError = HelperException('INVALID_REQUEST', entry.key);
+      final state = await show(tester, probe);
+      await scan(tester, state);
+      await tester.tap(find.text(state.t('next')));
+      await tester.pumpAndSettle();
+      expect(find.text(state.t(entry.value)), findsOneWidget);
+      expect(find.text(state.t('manual_confirm')), findsNothing);
+      expect(state.currentStep, 1);
+    });
+  }
   testWidgets('away and back invalidates a pending manual validation', (
     tester,
   ) async {

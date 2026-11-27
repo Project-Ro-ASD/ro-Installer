@@ -41,6 +41,7 @@ class _InstallingScreenState extends State<InstallingScreen>
   CopyProgress? _copyProgress;
   Timer? _copyExpiry;
   String _reportStatus = 'unavailable';
+  bool _systemsChanged = false;
 
   final List<String> _statusHistory = [];
   final List<String> _technicalLogs = [];
@@ -363,7 +364,14 @@ class _InstallingScreenState extends State<InstallingScreen>
       }
       success = true;
     } on HelperException catch (error) {
-      _pushLog('${state.t('helper_error')} (${error.code})');
+      if (error.code == 'DEVICE_CHANGED') {
+        // Admission refused the install because the disks differ from the
+        // scan the user confirmed; offer a rescan instead of a dead end.
+        _systemsChanged = true;
+        _pushLog('${state.t('systems_changed')} (${error.code})');
+      } else {
+        _pushLog('${state.t('helper_error')} (${error.code})');
+      }
     } catch (_) {
       _pushLog(state.t('helper_error'));
     }
@@ -485,6 +493,9 @@ class _InstallingScreenState extends State<InstallingScreen>
           rebootLabel: state.t('restart'),
           onReboot: _isFinished && !_isExporting ? _rebootSystem : null,
           onInspectLogs: _showLogsDialog,
+          onRescan: _systemsChanged && !success
+              ? () => state.returnToDiskSelection()
+              : null,
           slideImage: _slideImages[_currentSlide],
           slideCaption: state.t(_slideKeys[_currentSlide]),
         );
@@ -877,6 +888,7 @@ class _VisualStatePanel extends StatelessWidget {
     required this.rebootLabel,
     required this.onReboot,
     required this.onInspectLogs,
+    required this.onRescan,
     required this.slideImage,
     required this.slideCaption,
   });
@@ -889,6 +901,7 @@ class _VisualStatePanel extends StatelessWidget {
   final String rebootLabel;
   final VoidCallback? onReboot;
   final VoidCallback onInspectLogs;
+  final VoidCallback? onRescan;
   final String slideImage;
   final String slideCaption;
 
@@ -948,6 +961,7 @@ class _VisualStatePanel extends StatelessWidget {
                       rebootLabel: rebootLabel,
                       onReboot: onReboot,
                       onInspectLogs: onInspectLogs,
+                      onRescan: onRescan,
                     )
                   : Column(
                       key: const ValueKey('slideshow'),
@@ -980,6 +994,7 @@ class _FinishedStateCard extends StatelessWidget {
     required this.rebootLabel,
     required this.onReboot,
     required this.onInspectLogs,
+    this.onRescan,
   });
 
   final bool success;
@@ -987,6 +1002,7 @@ class _FinishedStateCard extends StatelessWidget {
   final String rebootLabel;
   final VoidCallback? onReboot;
   final VoidCallback onInspectLogs;
+  final VoidCallback? onRescan;
 
   @override
   Widget build(BuildContext context) {
@@ -994,6 +1010,27 @@ class _FinishedStateCard extends StatelessWidget {
     final state = Provider.of<InstallerState>(context, listen: false);
     final accent = success ? const Color(0xFF6BE7B1) : Colors.redAccent;
     final motion = context.installerMotion;
+    final logsButton = NebulaSecondaryButton(
+      label: state.t('install_inspect_logs'),
+      icon: Icons.terminal_rounded,
+      onPressed: onInspectLogs,
+    );
+    final failureButton = onRescan == null
+        ? logsButton
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(state.t('systems_changed')),
+              const SizedBox(height: 10),
+              NebulaPrimaryButton(
+                label: state.t('systems_rescan'),
+                icon: Icons.refresh_rounded,
+                onPressed: onRescan,
+              ),
+              const SizedBox(height: 10),
+              logsButton,
+            ],
+          );
 
     return TweenAnimationBuilder<double>(
       key: const ValueKey('finished'),
@@ -1076,11 +1113,7 @@ class _FinishedStateCard extends StatelessWidget {
                                             ? null
                                             : onReboot,
                                       )
-                                    : NebulaSecondaryButton(
-                                        label: state.t('install_inspect_logs'),
-                                        icon: Icons.terminal_rounded,
-                                        onPressed: onInspectLogs,
-                                      ),
+                                    : failureButton,
                               ),
                             ),
                           ],
@@ -1119,11 +1152,7 @@ class _FinishedStateCard extends StatelessWidget {
                                       icon: Icons.restart_alt_rounded,
                                       onPressed: isRebooting ? null : onReboot,
                                     )
-                                  : NebulaSecondaryButton(
-                                      label: state.t('install_inspect_logs'),
-                                      icon: Icons.terminal_rounded,
-                                      onPressed: onInspectLogs,
-                                    ),
+                                  : failureButton,
                             ),
                           ],
                         ),

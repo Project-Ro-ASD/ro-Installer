@@ -505,5 +505,17 @@
   "manual_no_target": "Kein geeignetes Ziel",
   "manual_start": "Beginn (MiB)",
   "manual_size": "Größe (MiB)",
-  "manual_invalid": "Zwei überlappungsfreie Ziele wählen. Neue Bereiche müssen in eine angezeigte Lücke passen; EFI ≥512 MiB, Root ≥40 GiB."
+  "manual_invalid": "Zwei überlappungsfreie Ziele wählen. Neue Bereiche müssen in eine angezeigte Lücke passen; EFI ≥512 MiB, Root ≥40 GiB.",
+  "systems_title": "Auf diesem Computer gefundene Systeme",
+  "systems_kept": "Bleibt erhalten und wird ins Startmenü aufgenommen",
+  "systems_erased": "Wird entfernt, weil dieser Datenträger gelöscht wird",
+  "systems_none": "Kein anderes System gefunden. Das Startmenü bleibt verborgen; drücken Sie beim Start Esc, um es anzuzeigen.",
+  "systems_unreadable": "Einige EFI-Partitionen konnten nicht gelesen werden; das Startmenü bleibt aus Sicherheitsgründen sichtbar.",
+  "systems_menu_visible": "Startmenü: bei jedem Start sichtbar (5 s)",
+  "systems_bitlocker_note": "Falls Sie BitLocker verwenden, halten Sie Ihren Wiederherstellungsschlüssel bereit.",
+  "systems_rescan": "Erneut suchen",
+  "systems_changed": "Die Datenträger haben sich seit der Suche geändert. Suchen Sie erneut und bestätigen Sie noch einmal.",
+  "systems_probe_failed": "Die Datenträger konnten nicht nach anderen Systemen durchsucht werden. Suchen Sie erneut, um fortzufahren.",
+  "manual_esp_has_os": "Diese EFI-Partition enthält ein anderes Betriebssystem und kann nicht formatiert werden.",
+  "manual_esp_unreadable": "Diese EFI-Partition konnte nicht geprüft werden und kann nicht formatiert werden."
 }

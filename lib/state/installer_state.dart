@@ -59,9 +59,9 @@ class InstallerState extends ChangeNotifier {
     _confirmedManualPlan = null;
   }
 
-  /// Fingerprint of the detected systems the user confirmed. Nothing sets it
-  /// yet; the confirmation flow that fills it is a later task, and until then
-  /// the install screen fails closed with MISSING_CONFIRMATION.
+  /// Fingerprint of the detected systems the user saw and confirmed. The disk
+  /// screen sets it on confirmation; without it the install screen fails
+  /// closed with MISSING_CONFIRMATION.
   String? _confirmedSystemsFingerprint;
   String? get confirmedSystemsFingerprint => _confirmedSystemsFingerprint;
   set confirmedSystemsFingerprint(String? value) {
@@ -167,6 +167,16 @@ class InstallerState extends ChangeNotifier {
   bool installationActive = false;
   void beginInstallation() {
     installationActive = true;
+    notifyListeners();
+  }
+
+  /// Leaves a failed install attempt and returns to the disk step so the user
+  /// can rescan and confirm again. Only meant for an admission-time refusal
+  /// (DEVICE_CHANGED), where the helper has not modified anything yet.
+  void returnToDiskSelection() {
+    installationActive = false;
+    clearConfirmation();
+    _currentStep = 1;
     notifyListeners();
   }
 
