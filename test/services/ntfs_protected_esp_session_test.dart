@@ -93,7 +93,7 @@ class NtfsGraph extends manual.EspGraph {
         rows[index] = MountRecord(
           m.id,
           m.parent,
-          args[2] == part(3) ? '259:3' : '259:2',
+          '0:38', // btrfs reports an anonymous device, not the partition
           m.root,
           m.target,
           m.type,
@@ -125,7 +125,9 @@ Future<VerifiedMountSession> rooted(
     await s.mount(['-o', 'compress=zstd:1,subvol=root', g.part(3), '/mnt']),
     true,
   );
-  expect(g.rows.singleWhere((m) => m.target == '/mnt').device, '259:3');
+  final mounted = g.rows.singleWhere((m) => m.target == '/mnt');
+  expect(mounted.device, '0:38');
+  expect(mounted.source, g.part(3));
   return s;
 }
 

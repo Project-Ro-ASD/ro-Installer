@@ -762,7 +762,12 @@ class VerifiedMountSession implements MountSession {
                     'noexec',
                   }) &&
                   !m.options.contains(probe ? 'rw' : 'ro')
-            : m.device == device &&
+            : (root
+                      // btrfs reports an anonymous 0:NN device, never the
+                      // partition MAJ:MIN; bind to the exact source instead.
+                      ? RegExp(r'^0:\d+$').hasMatch(m.device) &&
+                            m.source == args[2]
+                      : m.device == device) &&
                   m.target == target &&
                   m.root ==
                       (root && args[1] != 'subvolid=5'

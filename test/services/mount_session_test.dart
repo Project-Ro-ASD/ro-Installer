@@ -13,6 +13,53 @@ Future<VerifiedMountSession> ready(MountGraph graph) async {
 Future<bool> root(VerifiedMountSession s) =>
     s.mount(['-o', 'compress=zstd:1,subvol=root', '/dev/fixture2', '/mnt']);
 void main() {
+  group('btrfs mounts bind by source with anonymous 0:N device', () {
+    test(
+      'root and subvolume mounts succeed with real-shaped mountinfo',
+      () async {
+        final g = MountGraph();
+        final s = await ready(g);
+        expect(await root(s), isTrue);
+        expect(
+          await s.mount([
+            '-o',
+            'compress=zstd:1,subvol=home',
+            '/dev/fixture2',
+            '/mnt/home',
+          ]),
+          isTrue,
+        );
+        final btrfs = g.rows.where((r) => r.type == 'btrfs').toList();
+        expect(btrfs.map((r) => r.device).toSet(), {'0:38'});
+        expect(btrfs.map((r) => r.source).toSet(), {'/dev/fixture2'});
+        expect((await s.cleanup()).success, isTrue);
+      },
+    );
+    test('btrfs mount from a different partition fails closed', () async {
+      final g = MountGraph()..btrfsSourceOverride = '/dev/fixture3';
+      final s = await ready(g);
+      expect(await root(s), isFalse);
+      expect(await s.mount(['/dev/fixture1', '/mnt/boot/efi']), isFalse);
+    });
+    test('btrfs mount reporting a block MAJ:MIN fails closed', () async {
+      final g = MountGraph()..btrfsDevice = '8:2';
+      final s = await ready(g);
+      expect(await root(s), isFalse);
+    });
+    test('vfat ESP mount still requires the real partition MAJ:MIN', () async {
+      final g = MountGraph();
+      final s = await ready(g);
+      expect(await root(s), isTrue);
+      expect(await s.mount(['/dev/fixture1', '/mnt/boot/efi']), isTrue);
+      final bad = MountGraph();
+      final s2 = await ready(bad);
+      expect(await root(s2), isTrue);
+      bad.rows.removeWhere((r) => r.target == '/mnt/boot/efi');
+      // Wrong-device vfat: emulate by making lsblk disagree with mountinfo.
+      bad.espDeviceOverride = '8:77';
+      expect(await s2.mount(['/dev/fixture1', '/mnt/boot/efi']), isFalse);
+    });
+  });
   test(
     'inherited foreign target mount is preserved before any command',
     () async {

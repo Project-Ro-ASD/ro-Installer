@@ -21,6 +21,11 @@ class MountGraph extends FakeCommandRunner {
       partialBind = false,
       throwAfterMount = false,
       failInventory = false;
+  // Real kernels report an anonymous device (0:NN) for btrfs mounts, never the
+  // partition MAJ:MIN. Tests may override these to model hostile shapes.
+  String btrfsDevice = '0:38';
+  String? btrfsSourceOverride;
+  String? espDeviceOverride;
   final busy = <String>{};
   int unmounts = 0;
   String text() => rows
@@ -132,8 +137,8 @@ class MountGraph extends FakeCommandRunner {
           device: args.first == '-t'
               ? '0:77'
               : args.last == '/mnt/boot/efi'
-              ? '8:1'
-              : '8:2',
+              ? espDeviceOverride ?? '8:1'
+              : btrfsDevice,
           root: args.contains('subvolid=5')
               ? '/'
               : args.last == '/mnt/boot/efi' || args.first == '-t'
@@ -148,7 +153,7 @@ class MountGraph extends FakeCommandRunner {
               ? 'tmpfs'
               : args.last == '/mnt/boot/efi'
               ? args.first
-              : args[2],
+              : btrfsSourceOverride ?? args[2],
         );
       }
       if (throwAfterMount) {
