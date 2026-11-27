@@ -203,4 +203,25 @@ void main() {
     expect(events.last['outcome']['failedStage'], 5);
     expect(events.last['outcome']['remainingResources'], 2);
   });
+  test('finish reports the verified boot menu in the outcome', () async {
+    final events = <Map<String, dynamic>>[];
+    final observer = InstallObservation(sink: (e) async => events.add(e));
+    await observer.finish(
+      success: true,
+      primary: null,
+      cleanup: true,
+      remaining: 0,
+      boot: const BootReport(hidden: false, otherSystems: 2),
+    );
+    expect(events.last['outcome']['boot'], {
+      'menu': 'visible',
+      'otherSystems': 2,
+    });
+  });
+  test('finish without stage 8 reports no boot state', () async {
+    final events = <Map<String, dynamic>>[];
+    final observer = InstallObservation(sink: (e) async => events.add(e));
+    await observer.finish(success: false, primary: null, cleanup: true);
+    expect(events.last['outcome']['boot'], isNull);
+  });
 }

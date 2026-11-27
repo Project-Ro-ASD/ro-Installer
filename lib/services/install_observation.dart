@@ -2,6 +2,14 @@ import 'session_report.dart';
 
 typedef ObservationSink = Future<void> Function(Map<String, dynamic> request);
 
+/// Verified boot menu state recorded once stage 8 has passed.
+class BootReport {
+  const BootReport({required this.hidden, required this.otherSystems});
+  final bool hidden;
+  final int otherSystems;
+  String get menu => hidden ? 'hidden' : 'visible';
+}
+
 /// Timings belong to this engine only. No wall-clock arithmetic or raw text.
 /// Every observer call is isolated from installation control flow.
 class InstallObservation {
@@ -119,6 +127,7 @@ class InstallObservation {
     required String? primary,
     required bool cleanup,
     int? remaining,
+    BootReport? boot,
   }) async {
     for (final stage in _stages.keys.toList()) {
       await endStage(stage, false, error: primary);
@@ -143,6 +152,9 @@ class InstallObservation {
       'cleanupStatus': cleanup ? 'success' : 'failed',
       'remainingResources': remaining,
       'engineDurationMs': duration,
+      'boot': boot == null
+          ? null
+          : {'menu': boot.menu, 'otherSystems': boot.otherSystems},
     };
     if (validSchema(outcome, ['object', 'outcome'])) {
       await _send({'op': 'outcome', 'outcome': outcome});

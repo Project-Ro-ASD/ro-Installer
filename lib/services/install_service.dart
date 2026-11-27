@@ -373,6 +373,7 @@ class InstallService {
     var stagesSucceeded = false;
     var cleanupStageEntered = false;
     String? primaryFailure;
+    BootReport? bootReport;
     Future<void> diagnostics() async {
       try {
         await observation.span(
@@ -514,6 +515,12 @@ class InstallService {
           return false;
         }
         stageDone(index, result);
+        if (index == 8) {
+          bootReport = BootReport(
+            hidden: bootMenuHidden,
+            otherSystems: retainedSystems.length,
+          );
+        }
         return true;
       }
 
@@ -618,6 +625,7 @@ class InstallService {
         success: stagesSucceeded && lastOutcome!.success,
         primary: lastOutcome!.primaryFailure,
         cleanup: cleanup.success,
+        boot: bootReport,
         remaining: cleanup.success
             ? 0
             : cleanup.remaining.isEmpty

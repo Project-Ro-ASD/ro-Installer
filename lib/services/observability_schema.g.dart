@@ -339,6 +339,13 @@ const _schemaJson = r'''
           0,
           86400000
         ]
+      ],
+      "boot": [
+        "nullable",
+        [
+          "object",
+          "boot"
+        ]
       ]
     },
     "event": {
@@ -845,6 +852,27 @@ const _schemaJson = r'''
           -2147483648,
           2147483647
         ]
+      ],
+      "boot": [
+        "nullable",
+        [
+          "object",
+          "boot"
+        ]
+      ]
+    },
+    "boot": {
+      "menu": [
+        "enum",
+        [
+          "hidden",
+          "visible"
+        ]
+      ],
+      "otherSystems": [
+        "int",
+        0,
+        64
       ]
     }
   }

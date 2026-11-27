@@ -1,6 +1,13 @@
 import 'dart:convert';
 
 import '../../models/installer_handoff.dart';
+import 'bootloader_stage.dart'
+    show
+        espGrubenvPath,
+        grubenvLinkPath,
+        grubenvLinkTarget,
+        otherSystemsScriptPath;
+import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
@@ -397,6 +404,8 @@ class PostInstallValidationStage {
       rootUuid,
     ], 'GRUB stub UUID/prefix/yönlendirme veya ana grub.cfg tutarsız.');
     if (failure != null) return failure;
+    failure = await _validateBootMenu(ctx);
+    if (failure != null) return failure;
 
     ctx.log('[AŞAMA 8] Teknik doğrulama tamamlandı.');
     return StageResult.ok(
@@ -405,6 +414,137 @@ class PostInstallValidationStage {
         'Kurulum sonrası doğrulama tamamlandı.',
       ),
     );
+  }
+
+  /// Independently re-verifies the final boot menu state written by stage 7:
+  /// ESP grubenv, its symlink, the other-systems script, grub.cfg and defaults.
+  Future<StageResult?> _validateBootMenu(StageContext ctx) async {
+    const espGrubenv = '/mnt$espGrubenvPath';
+    // Command-only checks also run in mock mode; stdout checks do not.
+    var failure = await _requireCommand(ctx, 'test', [
+      '-f',
+      espGrubenv,
+    ], 'ESP üzerindeki grubenv gerçek bir dosya değil.');
+    if (failure != null) return failure;
+    failure = await _requireCommand(ctx, 'test', [
+      '!',
+      '-L',
+      espGrubenv,
+    ], 'ESP üzerindeki grubenv sembolik bağlantı olmamalı.');
+    if (failure != null) return failure;
+    failure = await _requireCommand(ctx, 'test', [
+      '-L',
+      grubenvLinkPath,
+    ], '/boot/grub2/grubenv sembolik bağlantı değil.');
+    if (failure != null) return failure;
+
+    final retained = ctx.retainedSystems;
+    if (retained.isEmpty) {
+      failure = await _requireCommand(ctx, 'sh', [
+        '-c',
+        '[ ! -e $otherSystemsScriptPath ] && [ ! -L $otherSystemsScriptPath ]',
+      ], 'Korunan sistem yokken 41_ro_other_systems betiği mevcut.');
+    } else {
+      failure = await _requireCommand(ctx, 'test', [
+        '-f',
+        otherSystemsScriptPath,
+      ], '41_ro_other_systems betiği eksik.');
+    }
+    if (failure != null) return failure;
+    if (ctx.isMock) return null;
+
+    final link = await ctx.commandRunner.run('readlink', [grubenvLinkPath]);
+    if (!link.started ||
+        link.exitCode != 0 ||
+        link.stdout.trim() != grubenvLinkTarget) {
+      return _bootFail(
+        ctx,
+        '/boot/grub2/grubenv bağlantı hedefi beklenen değil.',
+      );
+    }
+
+    final env = await _readFile(ctx, espGrubenv);
+    if (env == null) return _bootFail(ctx, 'ESP grubenv okunamadı.');
+    final values = <String, String>{};
+    for (final raw in env.split('\n')) {
+      final line = raw.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      final eq = line.indexOf('=');
+      if (eq <= 0) return _bootFail(ctx, 'grubenv içinde geçersiz satır var.');
+      values[line.substring(0, eq)] = line.substring(eq + 1);
+    }
+    if (values['boot_success'] != '1') {
+      return _bootFail(ctx, 'grubenv içinde boot_success=1 eksik.');
+    }
+    if (ctx.bootMenuHidden && values['menu_auto_hide'] != '1') {
+      return _bootFail(ctx, 'Gizli menü için grubenv menu_auto_hide=1 eksik.');
+    }
+    if (!ctx.bootMenuHidden && values.containsKey('menu_auto_hide')) {
+      return _bootFail(
+        ctx,
+        'Görünür menüde grubenv menu_auto_hide içermemeli.',
+      );
+    }
+    final expectedKeys = ctx.bootMenuHidden ? 2 : 1;
+    if (values.length != expectedKeys) {
+      return _bootFail(ctx, 'grubenv içinde beklenmeyen anahtar var.');
+    }
+
+    if (retained.isNotEmpty) {
+      final mode = await ctx.commandRunner.run('stat', [
+        '-c',
+        '%a',
+        otherSystemsScriptPath,
+      ]);
+      if (!mode.started || mode.exitCode != 0 || mode.stdout.trim() != '755') {
+        return _bootFail(ctx, '41_ro_other_systems kipi 0755 değil.');
+      }
+      final script = await _readFile(ctx, otherSystemsScriptPath);
+      if (script == null) {
+        return _bootFail(ctx, '41_ro_other_systems okunamadı.');
+      }
+      final entries = script
+          .split('\n')
+          .where((l) => l.trim().startsWith('menuentry '))
+          .length;
+      if (entries != retained.length ||
+          verifyOtherSystemsInGrubCfg(script, retained).isNotEmpty) {
+        return _bootFail(
+          ctx,
+          '41_ro_other_systems girdileri korunan sistemlerle tutarsız.',
+        );
+      }
+    }
+
+    final defaults = await _readFile(ctx, '/mnt/etc/default/grub');
+    if (defaults == null ||
+        !defaults
+            .split('\n')
+            .map((l) => l.trim())
+            .contains('GRUB_DISABLE_OS_PROBER=true')) {
+      return _bootFail(ctx, '/etc/default/grub içinde OS prober kapalı değil.');
+    }
+
+    final cfg = await _readFile(ctx, '/mnt/boot/grub2/grub.cfg');
+    if (cfg == null) return _bootFail(ctx, 'grub.cfg okunamadı.');
+    final problems = verifyOtherSystemsInGrubCfg(cfg, retained);
+    if (problems.isNotEmpty) {
+      for (final p in problems) {
+        ctx.log('HATA: $p');
+      }
+      return _bootFail(ctx, 'grub.cfg diğer sistem girdileri tutarsız.');
+    }
+    return null;
+  }
+
+  StageResult _bootFail(StageContext ctx, String message) {
+    ctx.log('HATA: $message');
+    return StageResult.fail(message);
+  }
+
+  Future<String?> _readFile(StageContext ctx, String path) async {
+    final result = await ctx.commandRunner.run('cat', [path]);
+    return result.started && result.exitCode == 0 ? result.stdout : null;
   }
 
   Future<StageResult?> _requireCommand(

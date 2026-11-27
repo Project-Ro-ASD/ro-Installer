@@ -215,12 +215,29 @@ void main() {
     () {
       final valid = fixture();
       expect(SessionReport.parse(valid), isNotNull);
+      expect(SessionReport.parse({...valid, 'boot': null}), isNotNull);
+      expect(SessionReport.parse(valid)!.json['boot'], {
+        'menu': 'hidden',
+        'otherSystems': 0,
+      });
       for (final invalid in [
         {...valid, 'stdout': 'SECRET_SENTINEL'},
         {...valid, 'remainingResources': true},
         {...valid, 'sessionId': 'SECRET_SENTINEL'},
         {...valid, 'cleanupStatus': 'failed'},
         {...valid, 'primaryError': 'SECRET_SENTINEL'},
+        {
+          ...valid,
+          'boot': {'menu': 'auto', 'otherSystems': 0},
+        },
+        {
+          ...valid,
+          'boot': {'menu': 'hidden', 'otherSystems': '1'},
+        },
+        {
+          ...valid,
+          'boot': {'menu': 'hidden', 'otherSystems': 1, 'extra': 1},
+        },
       ]) {
         expect(SessionReport.parse(invalid), isNull);
       }

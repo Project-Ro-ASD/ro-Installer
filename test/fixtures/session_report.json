@@ -97,5 +97,9 @@
   "bytesTransferred": null,
   "throughput": null,
   "lastFailedOperation": null,
-  "lastExitCode": null
+  "lastExitCode": null,
+  "boot": {
+    "menu": "hidden",
+    "otherSystems": 0
+  }
 }

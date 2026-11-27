@@ -2,8 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/models/installer_handoff.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
+import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 
@@ -36,8 +38,12 @@ StageContext context(
   FakeCommandRunner runner, {
   Map<String, dynamic>? state,
   List<String>? logs,
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
 }) {
   return StageContext(
+    retainedSystems: retained,
+    bootMenuHidden: hidden,
     state: state ?? {},
     commandRunner: runner,
     log: (message) => logs?.add(message),
@@ -56,8 +62,105 @@ StageContext context(
   );
 }
 
-FakeCommandRunner healthyRunner({FakeCommandRunner? runner}) {
+const espGrubenv = '/mnt/boot/efi/EFI/fedora/grubenv';
+const grubenvLink = '/mnt/boot/grub2/grubenv';
+const otherScript = '/mnt/etc/grub.d/41_ro_other_systems';
+const winGuid = '11111111-2222-3333-4444-555555555555';
+const otherGuid = '66666666-7777-8888-9999-aaaaaaaaaaaa';
+
+DetectedSystem system({
+  String label = 'Windows',
+  String guid = winGuid,
+  String esp = 'ABCD-1234',
+}) => DetectedSystem.fromJson({
+  'kind': 'windows',
+  'label': label,
+  'disk': '/dev/nvme0n1',
+  'partitionNumber': 1,
+  'partitionGuid': guid,
+  'espUuid': esp,
+  'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
+});
+
+String grubenvText({bool hidden = false, String extra = ''}) =>
+    '# GRUB Environment Block\nboot_success=1\n'
+    '${hidden ? 'menu_auto_hide=1\n' : ''}$extra'
+    '${'#' * 40}\n';
+
+/// Registers the final boot-menu state of a healthy target. Each override
+/// breaks exactly one aspect so every failure kind can be exercised alone.
+void bootMenuResponses(
+  FakeCommandRunner fake, {
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
+  bool espIsFile = true,
+  bool espIsLink = false,
+  bool linkIsSymlink = true,
+  String linkTarget = '../efi/EFI/fedora/grubenv',
+  String? env,
+  bool? scriptExists,
+  String mode = '755',
+  String? script,
+  String defaults = 'GRUB_TIMEOUT=5\nGRUB_DISABLE_OS_PROBER=true\n',
+  String? cfg,
+  bool envReadable = true,
+}) {
+  fake.addResponse('test', ['-f', espGrubenv], exitCode: espIsFile ? 0 : 1);
+  fake.addResponse('test', [
+    '!',
+    '-L',
+    espGrubenv,
+  ], exitCode: espIsLink ? 1 : 0);
+  fake.addResponse('test', [
+    '-L',
+    grubenvLink,
+  ], exitCode: linkIsSymlink ? 0 : 1);
+  if (retained.isEmpty) {
+    fake.addResponse('sh', [
+      '-c',
+      '[ ! -e $otherScript ] && [ ! -L $otherScript ]',
+    ], exitCode: (scriptExists ?? false) ? 1 : 0);
+  } else {
+    fake.addResponse('test', [
+      '-f',
+      otherScript,
+    ], exitCode: (scriptExists ?? true) ? 0 : 1);
+  }
+  fake.addResponse('readlink', [grubenvLink], stdout: '$linkTarget\n');
+  fake.addResponse(
+    'cat',
+    [espGrubenv],
+    stdout: env ?? grubenvText(hidden: hidden),
+    exitCode: envReadable ? 0 : 1,
+  );
+  if (retained.isNotEmpty) {
+    fake.addResponse('stat', ['-c', '%a', otherScript], stdout: '$mode\n');
+    fake.addResponse('cat', [
+      otherScript,
+    ], stdout: script ?? renderOtherSystemsScript(retained));
+  }
+  fake.addResponse('cat', ['/mnt/etc/default/grub'], stdout: defaults);
+  fake.addResponse(
+    'cat',
+    ['/mnt/boot/grub2/grub.cfg'],
+    stdout:
+        cfg ??
+        '### BEGIN /etc/grub.d/30_os-prober ###\n'
+            '### END /etc/grub.d/30_os-prober ###\n'
+            '${retained.isEmpty ? '' : renderOtherSystemsScript(retained)}',
+  );
+}
+
+FakeCommandRunner healthyRunner({
+  FakeCommandRunner? runner,
+  bool bootMenu = true,
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
+}) {
   final fake = runner ?? FakeCommandRunner(defaultSuccess: false);
+  if (bootMenu) {
+    bootMenuResponses(fake, retained: retained, hidden: hidden);
+  }
   fake.addResponse('test', ['-f', '/mnt/etc/fstab']);
   fake.addResponse('cat', [
     '/mnt$installerSeedPath',
@@ -311,7 +414,214 @@ esac
   void dispose() => root.deleteSync(recursive: true);
 }
 
+Future<String?> bootRun({
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
+  bool bootMenu = true,
+  void Function(FakeCommandRunner)? extra,
+  bool mock = false,
+}) async {
+  final fake = healthyRunner(
+    bootMenu: false,
+    retained: retained,
+    hidden: hidden,
+  );
+  if (bootMenu) extra?.call(fake);
+  final logs = <String>[];
+  final ctx = context(fake, logs: logs, retained: retained, hidden: hidden);
+  final result = await const PostInstallValidationStage().execute(ctx);
+  return result.success ? null : result.message;
+}
+
 void main() {
+  group('Stage 8 boot menu policy', () {
+    final one = [system()];
+    final two = [system(), system(label: 'Windows 2', guid: otherGuid)];
+    Future<String?> run({
+      List<DetectedSystem> retained = const [],
+      bool hidden = false,
+      bool espIsFile = true,
+      bool espIsLink = false,
+      bool linkIsSymlink = true,
+      String linkTarget = '../efi/EFI/fedora/grubenv',
+      String? env,
+      bool? scriptExists,
+      String mode = '755',
+      String? script,
+      String defaults = 'GRUB_DISABLE_OS_PROBER=true\n',
+      String? cfg,
+      bool envReadable = true,
+    }) => bootRun(
+      retained: retained,
+      hidden: hidden,
+      extra: (fake) => bootMenuResponses(
+        fake,
+        retained: retained,
+        hidden: hidden,
+        espIsFile: espIsFile,
+        espIsLink: espIsLink,
+        linkIsSymlink: linkIsSymlink,
+        linkTarget: linkTarget,
+        env: env,
+        scriptExists: scriptExists,
+        mode: mode,
+        script: script,
+        defaults: defaults,
+        cfg: cfg,
+        envReadable: envReadable,
+      ),
+    );
+
+    test('visible menu without other systems passes', () async {
+      expect(await run(), isNull);
+    });
+    test('hidden menu passes', () async {
+      expect(await run(hidden: true), isNull);
+    });
+    test('two retained systems pass', () async {
+      expect(await run(retained: two, hidden: false), isNull);
+    });
+    test('grubenv symlink on the ESP fails', () async {
+      expect(await run(espIsLink: true), contains('sembolik'));
+    });
+    test('missing real ESP grubenv fails', () async {
+      expect(await run(espIsFile: false), contains('gerçek'));
+    });
+    test('/boot/grub2/grubenv not a symlink fails', () async {
+      expect(await run(linkIsSymlink: false), contains('sembolik'));
+    });
+    test('wrong symlink target fails', () async {
+      expect(
+        await run(linkTarget: '../../efi/EFI/fedora/grubenv'),
+        contains('hedef'),
+      );
+    });
+    test('hidden mode without menu_auto_hide=1 fails', () async {
+      expect(
+        await run(hidden: true, env: grubenvText(hidden: false)),
+        contains('menu_auto_hide=1 eksik'),
+      );
+    });
+    test('visible mode with menu_auto_hide=1 fails', () async {
+      expect(
+        await run(env: grubenvText(hidden: true)),
+        contains('menu_auto_hide içermemeli'),
+      );
+    });
+    test('menu_auto_hide=0 does not satisfy hidden mode', () async {
+      expect(
+        await run(
+          hidden: true,
+          env: '# GRUB Environment Block\nboot_success=1\nmenu_auto_hide=0\n',
+        ),
+        contains('menu_auto_hide=1 eksik'),
+      );
+    });
+    test('missing boot_success fails', () async {
+      expect(
+        await run(env: '# GRUB Environment Block\nsaved_entry=x\n'),
+        contains('boot_success'),
+      );
+    });
+    test('extra grubenv key fails', () async {
+      expect(
+        await run(env: grubenvText(extra: 'saved_entry=x\n')),
+        contains('beklenmeyen anahtar'),
+      );
+    });
+    test('script present without retained systems fails', () async {
+      expect(await run(scriptExists: true), contains('mevcut'));
+    });
+    test('script missing with retained systems fails', () async {
+      expect(await run(retained: one, scriptExists: false), contains('eksik'));
+    });
+    test('script mode other than 0755 fails', () async {
+      expect(await run(retained: one, mode: '644'), contains('0755'));
+    });
+    test('script with fewer entries than systems fails', () async {
+      expect(
+        await run(retained: two, script: renderOtherSystemsScript(one)),
+        contains('tutarsız'),
+      );
+    });
+    test('script with extra entry fails', () async {
+      expect(
+        await run(retained: one, script: renderOtherSystemsScript(two)),
+        contains('tutarsız'),
+      );
+    });
+    test('script with duplicated entry fails', () async {
+      final body = renderOtherSystemsScript(one);
+      expect(
+        await run(
+          retained: one,
+          script: body + body.split('\n').skip(2).join('\n'),
+        ),
+        contains('tutarsız'),
+      );
+    });
+    test('OS prober not disabled fails', () async {
+      expect(
+        await run(defaults: 'GRUB_DISABLE_OS_PROBER=false\n'),
+        contains('OS prober'),
+      );
+      expect(await run(defaults: '#GRUB_DISABLE_OS_PROBER=true\n'), isNotNull);
+    });
+    test('grub.cfg missing a retained entry fails', () async {
+      expect(
+        await run(retained: one, cfg: 'set timeout=5\n'),
+        contains('grub.cfg'),
+      );
+    });
+    test('grub.cfg with an unexpected ro-os entry fails', () async {
+      expect(
+        await run(cfg: renderOtherSystemsScript(one)),
+        contains('grub.cfg'),
+      );
+    });
+    test('grub.cfg with os-prober menuentry fails', () async {
+      expect(
+        await run(
+          cfg:
+              '### BEGIN /etc/grub.d/30_os-prober ###\n'
+              "menuentry 'x' {\n}\n"
+              '### END /etc/grub.d/30_os-prober ###\n',
+        ),
+        contains('grub.cfg'),
+      );
+    });
+    test('unreadable grubenv fails closed', () async {
+      expect(await run(env: ''), contains('boot_success'));
+      expect(await run(envReadable: false), contains('okunamadı'));
+    });
+    test('mock mode skips only stdout-dependent checks', () async {
+      final fake = FakeCommandRunner(defaultSuccess: true);
+      final ctx = StageContext(
+        state: {},
+        log: (_) {},
+        onProgress: (_, _) {},
+        commandRunner: fake,
+        isMock: true,
+        retainedSystems: one,
+        runCmd:
+            (
+              cmd,
+              args,
+              log, {
+              bool isMock = false,
+              List<int> allowedExitCodes = const [0],
+            }) async {
+              final r = await fake.run(cmd, args);
+              return r.started && allowedExitCodes.contains(r.exitCode);
+            },
+      );
+      expect(
+        (await const PostInstallValidationStage().execute(ctx)).success,
+        true,
+      );
+      expect(fake.wasCalledWith('test', ['-f', otherScript]), true);
+    });
+  });
   group('Stage 8 technical orchestration', () {
     test('healthy target needs no Compose product policy', () async {
       final fake = healthyRunner();
@@ -340,7 +650,15 @@ void main() {
       }
       expect(
         fake.commandNames.every(
-          (name) => ['test', 'cat', 'sh', 'chroot', 'findmnt'].contains(name),
+          (name) => [
+            'test',
+            'cat',
+            'sh',
+            'chroot',
+            'findmnt',
+            'readlink',
+            'stat',
+          ].contains(name),
         ),
         true,
       );
