@@ -19,6 +19,8 @@ SCHEMA_VERSION = 1
 MAX_SYSTEMS = 16
 MAX_CANDIDATES = 64
 MAX_ENTRIES = 64
+MAX_VISITED = 4096
+EXPECTED_UID = 0
 MOUNT_BASE = '/run/ro-installer-systems'
 MAX_OUTPUT = 1024 * 1024
 TIMEOUT = 20
@@ -69,11 +71,25 @@ def _entries(path):
 
 
 def _find(path, name, want_dir):
-    """Real on-disk spelling of a case-insensitive child that is a plain dir/file."""
-    for entry, mode in _entries(path):
-        if entry.lower() == name and (stat.S_ISDIR(mode) if want_dir else stat.S_ISREG(mode)):
-            return entry
-    return None
+    """Real on-disk spelling of a case-insensitive child that is a plain dir/file.
+    Streams the directory (real Windows Boot dirs are large): at most MAX_VISITED
+    entries are visited, and two case-insensitive matches are ambiguous."""
+    match = None
+    try:
+        with os.scandir(path) as it:
+            for visited, entry in enumerate(it, 1):
+                if visited > MAX_VISITED:
+                    raise Unreadable()
+                if entry.name.lower() != name:
+                    continue
+                if match is not None:
+                    raise Unreadable()
+                match = (entry.name, os.lstat(entry.path).st_mode)
+    except OSError:
+        raise Unreadable()
+    if match is None:
+        return None
+    return match[0] if (stat.S_ISDIR(match[1]) if want_dir else stat.S_ISREG(match[1])) else None
 
 
 def _loader(efi, directory, relative):
@@ -263,6 +279,9 @@ def main(argv=None, runner=None, mount_base=None):
         if mount_base is None:
             mount_base = MOUNT_BASE
             os.makedirs(mount_base, mode=0o700, exist_ok=True)
+            os.chmod(mount_base, 0o700)
+            if os.lstat(mount_base).st_uid != EXPECTED_UID:
+                return 2
         info = os.lstat(mount_base)
         if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
             return 2

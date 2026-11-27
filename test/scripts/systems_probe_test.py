@@ -109,6 +109,45 @@ class Classify(unittest.TestCase):
                 with self.assertRaises(systems.Unreadable):
                     systems.classify_esp_tree(Path(tmp))
 
+    def test_realistic_windows_boot_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            boot = 'EFI/Microsoft/Boot/'
+            for n in range(48):
+                Path(tmp, boot, f'{chr(97 + n % 26)}{chr(97 + n // 2 % 26)}-{chr(65 + n % 26)}{chr(65 + n // 2 % 26)}{n}').mkdir(parents=True, exist_ok=True)
+            for name in ('BCD', 'bootmgfw.efi', 'bootmgr.efi', 'memtest.efi'):
+                touch(tmp, boot + name)
+            Path(tmp, boot, 'Fonts').mkdir()
+            Path(tmp, boot, 'Resources').mkdir()
+            self.assertGreater(len(os.listdir(Path(tmp, boot))), 52)
+            self.assertEqual(systems.classify_esp_tree(Path(tmp)),
+                             [{'kind': 'windows', 'label': 'Windows',
+                               'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi'}])
+
+    def test_large_boot_dir_over_65_entries_still_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for n in range(100):
+                Path(tmp, 'EFI/Microsoft/Boot', f'd{n:03d}').mkdir(parents=True, exist_ok=True)
+            touch(tmp, 'EFI/Microsoft/Boot/bootmgfw.efi')
+            self.assertEqual(len(systems.classify_esp_tree(Path(tmp))), 1)
+
+    def test_visited_bound_exceeded_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'EFI/ubuntu').mkdir(parents=True)
+            with mock.patch.object(systems, 'MAX_VISITED', 5):
+                for n in range(6):
+                    touch(tmp, f'EFI/ubuntu/f{n}')
+                with self.assertRaises(systems.Unreadable):
+                    systems.classify_esp_tree(Path(tmp))
+
+    def test_ambiguous_case_duplicate_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            touch(tmp, 'EFI/ubuntu/shimx64.efi')
+            touch(tmp, 'EFI/ubuntu/SHIMX64.EFI')
+            if len(os.listdir(Path(tmp, 'EFI/ubuntu'))) != 2:
+                self.skipTest('case-insensitive host filesystem')
+            with self.assertRaises(systems.Unreadable):
+                systems.classify_esp_tree(Path(tmp))
+
     def test_missing_efi_dir_still_legitimately_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(systems.classify_esp_tree(Path(tmp)), [])
@@ -332,6 +371,18 @@ class Cli(unittest.TestCase):
                                               "pttype": "gpt", "children": parts}]})
         runner = FakeRunner({}, mount_rc={p['path']: 32 for p in parts}, lsblk=lsblk)
         self.assertEqual(self.run_main(['x', '--probe', '[]'], runner), (3, ''))
+
+    def test_cli_default_base_checks_owner_and_mode(self):
+        base = os.path.join(self._tmp.name, 'base')
+        runner = FakeRunner({})
+        buffer = io.StringIO()
+        os.mkdir(base, 0o777)
+        with mock.patch.object(systems, 'MOUNT_BASE', base), redirect_stdout(buffer):
+            # umask-widened pre-existing dir is narrowed to 0700
+            self.assertEqual(systems.main(['x', '--probe', '[]'], runner=runner), 2)  # not uid 0 (non-root run)
+            with mock.patch.object(systems, 'EXPECTED_UID', os.getuid()):
+                self.assertEqual(systems.main(['x', '--probe', '[]'], runner=runner), 0)
+        self.assertEqual(os.stat(base).st_mode & 0o777, 0o700)
 
     def test_cli_other_failure_exits_2(self):
         runner = FakeRunner({}, lsblk='not json')
