@@ -10,7 +10,7 @@ import unittest
 import uuid
 from unittest import mock
 import installer_helper_test as legacy
-from manual_probe_test import System as ReadSystem, worker
+from manual_probe_test import System as ReadSystem, worker, request as probe_request
 
 helper=legacy.helper
 
@@ -23,7 +23,8 @@ def request(index=0):
     f=fixture(index);dev=f['snapshot']['device']
     return {'protocolVersion':2,'operation':'install-manual','disk':dev['path'],
             'expectedDevice':{k:v for k,v in dev.items() if k!='path'},
-            'confirmDestructive':True,'confirmedPlan':f['approval']['intent']}
+            'confirmDestructive':True,'confirmedPlan':f['approval']['intent'],
+            'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT}
 
 
 class System(ReadSystem):
@@ -88,6 +89,48 @@ print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),fl
         with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'), \
              mock.patch.object(helper.uuid,'uuid4',return_value=uuid.UUID(fixture(3)['snapshot']['diskGuid'])),mock.patch.object(helper,'run_backend') as backend:
             self.error('SYSTEM_ERROR',helper.handle,self.parse(request(3)),system);backend.assert_not_called()
+
+    def handle_with(self,data,system,scan):
+        system.systems=scan;data={**data,'confirmedSystemsFingerprint':scan['systemsFingerprint']}
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock, \
+             mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend,mock.patch.object(helper.uuid,'uuid4',side_effect=[uuid.UUID(int=1),uuid.UUID(int=2)]):
+            lock.return_value.__enter__.return_value.fd=123
+            try:return helper.handle(self.parse(data),system),backend
+            finally:self.assertFalse(hasattr(system,'lease_fd'))
+    def occupied(self,**change):
+        return legacy.systems_output([{'kind':'windows','label':'Windows','disk':'/dev/vda','partitionNumber':1,
+            'partitionGuid':'22222222-2222-2222-2222-222222222222','espUuid':'1234-ABCD','loaderPath':'/EFI/Microsoft/Boot/bootmgfw.efi',**change}])
+    def refused(self,action,*args):
+        with self.assertRaises(helper.HelperError) as caught:action(*args)
+        self.assertEqual((caught.exception.code,caught.exception.message),('INVALID_REQUEST','ESP contains another operating system.'))
+    def test_manual_format_of_occupied_esp_rejected(self):
+        data=request(0);data['confirmedPlan']['esp']['formatOnInstall']=True
+        for scan in [self.occupied(),self.occupied(partitionGuid='99999999-9999-4999-8999-999999999999'),self.occupied(disk='/dev/sdz',partitionNumber=9)]:
+            system=System(0);system.gpt_snapshot=mock.Mock(side_effect=AssertionError('refusal precedes GPT admission'))
+            self.refused(self.handle_with,data,system,scan)
+        # Read-only validation refuses the same plan before any confirmation.
+        read=probe_request();read['esp']={**read['esp'],'formatOnInstall':True}
+        for scan in [self.occupied(),self.occupied(partitionGuid='99999999-9999-4999-8999-999999999999'),self.occupied(disk='/dev/sdz',partitionNumber=9)]:
+            system=ReadSystem();system.systems=scan
+            with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'):
+                self.refused(helper.handle,helper.parse_request(json.dumps(read).encode(),2),system)
+            self.assertEqual(len(system.system_probes),1);self.assertEqual(system.manual_calls,0)
+        # Unrelated systems elsewhere never block formatting this ESP.
+        system=ReadSystem();system.systems=self.occupied(disk='/dev/sdz',partitionNumber=2,partitionGuid='99999999-9999-4999-8999-999999999999')
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'):
+            self.assertIn('plan',helper.handle(helper.parse_request(json.dumps(read).encode(),2),system))
+    def test_manual_reuse_of_occupied_esp_allowed(self):
+        scan=self.occupied()
+        result,backend=self.handle_with(request(0),System(0),scan)
+        self.assertEqual(result,{'installed':True})
+        payload=json.loads(helper.backend_payload(*backend.call_args.args[:2]))
+        self.assertEqual((payload['retainedSystems'],payload['bootMenu']),(scan['systems'],'visible'))
+        read=probe_request();system=ReadSystem();system.systems=scan
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'):
+            self.assertIn('plan',helper.handle(helper.parse_request(json.dumps(read).encode(),2),system))
+        for index in (1,3):  # A newly created ESP keeps every detected system.
+            result,backend=self.handle_with(request(index),System(index),scan)
+            self.assertEqual(json.loads(helper.backend_payload(*backend.call_args.args[:2]))['retainedSystems'],scan['systems'])
 
 
 class ReadonlyChecks(unittest.TestCase):

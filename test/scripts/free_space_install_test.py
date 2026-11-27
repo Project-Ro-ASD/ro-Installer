@@ -18,7 +18,8 @@ def fixture():return json.loads((legacy.ROOT/'test/fixtures/free_space_execution
 def public_request():
     f=fixture();device=f['snapshot']['device']
     return {'protocolVersion':2,'operation':'install-free-space','disk':device['path'],
-            'expectedDevice':{k:v for k,v in device.items() if k!='path'},'confirmDestructive':True,'confirmedPlan':f['approval']['intent']}
+            'expectedDevice':{k:v for k,v in device.items() if k!='path'},'confirmDestructive':True,'confirmedPlan':f['approval']['intent'],
+            'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT}
 
 
 class System(FakeGptSystem):

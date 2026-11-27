@@ -42,6 +42,18 @@ def request(operation="audit-live", **extra):
     return {"protocolVersion": 1, "operation": operation, **extra}
 
 
+systems_worker = load_module("systems_worker", ROOT / "linux/ro_installer_systems.py")
+
+
+def systems_output(systems=(), unreadable=()):
+    systems, unreadable = [dict(item) for item in systems], [dict(item) for item in unreadable]
+    return {"schemaVersion": 1, "systems": systems, "unreadable": unreadable,
+            "systemsFingerprint": systems_worker.fingerprint(systems, unreadable)}
+
+
+EMPTY_SYSTEMS_FINGERPRINT = systems_output()["systemsFingerprint"]
+
+
 def install_request(**extra):
     return request("install-full-disk", disk="/dev/vda", partitionMethod="full",
                    fileSystem="btrfs", confirmDestructive=True,
@@ -62,6 +74,8 @@ class FakeSystem:
             "8:1": self.info("sda/sda1", 136365211648, parents={"8:0"}, partition=True),
         }
         self.supported = True
+        self.systems = systems_output()
+        self.system_probes = []
 
     @staticmethod
     def info(name, size, parents=None, partition=False, sequence=None, backing=None):
@@ -93,6 +107,10 @@ class FakeSystem:
 
     def platform_supported(self):
         return self.supported
+
+    def probe_systems(self, live_disks):
+        self.system_probes.append((set(live_disks), getattr(self, "lease_fd", None)))
+        return copy.deepcopy(self.systems)
 
     def audit(self):
         return {"installationImplemented": False}
@@ -781,8 +799,14 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                     self.assertNotIn(node.func.attr, {"system", "popen", "execv", "execve", "spawnv"})
                     if isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
                         process_calls.append(node)
-        self.assertEqual(len(process_calls), 4)
-        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "ntfs_args"})
+        self.assertEqual(len(process_calls), 5)
+        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "ntfs_args", "systems_args"})
+        systems_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='systems_args' for target in node.targets)]
+        self.assertEqual([ast.unparse(value) for value in systems_args],["(*SYSTEMS_ARGV, json.dumps(sorted(live_disks), separators=(',', ':')))"])
+        self.assertEqual(helper.SYSTEMS_ARGV,('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_systems.py','--probe'))
+        systems_call=next(call for call in process_calls if call.args[0].id=='systems_args')
+        keywords={k.arg:ast.unparse(k.value) for k in systems_call.keywords}
+        self.assertEqual((keywords['env'],keywords['close_fds'],keywords['start_new_session']),('CHILD_ENV','True','True'))
         gpt_args=next(node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='gpt_args' for target in node.targets))
         self.assertIsInstance(gpt_args,ast.Tuple)
         self.assertEqual(len(gpt_args.elts),3)
