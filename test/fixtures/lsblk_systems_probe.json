@@ -1,0 +1,59 @@
+{
+  "blockdevices": [
+    {
+      "name": "sda", "path": "/dev/sda", "type": "disk", "pkname": null, "pttype": "gpt",
+      "parttype": null, "partuuid": null, "partn": null, "rm": false, "mountpoints": [null],
+      "children": [
+        {"name": "sda1", "path": "/dev/sda1", "type": "part", "pkname": "sda", "pttype": "gpt",
+         "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "partuuid": "11111111-1111-4111-8111-111111111111",
+         "partn": 1, "rm": false, "mountpoints": [null]},
+        {"name": "sda2", "path": "/dev/sda2", "type": "part", "pkname": "sda", "pttype": "gpt",
+         "parttype": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "partuuid": "11111111-1111-4111-8111-222222222222",
+         "partn": 2, "rm": false, "mountpoints": [null]}
+      ]
+    },
+    {
+      "name": "nvme0n1", "path": "/dev/nvme0n1", "type": "disk", "pkname": null, "pttype": "gpt",
+      "parttype": null, "partuuid": null, "partn": null, "rm": false, "mountpoints": [null],
+      "children": [
+        {"name": "nvme0n1p1", "path": "/dev/nvme0n1p1", "type": "part", "pkname": "nvme0n1", "pttype": "gpt",
+         "parttype": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "partuuid": "22222222-2222-4222-8222-111111111111",
+         "partn": 1, "rm": false, "mountpoints": ["/boot/efi"]}
+      ]
+    },
+    {
+      "name": "sdb", "path": "/dev/sdb", "type": "disk", "pkname": null, "pttype": "gpt",
+      "parttype": null, "partuuid": null, "partn": null, "rm": true, "mountpoints": [null],
+      "children": [
+        {"name": "sdb1", "path": "/dev/sdb1", "type": "part", "pkname": "sdb", "pttype": "gpt",
+         "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "partuuid": "33333333-3333-4333-8333-111111111111",
+         "partn": 1, "rm": true, "mountpoints": [null]}
+      ]
+    },
+    {
+      "name": "sdc", "path": "/dev/sdc", "type": "disk", "pkname": null, "pttype": "dos",
+      "parttype": null, "partuuid": null, "partn": null, "rm": false, "mountpoints": [null],
+      "children": [
+        {"name": "sdc1", "path": "/dev/sdc1", "type": "part", "pkname": "sdc", "pttype": "dos",
+         "parttype": "0xef", "partuuid": "44444444-01", "partn": 1, "rm": false, "mountpoints": [null]}
+      ]
+    },
+    {
+      "name": "loop0", "path": "/dev/loop0", "type": "loop", "pkname": null, "pttype": "gpt",
+      "parttype": null, "partuuid": null, "partn": null, "rm": false, "mountpoints": [null],
+      "children": [
+        {"name": "loop0p1", "path": "/dev/loop0p1", "type": "part", "pkname": "loop0", "pttype": "gpt",
+         "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "partuuid": "55555555-5555-4555-8555-111111111111",
+         "partn": 1, "rm": false, "mountpoints": [null]}
+      ]
+    },
+    {
+      "name": "zram0", "path": "/dev/zram0", "type": "disk", "pkname": null, "pttype": "gpt",
+      "parttype": null, "partuuid": null, "partn": null, "rm": false, "mountpoints": ["[SWAP]"]
+    },
+    {
+      "name": "sr0", "path": "/dev/sr0", "type": "rom", "pkname": null, "pttype": null,
+      "parttype": null, "partuuid": null, "partn": null, "rm": true, "mountpoints": [null]
+    }
+  ]
+}

@@ -828,6 +828,7 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
             shutil.copy2(ROOT / "linux/ro-installer-helper", top / "SOURCES/helper")
             shutil.copy2(ROOT / "linux/ro_installer_gpt.py", top / "SOURCES/gpt")
             shutil.copy2(ROOT / "linux/ro_installer_manual.py", top / "SOURCES/manual")
+            shutil.copy2(ROOT / "linux/ro_installer_systems.py", top / "SOURCES/systems")
             shutil.copy2(ROOT / "linux/ro_installer_ntfs.py", top / "SOURCES/ntfs")
             shutil.copy2(ROOT / "linux/ro-installer-session", top / "SOURCES/session")
             shutil.copy2(ROOT / "linux/ro-installer-export", top / "SOURCES/export")
@@ -926,6 +927,7 @@ install -Dm755 %{{_sourcedir}}/export %{{buildroot}}{package.EXPORT}
 install -Dm644 %{{_sourcedir}}/records %{{buildroot}}{package.RECORDS}
 install -Dm644 %{{_sourcedir}}/gpt %{{buildroot}}{package.GPT}
 install -Dm644 %{{_sourcedir}}/manual %{{buildroot}}{package.MANUAL}
+install -Dm644 %{{_sourcedir}}/systems %{{buildroot}}{package.SYSTEMS}
 {ntfs_install}
 {bound_install}
 {commit_install}
@@ -940,6 +942,7 @@ install -Dm644 %{{_sourcedir}}/policy %{{buildroot}}{package.POLICY}
 %attr(0644,root,root) {package.RECORDS}
 %attr({gpt_mode},root,root) {package.GPT}
 %attr({manual_mode},root,root) {package.MANUAL}
+%attr(0644,root,root) {package.SYSTEMS}
 {ntfs_listing}
 {bound_listing}
 {commit_listing}

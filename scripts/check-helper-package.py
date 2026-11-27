@@ -17,6 +17,7 @@ EXPORT = "/usr/libexec/ro-installer-export"
 RECORDS = "/usr/libexec/ro_installer_records.py"
 GPT = "/usr/libexec/ro_installer_gpt.py"
 MANUAL = "/usr/libexec/ro_installer_manual.py"
+SYSTEMS = "/usr/libexec/ro_installer_systems.py"
 NTFS = "/usr/libexec/ro_installer_ntfs.py"
 NTFS_TRANSACTION = "/usr/libexec/ro_installer_ntfs_transaction.py"
 NTFS_COMMIT = "/usr/libexec/ro_installer_ntfs_commit.py"
@@ -76,7 +77,7 @@ def check_package(rpm):
         if (path.startswith("/etc/sudoers") or path.startswith("/etc/polkit-1/rules.d/")
                 or path.startswith("/usr/share/polkit-1/rules.d/")):
             raise ValueError("installer RPM must not ship sudoers or live-only allow rules")
-    for path, permissions in ((HELPER, 0o755), (BACKEND, 0o755), (SESSION, 0o755), (EXPORT, 0o755), (RECORDS, 0o644), (GPT, 0o644), (MANUAL, 0o644), (NTFS, 0o644), (NTFS_COMMIT, 0o644), (NTFS_TRANSACTION, 0o644), (BOUND_IO, 0o644), (SCHEMA, 0o644), (POLICY, 0o644)):
+    for path, permissions in ((HELPER, 0o755), (BACKEND, 0o755), (SESSION, 0o755), (EXPORT, 0o755), (RECORDS, 0o644), (GPT, 0o644), (MANUAL, 0o644), (SYSTEMS, 0o644), (NTFS, 0o644), (NTFS_COMMIT, 0o644), (NTFS_TRANSACTION, 0o644), (BOUND_IO, 0o644), (SCHEMA, 0o644), (POLICY, 0o644)):
         if path not in files:
             raise ValueError("required helper payload is missing")
         mode, user, group = files[path]
@@ -98,6 +99,8 @@ def check_package(rpm):
         raise ValueError('GPT worker must use isolated system Python')
     if not extract_member(rpm,MANUAL).startswith(b'#!/usr/bin/python3 -I\n'):
         raise ValueError('Manual worker must use isolated system Python')
+    if not extract_member(rpm, SYSTEMS).startswith(b'#!/usr/bin/python3 -I\n'):
+        raise ValueError('Systems worker must use isolated system Python')
     if not extract_member(rpm, NTFS).startswith(b'#!/usr/bin/python3 -I\n'):
         raise ValueError('NTFS worker must use isolated system Python')
     if not extract_member(rpm, NTFS_COMMIT).startswith(b'#!/usr/bin/python3 -I\n'):
