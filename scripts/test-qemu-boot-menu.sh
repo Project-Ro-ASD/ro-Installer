@@ -27,6 +27,9 @@ Options:
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
+  --extra-rpm PATH       Dependency RPM (e.g. gdisk) the live ISO lacks; it is
+                         signature-checked (rpm -K) and installed with deps
+                         before the installer RPM. Repeatable.
   --memory MB            VM memory. Default: 3072.
   --cpus N               VM CPU count. Default: 4.
   --disk-size SIZE       Target disk size. Default: 64G.
@@ -45,6 +48,7 @@ fail() { info "[FATAL] $*"; exit 1; }
 SCENARIO=""
 ISO_PATH="${RO_ASD_TEST_ISO:-}"
 RPM_PATH=""
+EXTRA_RPMS=()
 MEMORY_MB=3072
 CPU_COUNT=4
 DISK_SIZE="64G"
@@ -56,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     --scenario) [[ $# -ge 2 ]] || fail "--scenario needs a value."; SCENARIO="$2"; shift 2 ;;
     --iso) [[ $# -ge 2 ]] || fail "--iso needs a value."; ISO_PATH="$2"; shift 2 ;;
     --rpm) [[ $# -ge 2 ]] || fail "--rpm needs a value."; RPM_PATH="$2"; shift 2 ;;
+    --extra-rpm) [[ $# -ge 2 ]] || fail "--extra-rpm needs a value."; EXTRA_RPMS+=("$2"); shift 2 ;;
     --memory) [[ $# -ge 2 ]] || fail "--memory needs a value."; MEMORY_MB="$2"; shift 2 ;;
     --cpus) [[ $# -ge 2 ]] || fail "--cpus needs a value."; CPU_COUNT="$2"; shift 2 ;;
     --disk-size) [[ $# -ge 2 ]] || fail "--disk-size needs a value."; DISK_SIZE="$2"; shift 2 ;;
@@ -236,6 +241,9 @@ boot_live_and_install() {
   keys --text 'boot' --enter
   qga --timeout 420 ready >> "${QGA_LOG}" 2>&1 || fail "Live guest agent not ready."
   cp -f "${RPM_PATH}" "${RUN_DIR}/ro-installer.rpm"
+  mkdir -p "${RUN_DIR}/extra-rpms"
+  local extra
+  for extra in "${EXTRA_RPMS[@]}"; do cp -f "${extra}" "${RUN_DIR}/extra-rpms/"; done
   local mode=full disk=/dev/vda expect=none
   case "${SCENARIO}" in
     t2) expect=windows ;;
@@ -245,7 +253,13 @@ boot_live_and_install() {
   # (the 9p share) exists, so stage everything in tmpfs and unmount first.
   guest 300 "mkdir -p ${HOST_MOUNT} ${GUEST_STAGE} && mount -t 9p -o trans=virtio hostshare ${HOST_MOUNT} &&
     cp ${HOST_MOUNT}/${RUN_REL}/ro-installer.rpm ${HOST_MOUNT}/scripts/qemu-helper-driver.py ${GUEST_STAGE}/ &&
+    mkdir -p ${GUEST_STAGE}/extra && cp -r ${HOST_MOUNT}/${RUN_REL}/extra-rpms/. ${GUEST_STAGE}/extra/ &&
     umount ${HOST_MOUNT} &&
+    for pkg in ${GUEST_STAGE}/extra/*.rpm; do
+      [ -f \"\$pkg\" ] || continue
+      echo RO_EXTRA_RPM_CHECK; if rpm -K \"\$pkg\"; then rpm -Uvh \"\$pkg\" || exit 1;
+      else echo RO_EXTRA_RPM_UNVERIFIED; rpm -Uvh --nosignature \"\$pkg\" || exit 1; fi
+    done &&
     rpm -Uvh --force --nodeps ${GUEST_STAGE}/ro-installer.rpm &&
     rpm -q ro-installer && ls -l /usr/libexec/ro-installer-helper /usr/libexec/ro_installer_systems.py &&
     getenforce && lsblk -o NAME,SIZE,TYPE,PTTYPE,PARTTYPE" || fail "RPM install into the live overlay failed (see ${QGA_LOG})."
@@ -405,7 +419,7 @@ scenario_t4() {
 }
 
 info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
-record INFO "scenario=${SCENARIO} iso=${ISO_PATH} rpm=${RPM_PATH} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+record INFO "scenario=${SCENARIO} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cp -f "${OVMF_VARS}" "${VARS}"
 case "${SCENARIO}" in
   t3) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" ;;
