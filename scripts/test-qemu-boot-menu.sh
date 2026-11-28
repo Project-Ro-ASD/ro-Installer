@@ -361,6 +361,15 @@ prepare_session_fixture() {
       mkdir -p \$t/etc/\$dm.conf.d
       printf '[Autologin]\nUser=rot4\nSession=%s\nRelogin=false\n' \"\$session\" > \$t/etc/\$dm.conf.d/zz-ro-t4-autologin.conf
     done
+    # The confined guest agent and a headless run cannot reach a real Plasma
+    # session (plasmalogin autologin did not start one), so a system unit runs
+    # the same command as the user unit grub-boot-success.service, as the
+    # unprivileged test user, two minutes after boot.
+    ex=\$(sed -n 's/^ExecStart=//p' \$t/usr/lib/systemd/user/grub-boot-success.service | head -n1)
+    printf '[Unit]\nDescription=Ro T4 stand-in for the user grub-boot-success timer\n[Service]\nType=oneshot\nExecStartPre=/usr/bin/sleep 120\nExecStart=/usr/sbin/runuser -u rot4 -- %s\n[Install]\nWantedBy=multi-user.target\n' \"\$ex\" > \$t/etc/systemd/system/ro-t4-bootsuccess.service
+    mkdir -p \$t/etc/systemd/system/multi-user.target.wants
+    ln -sf /etc/systemd/system/ro-t4-bootsuccess.service \$t/etc/systemd/system/multi-user.target.wants/ro-t4-bootsuccess.service
+    cat \$t/etc/systemd/system/ro-t4-bootsuccess.service
     ls -la \$t/boot/grub2/grubenv
     chroot \$t /usr/bin/systemctl get-default
     ls \$t/usr/lib/systemd/user/grub-boot-success.* \$t/usr/lib/systemd/user/timers.target.wants/ 2>&1 | head -20
@@ -448,9 +457,13 @@ scenario_t4() {
   # GRUB's hidden countdown is ~1 s and the kernel needs seconds more: give it
   # time to hand off, then reset long before the 2-minute session timer.
   sleep 25
+  # Only what GRUB printed before the reset counts: the post-reset pass must
+  # (and does) draw the menu because boot_success was reset to 0.
+  head -c "$(stat -c %s "${BOOT_SERIAL}")" "${BOOT_SERIAL}" > "${RUN_DIR}/serial-boot1-prereset.log"
   qmp system_reset >/dev/null; info "boot1: system_reset sent 25 s after power-on."
   sleep 5; qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true
-  if menu_seen "${BOOT_SERIAL}"; then record FAIL "boot1: menu drawn on an install-fresh boot"; fi
+  if menu_seen "${RUN_DIR}/serial-boot1-prereset.log"; then record FAIL "boot1: menu drawn on an install-fresh boot (before the reset)"
+  else record PASS "boot1: no GRUB menu before the reset (hidden on an install-fresh boot)"; fi
   read_grubenv "after-boot1-reset" || true
   grubenv_has boot_success=0 && record PASS "boot1: GRUB save_env reset boot_success=0 in the btrfs grubenv" ||
     record FAIL "boot1: boot_success was not reset by GRUB (save_env on btrfs grubenv)"
