@@ -40,7 +40,8 @@ void mountResponses(
   String esp = '/dev/sda1',
   String root = 'btrfs   /root',
   int bootExit = 1,
-  String grubenv = 'env_block=512+1\nboot_success=1\n',
+  String grubenv =
+      'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
   String grubCfg = '',
 }) {
   fake.addResponse('findmnt', [
@@ -566,18 +567,24 @@ void main() {
       final fake = FakeCommandRunner();
       mountResponses(
         fake,
-        grubenv: 'env_block=512+1\nmenu_auto_hide=1\nboot_success=1\n',
+        grubenv:
+            'env_block=512+1\nblsdir=/root/boot/loader/entries\nmenu_auto_hide=1\nboot_success=1\n',
       );
       expect(await run(fake, hidden: true), true);
       final lines = commandLines(fake);
       const env = 'chroot /mnt grub2-editenv /boot/grub2/grubenv';
-      final create = lines.indexOf('$env create');
+      final check = lines.indexOf('sh -c $grubenvRegularFileCheck');
       final success = lines.indexOf('$env set boot_success=1');
       final hide = lines.indexOf('$env set menu_auto_hide=1');
       final list = lines.indexOf('$env list');
-      expect(create, greaterThanOrEqualTo(0));
-      expect(success, greaterThan(create));
-      expect(hide, greaterThan(create));
+      expect(
+        lines.any((c) => c.contains('grub2-editenv') && c.endsWith(' create')),
+        false,
+      );
+      expect(lines.contains('$env unset menu_auto_hide'), false);
+      expect(check, greaterThanOrEqualTo(0));
+      expect(success, greaterThan(check));
+      expect(hide, greaterThan(check));
       expect(list, greaterThan(hide));
       expect(list, greaterThan(success));
       expect(
@@ -596,29 +603,97 @@ void main() {
         contains('grub2-editenv /boot/grub2/grubenv set boot_success=1'),
       );
       expect(joined, isNot(contains('menu_auto_hide=')));
+      expect(
+        commandLines(fake),
+        contains(
+          'chroot /mnt grub2-editenv /boot/grub2/grubenv unset menu_auto_hide',
+        ),
+      );
     });
+
+    test(
+      'grubenv missing after mkconfig fails with specific message',
+      () async {
+        final fake = FakeCommandRunner();
+        fake.addResponse('sh', ['-c', grubenvRegularFileCheck], exitCode: 1);
+        mountResponses(fake);
+        final logs = <String>[];
+        final ctx = StageContext(
+          state: {},
+          log: logs.add,
+          onProgress: (_, _) {},
+          commandRunner: fake,
+          runCmd:
+              (
+                cmd,
+                args,
+                onLog, {
+                bool isMock = false,
+                List<int> allowedExitCodes = const [0],
+              }) async {
+                final r = await fake.run(cmd, args);
+                return r.started && allowedExitCodes.contains(r.exitCode);
+              },
+        );
+        final result = await const BootloaderStage().execute(ctx);
+        expect(result.success, false);
+        expect(result.message, contains('grub2-mkconfig'));
+        expect(result.message, contains('grubenv'));
+        expect(
+          commandLines(
+            fake,
+          ).any((c) => c.startsWith('chroot /mnt grub2-editenv')),
+          false,
+        );
+        expect(fake.wasCommandCalled('efibootmgr'), false);
+      },
+    );
 
     for (final entry in {
       'visible env carries menu_auto_hide': (
         false,
-        'env_block=512+1\nmenu_auto_hide=1\nboot_success=1\n',
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\nmenu_auto_hide=1\nboot_success=1\n',
       ),
       'hidden env lacks menu_auto_hide': (
         true,
-        'env_block=512+1\nboot_success=1\n',
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
       ),
-      'missing boot_success': (false, 'env_block=512+1\n'),
-      'unexpected saved_entry': (
+      'missing boot_success': (
         false,
-        'env_block=512+1\nboot_success=1\nsaved_entry=x\n',
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\n',
       ),
-      'boot_success wrong value': (false, 'env_block=512+1\nboot_success=0\n'),
-      'env_block without count': (false, 'env_block=512\nboot_success=1\n'),
-      'env_block non-numeric': (false, 'env_block=a+1\nboot_success=1\n'),
-      'env_block zero count': (false, 'env_block=512+0\nboot_success=1\n'),
+      'unsafe saved_entry': (
+        false,
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\nsaved_entry=a b\n',
+      ),
+      'boot_success wrong value': (
+        false,
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=0\n',
+      ),
+      'env_block without count': (
+        false,
+        'env_block=512\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+      ),
+      'env_block non-numeric': (
+        false,
+        'env_block=a+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+      ),
+      'env_block zero count': (
+        false,
+        'env_block=512+0\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+      ),
+      'missing blsdir': (false, 'env_block=512+1\nboot_success=1\n'),
+      'wrong blsdir': (
+        false,
+        'env_block=512+1\nblsdir=/boot/loader/entries\nboot_success=1\n',
+      ),
+      'unknown key': (
+        false,
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\nfoo=bar\n',
+      ),
       'env_block twice': (
         false,
-        'env_block=512+1\nenv_block=1024+1\nboot_success=1\n',
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\nenv_block=1024+1\nboot_success=1\n',
       ),
       'env_block trailing junk': (false, 'env_block=512+1 x\nboot_success=1\n'),
     }.entries) {
@@ -727,9 +802,13 @@ void main() {
       final check = lines.indexOf('sh -c $grubenvRegularFileCheck');
       expect(
         check,
-        greaterThan(
-          lines.indexOf('chroot /mnt grub2-editenv /boot/grub2/grubenv create'),
+        greaterThan(lines.indexWhere((c) => c.contains('grub2-mkconfig'))),
+      );
+      expect(
+        lines.indexOf(
+          'chroot /mnt grub2-editenv /boot/grub2/grubenv set boot_success=1',
         ),
+        greaterThan(check),
       );
       expect(
         lines.indexOf('chroot /mnt grub2-editenv /boot/grub2/grubenv list'),
@@ -751,7 +830,15 @@ void main() {
       expect(await run(fake), true);
       final lines = commandLines(fake);
       expect(
-        lines.indexOf('chroot /mnt grub2-editenv /boot/grub2/grubenv create'),
+        lines.any(
+          (c) => c.endsWith('grub2-editenv /boot/grub2/grubenv create'),
+        ),
+        false,
+      );
+      expect(
+        lines.indexOf(
+          'chroot /mnt grub2-editenv /boot/grub2/grubenv set boot_success=1',
+        ),
         greaterThan(lines.indexWhere((c) => c.contains('grub2-mkconfig'))),
       );
     });

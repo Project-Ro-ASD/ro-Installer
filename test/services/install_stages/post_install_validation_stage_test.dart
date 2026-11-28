@@ -88,7 +88,7 @@ DetectedSystem system({
 
 /// `grub2-editenv list` output of a Fedora grubenv created on Btrfs.
 String grubenvText({bool hidden = false, String extra = ''}) =>
-    'env_block=512+1\nboot_success=1\n'
+    'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n'
     '${hidden ? 'menu_auto_hide=1\n' : ''}$extra';
 
 /// Registers the final boot-menu state of a healthy target. Each override
@@ -526,21 +526,64 @@ void main() {
       expect(
         await run(
           hidden: true,
-          env: 'env_block=512+1\nboot_success=1\nmenu_auto_hide=0\n',
+          env:
+              'env_block=512+1\nblsdir=/root/boot/loader/entries\n'
+              'boot_success=1\nmenu_auto_hide=0\n',
         ),
         contains('menu_auto_hide=1 eksik'),
       );
     });
     test('missing boot_success fails', () async {
       expect(
-        await run(env: 'env_block=512+1\nsaved_entry=x\n'),
+        await run(
+          env:
+              'env_block=512+1\nblsdir=/root/boot/loader/entries\nsaved_entry=x\n',
+        ),
         contains('boot_success'),
       );
     });
     test('extra grubenv key fails', () async {
       expect(
-        await run(env: grubenvText(extra: 'saved_entry=x\n')),
+        await run(env: grubenvText(extra: 'foo=x\n')),
         contains('beklenmeyen anahtar'),
+      );
+    });
+    test('control disk key set passes (visible and hidden)', () async {
+      const control =
+          'env_block=512+1\nblsdir=/root/boot/loader/entries\n'
+          'saved_entry=0123abcd-6.19.4-300.fc44.x86_64\n'
+          'boot_indeterminate=1\nboot_success=1\n';
+      expect(await run(env: control), isNull);
+      expect(
+        await run(hidden: true, env: '${control}menu_auto_hide=1\n'),
+        isNull,
+      );
+      expect(await run(env: '${control}kernelopts=root=UUID=x ro\n'), isNull);
+    });
+    test('missing blsdir fails', () async {
+      expect(
+        await run(env: 'env_block=512+1\nboot_success=1\n'),
+        contains('blsdir'),
+      );
+    });
+    test('wrong blsdir fails', () async {
+      expect(
+        await run(
+          env: 'env_block=512+1\nblsdir=/boot/loader/entries\nboot_success=1\n',
+        ),
+        contains('blsdir'),
+      );
+    });
+    test('unsafe saved_entry fails', () async {
+      expect(
+        await run(env: grubenvText(extra: 'saved_entry=a b;rm\n')),
+        contains('saved_entry'),
+      );
+    });
+    test('boot_indeterminate=3 fails', () async {
+      expect(
+        await run(env: grubenvText(extra: 'boot_indeterminate=3\n')),
+        contains('boot_indeterminate'),
       );
     });
     test('script present without retained systems fails', () async {

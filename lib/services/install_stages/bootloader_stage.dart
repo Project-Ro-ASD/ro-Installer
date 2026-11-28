@@ -39,9 +39,16 @@ final _envBlockPattern = RegExp(
   r'^env_block=(0|[1-9][0-9]{0,18})\+[1-9][0-9]{0,18}$',
 );
 
-/// Checks `grub2-editenv /boot/grub2/grubenv list` output: exactly one valid
-/// `env_block=` line plus `boot_success=1` and, iff [hidden],
-/// `menu_auto_hide=1`. Returns the failure message, or null when it passes.
+const grubenvBlsdir = '/root/boot/loader/entries';
+final _savedEntryPattern = RegExp(r'^[A-Za-z0-9._:+-]{1,200}$');
+final _controlChars = RegExp(r'[\x00-\x1f\x7f]');
+
+/// Checks `grub2-editenv /boot/grub2/grubenv list` output. Required: exactly
+/// one valid `env_block=` line, `blsdir=/root/boot/loader/entries` (grub2-
+/// mkconfig's value; /boot lives in the `root` subvolume, so without it blscfg
+/// finds no entries), `boot_success=1` and, iff [hidden], `menu_auto_hide=1`.
+/// Optional Fedora keys: `saved_entry`, `boot_indeterminate`, `kernelopts`.
+/// Returns the failure message, or null when it passes.
 String? grubenvListProblem(String output, {required bool hidden}) {
   final lines = output
       .split('\n')
@@ -61,6 +68,10 @@ String? grubenvListProblem(String output, {required bool hidden}) {
     }
     values[line.substring(0, eq)] = line.substring(eq + 1);
   }
+  if (values['blsdir'] != grubenvBlsdir) {
+    return 'grubenv blsdir=$grubenvBlsdir değil veya eksik; '
+        'GRUB BLS girdilerini bulamaz.';
+  }
   if (values['boot_success'] != '1') {
     return 'grubenv içinde boot_success=1 eksik.';
   }
@@ -70,7 +81,28 @@ String? grubenvListProblem(String output, {required bool hidden}) {
   if (!hidden && values.containsKey('menu_auto_hide')) {
     return 'Görünür menüde grubenv menu_auto_hide içermemeli.';
   }
-  if (values.length != (hidden ? 2 : 1)) {
+  final saved = values['saved_entry'];
+  if (saved != null && !_savedEntryPattern.hasMatch(saved)) {
+    return 'grubenv saved_entry değeri güvenli değil.';
+  }
+  final indeterminate = values['boot_indeterminate'];
+  if (indeterminate != null && !{'0', '1', '2'}.contains(indeterminate)) {
+    return 'grubenv boot_indeterminate değeri geçersiz.';
+  }
+  final kernelopts = values['kernelopts'];
+  if (kernelopts != null &&
+      (kernelopts.isEmpty || _controlChars.hasMatch(kernelopts))) {
+    return 'grubenv kernelopts değeri geçersiz.';
+  }
+  const allowed = {
+    'blsdir',
+    'boot_success',
+    'menu_auto_hide',
+    'saved_entry',
+    'boot_indeterminate',
+    'kernelopts',
+  };
+  if (values.keys.any((k) => !allowed.contains(k))) {
     return 'grubenv içinde beklenmeyen anahtar var.';
   }
   return null;
@@ -107,7 +139,7 @@ CANDIDATES
 /// - kernel-install ile BLS girdilerini üretir
 /// - korunan diğer sistemler için sabit chainload girdileri yazar (41_ro_other_systems)
 /// - ESP üzerindeki grub.cfg stub dosyasını /boot/grub2/grub.cfg'ye yönlendirir
-/// - grubenv'i Btrfs üzerinde Fedora env_block ile oluşturur (menü gizli/görünür)
+/// - grub2-mkconfig'in grubenv'ine yalnızca menü anahtarlarını yazar (menü gizli/görünür)
 /// - UEFI firmware kaydını shimx64.efi'ye yazar
 /// - grub2-mkconfig ile grub.cfg üretir
 ///
@@ -454,10 +486,22 @@ EOF
   }
 
   Future<StageResult?> _writeGrubenv(StageContext ctx) async {
+    // grub2-mkconfig must already have produced the grubenv (env_block, blsdir,
+    // saved_entry...). Re-creating it would wipe those keys, so only set ours.
+    final regular = await _requireCommand(
+      ctx,
+      'sh',
+      ['-c', grubenvRegularFileCheck],
+      'grub2-mkconfig /boot/grub2/grubenv dosyasını üretmedi veya gerçek '
+          'dosya değil (grubenv eksik).',
+    );
+    if (regular != null) return regular;
     for (final args in [
-      ['create'],
       ['set', 'boot_success=1'],
-      if (ctx.bootMenuHidden) ['set', 'menu_auto_hide=1'],
+      if (ctx.bootMenuHidden)
+        ['set', 'menu_auto_hide=1']
+      else
+        ['unset', 'menu_auto_hide'],
     ]) {
       final failure = await _requireCommand(ctx, 'chroot', [
         '/mnt',
@@ -467,11 +511,6 @@ EOF
       ], 'grubenv yazılamadı.');
       if (failure != null) return failure;
     }
-    final regular = await _requireCommand(ctx, 'sh', [
-      '-c',
-      grubenvRegularFileCheck,
-    ], '/boot/grub2/grubenv gerçek bir dosya değil.');
-    if (regular != null) return regular;
     if (ctx.isMock) return null;
 
     final list = await ctx.commandRunner.run('chroot', [
