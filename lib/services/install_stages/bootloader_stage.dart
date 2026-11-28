@@ -25,9 +25,56 @@ final bootloaderManualKernelInstallScript = bootloaderKernelInstallScript
     .replaceAll('kernel-install add', 'kernel-install --boot-path=/boot add');
 
 const otherSystemsScriptPath = '/mnt/etc/grub.d/41_ro_other_systems';
-const espGrubenvPath = '/boot/efi/EFI/fedora/grubenv';
-const grubenvLinkPath = '/mnt/boot/grub2/grubenv';
-const grubenvLinkTarget = '../efi/EFI/fedora/grubenv';
+
+/// The GRUB environment stays a regular file on Btrfs. Fedora's grub2-editenv
+/// stores the variables in the Btrfs header reserved area and records it as
+/// `env_block=<start>+<count>`; Fedora's grub.cfg then saves with
+/// `save_env -f "${env_block}"`, which works where a plain file write does not.
+const grubenvPath = '/boot/grub2/grubenv';
+const grubenvRegularFileCheck =
+    '[ -f /mnt$grubenvPath ] && [ ! -L /mnt$grubenvPath ]';
+const grubenvNoEnvBlockMessage =
+    'grubenv has no btrfs env_block; GRUB could not persist boot state';
+final _envBlockPattern = RegExp(
+  r'^env_block=(0|[1-9][0-9]{0,18})\+[1-9][0-9]{0,18}$',
+);
+
+/// Checks `grub2-editenv /boot/grub2/grubenv list` output: exactly one valid
+/// `env_block=` line plus `boot_success=1` and, iff [hidden],
+/// `menu_auto_hide=1`. Returns the failure message, or null when it passes.
+String? grubenvListProblem(String output, {required bool hidden}) {
+  final lines = output
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+  final blocks = lines.where((l) => l.startsWith('env_block=')).toList();
+  if (blocks.isEmpty) return grubenvNoEnvBlockMessage;
+  if (blocks.length != 1 || !_envBlockPattern.hasMatch(blocks.single)) {
+    return 'grubenv env_block satırı geçersiz.';
+  }
+  final values = <String, String>{};
+  for (final line in lines.where((l) => !l.startsWith('env_block='))) {
+    final eq = line.indexOf('=');
+    if (eq <= 0 || values.containsKey(line.substring(0, eq))) {
+      return 'grubenv içinde geçersiz satır var.';
+    }
+    values[line.substring(0, eq)] = line.substring(eq + 1);
+  }
+  if (values['boot_success'] != '1') {
+    return 'grubenv içinde boot_success=1 eksik.';
+  }
+  if (hidden && values['menu_auto_hide'] != '1') {
+    return 'Gizli menü için grubenv menu_auto_hide=1 eksik.';
+  }
+  if (!hidden && values.containsKey('menu_auto_hide')) {
+    return 'Görünür menüde grubenv menu_auto_hide içermemeli.';
+  }
+  if (values.length != (hidden ? 2 : 1)) {
+    return 'grubenv içinde beklenmeyen anahtar var.';
+  }
+  return null;
+}
 
 /// Fedora menu auto-hide and boot-success pieces the hidden/visible menu needs.
 const bootMenuPrerequisites = [
@@ -59,8 +106,8 @@ CANDIDATES
 /// - dracut ile initramfs imajlarını yeniden oluşturur (grub'dan ÖNCE)
 /// - kernel-install ile BLS girdilerini üretir
 /// - korunan diğer sistemler için sabit chainload girdileri yazar (41_ro_other_systems)
-/// - ESP üzerindeki grub.cfg stub dosyasını /boot/grub2/grub.cfg'ye yönlendirir;
-///   GRUB prefix'i ESP'de kalır, böylece grubenv (save_env) FAT üzerinde yazılır
+/// - ESP üzerindeki grub.cfg stub dosyasını /boot/grub2/grub.cfg'ye yönlendirir
+/// - grubenv'i Btrfs üzerinde Fedora env_block ile oluşturur (menü gizli/görünür)
 /// - UEFI firmware kaydını shimx64.efi'ye yazar
 /// - grub2-mkconfig ile grub.cfg üretir
 ///
@@ -270,16 +317,17 @@ EOF
     if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
       return StageResult.fail('EFI yazı koruması geçersiz.');
     }
-    // $root is the ESP the firmware loaded GRUB from: prefix (and with it the
-    // bare load_env/save_env grubenv) stays on FAT, where save_env works.
+    // prefix must stay on Btrfs: Fedora's 10_linux points blscfg at the BLS
+    // entries relative to it (an ESP prefix leaves the menu without kernels).
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       '''
 cat > /mnt/boot/efi/EFI/fedora/grub.cfg << 'EOF'
 search --no-floppy --fs-uuid --set=dev $prefixUuid
-set prefix=(\$root)/EFI/fedora
+set prefix=(\$dev)/root/boot/grub2
+
 export prefix
-configfile (\$dev)/root/boot/grub2/grub.cfg
+configfile \$prefix/grub.cfg
 EOF
       ''',
     ], 'ESP grub.cfg yönlendirme dosyası yazılamadı.');
@@ -406,13 +454,6 @@ EOF
   }
 
   Future<StageResult?> _writeGrubenv(StageContext ctx) async {
-    if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
-      return StageResult.fail('EFI yazı koruması geçersiz.');
-    }
-    final expected = {
-      'boot_success=1',
-      if (ctx.bootMenuHidden) 'menu_auto_hide=1',
-    };
     for (final args in [
       ['create'],
       ['set', 'boot_success=1'],
@@ -421,50 +462,34 @@ EOF
       final failure = await _requireCommand(ctx, 'chroot', [
         '/mnt',
         'grub2-editenv',
-        espGrubenvPath,
+        grubenvPath,
         ...args,
       ], 'grubenv yazılamadı.');
       if (failure != null) return failure;
     }
-    var failure = await _requireCommand(ctx, 'rm', [
-      '-f',
-      grubenvLinkPath,
-    ], '/boot/grub2/grubenv kaldırılamadı.');
-    if (failure != null) return failure;
-    failure = await _requireCommand(ctx, 'ln', [
-      '-s',
-      grubenvLinkTarget,
-      grubenvLinkPath,
-    ], '/boot/grub2/grubenv bağlantısı oluşturulamadı.');
-    if (failure != null) return failure;
+    final regular = await _requireCommand(ctx, 'sh', [
+      '-c',
+      grubenvRegularFileCheck,
+    ], '/boot/grub2/grubenv gerçek bir dosya değil.');
+    if (regular != null) return regular;
     if (ctx.isMock) return null;
 
     final list = await ctx.commandRunner.run('chroot', [
       '/mnt',
       'grub2-editenv',
-      espGrubenvPath,
+      grubenvPath,
       'list',
     ]);
-    final keys = list.stdout
-        .split('\n')
-        .map((line) => line.trim())
-        .where((line) => line.isNotEmpty)
-        .toList();
-    if (!list.started ||
-        list.exitCode != 0 ||
-        keys.length != expected.length ||
-        !expected.containsAll(keys)) {
-      ctx.log('HATA: grubenv içeriği beklenmedik: ${keys.join(', ')}');
-      return StageResult.fail('grubenv doğrulanamadı.');
+    if (!list.started || list.exitCode != 0) {
+      return StageResult.fail('grubenv okunamadı.');
     }
-    final link = await ctx.commandRunner.run('readlink', [grubenvLinkPath]);
-    if (!link.started ||
-        link.exitCode != 0 ||
-        link.stdout.trim() != grubenvLinkTarget) {
-      return StageResult.fail('/boot/grub2/grubenv bağlantısı doğrulanamadı.');
+    final problem = grubenvListProblem(list.stdout, hidden: ctx.bootMenuHidden);
+    if (problem != null) {
+      ctx.log('HATA: $problem');
+      return StageResult.fail(problem);
     }
     ctx.log(
-      '✓ grubenv ESP üzerinde (menü: '
+      '✓ grubenv Btrfs env_block ile hazır (menü: '
       '${ctx.bootMenuHidden ? 'gizli' : 'görünür'}).',
     );
     return null;

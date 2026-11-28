@@ -3,9 +3,9 @@ import 'dart:convert';
 import '../../models/installer_handoff.dart';
 import 'bootloader_stage.dart'
     show
-        espGrubenvPath,
-        grubenvLinkPath,
-        grubenvLinkTarget,
+        grubenvListProblem,
+        grubenvPath,
+        grubenvRegularFileCheck,
         otherSystemsScriptPath;
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
@@ -237,19 +237,24 @@ $candidates
 CANDIDATES
 ''';
 
+/// At least one BLS entry must be a regular (non-symlink) file.
+const postInstallBlsEntryPresenceCheck =
+    r'for f in /mnt/boot/loader/entries/*.conf; do '
+    r'[ -f "$f" ] && [ ! -L "$f" ] && exit 0; done; exit 1';
+
 const postInstallGrubStubValidationScript = r'''
 set -e
 root_uuid="$1"
 stub=/mnt/boot/efi/EFI/fedora/grub.cfg
 test -r "$stub"
 # The ESP stub must be exactly these four lines (blank lines ignored), in order:
-# prefix stays on the ESP so GRUB's bare load_env/save_env use the FAT grubenv.
+# prefix stays on the Btrfs root subvolume, where blscfg finds the BLS entries.
 awk -v search="search --no-floppy --fs-uuid --set=dev $root_uuid" '
   BEGIN {
     want[1] = search
-    want[2] = "set prefix=($root)/EFI/fedora"
+    want[2] = "set prefix=($dev)/root/boot/grub2"
     want[3] = "export prefix"
-    want[4] = "configfile ($dev)/root/boot/grub2/grub.cfg"
+    want[4] = "configfile $prefix/grub.cfg"
   }
   /^[[:space:]]*$/ { next }
   { n++; if (n > 4 || $0 != want[n]) bad=1 }
@@ -417,25 +422,19 @@ class PostInstallValidationStage {
   }
 
   /// Independently re-verifies the final boot menu state written by stage 7:
-  /// ESP grubenv, its symlink, the other-systems script, grub.cfg and defaults.
+  /// Btrfs grubenv (env_block), BLS entries, the other-systems script,
+  /// grub.cfg and defaults.
   Future<StageResult?> _validateBootMenu(StageContext ctx) async {
-    const espGrubenv = '/mnt$espGrubenvPath';
     // Command-only checks also run in mock mode; stdout checks do not.
-    var failure = await _requireCommand(ctx, 'test', [
-      '-f',
-      espGrubenv,
-    ], 'ESP üzerindeki grubenv gerçek bir dosya değil.');
+    var failure = await _requireCommand(ctx, 'sh', [
+      '-c',
+      grubenvRegularFileCheck,
+    ], '/boot/grub2/grubenv gerçek bir dosya değil.');
     if (failure != null) return failure;
-    failure = await _requireCommand(ctx, 'test', [
-      '!',
-      '-L',
-      espGrubenv,
-    ], 'ESP üzerindeki grubenv sembolik bağlantı olmamalı.');
-    if (failure != null) return failure;
-    failure = await _requireCommand(ctx, 'test', [
-      '-L',
-      grubenvLinkPath,
-    ], '/boot/grub2/grubenv sembolik bağlantı değil.');
+    failure = await _requireCommand(ctx, 'sh', [
+      '-c',
+      postInstallBlsEntryPresenceCheck,
+    ], '/boot/loader/entries altında BLS girdisi yok.');
     if (failure != null) return failure;
 
     final retained = ctx.retainedSystems;
@@ -453,42 +452,20 @@ class PostInstallValidationStage {
     if (failure != null) return failure;
     if (ctx.isMock) return null;
 
-    final link = await ctx.commandRunner.run('readlink', [grubenvLinkPath]);
-    if (!link.started ||
-        link.exitCode != 0 ||
-        link.stdout.trim() != grubenvLinkTarget) {
-      return _bootFail(
-        ctx,
-        '/boot/grub2/grubenv bağlantı hedefi beklenen değil.',
-      );
+    final list = await ctx.commandRunner.run('chroot', [
+      '/mnt',
+      'grub2-editenv',
+      grubenvPath,
+      'list',
+    ]);
+    if (!list.started || list.exitCode != 0) {
+      return _bootFail(ctx, 'grubenv okunamadı.');
     }
-
-    final env = await _readFile(ctx, espGrubenv);
-    if (env == null) return _bootFail(ctx, 'ESP grubenv okunamadı.');
-    final values = <String, String>{};
-    for (final raw in env.split('\n')) {
-      final line = raw.trim();
-      if (line.isEmpty || line.startsWith('#')) continue;
-      final eq = line.indexOf('=');
-      if (eq <= 0) return _bootFail(ctx, 'grubenv içinde geçersiz satır var.');
-      values[line.substring(0, eq)] = line.substring(eq + 1);
-    }
-    if (values['boot_success'] != '1') {
-      return _bootFail(ctx, 'grubenv içinde boot_success=1 eksik.');
-    }
-    if (ctx.bootMenuHidden && values['menu_auto_hide'] != '1') {
-      return _bootFail(ctx, 'Gizli menü için grubenv menu_auto_hide=1 eksik.');
-    }
-    if (!ctx.bootMenuHidden && values.containsKey('menu_auto_hide')) {
-      return _bootFail(
-        ctx,
-        'Görünür menüde grubenv menu_auto_hide içermemeli.',
-      );
-    }
-    final expectedKeys = ctx.bootMenuHidden ? 2 : 1;
-    if (values.length != expectedKeys) {
-      return _bootFail(ctx, 'grubenv içinde beklenmeyen anahtar var.');
-    }
+    final envProblem = grubenvListProblem(
+      list.stdout,
+      hidden: ctx.bootMenuHidden,
+    );
+    if (envProblem != null) return _bootFail(ctx, envProblem);
 
     if (retained.isNotEmpty) {
       final mode = await ctx.commandRunner.run('stat', [
@@ -533,6 +510,9 @@ class PostInstallValidationStage {
         ctx.log('HATA: $p');
       }
       return _bootFail(ctx, 'grub.cfg diğer sistem girdileri tutarsız.');
+    }
+    if (!cfg.split('\n').any((l) => l.trim() == 'blscfg')) {
+      return _bootFail(ctx, 'grub.cfg içinde blscfg satırı yok.');
     }
     return null;
   }

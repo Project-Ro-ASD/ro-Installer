@@ -62,8 +62,12 @@ StageContext context(
   );
 }
 
-const espGrubenv = '/mnt/boot/efi/EFI/fedora/grubenv';
-const grubenvLink = '/mnt/boot/grub2/grubenv';
+const grubenvFileCheck =
+    '[ -f /mnt/boot/grub2/grubenv ] && [ ! -L /mnt/boot/grub2/grubenv ]';
+const blsEntriesCheck =
+    'for f in /mnt/boot/loader/entries/*.conf; do '
+    '[ -f "\$f" ] && [ ! -L "\$f" ] && exit 0; done; exit 1';
+const grubenvList = ['/mnt', 'grub2-editenv', '/boot/grub2/grubenv', 'list'];
 const otherScript = '/mnt/etc/grub.d/41_ro_other_systems';
 const winGuid = '11111111-2222-3333-4444-555555555555';
 const otherGuid = '66666666-7777-8888-9999-aaaaaaaaaaaa';
@@ -82,10 +86,10 @@ DetectedSystem system({
   'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
 });
 
+/// `grub2-editenv list` output of a Fedora grubenv created on Btrfs.
 String grubenvText({bool hidden = false, String extra = ''}) =>
-    '# GRUB Environment Block\nboot_success=1\n'
-    '${hidden ? 'menu_auto_hide=1\n' : ''}$extra'
-    '${'#' * 40}\n';
+    'env_block=512+1\nboot_success=1\n'
+    '${hidden ? 'menu_auto_hide=1\n' : ''}$extra';
 
 /// Registers the final boot-menu state of a healthy target. Each override
 /// breaks exactly one aspect so every failure kind can be exercised alone.
@@ -93,10 +97,8 @@ void bootMenuResponses(
   FakeCommandRunner fake, {
   List<DetectedSystem> retained = const [],
   bool hidden = false,
-  bool espIsFile = true,
-  bool espIsLink = false,
-  bool linkIsSymlink = true,
-  String linkTarget = '../efi/EFI/fedora/grubenv',
+  bool envIsRegularFile = true,
+  bool blsEntryExists = true,
   String? env,
   bool? scriptExists,
   String mode = '755',
@@ -105,16 +107,14 @@ void bootMenuResponses(
   String? cfg,
   bool envReadable = true,
 }) {
-  fake.addResponse('test', ['-f', espGrubenv], exitCode: espIsFile ? 0 : 1);
-  fake.addResponse('test', [
-    '!',
-    '-L',
-    espGrubenv,
-  ], exitCode: espIsLink ? 1 : 0);
-  fake.addResponse('test', [
-    '-L',
-    grubenvLink,
-  ], exitCode: linkIsSymlink ? 0 : 1);
+  fake.addResponse('sh', [
+    '-c',
+    grubenvFileCheck,
+  ], exitCode: envIsRegularFile ? 0 : 1);
+  fake.addResponse('sh', [
+    '-c',
+    blsEntriesCheck,
+  ], exitCode: blsEntryExists ? 0 : 1);
   if (retained.isEmpty) {
     fake.addResponse('sh', [
       '-c',
@@ -126,10 +126,9 @@ void bootMenuResponses(
       otherScript,
     ], exitCode: (scriptExists ?? true) ? 0 : 1);
   }
-  fake.addResponse('readlink', [grubenvLink], stdout: '$linkTarget\n');
   fake.addResponse(
-    'cat',
-    [espGrubenv],
+    'chroot',
+    grubenvList,
     stdout: env ?? grubenvText(hidden: hidden),
     exitCode: envReadable ? 0 : 1,
   );
@@ -145,7 +144,8 @@ void bootMenuResponses(
     ['/mnt/boot/grub2/grub.cfg'],
     stdout:
         cfg ??
-        '### BEGIN /etc/grub.d/30_os-prober ###\n'
+        'insmod blscfg\nblscfg\n'
+            '### BEGIN /etc/grub.d/30_os-prober ###\n'
             '### END /etc/grub.d/30_os-prober ###\n'
             '${retained.isEmpty ? '' : renderOtherSystemsScript(retained)}',
   );
@@ -282,10 +282,10 @@ class TechnicalTarget {
     write(
       'boot/efi/EFI/fedora/grub.cfg',
       'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
-          r'set prefix=($root)/EFI/fedora'
-          '\n'
+          r'set prefix=($dev)/root/boot/grub2'
+          '\n\n'
           'export prefix\n'
-          r'configfile ($dev)/root/boot/grub2/grub.cfg'
+          r'configfile $prefix/grub.cfg'
           '\n',
     );
     executable('findmnt', r'''
@@ -440,10 +440,8 @@ void main() {
     Future<String?> run({
       List<DetectedSystem> retained = const [],
       bool hidden = false,
-      bool espIsFile = true,
-      bool espIsLink = false,
-      bool linkIsSymlink = true,
-      String linkTarget = '../efi/EFI/fedora/grubenv',
+      bool envIsRegularFile = true,
+      bool blsEntryExists = true,
       String? env,
       bool? scriptExists,
       String mode = '755',
@@ -458,10 +456,8 @@ void main() {
         fake,
         retained: retained,
         hidden: hidden,
-        espIsFile: espIsFile,
-        espIsLink: espIsLink,
-        linkIsSymlink: linkIsSymlink,
-        linkTarget: linkTarget,
+        envIsRegularFile: envIsRegularFile,
+        blsEntryExists: blsEntryExists,
         env: env,
         scriptExists: scriptExists,
         mode: mode,
@@ -481,19 +477,37 @@ void main() {
     test('two retained systems pass', () async {
       expect(await run(retained: two, hidden: false), isNull);
     });
-    test('grubenv symlink on the ESP fails', () async {
-      expect(await run(espIsLink: true), contains('sembolik'));
+    test('grubenv that is not a regular btrfs file fails', () async {
+      expect(await run(envIsRegularFile: false), contains('gerçek'));
     });
-    test('missing real ESP grubenv fails', () async {
-      expect(await run(espIsFile: false), contains('gerçek'));
-    });
-    test('/boot/grub2/grubenv not a symlink fails', () async {
-      expect(await run(linkIsSymlink: false), contains('sembolik'));
-    });
-    test('wrong symlink target fails', () async {
+    test('grubenv without btrfs env_block fails', () async {
       expect(
-        await run(linkTarget: '../../efi/EFI/fedora/grubenv'),
-        contains('hedef'),
+        await run(env: 'boot_success=1\n'),
+        'grubenv has no btrfs env_block; GRUB could not persist boot state',
+      );
+    });
+    for (final bad in [
+      'env_block=512\nboot_success=1\n',
+      'env_block=+1\nboot_success=1\n',
+      'env_block=512+0\nboot_success=1\n',
+      'env_block=0x200+1\nboot_success=1\n',
+      'env_block=512+1\nenv_block=1024+1\nboot_success=1\n',
+    ]) {
+      test('malformed env_block rejected: ${bad.split('\n').first}', () async {
+        expect(await run(env: bad), contains('env_block'));
+      });
+    }
+    test('missing BLS entry fails', () async {
+      expect(await run(blsEntryExists: false), contains('BLS'));
+    });
+    test('grub.cfg without blscfg fails', () async {
+      expect(
+        await run(
+          cfg:
+              '### BEGIN /etc/grub.d/30_os-prober ###\n'
+              '### END /etc/grub.d/30_os-prober ###\n',
+        ),
+        contains('blscfg'),
       );
     });
     test('hidden mode without menu_auto_hide=1 fails', () async {
@@ -512,14 +526,14 @@ void main() {
       expect(
         await run(
           hidden: true,
-          env: '# GRUB Environment Block\nboot_success=1\nmenu_auto_hide=0\n',
+          env: 'env_block=512+1\nboot_success=1\nmenu_auto_hide=0\n',
         ),
         contains('menu_auto_hide=1 eksik'),
       );
     });
     test('missing boot_success fails', () async {
       expect(
-        await run(env: '# GRUB Environment Block\nsaved_entry=x\n'),
+        await run(env: 'env_block=512+1\nsaved_entry=x\n'),
         contains('boot_success'),
       );
     });
@@ -591,7 +605,7 @@ void main() {
       );
     });
     test('unreadable grubenv fails closed', () async {
-      expect(await run(env: ''), contains('boot_success'));
+      expect(await run(env: ''), contains('env_block'));
       expect(await run(envReadable: false), contains('okunamadı'));
     });
     test('mock mode skips only stdout-dependent checks', () async {
@@ -1409,6 +1423,28 @@ void main() {
         );
       });
     }
+    test('BLS entry presence needs a regular .conf file', () async {
+      target.write('boot/loader/entries/presence-check.conf', 'title x\n');
+      expect((await target.run(postInstallBlsEntryPresenceCheck)).exitCode, 0);
+      final entries = Directory('${target.root.path}/boot/loader/entries');
+      final saved = Directory('${target.root.path}/saved-entries')
+        ..createSync();
+      for (final f in entries.listSync()) {
+        f.renameSync('${saved.path}/${f.uri.pathSegments.last}');
+      }
+      expect(
+        (await target.run(postInstallBlsEntryPresenceCheck)).exitCode,
+        isNot(0),
+      );
+      Link('${entries.path}/link.conf').createSync(
+        '${saved.path}/${saved.listSync().first.uri.pathSegments.last}',
+      );
+      Directory('${entries.path}/dir.conf').createSync();
+      expect(
+        (await target.run(postInstallBlsEntryPresenceCheck)).exitCode,
+        isNot(0),
+      );
+    });
     test('GRUB exact root prefix and redirect pass', () async {
       expect(
         (await target.run(
@@ -1432,13 +1468,13 @@ void main() {
         0,
       );
     });
-    test('GRUB rejects the previous Btrfs-prefix stub', () async {
+    test('GRUB rejects the rejected ESP-prefix stub', () async {
       target.write(
         'boot/efi/EFI/fedora/grub.cfg',
         'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
-            r'set prefix=($dev)/root/boot/grub2'
-            '\n\nexport prefix\n'
-            r'configfile $prefix/grub.cfg'
+            r'set prefix=($root)/EFI/fedora'
+            '\nexport prefix\n'
+            r'configfile ($dev)/root/boot/grub2/grub.cfg'
             '\n',
       );
       expect(
@@ -1451,14 +1487,14 @@ void main() {
     });
     for (final change in {
       'wrong UUID': [rootUuid, 'wrong-uuid'],
-      'old root prefix': [r'($root)/EFI/fedora', r'($dev)/root/boot/grub2'],
-      'Btrfs @ path': ['/root/boot/grub2/grub.cfg', '/@/boot/grub2/grub.cfg'],
-      'wrong prefix': ['/EFI/fedora', '/EFI/Fedora'],
-      'old redirect': [
-        r'configfile ($dev)/root/boot/grub2/grub.cfg',
+      'ESP prefix': [r'($dev)/root/boot/grub2', r'($root)/EFI/fedora'],
+      'old prefix': ['/root/boot/grub2', '/@/boot/grub2'],
+      'wrong prefix': ['/root/boot/grub2', '/boot/grub2'],
+      'absolute redirect': [
         r'configfile $prefix/grub.cfg',
+        r'configfile ($dev)/root/boot/grub2/grub.cfg',
       ],
-      'missing redirect': [r'configfile ($dev)/root/boot/grub2/grub.cfg', ''],
+      'missing redirect': [r'configfile $prefix/grub.cfg', ''],
       'missing export': ['export prefix\n', ''],
       'missing search': ['search --no-floppy', '#search --no-floppy'],
       'duplicated export': [
