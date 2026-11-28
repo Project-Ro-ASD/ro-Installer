@@ -87,7 +87,7 @@ if [[ -z "${RPM_PATH}" && -f "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt" ]]; 
 fi
 [[ -n "${RPM_PATH}" && -f "${RPM_PATH}" ]] || fail "RPM not found; build with scripts/01-build-rpm.sh or pass --rpm PATH."
 
-for cmd in qemu-system-x86_64 python3 sfdisk mtype truncate; do
+for cmd in qemu-system-x86_64 python3 sfdisk truncate; do
   command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."
 done
 [[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
@@ -198,34 +198,65 @@ start_qemu() {
   done
 }
 
+guest_to() {
+  # guest_to FILE TIMEOUT SCRIPT: like guest, but the output goes to FILE.
+  local file="$1" timeout="$2"; shift 2
+  qga --timeout "${timeout}" exec /bin/sh -c "PATH=/usr/sbin:/usr/bin; export PATH; $1" > "${file}" 2>&1
+}
+
+parse_env_values() {
+  # parse_env_values FILE...: boot policy variables of grubenv text/raw blocks.
+  grep -ahE '^(boot_success|boot_indeterminate|menu_auto_hide|saved_entry|env_block)=' "$@" 2>/dev/null | tr -d '\0' | sort -u | tr '\n' ' '
+}
+
 read_grubenv() {
-  # read_grubenv LABEL: log boot_success/menu_auto_hide of the Ro-ASD ESP.
-  local label="$1" offset="" part
-  # The installed ESP is the one holding EFI/fedora (disk 1; t3 has two ESPs).
-  while read -r part; do
-    if MTOOLS_SKIP_CHECK=1 mtype -i "${DISK1}@@${part}" ::/EFI/fedora/grubenv > "${RUN_DIR}/grubenv-${label}.txt" 2>/dev/null; then
-      offset="${part}"; break
-    fi
-  done < <(python3 - "${DISK1}" <<'PY'
+  # read_grubenv LABEL: offline read of the installed disk 1 (no guest needed).
+  # Fedora keeps the grubenv FILE on btrfs as a pointer ("env_block=512+1",
+  # menu_auto_hide) and the variables GRUB rewrites (boot_success) in a raw
+  # 512-byte block at sector 512 of the root partition, in the btrfs gap that
+  # btrfs never uses. That block is read straight from the image. The file
+  # itself is an inline zstd extent, which "btrfs restore" cannot read, so
+  # its contents are only captured from inside a running guest (live_grubenv,
+  # check_hidden_boot).
+  local label="$1" start
+  start="$(python3 - "${DISK1}" <<'PY'
 import json, subprocess, sys
 table = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)
 sector = table['partitiontable'].get('sectorsize', 512)
-for part in table['partitiontable']['partitions']:
-    if part['type'].upper() == 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B':
-        print(part['start'] * sector)
+linux = [p for p in table['partitiontable']['partitions'] if p['type'].upper() == '0FC63DAF-8483-4772-8E79-3D69D8477DE4']
+if linux:
+    print(linux[-1]['start'] * sector)
 PY
-)
-  if [[ -z "${offset}" ]]; then
-    record FAIL "grubenv ${label}: EFI/fedora/grubenv not readable on disk 1"
+)"
+  if [[ -z "${start}" ]]; then
+    record FAIL "grubenv ${label}: no Linux root partition on disk 1"
     return 1
   fi
-  local values
-  values="$(grep -aE '^(boot_success|boot_indeterminate|menu_auto_hide|saved_entry)=' "${RUN_DIR}/grubenv-${label}.txt" | tr '\n' ' ')"
-  record INFO "grubenv ${label} (ESP offset ${offset}): ${values}"
-  GRUBENV_VALUES="${values}"
+  dd if="${DISK1}" of="${RUN_DIR}/grubenv-block-${label}.txt" bs=512 skip=$((start / 512 + 512)) count=1 status=none
+  tr -d '#\0' < "${RUN_DIR}/grubenv-block-${label}.txt" > "${RUN_DIR}/grubenv-block-${label}.clean"
+  GRUBENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-block-${label}.txt")"
+  record INFO "grubenv ${label} (raw env block, root partition sector 512): ${GRUBENV_VALUES}"
+}
+
+live_grubenv() {
+  # live_grubenv LABEL: in the live guest, mount the installed root read-only
+  # and record the grubenv file and the env_block it points at.
+  local label="$1"
+  local out="${RUN_DIR}/grubenv-file-${label}.txt"
+  guest_to "${out}" 120 "t=/run/ro-env-probe; mkdir -p \$t
+    root=\$(lsblk -nrpo NAME,PARTTYPE /dev/vda | awk 'tolower(\$2)==\"0fc63daf-8483-4772-8e79-3d69d8477de4\"{x=\$1} END{print x}')
+    mount -o ro,subvol=root \"\$root\" \$t || exit 1
+    echo '### stat'; stat -c '%F %s %n' \$t/boot/grub2/grubenv
+    echo '### file'; cat \$t/boot/grub2/grubenv | tr -d '#'
+    echo '### grub2-editenv list'; grub2-editenv \$t/boot/grub2/grubenv list
+    echo '### raw block 512+1'; dd if=\"\$root\" bs=512 skip=512 count=1 status=none | tr -d '#\\000'
+    umount \$t" || { record FAIL "grubenv ${label}: could not read the installed grubenv in the live guest (see ${out})"; return 1; }
+  GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
+  record INFO "grubenv ${label} (file + raw block, from the live guest): ${GRUBENV_FILE_VALUES}"
 }
 
 grubenv_has() { [[ " ${GRUBENV_VALUES} " == *" $1 "* ]]; }
+live_has() { [[ " ${GRUBENV_FILE_VALUES} " == *" $1 "* ]]; }
 
 boot_live_and_install() {
   local serial="${RUN_DIR}/serial-live.log"
@@ -263,11 +294,30 @@ boot_live_and_install() {
     rpm -Uvh --force --nodeps ${GUEST_STAGE}/ro-installer.rpm &&
     rpm -q ro-installer && ls -l /usr/libexec/ro-installer-helper /usr/libexec/ro_installer_systems.py &&
     getenforce && lsblk -o NAME,SIZE,TYPE,PTTYPE,PARTTYPE" || fail "RPM install into the live overlay failed (see ${QGA_LOG})."
+  # Evidence for cleanup problems: the installer works in a private mount
+  # namespace, so a watcher snapshots its /mnt mounts whenever they change.
+  qga --timeout 30 submit /bin/sh -c "cat > ${GUEST_STAGE}/mount-watch.sh <<'WATCH'
+last=
+while :; do
+  for pid in \$(pgrep -f 'ro-installer-(session|helper)|ro-installer-engine|ro_installer' 2>/dev/null); do
+    [ -r /proc/\$pid/mountinfo ] || continue
+    cur=\$(grep -E ' /mnt( |/)' /proc/\$pid/mountinfo 2>/dev/null)
+    [ -n \"\$cur\" ] || continue
+    sig=\$(printf '%s' \"\$cur\" | md5sum)
+    if [ \"\$sig\" != \"\$last\" ]; then
+      last=\$sig
+      { echo \"### \$(date +%T) pid \$pid rows \$(printf '%s\\n' \"\$cur\" | wc -l)\"; printf '%s\\n' \"\$cur\"; } >> ${GUEST_STAGE}/mount-watch.log
+    fi
+  done
+  sleep 1
+done
+WATCH
+nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
   info "Running the helper driver (${mode}, expect systems: ${expect})."
   local status=0
   guest "${INSTALL_TIMEOUT}" "python3 -I ${GUEST_STAGE}/qemu-helper-driver.py --mode ${mode} --disk ${disk} \
       --expect-systems ${expect} --log ${GUEST_STAGE}/driver.log" || status=$?
-  guest 120 "mount -t 9p -o trans=virtio hostshare ${HOST_MOUNT} && cp ${GUEST_STAGE}/driver.log ${HOST_MOUNT}/${RUN_REL}/ &&
+  guest 120 "mount -t 9p -o trans=virtio hostshare ${HOST_MOUNT} && cp ${GUEST_STAGE}/driver.log ${HOST_MOUNT}/${RUN_REL}/ && { cp ${GUEST_STAGE}/mount-watch.log ${HOST_MOUNT}/${RUN_REL}/ 2>/dev/null || true; } &&
     mkdir -p ${HOST_MOUNT}/${RUN_REL}/guest-records && cp -r /var/log/ro-installer* /run/ro-installer* ${HOST_MOUNT}/${RUN_REL}/guest-records/ 2>/dev/null;
     umount ${HOST_MOUNT}" || true
   grep -a '^RO_DRIVER' "${QGA_LOG}" > "${RUN_DIR}/driver-qga.log" || true
@@ -275,9 +325,17 @@ boot_live_and_install() {
     record PASS "install: $(grep -a 'INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
   else
     record FAIL "install: $(grep -aE 'FAIL|INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+    # Evidence for a failed install: what is still mounted, then flush and
+    # power off cleanly so the installed disk can be inspected offline.
+    guest 60 "sync" || true
+    live_grubenv "after-failed-install" || true
+    qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff -f' >> "${QGA_LOG}" 2>&1 || true
+    wait_qemu_exit 120 || true
+    read_grubenv "after-failed-install" || true
     return 1
   fi
   record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+  live_grubenv "after-install" || true
   if [[ "${SCENARIO}" == t4 ]]; then
     prepare_session_fixture || return 1
   fi
@@ -344,6 +402,9 @@ check_hidden_boot() {
   read_grubenv "before-${label}" || true
   boot_installed "${label}"
   wait_booted "${label}" || return 1
+  guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv /boot/grub2/grubenv list" || true
+  BOOTED_ENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-guest-${label}.txt")"
+  record INFO "grubenv ${label} (booted guest: file + grub2-editenv list): ${BOOTED_ENV_VALUES}"
   if menu_seen "${BOOT_SERIAL}"; then
     record FAIL "${label}: GRUB menu was drawn on serial (expected hidden)"
   else
@@ -391,8 +452,8 @@ scenario_t4() {
   sleep 5; qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true
   if menu_seen "${BOOT_SERIAL}"; then record FAIL "boot1: menu drawn on an install-fresh boot"; fi
   read_grubenv "after-boot1-reset" || true
-  grubenv_has boot_success=0 && record PASS "boot1: GRUB save_env reset boot_success=0 on the ESP" ||
-    record FAIL "boot1: boot_success was not reset by GRUB (save_env on ESP)"
+  grubenv_has boot_success=0 && record PASS "boot1: GRUB save_env reset boot_success=0 in the btrfs grubenv" ||
+    record FAIL "boot1: boot_success was not reset by GRUB (save_env on btrfs grubenv)"
   # (b) boot 2 must show the menu; then a normal boot with a desktop session.
   boot_installed boot2
   if wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then
@@ -410,12 +471,18 @@ scenario_t4() {
     journalctl -b --no-pager -o cat 2>/dev/null | grep -iE 'grub-boot-success|boot.?success|set-bootflag' | tail -n 20" || true
   power_off
   read_grubenv "after-boot2-session" || true
-  grubenv_has boot_success=1 && record PASS "boot2: session marked boot_success=1 on the ESP grubenv" ||
-    record FAIL "boot2: boot_success=1 not written to the ESP grubenv after the session"
+  grubenv_has boot_success=1 && record PASS "boot2: session marked boot_success=1 in the btrfs grubenv" ||
+    record FAIL "boot2: boot_success=1 not written to the btrfs grubenv after the session"
   check_hidden_boot boot3
-  guest 60 "ls -la /boot/grub2/grubenv; stat -c '%F' /boot/grub2/grubenv" || true
-  grep -aE "symbolic link|regular file" "${QGA_LOG}" | tail -n 2 | while read -r line; do record INFO "boot3 /boot/grub2/grubenv: ${line}"; done
   power_off
+  # Step 6: grub-boot-success / grub2-set-bootflag must not have turned the
+  # grubenv into something else or dropped the btrfs env_block.
+  read_grubenv "after-boot3" || true
+  [[ "$(head -n 1 "${RUN_DIR}/grubenv-guest-boot3.txt")" == regular* ]] &&
+    record PASS "boot3: /boot/grub2/grubenv is still a regular file" ||
+    record FAIL "boot3: /boot/grub2/grubenv is no longer a regular file"
+  [[ " ${BOOTED_ENV_VALUES} " == *" env_block=512+1 "* ]] && record PASS "boot3: grubenv still has env_block" ||
+    record FAIL "boot3: grubenv lost env_block after grub-boot-success/set-bootflag"
 }
 
 info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
@@ -431,12 +498,14 @@ if boot_live_and_install; then
   case "${SCENARIO}" in
     t1)
       read_grubenv "after-install" || true
-      grubenv_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
+      live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing for a single-system install"
+      live_has env_block=512+1 && record PASS "install: grubenv has env_block (512+1)" ||
+        record FAIL "install: grubenv has no env_block"
       check_hidden_boot boot1 && power_off ;;
     t2|t3)
       read_grubenv "after-install" || true
-      grubenv_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
+      live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"
       check_windows_entry boot1 ;;
     t4) scenario_t4 ;;

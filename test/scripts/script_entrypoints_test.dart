@@ -115,7 +115,7 @@ void main() {
         'qemu-fake-windows-esp.sh',
         'rpm -Uvh --force --nodeps',
         'hostshare',
-        'mtype -i',
+        'env_block',
         'system_reset',
         'Shell>',
         'RO_ASD_TEST_ISO',
