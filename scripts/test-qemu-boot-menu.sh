@@ -323,6 +323,12 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
   grep -a '^RO_DRIVER' "${QGA_LOG}" > "${RUN_DIR}/driver-qga.log" || true
   if [[ ${status} -eq 0 ]]; then
     record PASS "install: $(grep -a 'INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+  elif grep -aq 'progress stage=9' "${RUN_DIR}/driver-qga.log" &&
+      grep -aq 'RO_DRIVER FAIL' "${RUN_DIR}/driver-qga.log"; then
+    # Stages 1-8 (incl. post-install validation) passed and only the cleanup
+    # stage failed: keep the failure on record but still grade the boot.
+    record FAIL "install: stage 9 (cleanup) failed after stages 1-8 succeeded: $(grep -aE 'FAIL' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+    record INFO "install: continuing to the boot checks; mounts left behind are in mount-watch.log"
   else
     record FAIL "install: $(grep -aE 'FAIL|INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
     # Evidence for a failed install: what is still mounted, then flush and
