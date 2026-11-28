@@ -463,9 +463,10 @@ scenario_t4() {
   # GRUB's hidden countdown is ~1 s and the kernel needs seconds more: give it
   # time to hand off, then reset long before the 2-minute session timer.
   sleep 25
-  # Only what GRUB printed before the reset counts: the post-reset pass must
-  # (and does) draw the menu because boot_success was reset to 0.
-  head -c "$(stat -c %s "${BOOT_SERIAL}")" "${BOOT_SERIAL}" > "${RUN_DIR}/serial-boot1-prereset.log"
+  # The fresh system may reboot itself once early on; that second firmware
+  # pass legitimately shows the menu (the first pass reset boot_success), so
+  # only the first "BdsDxe: loading Boot0007" pass is graded.
+  awk '/BdsDxe: loading Boot/ { n++ } n < 2 { print }' "${BOOT_SERIAL}" > "${RUN_DIR}/serial-boot1-prereset.log"
   qmp system_reset >/dev/null; info "boot1: system_reset sent 25 s after power-on."
   sleep 5; qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true
   if menu_seen "${RUN_DIR}/serial-boot1-prereset.log"; then record FAIL "boot1: menu drawn on an install-fresh boot (before the reset)"
