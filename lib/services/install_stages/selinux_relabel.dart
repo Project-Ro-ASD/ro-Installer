@@ -1,0 +1,118 @@
+import 'stage_context.dart';
+
+/// How the target gets its SELinux labels. [firstBoot] costs the user one
+/// extra automatic restart during the first start.
+enum SelinuxRelabel { done, firstBoot }
+
+const _marker = '/mnt/.autorelabel';
+const noAutorelabelCheck = '[ ! -e $_marker ] && [ ! -L $_marker ]';
+
+/// Kernel and tmpfs views bound into the target, and the ESP: FAT has no
+/// labels, and a retained ESP must never be walked.
+const _excluded = ['/proc', '/sys', '/dev', '/run', '/tmp', '/boot/efi'];
+final _policyName = RegExp(r'^[a-z][a-z0-9_-]{0,31}$');
+
+/// Relabels the whole target in its own namespace, like Anaconda does, and
+/// proves it with a dry run. Must run after every other write into the target.
+///
+/// Any doubt (no policy, no tool, failure, a non-empty dry run) leaves the tree
+/// as it is and asks the first boot to relabel instead. selinuxfs is present
+/// because stage 6 binds /sys recursively; without it setfiles is expected to
+/// fail its context checks, which ends in the same fallback.
+///
+/// Returns null only if the marker could not be written either.
+Future<SelinuxRelabel?> relabelTarget(StageContext ctx) async {
+  String? problem;
+  try {
+    problem = await _relabel(ctx);
+  } catch (_) {
+    problem = 'komut çalıştırılamadı';
+  }
+  if (problem == null) {
+    ctx.log('✓ SELinux etiketleri hedefte yazıldı ve doğrulandı.');
+    return ctx.selinuxRelabel = SelinuxRelabel.done;
+  }
+  ctx.log(
+    'UYARI: SELinux etiketleri hedefte yazılamadı ($problem); ilk açılışta '
+    'yazılacak ve sistem bir kez kendiliğinden yeniden başlayacak.',
+  );
+  final marked = await ctx.runCmd(
+    'touch',
+    [_marker],
+    ctx.log,
+    isMock: ctx.isMock,
+  );
+  return ctx.selinuxRelabel = marked ? SelinuxRelabel.firstBoot : null;
+}
+
+/// Null on success, otherwise a fixed reason. Never file names or tool output.
+Future<String?> _relabel(StageContext ctx) async {
+  final config = await ctx.commandRunner.run('cat', [
+    '/mnt/etc/selinux/config',
+  ], isMock: ctx.isMock);
+  if (!config.started || config.exitCode != 0) return 'ayar okunamadı';
+  final types = config.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.startsWith('SELINUXTYPE='))
+      .map((line) => line.substring('SELINUXTYPE='.length))
+      .toList();
+  if (types.length != 1 || !_policyName.hasMatch(types.single)) {
+    return 'SELINUXTYPE geçersiz';
+  }
+  final contexts = '/etc/selinux/${types.single}/contexts/files/file_contexts';
+  if (!await ctx.runCmd(
+    'test',
+    ['-s', '/mnt$contexts'],
+    ctx.log,
+    isMock: ctx.isMock,
+  )) {
+    return 'etiket dosyası yok';
+  }
+  List<String> arguments({required bool dryRun}) => [
+    '/mnt',
+    'setfiles',
+    if (dryRun) ...['-n', '-v'],
+    '-F',
+    '-T',
+    '0',
+    for (final path in _excluded) ...['-e', path],
+    contexts,
+    '/',
+  ];
+  const timeout = Duration(minutes: 10);
+  final written = await ctx.commandRunner.run(
+    'chroot',
+    arguments(dryRun: false),
+    isMock: ctx.isMock,
+    timeout: timeout,
+  );
+  if (!written.started || written.exitCode != 0) {
+    return 'setfiles çıkış kodu ${written.started ? written.exitCode : 'yok'}';
+  }
+  final check = await ctx.commandRunner.run(
+    'chroot',
+    arguments(dryRun: true),
+    isMock: ctx.isMock,
+    timeout: timeout,
+  );
+  if (!check.started || check.exitCode != 0) {
+    return 'doğrulama çıkış kodu ${check.started ? check.exitCode : 'yok'}';
+  }
+  if (check.stdout.trim().isNotEmpty || check.stderr.trim().isNotEmpty) {
+    final count = check.stdout.trim().isEmpty
+        ? 0
+        : check.stdout.trim().split('\n').length;
+    return 'doğrulamada $count dosyanın etiketi farklı veya uyarı var';
+  }
+  // The live root may carry a marker of its own; it would cause the restart.
+  for (final (command, args) in [
+    ('rm', ['-f', _marker]),
+    ('sh', ['-c', noAutorelabelCheck]),
+  ]) {
+    if (!await ctx.runCmd(command, args, ctx.log, isMock: ctx.isMock)) {
+      return 'eski işaret silinemedi';
+    }
+  }
+  return null;
+}

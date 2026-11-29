@@ -462,7 +462,9 @@ Session=keep-nested-group
         ]),
         isTrue,
       );
-      expect(runner.wasCalledWith('touch', ['/mnt/.autorelabel']), isTrue);
+      // Labels are written by stage 9, after the last write of every stage.
+      expect(commands, isNot(contains('autorelabel')));
+      expect(commands, isNot(contains('setfiles')));
       expect(
         runner.wasCalledWith('chroot', [
           '/mnt',

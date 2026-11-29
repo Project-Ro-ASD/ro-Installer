@@ -876,6 +876,16 @@ const _schemaJson = r'''
         "int",
         0,
         64
+      ],
+      "selinuxRelabel": [
+        "nullable",
+        [
+          "enum",
+          [
+            "done",
+            "firstBoot"
+          ]
+        ]
       ]
     }
   }

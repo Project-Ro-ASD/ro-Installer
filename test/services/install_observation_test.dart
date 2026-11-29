@@ -2,6 +2,7 @@ import 'package:ro_installer/services/install_preflight.dart';
 import 'dart:convert';
 import 'package:test/test.dart';
 import 'package:ro_installer/services/install_observation.dart';
+import 'package:ro_installer/services/install_stages/selinux_relabel.dart';
 import 'package:ro_installer/services/install_service.dart';
 import 'package:ro_installer/services/session_report.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
@@ -211,11 +212,16 @@ void main() {
       primary: null,
       cleanup: true,
       remaining: 0,
-      boot: const BootReport(hidden: false, otherSystems: 2),
+      boot: const BootReport(
+        hidden: false,
+        otherSystems: 2,
+        selinuxRelabel: SelinuxRelabel.firstBoot,
+      ),
     );
     expect(events.last['outcome']['boot'], {
       'menu': 'visible',
       'otherSystems': 2,
+      'selinuxRelabel': 'firstBoot',
     });
   });
   test('finish without stage 8 reports no boot state', () async {

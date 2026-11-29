@@ -219,6 +219,7 @@ void main() {
       expect(SessionReport.parse(valid)!.json['boot'], {
         'menu': 'hidden',
         'otherSystems': 0,
+        'selinuxRelabel': 'done',
       });
       for (final invalid in [
         {...valid, 'stdout': 'SECRET_SENTINEL'},
@@ -228,15 +229,32 @@ void main() {
         {...valid, 'primaryError': 'SECRET_SENTINEL'},
         {
           ...valid,
-          'boot': {'menu': 'auto', 'otherSystems': 0},
+          'boot': {'menu': 'auto', 'otherSystems': 0, 'selinuxRelabel': null},
         },
         {
           ...valid,
-          'boot': {'menu': 'hidden', 'otherSystems': '1'},
+          'boot': {
+            'menu': 'hidden',
+            'otherSystems': 0,
+            'selinuxRelabel': 'yes',
+          },
         },
         {
           ...valid,
-          'boot': {'menu': 'hidden', 'otherSystems': 1, 'extra': 1},
+          'boot': {
+            'menu': 'hidden',
+            'otherSystems': '1',
+            'selinuxRelabel': null,
+          },
+        },
+        {
+          ...valid,
+          'boot': {
+            'menu': 'hidden',
+            'otherSystems': 1,
+            'selinuxRelabel': null,
+            'extra': 1,
+          },
         },
       ]) {
         expect(SessionReport.parse(invalid), isNull);

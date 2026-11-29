@@ -1,12 +1,19 @@
+import 'install_stages/selinux_relabel.dart';
 import 'session_report.dart';
 
 typedef ObservationSink = Future<void> Function(Map<String, dynamic> request);
 
-/// Verified boot menu state recorded once stage 8 has passed.
+/// Verified boot menu state recorded once stage 8 has passed, and the label
+/// path stage 9 took (null when it did not get that far).
 class BootReport {
-  const BootReport({required this.hidden, required this.otherSystems});
+  const BootReport({
+    required this.hidden,
+    required this.otherSystems,
+    this.selinuxRelabel,
+  });
   final bool hidden;
   final int otherSystems;
+  final SelinuxRelabel? selinuxRelabel;
   String get menu => hidden ? 'hidden' : 'visible';
 }
 
@@ -154,7 +161,11 @@ class InstallObservation {
       'engineDurationMs': duration,
       'boot': boot == null
           ? null
-          : {'menu': boot.menu, 'otherSystems': boot.otherSystems},
+          : {
+              'menu': boot.menu,
+              'otherSystems': boot.otherSystems,
+              'selinuxRelabel': boot.selinuxRelabel?.name,
+            },
     };
     if (validSchema(outcome, ['object', 'outcome'])) {
       await _send({'op': 'outcome', 'outcome': outcome});

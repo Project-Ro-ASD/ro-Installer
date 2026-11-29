@@ -100,15 +100,16 @@ class RecordTests(unittest.TestCase):
         base=dict(terminalStatus='failed',failedStage=9,lastSuccessfulStage=8,
           primaryError='STAGE_9_FAILED',cleanupStatus='success',remainingResources=0,engineDurationMs=9)
         rec=self.recorder()
-        self.assertTrue(rec.outcome({**base,'boot':{'menu':'hidden','otherSystems':0}}))
-        self.assertEqual(rec.report['boot'],{'menu':'hidden','otherSystems':0})
+        self.assertTrue(rec.outcome({**base,'boot':{'menu':'hidden','otherSystems':0,'selinuxRelabel':'done'}}))
+        self.assertEqual(rec.report['boot'],{'menu':'hidden','otherSystems':0,'selinuxRelabel':'done'})
         self.assertTrue(r.valid_report(rec.report) or rec.report['terminalStatus']!='success')
         self.assertIsNone(self.recorder().report['boot'])
     def test_boot_report_rejects_unknown_menu_and_extra_fields(self):
         base=dict(terminalStatus='failed',failedStage=9,lastSuccessfulStage=8,
           primaryError='STAGE_9_FAILED',cleanupStatus='success',remainingResources=0,engineDurationMs=9)
-        for boot in [{'menu':'auto','otherSystems':0},{'menu':'hidden','otherSystems':-1},
-                     {'menu':'hidden','otherSystems':True},{'menu':'hidden','otherSystems':0,'x':1},{'menu':'hidden'}]:
+        for boot in [{'menu':'auto','otherSystems':0,'selinuxRelabel':None},{'menu':'hidden','otherSystems':-1,'selinuxRelabel':None},{'menu':'hidden','otherSystems':0},
+                     {'menu':'hidden','otherSystems':0,'selinuxRelabel':'yes'},
+                     {'menu':'hidden','otherSystems':True,'selinuxRelabel':None},{'menu':'hidden','otherSystems':0,'selinuxRelabel':None,'x':1},{'menu':'hidden'}]:
             rec=self.recorder();self.assertFalse(rec.outcome({**base,'boot':boot}))
             self.assertEqual(rec.report['logError'],'LOG_SCHEMA_INVALID')
     def test_unknown_fields_secret_and_wrong_types_rejected(self):

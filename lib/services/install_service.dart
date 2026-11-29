@@ -373,7 +373,8 @@ class InstallService {
     var stagesSucceeded = false;
     var cleanupStageEntered = false;
     String? primaryFailure;
-    BootReport? bootReport;
+    StageContext? stageContext;
+    var stage8Passed = false;
     Future<void> diagnostics() async {
       try {
         await observation.span(
@@ -454,6 +455,7 @@ class InstallService {
           await beforeFirstMutation?.call();
         },
       );
+      stageContext = ctx;
       _contextObserver?.call(ctx);
 
       if (!await observation.span(
@@ -515,12 +517,7 @@ class InstallService {
           return false;
         }
         stageDone(index, result);
-        if (index == 8) {
-          bootReport = BootReport(
-            hidden: bootMenuHidden,
-            otherSystems: retainedSystems.length,
-          );
-        }
+        if (index == 8) stage8Passed = true;
         return true;
       }
 
@@ -620,12 +617,19 @@ class InstallService {
         primaryFailure:
             primaryFailure ?? (stagesSucceeded ? null : 'SESSION_REJECTED'),
         cleanup: cleanup,
+        selinuxRelabel: stageContext?.selinuxRelabel,
       );
       await observation.finish(
         success: stagesSucceeded && lastOutcome!.success,
         primary: lastOutcome!.primaryFailure,
         cleanup: cleanup.success,
-        boot: bootReport,
+        boot: stage8Passed
+            ? BootReport(
+                hidden: bootMenuHidden,
+                otherSystems: retainedSystems.length,
+                selinuxRelabel: stageContext?.selinuxRelabel,
+              )
+            : null,
         remaining: cleanup.success
             ? 0
             : cleanup.remaining.isEmpty

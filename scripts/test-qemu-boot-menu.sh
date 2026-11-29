@@ -278,6 +278,10 @@ live_grubenv() {
     echo '### grub2-editenv list'; grub2-editenv \$t/grub2/grubenv list
     echo '### boot'; ls -la \$t \$t/loader/entries; df -k \$t
     echo '### bls'; grep -hE '^(version|linux|initrd) ' \$t/loader/entries/*.conf
+    umount \$t
+    root=\$(lsblk -nrpo NAME,PARTLABEL /dev/vda | awk '\$2==\"RoASD_Root\"{print \$1}')
+    mount -o ro,subvol=root \"\$root\" \$t || exit 1
+    if [ -e \$t/.autorelabel ]; then echo 'AUTORELABEL present'; else echo 'AUTORELABEL absent'; fi
     umount \$t" || { record FAIL "${label}: the installed /boot could not be read in the live guest (see ${out})"; return 1; }
   GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
   record INFO "grubenv ${label} (file, from the live guest): ${GRUBENV_FILE_VALUES}"
@@ -294,6 +298,11 @@ live_grubenv() {
     record PASS "${label}: ESP 512 MiB vfat, /boot 2 GiB ext4 and Btrfs root present"
   else
     record FAIL "${label}: partition layout differs from ESP / ext4 /boot / Btrfs root (see ${out})"
+  fi
+  if grep -aqx 'AUTORELABEL absent' "${out}"; then
+    record PASS "${label}: labels were written during the install (no /.autorelabel)"
+  else
+    record FAIL "${label}: /.autorelabel is left; the first boot would restart itself"
   fi
   if grep -aE '^(linux|initrd) ' "${out}" | tr ' ' '\n' | grep -aqE '^/(boot|root)(/|$)'; then
     record FAIL "${label}: a BLS entry names a path below /boot or /root"
@@ -480,6 +489,13 @@ check_hidden_boot() {
   guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv - list" || true
   BOOTED_ENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-guest-${label}.txt")"
   record INFO "grubenv ${label} (booted guest: file + grub2-editenv list): ${BOOTED_ENV_VALUES}"
+  local passes
+  passes="$(grep -ac 'BdsDxe: starting Boot' "${BOOT_SERIAL}" || true)"
+  if [[ "${passes}" == 1 ]]; then
+    record PASS "${label}: one firmware pass (no automatic restart)"
+  else
+    record FAIL "${label}: ${passes} firmware passes on serial (expected 1)"
+  fi
   check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
   if sed -n 2p "${RUN_DIR}/grubenv-guest-${label}.txt" | grep -qE '^/dev/vda[0-9]+ ext4 /boot$'; then
     record PASS "${label}: /boot is the ext4 partition"

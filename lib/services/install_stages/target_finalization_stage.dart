@@ -401,10 +401,6 @@ EOF
       if (failure != null) return failure;
     }
 
-    failure = await _requireCommand(ctx, 'touch', [
-      '/mnt/.autorelabel',
-    ], 'SELinux autorelabel işareti oluşturulamadı.');
-    if (failure != null) return failure;
     return StageResult.ok(
       ctx.t(
         'stage_result_target_finalization_done',

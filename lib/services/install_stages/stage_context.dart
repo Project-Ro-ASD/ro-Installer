@@ -9,6 +9,7 @@ import 'dart:convert';
 import '../command_runner.dart';
 import '../mount_session.dart';
 import '../install_localizer.dart';
+import 'selinux_relabel.dart';
 
 /// A started GPT worker can fail transiently while kernel partition nodes settle.
 final class FreeSpaceProbeNotReady implements Exception {
@@ -85,6 +86,9 @@ class StageContext {
 
   /// Whether the boot menu may stay hidden (no retained or unknown systems).
   final bool bootMenuHidden;
+
+  /// Set by stage 9; null while nothing was decided.
+  SelinuxRelabel? selinuxRelabel;
   CreatedManualLayout? _createdManualLayout;
   CreatedManualLayout? get createdManualLayout => _createdManualLayout;
   bool get reusesEsp => approvedManualPlan?.plan.esp.formatOnInstall == false;
