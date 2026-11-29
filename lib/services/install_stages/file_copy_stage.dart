@@ -93,7 +93,16 @@ class FileCopyStage {
 
     final rsyncArgs = mainCopyArguments(dynamicExcludes);
 
-    if (!await _copy(ctx, 'copy.main', rsyncArgs)) {
+    // rsync exit 24 = "some source files vanished" (the live session deletes
+    // temp files while copying). It is accepted for the main copy ONLY, and
+    // only because the required-file verification below still runs; every
+    // other non-zero code (23 partial transfer etc.) stays a failure.
+    if (!await _copy(
+      ctx,
+      'copy.main',
+      rsyncArgs,
+      allowedExitCodes: const [0, 24],
+    )) {
       return StageResult.fail(
         'Ana dosya aktarımı başarısız; eksik veya kısmi kopya kabul edilmedi.',
       );
@@ -169,8 +178,9 @@ class FileCopyStage {
   Future<bool> _copy(
     StageContext ctx,
     String operation,
-    List<String> args,
-  ) async {
+    List<String> args, {
+    List<int> allowedExitCodes = const [0],
+  }) async {
     final observer = ctx.observation;
     final parser = RsyncProgressParser(
       operation == 'copy.main' ? 'main' : 'efi',
@@ -186,11 +196,23 @@ class FileCopyStage {
     }
 
     if (observer == null) {
-      return _runChecked(ctx, 'rsync', args, onOutput: sample);
+      return _runChecked(
+        ctx,
+        'rsync',
+        args,
+        onOutput: sample,
+        allowedExitCodes: allowedExitCodes,
+      );
     }
     return observer.span(
       operation,
-      () => _runChecked(ctx, 'rsync', args, onOutput: sample),
+      () => _runChecked(
+        ctx,
+        'rsync',
+        args,
+        onOutput: sample,
+        allowedExitCodes: allowedExitCodes,
+      ),
       success: (ok) => ok,
     );
   }
@@ -200,6 +222,7 @@ class FileCopyStage {
     String cmd,
     List<String> args, {
     void Function(String)? onOutput,
+    List<int> allowedExitCodes = const [0],
   }) async {
     try {
       // Raw filenames/stderr can contain secrets. Report only the fixed
@@ -209,7 +232,7 @@ class FileCopyStage {
         args,
         onOutput ?? (_) {},
         isMock: ctx.isMock,
-        allowedExitCodes: const [0],
+        allowedExitCodes: allowedExitCodes,
       );
     } catch (_) {
       return false;

@@ -159,7 +159,7 @@ void main() {
     },
   );
 
-  for (final code in [23, 1, 11, 12, 24, 30]) {
+  for (final code in [23, 1, 11, 12, 30]) {
     test('main rsync exit $code fails before secondary writes', () async {
       final fake = healthyRunner()
         ..addResponseForCommand(
@@ -178,6 +178,45 @@ void main() {
       );
     });
   }
+  test(
+    'main rsync exit 24 (vanished live files) passes only with verification',
+    () async {
+      final fake = healthyRunner()
+        ..addResponseForCommand('rsync', exitCode: 24, stderr: 'vanished');
+      final result = await stage.execute(context(fake));
+      expect(result.success, isTrue);
+      // Both the main and EFI copies ran; required files were verified.
+      expect(fake.commandLog.where((c) => c.command == 'rsync'), hasLength(2));
+      for (final path in requiredFiles) {
+        expect(fake.wasCalledWith('test', ['-s', '/mnt$path']), isTrue);
+      }
+    },
+  );
+  for (final path in requiredFiles) {
+    test('main rsync exit 24 with missing destination $path fails', () async {
+      final fake = healthyRunner()
+        ..addResponseForCommand('rsync', exitCode: 24)
+        ..addResponse('test', ['-s', '/mnt$path'], exitCode: 1);
+      final result = await stage.execute(context(fake));
+      expect(result.success, isFalse);
+      expect(result.message, contains(path));
+    });
+  }
+  test('EFI rsync exit 24 is still a failure', () async {
+    final fake = healthyRunner()
+      ..addResponse('rsync', [
+        '-aA',
+        '--numeric-ids',
+        '--no-xattrs',
+        '--info=progress2,stats2',
+        '--no-human-readable',
+        '/boot/efi/',
+        '/mnt/boot/efi/',
+      ], exitCode: 24);
+    final result = await stage.execute(context(fake));
+    expect(result.success, isFalse);
+    expect(result.message, contains('EFI dosya aktarımı'));
+  });
   test(
     'main rsync not started is failure even with synthetic exit 0',
     () async {
