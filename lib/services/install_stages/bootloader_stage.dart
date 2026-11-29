@@ -12,8 +12,11 @@ while IFS="$(printf '\t')" read -r kver image; do
   echo "Preparing BLS entry for kernel: $kver"
   initrd="/boot/initramfs-$kver.img"
   [ -f "$initrd" ] && [ -s "$initrd" ] && [ -r "$initrd" ] && [ ! -L "$initrd" ] || exit 1
+  # BOOT_ROOT, not --boot-path: the option also demands the XBOOTLDR partition
+  # type, which /boot deliberately does not have. Without either, kernel-install
+  # takes the ESP as its boot root, and a retained ESP must not be touched.
   # Fedora's dracut plugin skips regeneration when an initrd is supplied.
-  kernel-install add "$kver" "$image" "$initrd"
+  BOOT_ROOT=/boot kernel-install add "$kver" "$image" "$initrd"
   # Plugins may run depmod again with the inherited restrictive mask.
   # Only depmod gets 0022; kernel-install and all its other plugins keep 0077.
   (umask 022; exec depmod -a "$kver")
@@ -21,9 +24,6 @@ done <<CANDIDATES
 $candidates
 CANDIDATES
 ''';
-
-final bootloaderManualKernelInstallScript = bootloaderKernelInstallScript
-    .replaceAll('kernel-install add', 'kernel-install --boot-path=/boot add');
 
 const otherSystemsScriptPath = '/mnt/etc/grub.d/41_ro_other_systems';
 
@@ -362,9 +362,7 @@ EOF
       '/mnt',
       'sh',
       '-c',
-      ctx.approvedManualPlan != null
-          ? bootloaderManualKernelInstallScript
-          : bootloaderKernelInstallScript,
+      bootloaderKernelInstallScript,
     ], 'kernel-install başarısız oldu.');
     if (kernelInstallResult != null) return kernelInstallResult;
 

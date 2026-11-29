@@ -6,6 +6,7 @@ import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_service.dart';
+import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
 import 'package:ro_installer/services/privileged_backend.dart';
 import '../support/prepared_source.dart';
 import 'protected_esp_session_test.dart' as e;
@@ -227,9 +228,7 @@ void main() {
         );
         expect(
           g.commandLog.any(
-            (c) => c.args.any(
-              (v) => v.contains('kernel-install --boot-path=/boot add'),
-            ),
+            (c) => c.args.any((v) => v == bootloaderKernelInstallScript),
           ),
           true,
         );
@@ -332,9 +331,7 @@ void main() {
     );
     expect(
       g.commandLog.where(
-        (c) => c.args.any(
-          (a) => a.contains('kernel-install --boot-path=/boot add'),
-        ),
+        (c) => c.args.any((a) => a.contains('kernel-install')),
       ),
       isEmpty,
     );

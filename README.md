@@ -532,10 +532,12 @@ namespace changes, foreign mounts and busy resources cannot produce success.
 The original full/free-space mount allowlists remain separate.
 
 The manual executor copies only the new `EFI/fedora` subtree when reusing an
-ESP. Kernel installation uses `--boot-path=/boot`, with boot entries inside the
-new root filesystem; protected mounts are checked before boot work and final
-validation. Writes outside the owned ESP subtree fail. Installed-system update
-policy is separate from this installation-time mount protection.
+ESP. In every mode `kernel-install` runs with `BOOT_ROOT=/boot`, so boot entries
+go to the separate ext4 `/boot`, never to the ESP; `--boot-path` is not used
+because it requires the XBOOTLDR partition type. Protected mounts are checked
+before boot work and final validation. Writes outside the owned ESP subtree
+fail. Installed-system update policy is separate from this installation-time
+mount protection.
 
 ### Manual installation (helper v2)
 

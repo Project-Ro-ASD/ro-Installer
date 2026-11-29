@@ -162,6 +162,7 @@ printf initramfs > "$2"
           : tool == 'kernel-install'
           ? r'''
 [ "$FAIL_TOOL" != kernel-install ] || exit 17
+printf '%s\n' "${BOOT_ROOT-unset}" >> "$CALL_LOG.boot-root"
 '''
           : 'exit 99\n';
       file.writeAsStringSync('''#!/bin/sh
@@ -196,7 +197,11 @@ $body
     }
   }
 
-  Future<ProcessResult> run(String script, {String failTool = ''}) {
+  Future<ProcessResult> run(
+    String script, {
+    String failTool = '',
+    Map<String, String> environment = const {},
+  }) {
     final redirected = script.replaceAllMapped(
       RegExp(r'/usr/lib/modules|/lib/modules|/boot'),
       (match) => '${root.path}${match[0]}',
@@ -208,8 +213,15 @@ $body
         'PATH': '${root.path}/bin:${Platform.environment['PATH']}',
         'CALL_LOG': '${root.path}/calls',
         'FAIL_TOOL': failTool,
+        ...environment,
       },
     );
+  }
+
+  /// What each kernel-install process really received as BOOT_ROOT.
+  List<String> get bootRoots {
+    final log = File('${root.path}/calls.boot-root');
+    return log.existsSync() ? log.readAsLinesSync() : [];
   }
 
   List<String> get calls => File('${root.path}/calls').existsSync()
@@ -243,6 +255,34 @@ void main() {
         expect(
           (await fixture.run(postInstallKernelImageValidationScript)).exitCode,
           isNot(0),
+        );
+      });
+    }
+    for (final inherited in <String, String>{
+      'none': '',
+      'ESP': '/boot/efi',
+    }.entries) {
+      test('every kernel-install gets BOOT_ROOT=/boot and no --boot-path '
+          '(inherited: ${inherited.key})', () async {
+        final fixture = KernelFixture();
+        addTearDown(fixture.dispose);
+        fixture.candidate('6.1-custom');
+        fixture.candidate('6.2-custom');
+        expect((await fixture.run(bootloaderDracutScript)).exitCode, 0);
+        final result = await fixture.run(
+          bootloaderKernelInstallScript,
+          environment: {
+            if (inherited.value.isNotEmpty) 'BOOT_ROOT': inherited.value,
+          },
+        );
+        expect(result.exitCode, 0);
+        expect(fixture.bootRoots, [
+          '${fixture.root.path}/boot',
+          '${fixture.root.path}/boot',
+        ]);
+        expect(
+          fixture.calls.where((line) => line.contains('--boot-path')),
+          isEmpty,
         );
       });
     }

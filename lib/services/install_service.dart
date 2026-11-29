@@ -418,8 +418,7 @@ class InstallService {
             }) {
               final String? operation = args.contains(bootloaderDracutScript)
                   ? 'bootloader.dracut'
-                  : (args.contains(bootloaderKernelInstallScript) ||
-                        args.contains(bootloaderManualKernelInstallScript))
+                  : args.contains(bootloaderKernelInstallScript)
                   ? 'bootloader.kernel-install'
                   : args.contains('grub2-mkconfig')
                   ? 'bootloader.grub-config'
