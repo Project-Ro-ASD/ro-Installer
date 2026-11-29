@@ -47,6 +47,7 @@ const windowsEntry =
     "menuentry 'Windows' --class windows --class os --id ro-os-$winGuid {\n"
     '\tinsmod part_gpt\n'
     '\tinsmod fat\n'
+    '\tunset ro_esp\n'
     '\tsearch --no-floppy --fs-uuid --set=ro_esp ABCD-1234\n'
     '\tchainloader (\$ro_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n'
     '}\n';
@@ -349,6 +350,43 @@ void main() {
           [system()],
         ),
         isNotEmpty,
+      );
+    });
+
+    test('verify requires ro_esp to be cleared before the search', () {
+      const unset = '\tunset ro_esp\n';
+      const search =
+          '\tsearch --no-floppy --fs-uuid --set=ro_esp ABCD-1234\n';
+      for (final body in [
+        windowsEntry.replaceFirst(unset, ''),
+        windowsEntry.replaceFirst('$unset$search', '$search$unset'),
+        '$unset${windowsEntry.replaceFirst(unset, '')}',
+        windowsEntry.replaceFirst(search, '$search$unset'),
+        windowsEntry.replaceFirst(search, '\tset ro_esp=hd0,gpt1\n$search'),
+        windowsEntry.replaceFirst(search, '$search\tset ro_esp=hd0,gpt1\n'),
+      ]) {
+        expect(
+          verifyOtherSystemsInGrubCfg(cfgWith(body), [system()]).join(),
+          contains('ro_esp'),
+          reason: body,
+        );
+      }
+    });
+
+    test('every entry clears ro_esp, so none inherits the previous device', () {
+      final script = renderOtherSystemsScript([
+        system(),
+        system(
+          disk: '/dev/sda',
+          partitionGuid: otherGuid,
+          espUuid: 'BEEF-0001',
+        ),
+      ]);
+      expect(
+        RegExp(
+          r'\tunset ro_esp\n\tsearch [^\n]*--set=ro_esp ',
+        ).allMatches(script).length,
+        2,
       );
     });
 

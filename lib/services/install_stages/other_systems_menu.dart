@@ -104,10 +104,15 @@ List<String> menuIds(List<DetectedSystem> systems) =>
 /// A named variable, never `root`: after a refused chainload GRUB returns to
 /// the menu with `root` still changed, and Ro-ASD's own entries, whose paths
 /// have no device, would no longer be found.
+///
+/// Cleared first: a search that finds nothing leaves the variable alone, and
+/// the device of a previously tried entry would start the wrong system.
+const _unsetLine = 'unset ro_esp';
 String _searchLine(OtherSystemFields s) =>
     'search --no-floppy --fs-uuid --set=ro_esp ${s.espUuid}';
 String _chainloaderLine(OtherSystemFields s) =>
     'chainloader (\$ro_esp)${s.loaderPath}';
+final _espChange = RegExp(r'--set=ro_esp\b|^(un)?set\s+ro_esp\b');
 final _rootChange = RegExp(r'--set=root\b|^set\s+root=');
 
 /// `/etc/grub.d/41_ro_other_systems` content: static chainload entries.
@@ -128,6 +133,7 @@ String renderOtherSystemsScriptFromFields(List<OtherSystemFields> systems) {
       ..write('--id ${ids[i]} {\n')
       ..write('\tinsmod part_gpt\n')
       ..write('\tinsmod fat\n')
+      ..write('\t$_unsetLine\n')
       ..write('\t${_searchLine(s)}\n')
       ..write('\t${_chainloaderLine(s)}\n')
       ..write('}\n');
@@ -167,6 +173,12 @@ List<String> verifyOtherSystemsInGrubCfg(
       errors.add('Missing chainloader line in ${ids[i]}: $chainloader');
     } else if (chainloaderAt < searchAt) {
       errors.add('Chainloader before the ESP search in ${ids[i]}.');
+    }
+    final espLines = block.where(_espChange.hasMatch).toList();
+    if (espLines.length != 2 ||
+        espLines[0] != _unsetLine ||
+        !espLines[1].startsWith('search ')) {
+      errors.add('Entry ${ids[i]} must clear and search ro_esp exactly once.');
     }
     if (block.any(_rootChange.hasMatch)) {
       errors.add('Entry ${ids[i]} changes the global GRUB root.');
