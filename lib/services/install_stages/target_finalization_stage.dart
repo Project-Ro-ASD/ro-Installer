@@ -245,8 +245,12 @@ class TargetFinalizationStage {
       '/mnt/sys',
     ], '/mnt/sys için rslave ayarı uygulanamadı.');
     if (failure != null) return failure;
+    // /run is bound NON-recursively: the live session's per-user mounts
+    // (/run/user/UID, the xdg-document-portal fuse mount) must not be dragged
+    // into the target, where cleanup cannot unmount them. The chroot tools only
+    // need plain files/sockets under /run (udev, lvm, lock dirs).
     failure = await _requireCommand(ctx, 'mount', [
-      '--rbind',
+      '--bind',
       '/run',
       '/mnt/run',
     ], '/run bağı hedef sisteme aktarılamadı.');

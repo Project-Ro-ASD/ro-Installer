@@ -115,10 +115,13 @@ class MountGraph extends FakeCommandRunner {
           started: true,
         );
       }
-      if (args.first == '--rbind') {
+      if (args.first == '--rbind' || args.first == '--bind') {
+        final recursive = args.first == '--rbind';
         final original = rows
             .where(
-              (r) => r.target == args[1] || r.target.startsWith('${args[1]}/'),
+              (r) =>
+                  r.target == args[1] ||
+                  (recursive && r.target.startsWith('${args[1]}/')),
             )
             .toList();
         for (final row in original) {

@@ -126,6 +126,43 @@ void main() {
     },
   );
   test(
+    '/run is bound non-recursively so live per-user fuse mounts are not owned',
+    () async {
+      final g = MountGraph();
+      g.add(
+        '/run/user/1000/doc',
+        device: '0:50',
+        root: '/',
+        type: 'fuse.portal',
+        source: 'portal',
+      );
+      final s = await ready(g);
+      await root(s);
+      expect(await s.mount(['--rbind', '/run', '/mnt/run']), isFalse);
+      final g2 = MountGraph();
+      g2.add(
+        '/run/user/1000/doc',
+        device: '0:50',
+        root: '/',
+        type: 'fuse.portal',
+        source: 'portal',
+      );
+      final s2 = await ready(g2);
+      await root(s2);
+      expect(await s2.mount(['--bind', '/run', '/mnt/run']), isTrue);
+      expect(await s2.mount(['--make-rprivate', '/mnt/run']), isTrue);
+      expect(
+        g2.rows
+            .where((r) => r.target.startsWith('/mnt/run'))
+            .map((r) => r.target),
+        ['/mnt/run'],
+      );
+      expect(await s2.mount(['--bind', '/home', '/mnt/home']), isFalse);
+      expect((await s2.cleanup()).success, isTrue);
+      expect(g2.rows.any((r) => r.target.startsWith('/mnt')), isFalse);
+    },
+  );
+  test(
     'mount throws after creating resource: snapshot still permits safe cleanup',
     () async {
       final g = MountGraph();

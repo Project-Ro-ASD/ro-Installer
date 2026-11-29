@@ -409,7 +409,11 @@ Session=keep-nested-group
       }
       for (final mount in ['dev', 'proc', 'sys', 'run']) {
         expect(
-          runner.wasCalledWith('mount', ['--rbind', '/$mount', '/mnt/$mount']),
+          runner.wasCalledWith('mount', [
+            mount == 'run' ? '--bind' : '--rbind',
+            '/$mount',
+            '/mnt/$mount',
+          ]),
           isTrue,
         );
         expect(

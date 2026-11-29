@@ -612,10 +612,13 @@ class VerifiedMountSession implements MountSession {
     if (!_verified || _attempted || _unsafe || _disk == null) return false;
     final target = args.isEmpty ? '' : args.last;
     final private = args.length == 2 && args.first == '--make-rprivate';
+    // /run is bound non-recursively: importing live per-user submounts
+    // (fuse portal) would create mounts this session cannot unmount.
     final bind =
         args.length == 3 &&
-        args.first == '--rbind' &&
-        const ['/dev', '/proc', '/sys', '/run'].contains(args[1]) &&
+        ((args.first == '--rbind' &&
+                const ['/dev', '/proc', '/sys'].contains(args[1])) ||
+            (args.first == '--bind' && args[1] == '/run')) &&
         target == '/mnt${args[1]}';
     final tmp = args.join(' ') == '-t tmpfs tmpfs /mnt/tmp';
     final rootOptions = [
