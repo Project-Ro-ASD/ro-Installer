@@ -47,8 +47,8 @@ const windowsEntry =
     "menuentry 'Windows' --class windows --class os --id ro-os-$winGuid {\n"
     '\tinsmod part_gpt\n'
     '\tinsmod fat\n'
-    '\tsearch --no-floppy --fs-uuid --set=root ABCD-1234\n'
-    '\tchainloader /EFI/Microsoft/Boot/bootmgfw.efi\n'
+    '\tsearch --no-floppy --fs-uuid --set=ro_esp ABCD-1234\n'
+    '\tchainloader (\$ro_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n'
     '}\n';
 
 String cfgWith(String body, {String osProber = ''}) =>
@@ -85,7 +85,7 @@ void main() {
           "menuentry 'Ubuntu' --class gnu-linux --class os --id ro-os-$winGuid {\n",
         ),
       );
-      expect(script, contains('\tchainloader /EFI/ubuntu/shimx64.efi\n'));
+      expect(script, contains('\tchainloader (\$ro_esp)/EFI/ubuntu/shimx64.efi\n'));
     });
 
     test('test_duplicate_labels_get_disk_suffix', () {
@@ -264,9 +264,9 @@ void main() {
       expect(verifyOtherSystemsInGrubCfg(cfgWith(body), systems), []);
       // Swap the search lines: each one now only exists in the other block.
       final swapped = body
-          .replaceAll('--set=root ABCD-1234', '--set=root TMP')
-          .replaceAll('--set=root BEEF-0001', '--set=root ABCD-1234')
-          .replaceAll('--set=root TMP', '--set=root BEEF-0001');
+          .replaceAll('--set=ro_esp ABCD-1234', '--set=ro_esp TMP')
+          .replaceAll('--set=ro_esp BEEF-0001', '--set=ro_esp ABCD-1234')
+          .replaceAll('--set=ro_esp TMP', '--set=ro_esp BEEF-0001');
       final errors = verifyOtherSystemsInGrubCfg(cfgWith(swapped), systems);
       expect(errors.length, 2);
       expect(errors.join('\n'), contains('ro-os-$winGuid'));
@@ -275,14 +275,81 @@ void main() {
 
     test('verify rejects a search line placed after the entry block', () {
       final moved = windowsEntry.replaceFirst(
-        '\tsearch --no-floppy --fs-uuid --set=root ABCD-1234\n',
+        '\tsearch --no-floppy --fs-uuid --set=ro_esp ABCD-1234\n',
         '',
       );
       final errors = verifyOtherSystemsInGrubCfg(
-        cfgWith('${moved}search --no-floppy --fs-uuid --set=root ABCD-1234\n'),
+        cfgWith('${moved}search --no-floppy --fs-uuid --set=ro_esp ABCD-1234\n'),
         [system()],
       );
       expect(errors, isNotEmpty);
+    });
+
+    test('verify requires the chainloader line inside its own entry', () {
+      const line =
+          '\tchainloader (\$ro_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n';
+      for (final body in [
+        windowsEntry.replaceFirst(line, ''),
+        '${windowsEntry.replaceFirst(line, '')}$line',
+        windowsEntry.replaceFirst(r'($ro_esp)', ''),
+        windowsEntry.replaceFirst(r'($ro_esp)', r'($root)'),
+        windowsEntry.replaceFirst('bootmgfw.efi', 'other.efi'),
+      ]) {
+        expect(
+          verifyOtherSystemsInGrubCfg(cfgWith(body), [system()]).join(),
+          contains('chainloader'),
+          reason: body,
+        );
+      }
+    });
+
+    test('verify rejects an entry that changes the global root', () {
+      const search =
+          '\tsearch --no-floppy --fs-uuid --set=ro_esp ABCD-1234\n';
+      for (final extra in [
+        '\tsearch --no-floppy --fs-uuid --set=root ABCD-1234\n',
+        '\tset root=hd0,gpt1\n',
+        "\tset root='hd0,gpt1'\n",
+      ]) {
+        expect(
+          verifyOtherSystemsInGrubCfg(
+            cfgWith(windowsEntry.replaceFirst(search, '$search$extra')),
+            [system()],
+          ),
+          isNotEmpty,
+          reason: extra,
+        );
+      }
+      // The superseded form: global root plus a path without a device.
+      final old = windowsEntry
+          .replaceAll('--set=ro_esp', '--set=root')
+          .replaceAll(r'($ro_esp)', '');
+      expect(
+        verifyOtherSystemsInGrubCfg(cfgWith(old), [system()]),
+        isNotEmpty,
+      );
+      // Fedora's own entries may keep using root.
+      expect(
+        verifyOtherSystemsInGrubCfg(
+          'search --no-floppy --fs-uuid --set=root x\n${cfgWith(windowsEntry)}',
+          [system()],
+        ),
+        [],
+      );
+    });
+
+    test('verify rejects a chainloader placed before the search', () {
+      const search =
+          '\tsearch --no-floppy --fs-uuid --set=ro_esp ABCD-1234\n';
+      const chain =
+          '\tchainloader (\$ro_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n';
+      expect(
+        verifyOtherSystemsInGrubCfg(
+          cfgWith(windowsEntry.replaceFirst('$search$chain', '$chain$search')),
+          [system()],
+        ),
+        isNotEmpty,
+      );
     });
 
     test('verify detects missing ESP search line', () {

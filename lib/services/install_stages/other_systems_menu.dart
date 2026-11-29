@@ -101,6 +101,15 @@ List<String> menuLabels(List<DetectedSystem> systems) =>
 List<String> menuIds(List<DetectedSystem> systems) =>
     _ids(systems.map(_fieldsOf).toList());
 
+/// A named variable, never `root`: after a refused chainload GRUB returns to
+/// the menu with `root` still changed, and Ro-ASD's own entries, whose paths
+/// have no device, would no longer be found.
+String _searchLine(OtherSystemFields s) =>
+    'search --no-floppy --fs-uuid --set=ro_esp ${s.espUuid}';
+String _chainloaderLine(OtherSystemFields s) =>
+    'chainloader (\$ro_esp)${s.loaderPath}';
+final _rootChange = RegExp(r'--set=root\b|^set\s+root=');
+
 /// `/etc/grub.d/41_ro_other_systems` content: static chainload entries.
 String renderOtherSystemsScript(List<DetectedSystem> systems) =>
     renderOtherSystemsScriptFromFields(systems.map(_fieldsOf).toList());
@@ -119,8 +128,8 @@ String renderOtherSystemsScriptFromFields(List<OtherSystemFields> systems) {
       ..write('--id ${ids[i]} {\n')
       ..write('\tinsmod part_gpt\n')
       ..write('\tinsmod fat\n')
-      ..write('\tsearch --no-floppy --fs-uuid --set=root ${s.espUuid}\n')
-      ..write('\tchainloader ${s.loaderPath}\n')
+      ..write('\t${_searchLine(s)}\n')
+      ..write('\t${_chainloaderLine(s)}\n')
       ..write('}\n');
   }
   return out.toString();
@@ -143,13 +152,24 @@ List<String> verifyOtherSystemsInGrubCfg(
       errors.add('Menu entry ${ids[i]} found $count times (expected 1).');
       continue;
     }
-    // The ESP search must sit inside this entry's own block.
+    // Both lines must sit inside this entry's own block, search first.
     final start = lines.indexWhere(isEntry);
     final end = lines.indexOf('}', start + 1);
-    final search =
-        'search --no-floppy --fs-uuid --set=root ${systems[i].espUuid}';
-    if (end < 0 || !lines.sublist(start + 1, end).contains(search)) {
+    final block = end < 0 ? const <String>[] : lines.sublist(start + 1, end);
+    final search = _searchLine(_fieldsOf(systems[i]));
+    final chainloader = _chainloaderLine(_fieldsOf(systems[i]));
+    final searchAt = block.indexOf(search);
+    final chainloaderAt = block.indexOf(chainloader);
+    if (searchAt < 0) {
       errors.add('Missing ESP search line in ${ids[i]}: $search');
+    }
+    if (chainloaderAt < 0) {
+      errors.add('Missing chainloader line in ${ids[i]}: $chainloader');
+    } else if (chainloaderAt < searchAt) {
+      errors.add('Chainloader before the ESP search in ${ids[i]}.');
+    }
+    if (block.any(_rootChange.hasMatch)) {
+      errors.add('Entry ${ids[i]} changes the global GRUB root.');
     }
   }
   for (final l in lines) {

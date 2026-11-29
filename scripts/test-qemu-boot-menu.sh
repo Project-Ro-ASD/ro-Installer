@@ -521,6 +521,11 @@ check_windows_entry() {
     if grep -aq 'Shell>' "${BOOT_SERIAL}"; then
       record FAIL "${label}: the unsigned loader ran under Secure Boot"
     fi
+    # Back in the same menu, without a reset, Ro-ASD must still boot.
+    keys --combo ret; sleep 3
+    keys --combo home; sleep 1
+    keys --combo ret
+    wait_booted "${label}-after-refusal" || true
   elif wait_serial "${BOOT_SERIAL}" 'Shell>' 60; then
     record PASS "${label}: \"Windows\" entry chainloaded the fake bootmgfw.efi (Shell> on serial)"
   else
