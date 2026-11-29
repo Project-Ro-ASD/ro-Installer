@@ -312,6 +312,10 @@ def verify_mount_target(target):
 
 
 
+# Helper errors that say the topology could not be read, not that it differs.
+TARGET_UNREADABLE_CODES = frozenset({'SYSTEM_ERROR', 'AMBIGUOUS_TOPOLOGY', 'DEVICE_NOT_FOUND'})
+
+
 class Supervisor:
     def __init__(self, gate, lease, before, namespace, directory, recorder=None):
         self.recorder = recorder
@@ -376,7 +380,15 @@ class Supervisor:
                         emit({'namespace':self.namespace,'parentNamespace':self.before,'lease':True,
                               'targetSafe':safe_target_path()})
                     elif op == 'validate-target' and set(request) == {'op','disk','commit'}:
-                        identity = self.gate.validate_device(self.system, request['disk'])
+                        try:
+                            identity = self.gate.validate_device(self.system, request['disk'])
+                        except Exception as error:
+                            # Nothing was read, as opposed to something different.
+                            if (request['commit'] is not True
+                                    or getattr(error, 'code', None) not in TARGET_UNREADABLE_CODES):
+                                raise
+                            emit({'error':'TARGET_UNREADABLE'})
+                            return
                         if request['commit'] is False and self.expected is None:
                             self.expected = identity
                         elif request['commit'] is not True or identity != self.expected:

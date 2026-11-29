@@ -251,6 +251,30 @@ class TransportLeaseTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
 
+    def test_validate_target_tells_unreadable_from_changed(self):
+        device=SimpleNamespace(public=lambda:{'path':'/dev/vda'});other=SimpleNamespace(public=lambda:{'path':'/dev/vda'})
+        error=lambda code:self.gate.HelperError(code,'private detail')
+        def ask(outcome,expected=device,request=None):
+            def validate(system,disk):
+                if isinstance(outcome,Exception):raise outcome
+                return outcome
+            supervisor=session.Supervisor.__new__(session.Supervisor)
+            supervisor.gate=SimpleNamespace(validate_device=validate);supervisor.system=None;supervisor.expected=expected
+            supervisor.namespace='x';supervisor.serial=threading.Lock();supervisor.engine=SimpleNamespace(pid=os.getpid())
+            ours,theirs=socket.socketpair(socket.AF_UNIX)
+            with ours,mock.patch.object(session,'verify_private'):
+                ours.sendall(json.dumps(request or {'op':'validate-target','disk':'/dev/vda','commit':True}).encode()+b'\n')
+                supervisor.client(theirs)
+                return json.loads(ours.makefile('rb').readline())
+        self.assertEqual(ask(device),{'device':{'path':'/dev/vda'}})
+        for code in ('SYSTEM_ERROR','AMBIGUOUS_TOPOLOGY','DEVICE_NOT_FOUND'):
+            self.assertEqual(ask(error(code)),{'error':'TARGET_UNREADABLE'})
+        for outcome in (error('UNSAFE_DEVICE'),error('DEVICE_CHANGED'),error('NOT_BLOCK_DEVICE'),RuntimeError('x'),ValueError('x'),other):
+            self.assertEqual(ask(outcome),{'error':'SESSION_ERROR'})
+        # Only this operation may be retried, and never its first, uncommitted form.
+        for request in ({'op':'validate-target','disk':'/dev/vda','commit':False},{'op':'validate-target','disk':'/dev/vda'},{'op':'nonsense'}):
+            self.assertEqual(ask(error('SYSTEM_ERROR'),request=request),{'error':'SESSION_ERROR'})
+
     def run_fixture(self,crash=False):
         with tempfile.TemporaryDirectory(prefix='session-ipc-') as td:
             directory=str(Path(td)/'runtime')

@@ -3,6 +3,7 @@ import '../../models/approved_full_disk_plan.dart';
 import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_installation_plan.dart';
 import '../../models/standard_storage_layout.dart';
+import '../session_command_runner.dart';
 import 'layout_readiness_bounds.dart';
 import 'stage_context.dart';
 
@@ -75,7 +76,8 @@ Future<bool> fullDiskLayoutUnchanged(StageContext ctx) async {
       );
 }
 
-/// Retry transient probe failures; a successfully read wrong layout fails now.
+/// Retries only what could not be read (target topology, failed probe), within
+/// one window. Anything readable but different or malformed fails now.
 /// No formatting, repair or fallback is authorized by an unsuccessful probe.
 Future<bool> _readLayout(
   StageContext ctx,
@@ -116,6 +118,8 @@ Future<bool> _readLayout(
         return elapsed() < layoutReadinessWindow && ctx.approvedStateMatches;
       }
       if (!result.started) return false;
+    } on TargetUnreadable {
+      // Ask again below.
     } catch (_) {
       return false;
     }

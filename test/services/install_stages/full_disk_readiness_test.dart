@@ -6,6 +6,7 @@ import 'package:ro_installer/models/approved_full_disk_plan.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/mount_session.dart';
+import 'package:ro_installer/services/session_command_runner.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 import 'package:ro_installer/services/install_stages/full_disk_readiness.dart';
@@ -25,6 +26,7 @@ class IdentitySession extends SimulatedMountSession {
   IdentitySession(super.runner);
   int calls = 0;
   int? failAt;
+  final unreadableAt = <int>{};
   void Function(int)? onValidate;
   @override
   Future<void> validateTarget(String disk, {bool commit = false}) async {
@@ -32,6 +34,7 @@ class IdentitySession extends SimulatedMountSession {
     expect(commit, true);
     calls++;
     onValidate?.call(calls);
+    if (unreadableAt.contains(calls)) throw const TargetUnreadable();
     if (calls == failAt) throw StateError('Device changed');
   }
 }
@@ -591,6 +594,47 @@ with open(sys.argv[2],'rb') as image:
       response(runner, started: false);
       expect((await const FormattingStage().execute(ctx)).success, false);
       expect(made(runner), isEmpty);
+    });
+    test('an unreadable target is retried', () async {
+      final (runner, session, ctx) = await created();
+      // Before and after the probe of the first format.
+      session.unreadableAt.addAll([session.calls + 1, session.calls + 3]);
+      response(runner);
+      for (var n = 0; n < 3; n++) {
+        response(runner);
+      }
+      expect((await const FormattingStage().execute(ctx)).success, true);
+      expect(made(runner), formats);
+    });
+    test('a target that stays unreadable formats nothing', () async {
+      final (runner, session, ctx) = await created();
+      session.unreadableAt.addAll([for (var n = 1; n < 100; n++) 2 + n]);
+      for (var n = 0; n < 40; n++) {
+        response(runner);
+      }
+      expect((await const FormattingStage().execute(ctx)).success, false);
+      expect(made(runner), isEmpty);
+      expect(session.calls, lessThanOrEqualTo(22));
+    });
+    test('a mismatch after an unreadable moment is final', () async {
+      for (final identity in [true, false]) {
+        final (runner, session, ctx) = await created();
+        session.unreadableAt.add(session.calls + 1);
+        final value = snapshot();
+        if (identity) {
+          session.failAt = session.calls + 2;
+        } else {
+          value['diskGuid'] = '99999999-8888-7777-6666-555555555555';
+        }
+        response(runner, value: value);
+        for (var n = 0; n < 5; n++) {
+          response(runner);
+        }
+        final calls = session.calls;
+        expect((await const FormattingStage().execute(ctx)).success, false);
+        expect(made(runner), isEmpty);
+        expect(session.calls, calls + 2);
+      }
     });
     test('a transient probe failure is retried', () async {
       final (runner, _, ctx) = await created();
