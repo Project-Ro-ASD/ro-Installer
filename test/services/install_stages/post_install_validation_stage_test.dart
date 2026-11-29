@@ -7,6 +7,7 @@ import 'package:ro_installer/models/installer_handoff.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart'
     show grubenvFileCheck;
+import 'package:ro_installer/services/install_stages/kernel_install_config.dart';
 import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
@@ -233,6 +234,12 @@ FakeCommandRunner healthyRunner({
     postInstallBlsValidationScript,
     'bls-validation',
     rootUuid,
+  ]);
+  fake.addResponse('chroot', [
+    '/mnt',
+    'sh',
+    '-c',
+    postInstallKernelInstallConfigValidationScript,
   ]);
   fake.addResponse('sh', ['-c', postInstallNoGpuDebugArgsValidationScript]);
   for (final binary in ['shimx64.efi', 'grubx64.efi']) {
@@ -939,6 +946,13 @@ void main() {
         postInstallBlsValidationScript,
         'bls-validation',
         rootUuid,
+      ],
+      [
+        'chroot',
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallKernelInstallConfigValidationScript,
       ],
       ['sh', '-c', postInstallNoGpuDebugArgsValidationScript],
       ['test', '-s', '/mnt/boot/efi/EFI/fedora/shimx64.efi'],

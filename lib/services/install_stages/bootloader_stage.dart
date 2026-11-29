@@ -1,4 +1,5 @@
 import '../command_runner.dart';
+import 'kernel_install_config.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
@@ -13,8 +14,9 @@ while IFS="$(printf '\t')" read -r kver image; do
   initrd="/boot/initramfs-$kver.img"
   [ -f "$initrd" ] && [ -s "$initrd" ] && [ -r "$initrd" ] && [ ! -L "$initrd" ] || exit 1
   # BOOT_ROOT, not --boot-path: the option also demands the XBOOTLDR partition
-  # type, which /boot deliberately does not have. Without either, kernel-install
-  # takes the ESP as its boot root, and a retained ESP must not be touched.
+  # type, which /boot deliberately does not have. install.conf already says the
+  # same for later updates; the environment also outranks every drop-in, such as
+  # one in the live system's /run, before stage 8 has checked the result.
   # Fedora's dracut plugin skips regeneration when an initrd is supplied.
   BOOT_ROOT=/boot kernel-install add "$kver" "$image" "$initrd"
   # Plugins may run depmod again with the inherited restrictive mask.
@@ -354,6 +356,14 @@ EOF
       grubenvCreateScript,
     ], '$grubenvPath oluşturulamadı.');
     if (grubenvSetup != null) return grubenvSetup;
+
+    final kernelInstallConfig = await _requireCommand(ctx, 'chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      kernelInstallConfigScript,
+    ], '/etc/kernel/install.conf yazılamadı.');
+    if (kernelInstallConfig != null) return kernelInstallConfig;
 
     // Prepare every complete kernel supplied by Compose without selecting a channel.
     final kernelInstallResult = await _requireCommand(ctx, 'chroot', [

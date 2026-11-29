@@ -4,6 +4,7 @@ import 'package:test/test.dart';
 import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
+import 'package:ro_installer/services/install_stages/kernel_install_config.dart';
 import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
@@ -895,6 +896,7 @@ void main() {
 
       final order = [
         at(grubenvCreateScript),
+        at(kernelInstallConfigScript),
         at(bootloaderKernelInstallScript),
         at('chroot /mnt grub2-mkconfig -o /boot/grub2/grub.cfg'),
         at('$editenv set boot_success=1'),
@@ -920,6 +922,22 @@ void main() {
       expect(await run(fake), false);
       expect(
         commandLines(fake).any((c) => c.contains('grub2-mkconfig')),
+        false,
+      );
+    });
+
+    test('without install.conf no kernel is installed', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake);
+      fake.addResponse('chroot', [
+        '/mnt',
+        'sh',
+        '-c',
+        kernelInstallConfigScript,
+      ], exitCode: 1);
+      expect(await run(fake), false);
+      expect(
+        commandLines(fake).any((c) => c.contains('kernel-install add')),
         false,
       );
     });

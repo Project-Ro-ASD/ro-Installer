@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../../models/installer_handoff.dart';
 import 'bootloader_stage.dart'
     show grubenvFileCheck, grubenvListProblem, otherSystemsScriptPath;
+import 'kernel_install_config.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
@@ -397,6 +398,13 @@ class PostInstallValidationStage {
       'bls-validation',
       rootUuid,
     ], 'Kernel cmdline veya kernel başına BLS referansları tutarsız.');
+    if (failure != null) return failure;
+    failure = await _requireCommand(ctx, 'chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      postInstallKernelInstallConfigValidationScript,
+    ], 'Sonraki kernel güncellemeleri için kernel-install ayarı geçersiz.');
     if (failure != null) return failure;
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
