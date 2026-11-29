@@ -39,6 +39,12 @@ bool matchesFullDiskLayout(
           StandardStorageLayout.temporaryMinimumRootBytes;
 }
 
+/// Hard bound for one probe attempt and for the whole readiness wait. A loaded
+/// VM or slow disk can take far longer than one second to answer; the wait is
+/// still finite, and an expired deadline never grants readiness.
+const fullDiskProbeTimeout = Duration(seconds: 30);
+const fullDiskReadinessWindow = Duration(seconds: 30);
+
 /// Retry transient probe failures; a successfully read wrong layout fails now.
 /// No formatting, repair or fallback is authorized by an unsuccessful probe.
 Future<bool> waitForFullDiskLayout(
@@ -54,21 +60,21 @@ Future<bool> waitForFullDiskLayout(
   final elapsed = monotonicElapsed ?? (() => clock.elapsed);
   for (
     var attempt = 0;
-    attempt < 20 && elapsed() < const Duration(seconds: 5);
+    attempt < 20 && elapsed() < fullDiskReadinessWindow;
     attempt++
   ) {
     if (!ctx.approvedStateMatches) return false;
     try {
       await session.validateTarget(approved.device.path, commit: true);
-      if (elapsed() >= const Duration(seconds: 5)) return false;
+      if (elapsed() >= fullDiskReadinessWindow) return false;
       final result = await ctx.commandRunner.run('/usr/bin/python3', [
         '-I',
         '/usr/libexec/ro_installer_gpt.py',
         '--probe',
         approved.device.path,
         jsonEncode(approved.device.json),
-      ], timeout: const Duration(seconds: 1));
-      if (elapsed() >= const Duration(seconds: 5)) return false;
+      ], timeout: fullDiskProbeTimeout);
+      if (elapsed() >= fullDiskReadinessWindow) return false;
       if (result.started && result.exitCode == 0) {
         if (utf8.encode(result.stdout).length > 4096) return false;
         final snapshot = GptDiskSnapshot.fromJson(jsonDecode(result.stdout));
@@ -77,14 +83,14 @@ Future<bool> waitForFullDiskLayout(
           return false;
         }
         await session.validateTarget(approved.device.path, commit: true);
-        return elapsed() < const Duration(seconds: 5) &&
+        return elapsed() < fullDiskReadinessWindow &&
             ctx.approvedStateMatches;
       }
       if (!result.started) return false;
     } catch (_) {
       return false;
     }
-    if (attempt < 19 && elapsed() < const Duration(milliseconds: 4900)) {
+    if (attempt < 19 && elapsed() < fullDiskReadinessWindow - const Duration(milliseconds: 100)) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
   }

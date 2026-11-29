@@ -52,7 +52,7 @@ NTFS_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--chec
 NTFS_PREPARE_ARGV = (*NTFS_ARGV[:-1], '--prepare-fd')
 NTFS_PREPARE_TIMEOUT = 370
 NTFS_TIMEOUT = 100
-GPT_TIMEOUT = 10
+GPT_TIMEOUT = 30
 INSTALLER_UI_LANGUAGES = frozenset({
     "tr", "en", "es", "de", "fr", "pt_BR", "it", "ru", "ar", "fa", "zh_CN", "ja",
 })

@@ -109,6 +109,17 @@ void main() {
       '/dev/vda',
     ]);
   });
+  test('the GPT probe tolerates a slow loaded disk but stays bounded', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    response(runner);
+    expect(
+      await waitForFullDiskLayout(context(runner, IdentitySession(runner))),
+      true,
+    );
+    final timeout = runner.commandLog.single.timeout!;
+    expect(timeout, greaterThanOrEqualTo(const Duration(seconds: 30)));
+    expect(timeout, lessThanOrEqualTo(const Duration(seconds: 60)));
+  });
   test(
     'a transient kernel/GPT probe failure is retried before formatting',
     () async {
@@ -325,7 +336,7 @@ with open(sys.argv[2],'rb') as image:
         session.onValidate = (call) {
           if (call == 2) {
             if (late) {
-              elapsed = const Duration(seconds: 5);
+              elapsed = fullDiskReadinessWindow;
             } else {
               ctx.state.remove('_approvedFullDiskPlan');
             }
