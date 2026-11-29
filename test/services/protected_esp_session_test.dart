@@ -192,6 +192,17 @@ Future<void> cleaned(EspGraph g, VerifiedMountSession s) async {
 }
 
 void main() {
+  test('full disk and manual layouts exclude each other', () async {
+    final full = await ready(EspGraph());
+    full.useFullDiskLayout();
+    expect(await full.inspectEspReuse(approval()), false);
+    expect(() => full.bindCreatedManualLayout(layout()), throwsStateError);
+    final manual = await ready(EspGraph());
+    expect(await manual.inspectEspReuse(approval()), true);
+    expect(manual.useFullDiskLayout, throwsStateError);
+    manual.bindCreatedManualLayout(layout());
+    expect(manual.useFullDiskLayout, throwsStateError);
+  });
   test(
     'read-only probe is bound to existing ESP and can finish before target commit',
     () async {

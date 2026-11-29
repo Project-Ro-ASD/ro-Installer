@@ -400,6 +400,9 @@ class InstallService {
       await mountSession.initialize();
       final disk = state['selectedDisk'] as String;
       await mountSession.validateTarget(disk);
+      if ((state['partitionMethod'] ?? 'full') == 'full') {
+        mountSession.useFullDiskLayout();
+      }
       // ── Ortak bağlam (context) nesnesi oluştur ──
       final ctx = StageContext(
         retainedSystems: retainedSystems,

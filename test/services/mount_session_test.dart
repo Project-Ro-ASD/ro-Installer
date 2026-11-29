@@ -7,6 +7,7 @@ Future<VerifiedMountSession> ready(MountGraph graph) async {
   final session = graph.session();
   await session.initialize();
   await session.validateTarget('/dev/fixture');
+  session.useFullDiskLayout();
   return session;
 }
 
@@ -85,6 +86,42 @@ void main() {
       expect(g.commandLog, isEmpty);
     });
   }
+  group('a session without a bound layout', () {
+    test('mounts no target partition and runs no command', () async {
+      final g = MountGraph();
+      final s = g.session();
+      await s.initialize();
+      await s.validateTarget('/dev/fixture');
+      for (final args in [
+        ['-o', 'subvolid=5', '/dev/fixture3', '/mnt'],
+        ['-o', 'compress=zstd:1,subvol=root', '/dev/fixture3', '/mnt'],
+        ['/dev/fixture2', '/mnt/boot'],
+        ['/dev/fixture1', '/mnt/boot/efi'],
+      ]) {
+        expect(await s.mount(args), isFalse, reason: '$args');
+      }
+      expect(g.commandLog, isEmpty);
+      expect((await s.cleanup()).success, isTrue);
+    });
+    test('full disk numbers need a verified target, once', () async {
+      final s = MountGraph().session();
+      expect(s.useFullDiskLayout, throwsStateError);
+      await s.initialize();
+      expect(s.useFullDiskLayout, throwsStateError);
+      await s.validateTarget('/dev/fixture');
+      s.useFullDiskLayout();
+      expect(s.useFullDiskLayout, throwsStateError);
+      expect(await root(s), isTrue);
+    });
+    test('full disk cannot be chosen after the first mount', () async {
+      final g = MountGraph();
+      final s = g.session();
+      await s.initialize();
+      await s.validateTarget('/dev/fixture');
+      expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isTrue);
+      expect(s.useFullDiskLayout, throwsStateError);
+    });
+  });
   group('separate /boot', () {
     test(
       'order is root, /boot, ESP; anything else is refused unmounted',
