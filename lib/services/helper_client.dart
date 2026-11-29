@@ -1,6 +1,7 @@
 import '../models/ntfs_shrink_assessment.dart';
 import '../models/prepared_ntfs_shrink.dart';
 import '../models/ntfs_shrink_installation_plan.dart';
+import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -220,6 +221,34 @@ class HelperClient {
       throw const HelperException('PROTOCOL_ERROR');
     }
     return proposed;
+  }
+
+  /// Read-only, for display: what is on the partitions a role could use.
+  Future<Map<int, ManualCandidate>> describeManualCandidates(
+    GptDiskSnapshot snapshot,
+  ) async {
+    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'describe-manual-candidates',
+      'disk': snapshot.device.path,
+      'expectedDevice': snapshot.device.expected,
+      'tableFingerprint': snapshot.tableFingerprint,
+    });
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'candidates',
+      })) {
+        throw const FormatException();
+      }
+      return ManualCandidate.listFromJson(result['candidates'], snapshot);
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
   }
 
   Future<NtfsShrinkAssessment> assessNtfsShrink({

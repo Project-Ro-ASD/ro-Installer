@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:test/test.dart';
+import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import '../models/manual_installation_plan_test.dart' as m;
@@ -121,6 +122,119 @@ void main() {
       });
     },
   );
+  group('candidate descriptions', () {
+    final snapshot = proposal().snapshot;
+    List<Map<String, dynamic>> rows() => [
+      for (final p in [
+        ...snapshot.partitions,
+      ]..sort((a, b) => a.number.compareTo(b.number)))
+        if (ManualCandidate.possible(p))
+          {
+            'number': p.number,
+            'state': 'known',
+            'fileSystem': p.typeGuid == ManualInstallationPlan.espTypeGuid
+                ? 'vfat'
+                : 'ext4',
+            'label': 'home é',
+            'usable': true,
+          },
+    ];
+    Future<Map<int, ManualCandidate>> call(
+      Object? candidates, {
+      void Function(f.FakeHelperProcess)? sent,
+    }) async {
+      final process = f.FakeHelperProcess(
+        f.messages([
+          {
+            ...f.result('describe-manual-candidates', {
+              'candidates': candidates,
+            }),
+            'protocolVersion': 2,
+          },
+        ]),
+      );
+      final value = await HelperClient(
+        protocolVersion: 2,
+        start: (_, _) async => process,
+      ).describeManualCandidates(snapshot);
+      sent?.call(process);
+      return value;
+    }
+
+    test('the request carries identity only, the answer is typed', () async {
+      final value = await call(
+        rows(),
+        sent: (process) => expect(jsonDecode(process.sent), {
+          'protocolVersion': 2,
+          'operation': 'describe-manual-candidates',
+          'disk': '/dev/vda',
+          'expectedDevice': snapshot.device.expected,
+          'tableFingerprint': snapshot.tableFingerprint,
+        }),
+      );
+      expect(value.keys, rows().map((r) => r['number']));
+      expect(value.length, greaterThan(1));
+      expect(value[2]!.fileSystem, 'ext4');
+      expect(value[2]!.label, 'home é');
+      expect(value[2]!.usable, true);
+    });
+    test('anything else is a protocol error', () async {
+      List<Map<String, dynamic>> first(Map<String, dynamic> patch) =>
+          rows()..first.addAll(patch);
+      for (final bad in <Object?>[
+        null,
+        {},
+        <Object?>[],
+        rows()..removeLast(),
+        [...rows(), rows().first],
+        rows().reversed.toList(),
+        first({'number': 999}),
+        first({'number': true}),
+        first({'state': 'mounted'}),
+        first({'state': 'empty'}),
+        first({'state': 'unknown', 'fileSystem': null, 'label': null}),
+        first({'fileSystem': null}),
+        first({'fileSystem': 'ext4'}),
+        first({'fileSystem': 'x' * 21}),
+        first({'fileSystem': 'a b'}),
+        first({'label': ''}),
+        first({'label': 'x' * 25}),
+        first({'label': 'a\nb'}),
+        first({'label': 'a\u202eb'}),
+        first({'label': 'a\u200bb'}),
+        first({'label': 'a\u2028b'}),
+        first({'label': 1}),
+        first({'usable': 1}),
+        first({'extra': 1}),
+        rows()..first.remove('label'),
+      ]) {
+        await expectLater(
+          call(bad),
+          throwsA(
+            isA<HelperException>().having(
+              (e) => e.code,
+              'code',
+              'PROTOCOL_ERROR',
+            ),
+          ),
+          reason: '$bad',
+        );
+      }
+    });
+    test('v1 is refused before any process starts', () async {
+      var starts = 0;
+      await expectLater(
+        HelperClient(
+          start: (_, _) async {
+            starts++;
+            return f.FakeHelperProcess(f.messages([]));
+          },
+        ).describeManualCandidates(snapshot),
+        throwsA(isA<HelperException>()),
+      );
+      expect(starts, 0);
+    });
+  });
   test('v1 manual validation is rejected before launching pkexec', () async {
     var starts = 0;
     final client = HelperClient(
