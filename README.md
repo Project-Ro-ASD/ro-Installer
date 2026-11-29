@@ -483,8 +483,8 @@ validation and installation.
 
 `describe-manual-candidates` (v2 only) accepts `disk`, `expectedDevice` and
 `tableFingerprint` and returns one display row for every partition a manual role
-could use: `number`, `state` (`known`, `empty`, `unknown` or
-`busy`), `fileSystem`,
+could use: `number`, `state` (`known`, `unrecognized`,
+`unknown` or `busy`), `fileSystem`,
 `label` and `usable`. The same worker reads them through the same verified
 descriptors and reads the GPT again afterwards. Labels are untrusted disk
 content: at most 24 characters from a fixed list of code points that helper and

@@ -2,7 +2,7 @@ import '../services/helper_protocol.dart';
 import 'gpt_disk_snapshot.dart';
 import 'manual_installation_plan.dart';
 
-enum ManualCandidateState { known, empty, unknown, busy }
+enum ManualCandidateState { known, unrecognized, unknown, busy }
 
 /// What the read-only probe saw on one existing partition. Display only: it is
 /// not part of a plan, and [usable] only repeats what admission would decide

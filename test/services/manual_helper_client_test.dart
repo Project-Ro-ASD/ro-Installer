@@ -190,7 +190,7 @@ void main() {
         first({'number': 999}),
         first({'number': true}),
         first({'state': 'mounted'}),
-        first({'state': 'empty'}),
+        first({'state': 'unrecognized'}),
         first({'state': 'busy'}),
         first({'state': 'unknown'}),
         first({'fileSystem': null}),
@@ -236,7 +236,7 @@ void main() {
       final kept = await call(rows()..first['label'] = 'Ev ğüşİ Дом 家 بيت');
       expect(kept.values.first.label, 'Ev ğüşİ Дом 家 بيت');
     });
-    for (final state in ['empty', 'busy']) {
+    for (final state in ['unrecognized', 'busy']) {
       test('$state is passed through', () async {
         final value = await call(
           rows()

@@ -431,10 +431,10 @@ void main() {
           )
         >[
           (
-            row('empty'),
+            row('unrecognized'),
             'boot',
             8,
-            (s) => [s.t('manual_fs_empty'), unusable(s, linux)],
+            (s) => [s.t('manual_fs_none'), unusable(s, linux)],
           ),
           (
             row('known', 'swap'),
@@ -453,7 +453,7 @@ void main() {
             row('known', 'btrfs'),
             'boot',
             8,
-            (s) => ['btrfs', s.t('manual_fs_multi')],
+            (s) => ['btrfs', s.t('manual_fs_btrfs')],
           ),
           (
             row('unknown'),
@@ -463,10 +463,10 @@ void main() {
           ),
           (row('busy'), 'boot', 8, (s) => [s.t('manual_fs_busy')]),
           (
-            row('empty'),
+            row('unrecognized'),
             'esp',
             1,
-            (s) => [s.t('manual_fs_empty'), unusable(s, 'FAT32')],
+            (s) => [s.t('manual_fs_none'), unusable(s, 'FAT32')],
           ),
           (
             row('known', 'vfat'),
@@ -490,6 +490,33 @@ void main() {
         endsWith(' MiB · ${reason(state).join(' · ')}'),
       );
       await tester.pumpWidget(const SizedBox());
+    }
+  });
+  test('no signature is never called empty, unconfirmed never damaged', () {
+    const words = {
+      'en': (['empty', 'blank'], ['damaged', 'spans']),
+      'tr': (['boş'], ['hasarlı', 'yayılmış']),
+      'de': (['leer'], ['beschädigt']),
+    };
+    for (final MapEntry(key: code, value: (empty, damaged)) in words.entries) {
+      for (final word in empty) {
+        expect(
+          catalog.translate(code, 'manual_fs_none'),
+          isNot(contains(word)),
+        );
+      }
+      for (final word in damaged) {
+        expect(
+          catalog.translate(code, 'manual_fs_btrfs'),
+          isNot(contains(word)),
+        );
+      }
+    }
+    for (final locale in catalog.locales) {
+      expect(
+        catalog.translate(locale.code, 'manual_fs_btrfs'),
+        contains('Btrfs'),
+      );
     }
   });
   for (final stateName in ['unknown', 'busy']) {
@@ -531,7 +558,7 @@ void main() {
       Probe()
         ..value = existingSnapshot()
         ..content = {
-          1: {'state': 'empty', 'fileSystem': null, 'usable': false},
+          1: {'state': 'unrecognized', 'fileSystem': null, 'usable': false},
         },
     );
     await scan(tester, state);
@@ -554,7 +581,11 @@ void main() {
       });
       number++;
     }
-    const refused = {'state': 'empty', 'fileSystem': null, 'usable': false};
+    const refused = {
+      'state': 'unrecognized',
+      'fileSystem': null,
+      'usable': false,
+    };
     final probe = Probe()
       ..value = GptDiskSnapshot.fromJson(json)
       ..content = {2: refused, 8: refused};
@@ -796,11 +827,11 @@ void main() {
         for (final key in [
           ...guideKeys,
           'manual_no_target',
-          'manual_fs_empty',
+          'manual_fs_none',
           'manual_fs_unknown',
           'manual_fs_unusable',
           'manual_fs_unverified',
-          'manual_fs_multi',
+          'manual_fs_btrfs',
           'manual_fs_busy',
         ]) {
           expect(

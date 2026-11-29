@@ -426,7 +426,7 @@ def normalize_manual_candidates(value, snapshot):
         accepted = {'vfat'} if types[row['number']] == module.ESP_TYPE else {'btrfs', 'ext4', 'xfs'}
         if set(row) != set(unknown) or type(usable) is not bool:
             result.append(unknown)
-        elif row['state'] in ('empty', 'busy') and kind is None and label is None and not usable:
+        elif row['state'] in ('unrecognized', 'busy') and kind is None and label is None and not usable:
             result.append(dict(unknown, state=row['state']))
         elif (row['state'] == 'known' and isinstance(kind, str) and re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind)
                 and (not usable or kind in accepted)):

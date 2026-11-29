@@ -208,11 +208,12 @@ def describe_content(part, fd, inherited, unknown):
     try:
         raw = run_probe('signature', fd, inherited)
     except NoSignature:
-        return dict(unknown, state='empty')
+        return dict(unknown, state='unrecognized')
     fields = blkid_fields(raw)
-    # On a partition blkid reports its table entry even when nothing is inside.
+    # On a partition blkid always reports its table entry. No signature does not
+    # mean empty: plain dm-crypt and unknown formats have none.
     if fields and all(key == 'DEVNAME' or key.startswith('PART_ENTRY_') for key in fields):
-        return dict(unknown, state='empty')
+        return dict(unknown, state='unrecognized')
     kind = fields.get('TYPE', '')
     if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind):
         raise ValueError('Unknown content')

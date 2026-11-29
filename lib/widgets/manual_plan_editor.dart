@@ -173,7 +173,10 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     return [
       ...switch (candidate.state) {
         ManualCandidateState.known => [fileSystem!],
-        ManualCandidateState.empty => [state.t('manual_fs_empty'), unsupported],
+        ManualCandidateState.unrecognized => [
+          state.t('manual_fs_none'),
+          unsupported,
+        ],
         ManualCandidateState.unknown => [
           state.t('manual_fs_unknown'),
           state.t('manual_fs_unverified'),
@@ -183,8 +186,9 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       if (candidate.label != null) '“\u2068${candidate.label}\u2069”',
       if (fileSystem != null && !candidate.usable)
         switch (fileSystem) {
-          // The type is right; the admission probe still says no.
-          'btrfs' when role != 'esp' => state.t('manual_fs_multi'),
+          // The type is right, but it was not confirmed: several disks, damage,
+          // or a check that could not run.
+          'btrfs' when role != 'esp' => state.t('manual_fs_btrfs'),
           'ext4' || 'xfs' when role != 'esp' => state.t('manual_fs_unverified'),
           _ => unsupported,
         },

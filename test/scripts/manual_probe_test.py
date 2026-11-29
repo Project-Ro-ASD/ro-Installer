@@ -201,7 +201,7 @@ class CandidateDescriptionTests(unittest.TestCase):
             value = described(); value['candidates'][0].update(patch); return value
         def rows(change):
             value = described(); change(value['candidates']); return value
-        for patch in [dict(state='mounted'), dict(state='empty'), dict(state='busy'), dict(state='unknown'), dict(state=[]), dict(fileSystem=None),
+        for patch in [dict(state='mounted'), dict(state='unrecognized'), dict(state='busy'), dict(state='unknown'), dict(state=[]), dict(fileSystem=None),
                       dict(fileSystem='x' * 21), dict(fileSystem='a b'), dict(usable=1), dict(extra=1), dict(fileSystem='ext4')]:
             self.assertEqual(self.handle(first(**patch)), {'candidates': [blank(good[0]['number']), *good[1:]]}, patch)
         for label in ['', 'x' * 25, 'a\nb', 'a\u202eb', 'a\u088fb', 1, [], 'a\n']:
@@ -209,7 +209,7 @@ class CandidateDescriptionTests(unittest.TestCase):
         for value in [first(number=True), first(number=999), rows(lambda r: r.pop()), rows(lambda r: r.append(dict(r[0]))),
                       rows(lambda r: r.reverse()), rows(lambda r: r.__setitem__(0, 'x')), {**described(), 'candidates': {}}]:
             self.assertEqual(self.handle(value), {'candidates': [blank(r['number']) for r in good]})
-        for state in ('empty', 'busy'):
+        for state in ('unrecognized', 'busy'):
             want = dict(blank(good[0]['number']), state=state)
             self.assertEqual(self.handle(first(**want))['candidates'][0], want)
         # Without the bound table nothing is believed.
@@ -277,7 +277,7 @@ class CandidateDescriptionTests(unittest.TestCase):
         self.assertEqual(self.describe(self.tool('mkfs.fat', '-F32', '-n', 'ESP'), esp), known('vfat', 'ESP', True))
         self.assertEqual(self.describe(self.tool('mkfs.fat', '-F16'), esp), known('vfat', None, False))
         self.assertEqual(self.describe(self.tool('mkfs.ext4', '-q', '-F'), esp), known('ext4', None, False))
-        self.assertEqual(self.describe(lambda path: None), {'number': 2, 'state': 'empty', 'fileSystem': None, 'label': None, 'usable': False})
+        self.assertEqual(self.describe(lambda path: None), {'number': 2, 'state': 'unrecognized', 'fileSystem': None, 'label': None, 'usable': False})
 
     def test_hostile_labels_are_cleaned(self):
         row = self.describe(self.tool('mkfs.btrfs', '-q', '-f', '-L', 'a\tb\u202ec\u2028ID_FS_LABEL_ENC=z\U0001f600'), size=128)
@@ -314,14 +314,15 @@ class CandidateDescriptionTests(unittest.TestCase):
             with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/null', '252:1')), \
                  mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), mock.patch.object(worker, 'run_probe', side_effect=probe):
                 return worker.describe_candidate({}, part or {'number': 4, 'typeGuid': gpt.LINUX_TYPE})
-        self.assertEqual(describe(PART_ENTRY), {'number': 4, 'state': 'empty', 'fileSystem': None, 'label': None, 'usable': False})
+        self.assertEqual(describe(PART_ENTRY), {'number': 4, 'state': 'unrecognized', 'fileSystem': None, 'label': None, 'usable': False})
         ext4 = b'DEVNAME=/proc/self/fd/3\nUUID=x\nVERSION=1.0\nFSBLOCKSIZE=4096\nBLOCK_SIZE=4096\nTYPE=ext4\nUSAGE=filesystem\n'
         self.assertEqual(describe(ext4 + PART_ENTRY[len(b'DEVNAME=/proc/self/fd/3\n'):]),
                          {'number': 4, 'state': 'known', 'fileSystem': 'ext4', 'label': 'data', 'usable': True})
 
-    def test_multi_device_btrfs_is_shown_but_not_usable(self):
+    def test_unconfirmed_btrfs_is_shown_but_not_usable(self):
+      for problem in (ValueError('two devices'), ValueError('tool failed'), subprocess.TimeoutExpired('x', 1)):
         def probe(kind, fd, inherited, uuid=None):
-            if kind == 'btrfs-super': raise ValueError('two devices')
+            if kind == 'btrfs-super': raise problem
             return b'TYPE=btrfs\nUSAGE=filesystem\n' if kind == 'signature' else b'ID_FS_LABEL_ENC=data\n'
         with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/null', '252:1')), \
              mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), mock.patch.object(worker, 'run_probe', side_effect=probe):
