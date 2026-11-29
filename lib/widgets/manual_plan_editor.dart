@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/gpt_disk_snapshot.dart';
+import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import '../services/helper_client.dart';
 import '../state/installer_state.dart';
@@ -23,12 +24,14 @@ class ManualPlanEditor extends StatefulWidget {
 
 class _ManualPlanEditorState extends State<ManualPlanEditor> {
   GptDiskSnapshot? _snapshot;
+  Map<int, ManualCandidate> _candidates = const {};
   int? _revision;
   bool _loading = false, _invalid = false, _formatEsp = false;
   static const _roles = ['esp', 'boot', 'root'];
   final _selected = <String, String?>{for (final role in _roles) role: null};
   final _start = {for (final role in _roles) role: TextEditingController()};
   final _size = {for (final role in _roles) role: TextEditingController()};
+
   InstallerState get state => widget.state;
   bool get _current =>
       _snapshot != null && _revision == state.diskSelectionRevision;
@@ -62,7 +65,18 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       if (snapshot.device.path != path) {
         throw const HelperException('DEVICE_CHANGED');
       }
+      // Display only; nothing is offered without it.
+      final candidates = snapshot.partitions.any(ManualCandidate.possible)
+          ? await widget.helper.describeManualCandidates(snapshot)
+          : const <int, ManualCandidate>{};
+      if (!mounted ||
+          state.diskSelectionRevision != revision ||
+          state.partitionMethod != 'manual' ||
+          state.selectedDisk != path) {
+        return;
+      }
       _snapshot = snapshot;
+      _candidates = candidates;
       _revision = revision;
       _formatEsp = false;
       _selectDefaults();
@@ -100,8 +114,10 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     for (final role in _roles) {
       _selected[role] = null;
     }
-    final esp = _options('esp').keys.where((k) => k.startsWith('existing:'));
-    if (esp.isNotEmpty) _selected['esp'] = esp.first;
+    final esp = _options(
+      'esp',
+    ).entries.where((e) => e.key.startsWith('existing:') && e.value.usable);
+    if (esp.isNotEmpty) _selected['esp'] = esp.first.key;
     final open = _roles.where((role) => _selected[role] == null).toList();
     final total = open.fold(0, (sum, role) => sum + _minMiB(role));
     final left = [
@@ -121,9 +137,25 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     _selected.values.toSet().forEach(_layOutGap);
   }
 
-  Map<String, String> _options(String role) {
+  /// Filesystem and label, then why it cannot be chosen if the helper would
+  /// refuse it. The label is disk content: isolated, so that its direction
+  /// cannot rearrange the rest of the line.
+  String _content(String role, ManualCandidate candidate) => [
+    switch (candidate.state) {
+      ManualCandidateState.known => candidate.fileSystem!,
+      ManualCandidateState.empty => state.t('manual_fs_empty'),
+      ManualCandidateState.unknown => state.t('manual_fs_unknown'),
+    },
+    if (candidate.label != null) '“\u2068${candidate.label}\u2069”',
+    if (!candidate.usable)
+      state.t('manual_fs_unusable', {
+        'types': role == 'esp' ? 'FAT32' : 'ext4, XFS, Btrfs',
+      }),
+  ].join(' · ');
+
+  Map<String, ({String text, bool usable})> _options(String role) {
     final snapshot = _snapshot!;
-    final options = <String, String>{};
+    final options = <String, ({String text, bool usable})>{};
     final type = ManualInstallationPlan.typeGuidOf(
       ManualPartitionRole.values.byName(role),
     );
@@ -147,13 +179,21 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
                   snapshot.logicalSectorBytes /
                   1048576)
               .toStringAsFixed(0);
-      options['existing:${p.number}'] =
-          '${snapshot.device.path}$suffix${p.number} · $size MiB';
+      final candidate = _candidates[p.number]!;
+      options['existing:${p.number}'] = (
+        text:
+            '${snapshot.device.path}$suffix${p.number} · $size MiB · '
+            '${_content(role, candidate)}',
+        usable: candidate.usable,
+      );
     }
     for (var i = 0; i < snapshot.freeExtents.length; i++) {
       final (start, end) = _gapMiB(i);
       if (end - start < minMiB) continue;
-      options['gap:$i'] = '${state.t('manual_new')} · $start–$end MiB';
+      options['gap:$i'] = (
+        text: '${state.t('manual_new')} · $start–$end MiB',
+        usable: true,
+      );
     }
     return options;
   }
@@ -225,19 +265,21 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
           _ => 'Root · / · Btrfs',
         }),
         // Without candidates a dropdown cannot open; say what to do instead.
-        if (options.isEmpty)
-          Text(state.t('manual_no_target'), key: ValueKey('manual-$role-none'))
-        else
+        if (options.values.every((option) => !option.usable))
+          Text(state.t('manual_no_target'), key: ValueKey('manual-$role-none')),
+        if (options.isNotEmpty)
           DropdownButton<String>(
             key: ValueKey('manual-$role'),
             isExpanded: true,
+            itemHeight: null, // Wrap: the end of the line says why not.
             value: _selected[role],
             hint: Text(state.t('manual_choose_target')),
             items: options.entries
                 .map(
                   (entry) => DropdownMenuItem(
                     value: entry.key,
-                    child: Text(entry.value, overflow: TextOverflow.ellipsis),
+                    enabled: entry.value.usable,
+                    child: Text(entry.value.text),
                   ),
                 )
                 .toList(),

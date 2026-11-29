@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/screens/disk_selection_screen.dart';
 import 'package:ro_installer/screens/installing_screen.dart';
@@ -53,6 +54,34 @@ class Probe extends HelperClient {
   Future<GptDiskSnapshot> probeFreeSpace(String disk) async {
     calls.add(disk);
     return pending ?? value;
+  }
+
+  /// Per partition number: what differs from a usable, unlabelled filesystem.
+  Map<int, Map<String, dynamic>> content = {};
+  Future<void>? describing;
+  HelperException? describeError;
+  @override
+  Future<Map<int, ManualCandidate>> describeManualCandidates(
+    GptDiskSnapshot snapshot,
+  ) async {
+    calls.add('describe');
+    await describing;
+    if (describeError != null) throw describeError!;
+    final parts = snapshot.partitions.where(ManualCandidate.possible).toList()
+      ..sort((a, b) => a.number.compareTo(b.number));
+    return ManualCandidate.listFromJson([
+      for (final p in parts)
+        {
+          'number': p.number,
+          'state': 'known',
+          'fileSystem': p.typeGuid == ManualInstallationPlan.espTypeGuid
+              ? 'vfat'
+              : 'ext4',
+          'label': null,
+          'usable': true,
+          ...?content[p.number],
+        },
+    ], snapshot);
   }
 }
 
@@ -349,6 +378,174 @@ void main() {
     await choose(tester, 'boot', 'existing:8');
     expect(state.selectedManualPlan!.parts.map((p) => p.number), [1, 8, 2]);
   });
+  DropdownMenuItem<String> option(
+    WidgetTester tester,
+    String role,
+    String value,
+  ) => tester
+      .widget<DropdownButton<String>>(find.byKey(ValueKey('manual-$role')))
+      .items!
+      .singleWhere((i) => i.value == value);
+  String optionText(WidgetTester tester, String role, String value) =>
+      (option(tester, role, value).child as Text).data!;
+
+  testWidgets('existing candidates show filesystem and label', (tester) async {
+    final probe = Probe()
+      ..value = existingSnapshot()
+      ..content = {
+        1: {'label': 'SYSTEM'},
+        2: {'fileSystem': 'btrfs', 'label': 'my home'},
+        8: {'label': null},
+      };
+    final state = await show(tester, probe);
+    await scan(tester, state);
+    expect(optionText(tester, 'esp', 'existing:1'), contains('vfat'));
+    expect(optionText(tester, 'esp', 'existing:1'), contains('SYSTEM'));
+    expect(
+      optionText(tester, 'root', 'existing:2'),
+      matches(RegExp(r'/dev/vda2 · \d+ MiB · btrfs · “\u2068my home\u2069”')),
+    );
+    expect(optionText(tester, 'boot', 'existing:8'), endsWith('MiB · ext4'));
+    for (final value in ['existing:2', 'existing:8']) {
+      expect(option(tester, 'boot', value).enabled, true);
+    }
+  });
+  testWidgets('a target the helper would refuse is explained, not offered', (
+    tester,
+  ) async {
+    for (final (content, shown) in [
+      (
+        {'state': 'empty', 'fileSystem': null, 'usable': false},
+        'manual_fs_empty',
+      ),
+      (
+        {'state': 'unknown', 'fileSystem': null, 'usable': false},
+        'manual_fs_unknown',
+      ),
+      ({'fileSystem': 'swap', 'usable': false}, null),
+      ({'fileSystem': 'btrfs', 'usable': false}, null),
+    ]) {
+      final probe = Probe()
+        ..value = existingSnapshot()
+        ..content = {1: content, 8: content};
+      final state = await show(tester, probe);
+      await scan(tester, state);
+      for (final (role, value, types) in [
+        ('esp', 'existing:1', 'FAT32'),
+        ('boot', 'existing:8', 'ext4, XFS, Btrfs'),
+        ('root', 'existing:8', 'ext4, XFS, Btrfs'),
+      ]) {
+        // Below the root minimum the partition is no candidate at all.
+        if (!options(tester, role).contains(value)) {
+          expect(role, 'root');
+          continue;
+        }
+        expect(option(tester, role, value).enabled, false);
+        final text = optionText(tester, role, value);
+        expect(
+          text,
+          contains(shown == null ? content['fileSystem'] : state.t(shown)),
+        );
+        expect(text, endsWith(state.t('manual_fs_unusable', {'types': types})));
+      }
+      // A refused ESP is not preselected either.
+      expect(state.selectedManualPlan?.esp.isNew, true);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+  testWidgets('without one usable target the hint is shown as well', (
+    tester,
+  ) async {
+    final json = existingSnapshot().json;
+    var number = 20;
+    for (final gap in existingSnapshot().freeExtents) {
+      (json['partitions'] as List).add({
+        'number': number,
+        'startSector': gap.startSector,
+        'endSector': gap.endSector,
+        'typeGuid': 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7',
+        'partitionGuid':
+            '$number$number$number$number-0000-4000-8000-000000000000',
+        'attributesHex': '0000000000000000',
+      });
+      number++;
+    }
+    const refused = {'state': 'empty', 'fileSystem': null, 'usable': false};
+    final probe = Probe()
+      ..value = GptDiskSnapshot.fromJson(json)
+      ..content = {2: refused, 8: refused};
+    final state = await show(tester, probe);
+    await scan(tester, state);
+    expect(find.byKey(const ValueKey('manual-esp-none')), findsNothing);
+    for (final role in ['boot', 'root']) {
+      expect(options(tester, role), isNotEmpty);
+      expect(find.byKey(ValueKey('manual-$role-none')), findsOneWidget);
+    }
+    expect(state.selectedManualPlan, isNull);
+  });
+  testWidgets('a disk without possible targets needs no second helper call', (
+    tester,
+  ) async {
+    final probe = Probe();
+    final state = await show(tester, probe);
+    await scan(tester, state);
+    expect(
+      probe.calls.contains('describe'),
+      probe.value.partitions.any(ManualCandidate.possible),
+    );
+    final json = snapshotJson()..['partitions'] = [];
+    final empty = Probe()..value = GptDiskSnapshot.fromJson(json);
+    await tester.pumpWidget(const SizedBox());
+    final second = await show(tester, empty);
+    await scan(tester, second);
+    expect(empty.calls, isNot(contains('describe')));
+    expect(second.selectedManualPlan, isNotNull);
+  });
+  testWidgets('a failed or outdated description offers nothing', (
+    tester,
+  ) async {
+    final probe = Probe()
+      ..value = existingSnapshot()
+      ..describeError = const HelperException('DEVICE_CHANGED');
+    final state = await show(tester, probe);
+    await scan(tester, state);
+    expect(find.byKey(const ValueKey('manual-root')), findsNothing);
+    expect(find.textContaining('DEVICE_CHANGED'), findsOneWidget);
+    expect(state.selectedManualPlan, isNull);
+    final gate = Completer<void>();
+    probe
+      ..describeError = null
+      ..describing = gate.future;
+    await tester.tap(find.text(state.t('disk_free_space_probe')));
+    await tester.pump();
+    state.updatePartitionMethod('full');
+    state.updatePartitionMethod('manual');
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('manual-root')), findsNothing);
+    expect(state.selectedManualPlan, isNull);
+  });
+  testWidgets('the description never enters the plan', (tester) async {
+    final plans = <Object>[];
+    for (final content in [
+      <int, Map<String, dynamic>>{},
+      {
+        2: {'fileSystem': 'xfs', 'label': 'x'},
+      },
+    ]) {
+      final state = await show(
+        tester,
+        Probe()
+          ..value = existingSnapshot()
+          ..content = content,
+      );
+      await scan(tester, state);
+      await choose(tester, 'root', 'existing:2');
+      plans.add(jsonEncode(state.selectedManualPlan!.json));
+      await tester.pumpWidget(const SizedBox());
+    }
+    expect(plans[0], plans[1]);
+  });
   testWidgets('choosing a gap lays out every role in it again', (tester) async {
     final state = await show(tester, Probe()..value = existingSnapshot());
     await scan(tester, state);
@@ -423,7 +620,13 @@ void main() {
       }
       expect(catalog.missingKeys(locale), isEmpty, reason: locale);
       if (locale != 'en') {
-        for (final key in [...guideKeys, 'manual_no_target']) {
+        for (final key in [
+          ...guideKeys,
+          'manual_no_target',
+          'manual_fs_empty',
+          'manual_fs_unknown',
+          'manual_fs_unusable',
+        ]) {
           expect(
             catalog.translate(locale, key),
             isNot(catalog.translate('en', key)),
