@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "در حال ایجاد پیکربندی GRUB...",
   "stage_progress_boot_write_firmware_entry": "در حال نوشتن مدخل بوت سیستم عامل UEFI...",
   "stage_progress_post_validate_boot": "در حال اجرا اعتبار بوت برای سیستم نصب شده...",
+  "stage_progress_cleanup_relabel": "در حال نوشتن برچسب‌های SELinux؛ ممکن است چند دقیقه طول بکشد...",
   "stage_progress_cleanup_unmount": "در حال حفظ فایل های سیستم و شروع unmount...",
   "artifact_header_title": "║ 🚨 گزارش عیب یابی خطای نصب (مصنوعات) ║",
   "artifact_title_disk_layout": "طرح دیسک و پارتیشن",

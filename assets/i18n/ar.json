@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "جارٍ إنشاء التكوين GRUB...",
   "stage_progress_boot_write_firmware_entry": "كتابة إدخال تمهيد البرنامج الثابت UEFI...",
   "stage_progress_post_validate_boot": "جارٍ التحقق من صحة التمهيد للنظام المثبت...",
+  "stage_progress_cleanup_relabel": "جارٍ كتابة تسميات SELinux؛ قد يستغرق ذلك بضع دقائق...",
   "stage_progress_cleanup_unmount": "جارٍ الحفاظ على ملفات النظام وبدء إلغاء التحميل...",
   "artifact_header_title": "║ 🚨 تقرير تشخيص خطأ التثبيت (القطع الأثرية) ║",
   "artifact_title_disk_layout": "تخطيط القرص والقسم",

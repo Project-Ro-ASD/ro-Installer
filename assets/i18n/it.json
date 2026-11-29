@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "Generazione della configurazione GRUB in corso...",
   "stage_progress_boot_write_firmware_entry": "Scrittura della voce di avvio del firmware UEFI in corso...",
   "stage_progress_post_validate_boot": "Esecuzione della convalida di avvio per il sistema installato...",
+  "stage_progress_cleanup_relabel": "Scrittura delle etichette SELinux; può richiedere alcuni minuti...",
   "stage_progress_cleanup_unmount": "Conservazione dei file di sistema e avvio dello smontaggio in corso...",
   "artifact_header_title": "║ 🚨 RAPPORTO DIAGNOSTICO ERRORI DI INSTALLAZIONE (ARTEFATTI) ║",
   "artifact_title_disk_layout": "LAYOUT DEL DISCO E DELLA PARTIZIONE",

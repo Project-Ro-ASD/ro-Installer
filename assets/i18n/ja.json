@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "GRUB 構成を生成しています...",
   "stage_progress_boot_write_firmware_entry": "UEFI ファームウェア ブート エントリを書き込んでいます...",
   "stage_progress_post_validate_boot": "インストールされているシステムのブート検証を実行しています...",
+  "stage_progress_cleanup_relabel": "SELinux ラベルを書き込んでいます。数分かかることがあります...",
   "stage_progress_cleanup_unmount": "システムファイルを保存し、アンマウントを開始しています...",
   "artifact_header_title": "║ 🚨 インストールエラー診断レポート (アーティファクト) ║",
   "artifact_title_disk_layout": "ディスクとパーティションのレイアウト",

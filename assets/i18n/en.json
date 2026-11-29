@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "Generating the GRUB configuration...",
   "stage_progress_boot_write_firmware_entry": "Writing the UEFI firmware boot entry...",
   "stage_progress_post_validate_boot": "Running boot validation for the installed system...",
+  "stage_progress_cleanup_relabel": "Writing SELinux labels; this can take a few minutes...",
   "stage_progress_cleanup_unmount": "Preserving system files and starting unmount...",
   "artifact_header_title": "║ 🚨 INSTALLATION ERROR DIAGNOSTIC REPORT (ARTIFACTS)       ║",
   "artifact_title_disk_layout": "DISK AND PARTITION LAYOUT",

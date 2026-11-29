@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "Генерация конфигурации GRUB...",
   "stage_progress_boot_write_firmware_entry": "Запись загрузочной записи прошивки UEFI...",
   "stage_progress_post_validate_boot": "Запуск проверки загрузки для установленной системы...",
+  "stage_progress_cleanup_relabel": "Записываются метки SELinux; это может занять несколько минут...",
   "stage_progress_cleanup_unmount": "Сохраняем системные файлы и начинаем размонтировать...",
   "artifact_header_title": "║ 🚨 ДИАГНОСТИЧЕСКИЙ ОТЧЕТ ОШИБОК УСТАНОВКИ (АРТЕФАКТЫ) ║",
   "artifact_title_disk_layout": "СТРОИТЕЛЬСТВО ДИСКА И РАЗДЕЛОВ",

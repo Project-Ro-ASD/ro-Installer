@@ -15,6 +15,11 @@ class CleanupStage {
     ctx.log('[AŞAMA 9] Temizlik Başlatılıyor');
     ctx.log('════════════════════════════════════════════');
 
+    ctx.progress(
+      0.98,
+      'stage_progress_cleanup_relabel',
+      'SELinux etiketleri yazılıyor; bu birkaç dakika sürebilir...',
+    );
     // Stage 8 only reads; nothing writes into the target after this.
     final relabel = await relabelTarget(ctx);
 

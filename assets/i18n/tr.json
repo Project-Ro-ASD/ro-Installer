@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "GRUB konfigürasyonu üretiliyor...",
   "stage_progress_boot_write_firmware_entry": "UEFI firmware boot girdisi yazılıyor...",
   "stage_progress_post_validate_boot": "Kurulu sistemin boot doğrulaması yapılıyor...",
+  "stage_progress_cleanup_relabel": "SELinux etiketleri yazılıyor; bu birkaç dakika sürebilir...",
   "stage_progress_cleanup_unmount": "Sistem dosyaları korunuyor ve unmount işlemi başlatılıyor...",
   "artifact_header_title": "║ 🚨 KURULUM HATASI TEŞHİS RAPORU (ARTIFACT COLLECTION)    ║",
   "artifact_title_disk_layout": "DİSK VE BÖLÜM YAPISI",

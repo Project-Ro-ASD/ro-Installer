@@ -443,6 +443,7 @@
   "stage_progress_boot_generate_grub_config": "正在生成 GRUB 配置...",
   "stage_progress_boot_write_firmware_entry": "写入UEFI固件启动项...",
   "stage_progress_post_validate_boot": "对已安装的系统运行启动验证...",
+  "stage_progress_cleanup_relabel": "正在写入 SELinux 标签；这可能需要几分钟...",
   "stage_progress_cleanup_unmount": "保留系统文件并开始卸载...",
   "artifact_header_title": "║ 🚨 安装错误诊断报告（工件） ║",
   "artifact_title_disk_layout": "磁盘和分区布局",

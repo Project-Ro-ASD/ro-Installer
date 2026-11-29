@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:test/test.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
@@ -134,14 +137,15 @@ FakeCommandRunner healthy({
   ..addResponse('touch', ['/mnt/.autorelabel']);
 
 Future<(bool, StageContext, RecordingSession, String)> run(
-  FakeCommandRunner fake,
-) async {
+  FakeCommandRunner fake, {
+  void Function(String)? onProgress,
+}) async {
   final logs = <String>[];
   final session = RecordingSession(fake);
   final ctx = StageContext(
     state: {},
     log: logs.add,
-    onProgress: (_, _) {},
+    onProgress: (_, text) => onProgress?.call(text),
     commandRunner: fake,
     mountSession: session,
     runCmd:
@@ -258,6 +262,33 @@ void main() {
       expect(logs, contains('UYARI'));
     });
   }
+
+  test('the relabel has its own progress text, before the unmount', () async {
+    final fake = healthy();
+    final seen = <String>[];
+    await run(
+      fake,
+      onProgress: (text) => seen.add('$text@${fake.commandLog.length}'),
+    );
+    expect(seen, [
+      'SELinux etiketleri yazılıyor; bu birkaç dakika sürebilir...@0',
+      'Sistem dosyaları korunuyor ve unmount işlemi başlatılıyor...'
+          '@${fake.commandLog.length}',
+    ]);
+    for (final code in [
+      for (final locale
+          in jsonDecode(File('assets/i18n/locales.json').readAsStringSync())
+              as List)
+        locale['code'] as String,
+    ]) {
+      final texts =
+          jsonDecode(File('assets/i18n/$code.json').readAsStringSync()) as Map;
+      expect(texts['stage_progress_cleanup_relabel'], contains('SELinux'));
+      if (code == 'tr') {
+        expect(seen.first, startsWith(texts['stage_progress_cleanup_relabel']));
+      }
+    }
+  });
 
   for (final value in [
     '',
