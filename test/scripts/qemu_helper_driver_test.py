@@ -67,6 +67,13 @@ class RequestTests(unittest.TestCase):
         # The client plan must equal the helper's fixed full-disk contract.
         self.assertTrue(helper.same_plan_value(request['confirmedPlan'], helper.full_disk_plan(IDENTITY)))
 
+    def test_full_plan_lists_three_partitions_in_order(self):
+        plan = driver.full_disk_plan(IDENTITY)
+        self.assertEqual([(o['type'], o['target']) for o in plan['storagePlan']['operations']][-3:],
+                         [('format_efi', '/dev/vda1'), ('format_boot', '/dev/vda2'), ('format_btrfs_root', '/dev/vda3')])
+        with self.assertRaises(helper.HelperError):
+            parse({**driver.full_install_request(IDENTITY, FINGERPRINT), 'confirmedPlan': {**plan, 'layoutVersion': 1}})
+
     def test_full_install_never_sends_boot_policy_fields(self):
         request = driver.full_install_request(IDENTITY, FINGERPRINT)
         for forbidden in ('bootMenu', 'retainedSystems', 'systems'):
@@ -87,7 +94,9 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(extent, {'startSector': 534528, 'endSector': 134217694})
         intent = driver.free_space_intent(snap, extent)
         self.assertEqual(intent, gpt.compact_plan(snap, extent))
-        self.assertEqual((intent['esp']['number'], intent['root']['number']), (2, 3))
+        self.assertEqual([intent[role]['number'] for role in ('esp', 'boot', 'root')], [2, 3, 4])
+        self.assertEqual((intent['boot']['endSector'] - intent['boot']['startSector'] + 1) * 512, 2 * 1024**3)
+        self.assertEqual(intent['layoutVersion'], 2)
         self.assertEqual(intent['esp']['startSector'] % 2048, 0)
 
     def test_free_space_requests_are_accepted_by_the_helper(self):

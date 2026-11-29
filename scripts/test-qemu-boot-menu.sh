@@ -12,6 +12,8 @@ set -Eeuo pipefail
 #   t3  fake Windows ESP + free space       -> free-space install, same as t2
 #   t4  t1 system: interrupted boot -> menu shown next boot; normal boot with a
 #       desktop session (>=150 s) -> menu hidden again
+# Layout graded: ESP, 2 GiB ext4 /boot (RoASD_Boot), Btrfs root; the grubenv is
+# a plain 1024-byte file on /boot.
 # Every disk is a sparse raw image under outputs/vm/; nothing needs root.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,6 +36,9 @@ Options:
   --cpus N               VM CPU count. Default: 4.
   --disk-size SIZE       Target disk size. Default: 64G.
   --install-timeout SEC  Live install timeout. Default: 2400.
+  --secure-boot          Boot with Secure Boot on (OVMF secboot build, fresh
+                         enrolled variable store, q35 with SMM). The unsigned
+                         fake Windows loader must then be refused.
   --session-wait SEC     t4: desktop session time before power-off. Default: 150.
   -h, --help             Show help.
 
@@ -54,6 +59,7 @@ CPU_COUNT=4
 DISK_SIZE="64G"
 INSTALL_TIMEOUT=2400
 SESSION_WAIT=150
+SECURE_BOOT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -66,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --disk-size) [[ $# -ge 2 ]] || fail "--disk-size needs a value."; DISK_SIZE="$2"; shift 2 ;;
     --install-timeout) [[ $# -ge 2 ]] || fail "--install-timeout needs a value."; INSTALL_TIMEOUT="$2"; shift 2 ;;
     --session-wait) [[ $# -ge 2 ]] || fail "--session-wait needs a value."; SESSION_WAIT="$2"; shift 2 ;;
+    --secure-boot) SECURE_BOOT=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "Unknown argument: $1" ;;
   esac
@@ -87,17 +94,19 @@ if [[ -z "${RPM_PATH}" && -f "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt" ]]; 
 fi
 [[ -n "${RPM_PATH}" && -f "${RPM_PATH}" ]] || fail "RPM not found; build with scripts/01-build-rpm.sh or pass --rpm PATH."
 
-for cmd in qemu-system-x86_64 python3 sfdisk truncate; do
+for cmd in qemu-system-x86_64 python3 sfdisk truncate debugfs; do
   command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."
 done
 [[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
 OVMF_CODE=""
+if (( SECURE_BOOT )); then CODE_NAME=OVMF_CODE.secboot.fd; VARS_NAME=OVMF_VARS.secboot.fd
+else CODE_NAME=OVMF_CODE.fd; VARS_NAME=OVMF_VARS.fd; fi
 for dir in /usr/share/edk2/ovmf /usr/share/OVMF /usr/share/edk2/ovmf/x64; do
-  if [[ -f "${dir}/OVMF_CODE.fd" && -f "${dir}/OVMF_VARS.fd" ]]; then
-    OVMF_CODE="${dir}/OVMF_CODE.fd"; OVMF_VARS="${dir}/OVMF_VARS.fd"; break
+  if [[ -f "${dir}/${CODE_NAME}" && -f "${dir}/${VARS_NAME}" ]]; then
+    OVMF_CODE="${dir}/${CODE_NAME}"; OVMF_VARS="${dir}/${VARS_NAME}"; break
   fi
 done
-[[ -n "${OVMF_CODE}" ]] || fail "OVMF_CODE.fd/OVMF_VARS.fd not found (edk2-ovmf)."
+[[ -n "${OVMF_CODE}" ]] || fail "${CODE_NAME}/${VARS_NAME} not found (edk2-ovmf)."
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RUN_REL="outputs/vm/bootmenu-${SCENARIO}-${STAMP}"
@@ -175,10 +184,13 @@ start_qemu() {
   # start_qemu SERIAL_LOG [extra args...]
   local serial="$1"; shift
   rm -f "${QGA_SOCKET}" "${QMP_SOCKET}"
+  local machine=()
+  (( ! SECURE_BOOT )) || machine=(-machine q35,smm=on
+    -global driver=cfi.pflash01,property=secure,value=on -global ICH9-LPC.disable_s3=1)
   local drives=(-drive "file=${DISK1},format=raw,if=virtio,cache=unsafe")
   [[ ! -f "${DISK2}" ]] || drives+=(-drive "file=${DISK2},format=raw,if=virtio,cache=unsafe")
   qemu-system-x86_64 -name "ro-bootmenu-${SCENARIO}" -enable-kvm -cpu host \
-    -m "${MEMORY_MB}" -smp "${CPU_COUNT}" \
+    -m "${MEMORY_MB}" -smp "${CPU_COUNT}" "${machine[@]}" \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
     -drive "if=pflash,format=raw,file=${VARS}" \
     "${drives[@]}" \
@@ -206,53 +218,90 @@ guest_to() {
 
 parse_env_values() {
   # parse_env_values FILE...: boot policy variables of grubenv text/raw blocks.
-  grep -ahE '^(boot_success|boot_indeterminate|menu_auto_hide|saved_entry|env_block)=' "$@" 2>/dev/null | tr -d '\0' | sort -u | tr '\n' ' '
+  grep -ahE '^(boot_success|boot_indeterminate|menu_auto_hide|saved_entry|kernelopts|env_block|blsdir)=' "$@" 2>/dev/null | tr -d '\0' | sort -u | tr '\n' ' '
+}
+
+boot_offset() {
+  # Byte offset of the one partition named RoASD_Boot on the disk 1 image.
+  python3 - "${DISK1}" <<'PY'
+import json, subprocess, sys
+table = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)
+parts = [p for p in table['partitiontable']['partitions'] if p.get('name') == 'RoASD_Boot']
+if len(parts) == 1 and parts[0]['type'].upper() == '0FC63DAF-8483-4772-8E79-3D69D8477DE4':
+    print(parts[0]['start'] * table['partitiontable'].get('sectorsize', 512))
+PY
 }
 
 read_grubenv() {
-  # read_grubenv LABEL: offline read of the installed disk 1 (no guest needed).
-  # Fedora keeps the grubenv FILE on btrfs as a pointer ("env_block=512+1",
-  # menu_auto_hide) and the variables GRUB rewrites (boot_success) in a raw
-  # 512-byte block at sector 512 of the root partition, in the btrfs gap that
-  # btrfs never uses. That block is read straight from the image. The file
-  # itself is an inline zstd extent, which "btrfs restore" cannot read, so
-  # its contents are only captured from inside a running guest (live_grubenv,
-  # check_hidden_boot).
-  local label="$1" start
-  start="$(python3 - "${DISK1}" <<'PY'
-import json, subprocess, sys
-table = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)
-sector = table['partitiontable'].get('sectorsize', 512)
-linux = [p for p in table['partitiontable']['partitions'] if p['type'].upper() == '0FC63DAF-8483-4772-8E79-3D69D8477DE4']
-if linux:
-    print(linux[-1]['start'] * sector)
-PY
-)"
-  if [[ -z "${start}" ]]; then
-    record FAIL "grubenv ${label}: no Linux root partition on disk 1"
+  # read_grubenv LABEL: offline read of /grub2/grubenv on the ext4 /boot of
+  # disk 1 (no guest, no mount). After an unclean stop the ext4 journal is not
+  # replayed; GRUB rewrites the existing file blocks in place, so they are read
+  # as the next boot's GRUB would read them.
+  local label="$1" offset out
+  out="${RUN_DIR}/grubenv-${label}.txt"
+  GRUBENV_VALUES=""
+  offset="$(boot_offset)"
+  if [[ -z "${offset}" ]]; then
+    record FAIL "grubenv ${label}: disk 1 has no single RoASD_Boot partition of type Linux filesystem"
     return 1
   fi
-  dd if="${DISK1}" of="${RUN_DIR}/grubenv-block-${label}.txt" bs=512 skip=$((start / 512 + 512)) count=1 status=none
-  tr -d '#\0' < "${RUN_DIR}/grubenv-block-${label}.txt" > "${RUN_DIR}/grubenv-block-${label}.clean"
-  GRUBENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-block-${label}.txt")"
-  record INFO "grubenv ${label} (raw env block, root partition sector 512): ${GRUBENV_VALUES}"
+  debugfs -R 'cat /grub2/grubenv' "${DISK1}?offset=${offset}" > "${out}" 2>/dev/null || true
+  if [[ "$(stat -c %s "${out}")" != 1024 || "$(head -n 1 "${out}")" != "# GRUB Environment Block" ]]; then
+    record FAIL "grubenv ${label}: not a 1024-byte GRUB environment block on /boot (see ${out})"
+    return 1
+  fi
+  GRUBENV_VALUES="$(parse_env_values "${out}")"
+  record INFO "grubenv ${label} (file on the ext4 /boot): ${GRUBENV_VALUES}"
+  check_plain_env "grubenv ${label}" "${GRUBENV_VALUES}"
+}
+
+check_plain_env() {
+  # check_plain_env LABEL VALUES: nothing of a Btrfs /boot may show up.
+  if [[ " $2" == *" env_block="* || " $2" == *" blsdir="* ]]; then
+    record FAIL "$1: contains env_block or blsdir"
+  fi
 }
 
 live_grubenv() {
-  # live_grubenv LABEL: in the live guest, mount the installed root read-only
-  # and record the grubenv file and the env_block it points at.
+  # live_grubenv LABEL: in the live guest, mount the installed /boot read-only,
+  # grade the partition layout and record the grubenv file.
   local label="$1"
   local out="${RUN_DIR}/grubenv-file-${label}.txt"
   guest_to "${out}" 120 "t=/run/ro-env-probe; mkdir -p \$t
-    root=\$(lsblk -nrpo NAME,PARTTYPE /dev/vda | awk 'tolower(\$2)==\"0fc63daf-8483-4772-8e79-3d69d8477de4\"{x=\$1} END{print x}')
-    mount -o ro,subvol=root \"\$root\" \$t || exit 1
-    echo '### stat'; stat -c '%F %s %n' \$t/boot/grub2/grubenv
-    echo '### file'; cat \$t/boot/grub2/grubenv | tr -d '#'
-    echo '### grub2-editenv list'; grub2-editenv \$t/boot/grub2/grubenv list
-    echo '### raw block 512+1'; dd if=\"\$root\" bs=512 skip=512 count=1 status=none | tr -d '#\\000'
-    umount \$t" || { record FAIL "grubenv ${label}: could not read the installed grubenv in the live guest (see ${out})"; return 1; }
+    echo '### layout'; lsblk -nrpo NAME,PARTLABEL,PARTTYPE,FSTYPE,SIZE /dev/vda
+    boot=\$(lsblk -nrpo NAME,PARTLABEL /dev/vda | awk '\$2==\"RoASD_Boot\"{print \$1}')
+    [ \$(printf '%s\n' \"\$boot\" | grep -c .) -eq 1 ] || exit 1
+    echo '### ext4 features'; dumpe2fs -h \"\$boot\" 2>/dev/null | grep -E '^Filesystem (volume name|features):'
+    mount -o ro \"\$boot\" \$t || exit 1
+    echo '### stat'; stat -c '%F %s %n' \$t/grub2/grubenv
+    echo '### file'; cat \$t/grub2/grubenv | tr -d '#'
+    echo '### grub2-editenv list'; grub2-editenv \$t/grub2/grubenv list
+    echo '### boot'; ls -la \$t \$t/loader/entries; df -k \$t
+    echo '### bls'; grep -hE '^(version|linux|initrd) ' \$t/loader/entries/*.conf
+    umount \$t" || { record FAIL "${label}: the installed /boot could not be read in the live guest (see ${out})"; return 1; }
   GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
-  record INFO "grubenv ${label} (file + raw block, from the live guest): ${GRUBENV_FILE_VALUES}"
+  record INFO "grubenv ${label} (file, from the live guest): ${GRUBENV_FILE_VALUES}"
+  record INFO "${label}: $(grep -a '^Filesystem features:' "${out}" | tr -s ' ')"
+  check_plain_env "grubenv ${label} (live)" "${GRUBENV_FILE_VALUES}"
+  if grep -aqE '^regular file 1024 ' "${out}"; then
+    record PASS "${label}: grubenv is a regular 1024-byte file"
+  else
+    record FAIL "${label}: grubenv is not a regular 1024-byte file"
+  fi
+  if grep -aqE ' RoASD_EFI c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat 512M$' "${out}" &&
+      grep -aqE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" &&
+      grep -aqE ' RoASD_Root 0fc63daf-8483-4772-8e79-3d69d8477de4 btrfs ' "${out}"; then
+    record PASS "${label}: ESP 512 MiB vfat, /boot 2 GiB ext4 and Btrfs root present"
+  else
+    record FAIL "${label}: partition layout differs from ESP / ext4 /boot / Btrfs root (see ${out})"
+  fi
+  if grep -aE '^(linux|initrd) ' "${out}" | tr ' ' '\n' | grep -aqE '^/(boot|root)(/|$)'; then
+    record FAIL "${label}: a BLS entry names a path below /boot or /root"
+  elif grep -aqE '^linux /vmlinuz-' "${out}" && grep -aqE '^initrd /initramfs-' "${out}"; then
+    record PASS "${label}: BLS entries use paths relative to /boot"
+  else
+    record FAIL "${label}: no BLS entry with /vmlinuz- and /initramfs- paths"
+  fi
 }
 
 grubenv_has() { [[ " ${GRUBENV_VALUES} " == *" $1 "* ]]; }
@@ -357,8 +406,8 @@ prepare_session_fixture() {
   # Only the disposable installed image is changed; product code is untouched.
   info "Preparing the T4 desktop-session fixture on the installed root."
   guest 180 "set -e; t=/run/ro-t4-target; mkdir -p \$t
-    root=\$(lsblk -nrpo NAME,PARTTYPE /dev/vda | awk 'tolower(\$2)==\"0fc63daf-8483-4772-8e79-3d69d8477de4\"{print \$1; exit}')
-    mount -o subvol=root \"\$root\" \$t
+    root=\$(lsblk -nrpo NAME,PARTLABEL /dev/vda | awk '\$2==\"RoASD_Root\"{print \$1}')
+    [ -n \"\$root\" ]; mount -o subvol=root \"\$root\" \$t
     chroot \$t /usr/sbin/useradd -m -G wheel -c 'Ro T4 test' rot4
     chroot \$t /usr/bin/passwd -d rot4
     touch \$t/etc/plasma-setup-done
@@ -376,7 +425,6 @@ prepare_session_fixture() {
     mkdir -p \$t/etc/systemd/system/multi-user.target.wants
     ln -sf /etc/systemd/system/ro-t4-bootsuccess.service \$t/etc/systemd/system/multi-user.target.wants/ro-t4-bootsuccess.service
     cat \$t/etc/systemd/system/ro-t4-bootsuccess.service
-    ls -la \$t/boot/grub2/grubenv
     chroot \$t /usr/bin/systemctl get-default
     ls \$t/usr/lib/systemd/user/grub-boot-success.* \$t/usr/lib/systemd/user/timers.target.wants/ 2>&1 | head -20
     cat \$t/etc/plasmalogin.conf 2>/dev/null | head -30
@@ -401,10 +449,22 @@ wait_booted() {
   if qga --timeout 300 ready >> "${QGA_LOG}" 2>&1 &&
       guest 60 "cat /proc/cmdline; head -n 2 /etc/os-release; systemctl is-system-running || true"; then
     record PASS "${label}: installed system booted (guest agent answered)"
+    if (( SECURE_BOOT )); then check_secure_boot "${label}"; fi
     return 0
   fi
   record FAIL "${label}: installed system did not boot to the guest agent"
   return 1
+}
+
+check_secure_boot() {
+  # The firmware variable (4 attribute bytes, then 1 = enabled).
+  local out="${RUN_DIR}/secureboot-$1.txt"
+  guest_to "${out}" 60 "od -An -v -t u1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; journalctl -kb --no-pager -o cat | grep -iE 'secure boot|locked down'" || true
+  if head -n 1 "${out}" | grep -qE ' 1 *$'; then
+    record PASS "$1: Secure Boot is enabled in the guest"
+  else
+    record FAIL "$1: Secure Boot is not enabled in the guest (see ${out})"
+  fi
 }
 
 power_off() {
@@ -417,9 +477,15 @@ check_hidden_boot() {
   read_grubenv "before-${label}" || true
   boot_installed "${label}"
   wait_booted "${label}" || return 1
-  guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv /boot/grub2/grubenv list" || true
+  guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv - list" || true
   BOOTED_ENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-guest-${label}.txt")"
   record INFO "grubenv ${label} (booted guest: file + grub2-editenv list): ${BOOTED_ENV_VALUES}"
+  check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
+  if sed -n 2p "${RUN_DIR}/grubenv-guest-${label}.txt" | grep -qE '^/dev/vda[0-9]+ ext4 /boot$'; then
+    record PASS "${label}: /boot is the ext4 partition"
+  else
+    record FAIL "${label}: /boot is not mounted from an ext4 partition"
+  fi
   if menu_seen "${BOOT_SERIAL}"; then
     record FAIL "${label}: GRUB menu was drawn on serial (expected hidden)"
   else
@@ -445,7 +511,17 @@ check_windows_entry() {
   # 41_ro_other_systems is the last generator: End selects its entry.
   keys --combo end; sleep 1
   keys --combo ret
-  if wait_serial "${BOOT_SERIAL}" 'Shell>' 60; then
+  if (( SECURE_BOOT )); then
+    # The fake loader is the unsigned EFI Shell; shim must refuse it.
+    if wait_serial "${BOOT_SERIAL}" 'bad shim signature' 60; then
+      record PASS "${label}: the unsigned \"Windows\" loader was refused by shim"
+    else
+      record FAIL "${label}: no 'bad shim signature' after selecting \"Windows\""
+    fi
+    if grep -aq 'Shell>' "${BOOT_SERIAL}"; then
+      record FAIL "${label}: the unsigned loader ran under Secure Boot"
+    fi
+  elif wait_serial "${BOOT_SERIAL}" 'Shell>' 60; then
     record PASS "${label}: \"Windows\" entry chainloaded the fake bootmgfw.efi (Shell> on serial)"
   else
     record FAIL "${label}: Shell> prompt not reached after selecting \"Windows\""
@@ -472,8 +548,8 @@ scenario_t4() {
   if menu_seen "${RUN_DIR}/serial-boot1-prereset.log"; then record FAIL "boot1: menu drawn on an install-fresh boot (before the reset)"
   else record PASS "boot1: no GRUB menu before the reset (hidden on an install-fresh boot)"; fi
   read_grubenv "after-boot1-reset" || true
-  grubenv_has boot_success=0 && record PASS "boot1: GRUB save_env reset boot_success=0 in the btrfs grubenv" ||
-    record FAIL "boot1: boot_success was not reset by GRUB (save_env on btrfs grubenv)"
+  grubenv_has boot_success=0 && record PASS "boot1: GRUB save_env reset boot_success=0 in the grubenv on /boot" ||
+    record FAIL "boot1: boot_success was not reset by GRUB (save_env on /boot)"
   # (b) boot 2 must show the menu; then a normal boot with a desktop session.
   boot_installed boot2
   if wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then
@@ -491,22 +567,20 @@ scenario_t4() {
     journalctl -b --no-pager -o cat 2>/dev/null | grep -iE 'grub-boot-success|boot.?success|set-bootflag' | tail -n 20" || true
   power_off
   read_grubenv "after-boot2-session" || true
-  grubenv_has boot_success=1 && record PASS "boot2: session marked boot_success=1 in the btrfs grubenv" ||
-    record FAIL "boot2: boot_success=1 not written to the btrfs grubenv after the session"
+  grubenv_has boot_success=1 && record PASS "boot2: session marked boot_success=1 in the grubenv on /boot" ||
+    record FAIL "boot2: boot_success=1 not written to the grubenv on /boot after the session"
   check_hidden_boot boot3
   power_off
-  # Step 6: grub-boot-success / grub2-set-bootflag must not have turned the
-  # grubenv into something else or dropped the btrfs env_block.
+  # grub-boot-success / grub2-set-bootflag must not have turned the grubenv
+  # into something else.
   read_grubenv "after-boot3" || true
-  [[ "$(head -n 1 "${RUN_DIR}/grubenv-guest-boot3.txt")" == regular* ]] &&
-    record PASS "boot3: /boot/grub2/grubenv is still a regular file" ||
-    record FAIL "boot3: /boot/grub2/grubenv is no longer a regular file"
-  [[ " ${BOOTED_ENV_VALUES} " == *" env_block=512+1 "* ]] && record PASS "boot3: grubenv still has env_block" ||
-    record FAIL "boot3: grubenv lost env_block after grub-boot-success/set-bootflag"
+  [[ "$(head -n 1 "${RUN_DIR}/grubenv-guest-boot3.txt")" == "regular file 1024 "* ]] &&
+    record PASS "boot3: /boot/grub2/grubenv is still a regular 1024-byte file" ||
+    record FAIL "boot3: /boot/grub2/grubenv is no longer a regular 1024-byte file"
 }
 
 info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
-record INFO "scenario=${SCENARIO} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+record INFO "scenario=${SCENARIO} secure_boot=${SECURE_BOOT} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cp -f "${OVMF_VARS}" "${VARS}"
 case "${SCENARIO}" in
   t3) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" ;;
@@ -520,8 +594,8 @@ if boot_live_and_install; then
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing for a single-system install"
-      live_has env_block=512+1 && record PASS "install: grubenv has env_block (512+1)" ||
-        record FAIL "install: grubenv has no env_block"
+      live_has boot_success=1 && record PASS "install: boot_success=1" ||
+        record FAIL "install: boot_success=1 missing"
       check_hidden_boot boot1 && power_off ;;
     t2|t3)
       read_grubenv "after-install" || true

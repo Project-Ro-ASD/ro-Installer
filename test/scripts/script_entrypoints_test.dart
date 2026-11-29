@@ -115,13 +115,28 @@ void main() {
         'qemu-fake-windows-esp.sh',
         'rpm -Uvh --force --nodeps',
         'hostshare',
-        'env_block',
+        'RoASD_Boot',
+        'debugfs',
+        '--secure-boot',
+        'OVMF_VARS.secboot.fd',
+        'smm=on',
+        'bad shim signature',
         'system_reset',
         'Shell>',
         'RO_ASD_TEST_ISO',
       ]) {
         expect(harness, contains(retained));
       }
+      for (final removed in ['512+1', 'skip=512', 'EFI/fedora/grubenv']) {
+        expect(harness, isNot(contains(removed)));
+      }
+      expect(
+        (await Process.run('bash', [
+          '-n',
+          'scripts/test-qemu-boot-menu.sh',
+        ])).exitCode,
+        0,
+      );
       // The driver must speak the packaged helper, never the auto-profile path.
       final driver = File('scripts/qemu-helper-driver.py').readAsStringSync();
       expect(driver, contains("'/usr/libexec/ro-installer-helper', '--protocol=2'"));

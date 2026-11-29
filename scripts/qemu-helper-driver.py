@@ -22,7 +22,9 @@ PROTOCOL_VERSION = 2
 MAX_LINE = 65536
 MAX_OUTPUT = 4 * 1024 * 1024
 ESP_BYTES = 512 * 1024 * 1024
+BOOT_BYTES = 2 * 1024 ** 3
 MIN_ROOT_BYTES = 40 * 1024 ** 3
+LAYOUT_VERSION = 2
 UI_LANGUAGES = ('tr', 'en', 'es', 'de', 'fr', 'pt_BR', 'it', 'ru', 'ar', 'fa', 'zh_CN', 'ja')
 DISK_PATTERN = re.compile(r'/dev/[A-Za-z0-9_-]{1,128}')
 FINGERPRINT = re.compile(r'[0-9a-f]{64}')
@@ -85,10 +87,12 @@ def full_disk_plan(identity):
     disk = identity['path']
     sep = 'p' if any(word in disk for word in ('nvme', 'loop', 'mmcblk')) else ''
     operations = [{'type': kind, 'target': target, 'destructive': True} for kind, target in (
-        ('wipe_disk', disk), ('create_efi', disk), ('create_btrfs_root', disk),
-        ('format_efi', disk + sep + '1'), ('format_btrfs_root', disk + sep + '2'))]
-    return {'schemaVersion': 1, 'layoutVersion': 1, 'device': dict(identity), 'partitionTable': 'gpt',
-            'espBytes': ESP_BYTES, 'espFileSystem': 'fat32', 'diskSwap': False,
+        ('wipe_disk', disk), ('create_efi', disk), ('create_boot', disk), ('create_btrfs_root', disk),
+        ('format_efi', disk + sep + '1'), ('format_boot', disk + sep + '2'),
+        ('format_btrfs_root', disk + sep + '3'))]
+    return {'schemaVersion': 1, 'layoutVersion': LAYOUT_VERSION, 'device': dict(identity), 'partitionTable': 'gpt',
+            'espBytes': ESP_BYTES, 'espFileSystem': 'fat32', 'bootBytes': BOOT_BYTES,
+            'bootFileSystem': 'ext4', 'diskSwap': False,
             'subvolumes': dict(SUBVOLUMES),
             'storagePlan': {'planId': 'full-' + re.sub(r'[^A-Za-z0-9._-]', '_', disk),
                             'mode': 'full', 'targetDisk': disk, 'fileSystem': 'btrfs',
@@ -145,23 +149,26 @@ def free_space_intent(snapshot, extent):
     if not any(same_value(extent, e) for e in free_extents(snapshot)):
         raise DriverError('INVALID_REQUEST', 'extent is not a current maximal gap')
     used = {p['number'] for p in snapshot['partitions']}
-    slots = [n for n in range(1, snapshot['entryCount'] + 1) if n not in used][:2]
-    if len(slots) != 2:
-        raise DriverError('INVALID_REQUEST', 'two GPT slots required')
+    slots = [n for n in range(1, snapshot['entryCount'] + 1) if n not in used][:3]
+    if len(slots) != 3:
+        raise DriverError('INVALID_REQUEST', 'three GPT slots required')
     sector = snapshot['logicalSectorBytes']
     align = 1048576 // sector
     esp_start = (extent['startSector'] + align - 1) // align * align
     esp_end = esp_start + ESP_BYTES // sector - 1
-    root_start = esp_end + 1
+    boot_start = esp_end + 1
+    boot_end = boot_start + BOOT_BYTES // sector - 1
+    root_start = boot_end + 1
     root_end = (extent['endSector'] + 1) // align * align - 1
     if root_start > root_end or (root_end - root_start + 1) * sector < MIN_ROOT_BYTES:
         raise DriverError('INVALID_REQUEST', 'extent below the aligned safety floor')
-    return {'schemaVersion': 1, 'mode': 'free_space', 'device': dict(snapshot['device']),
+    return {'schemaVersion': 1, 'layoutVersion': LAYOUT_VERSION, 'mode': 'free_space', 'device': dict(snapshot['device']),
             'tableFingerprint': snapshot['tableFingerprint'],
             'selectedExtent': {'startSector': extent['startSector'], 'endSector': extent['endSector']},
             'fileSystem': 'btrfs', 'diskSwap': False,
             'esp': {'number': slots[0], 'startSector': esp_start, 'endSector': esp_end},
-            'root': {'number': slots[1], 'startSector': root_start, 'endSector': root_end}}
+            'boot': {'number': slots[1], 'startSector': boot_start, 'endSector': boot_end},
+            'root': {'number': slots[2], 'startSector': root_start, 'endSector': root_end}}
 
 
 def validate_free_space_request(snapshot, extent):
@@ -311,8 +318,9 @@ def run(args, out, helper=call):
         device_identity(snapshot.get('device'), args.disk)
         extent = largest_extent(snapshot)
         intent = free_space_intent(snapshot, extent)
-        out.line('FREE_EXTENT start=%d end=%d esp=%d root=%d' % (
-            extent['startSector'], extent['endSector'], intent['esp']['number'], intent['root']['number']))
+        out.line('FREE_EXTENT start=%d end=%d esp=%d boot=%d root=%d' % (
+            extent['startSector'], extent['endSector'], intent['esp']['number'], intent['boot']['number'],
+            intent['root']['number']))
         validated = helper(validate_free_space_request(snapshot, extent), out)
         if not same_value(validated.get('plan'), intent):
             raise DriverError('PROTOCOL_ERROR', 'helper plan differs from the client plan')
