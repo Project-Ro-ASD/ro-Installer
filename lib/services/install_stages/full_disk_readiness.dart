@@ -46,13 +46,42 @@ bool matchesFullDiskLayout(
           StandardStorageLayout.temporaryMinimumRootBytes;
 }
 
-/// Retry transient probe failures; a successfully read wrong layout fails now.
-/// No formatting, repair or fallback is authorized by an unsuccessful probe.
+/// Accepts the layout just created and binds it for the later rechecks.
 Future<bool> waitForFullDiskLayout(
   StageContext ctx, {
   FullDiskPartitionWriter writer = FullDiskPartitionWriter.sgdisk,
   Duration Function()? monotonicElapsed,
 }) async {
+  GptDiskSnapshot? accepted;
+  if (!await _readLayout(ctx, (approved, snapshot) {
+    accepted = snapshot;
+    return matchesFullDiskLayout(approved, snapshot, writer: writer);
+  }, monotonicElapsed)) {
+    return false;
+  }
+  ctx.verifiedFullDiskLayout = accepted;
+  return true;
+}
+
+/// Before each format: still the approved device, carrying exactly the table
+/// accepted after partitioning (GUIDs included, not only the same geometry).
+Future<bool> fullDiskLayoutUnchanged(StageContext ctx) async {
+  final verified = ctx.verifiedFullDiskLayout;
+  return verified != null &&
+      await _readLayout(
+        ctx,
+        (_, snapshot) => samePlanValue(verified.json, snapshot.json),
+        null,
+      );
+}
+
+/// Retry transient probe failures; a successfully read wrong layout fails now.
+/// No formatting, repair or fallback is authorized by an unsuccessful probe.
+Future<bool> _readLayout(
+  StageContext ctx,
+  bool Function(ApprovedFullDiskPlan, GptDiskSnapshot) accept,
+  Duration Function()? monotonicElapsed,
+) async {
   final approved = ctx.approvedPlan, session = ctx.mountSession;
   if (approved == null || session == null || !ctx.approvedStateMatches) {
     return false;
@@ -80,8 +109,7 @@ Future<bool> waitForFullDiskLayout(
       if (result.started && result.exitCode == 0) {
         if (utf8.encode(result.stdout).length > 4096) return false;
         final snapshot = GptDiskSnapshot.fromJson(jsonDecode(result.stdout));
-        if (!matchesFullDiskLayout(approved, snapshot, writer: writer) ||
-            !ctx.approvedStateMatches) {
+        if (!accept(approved, snapshot) || !ctx.approvedStateMatches) {
           return false;
         }
         await session.validateTarget(approved.device.path, commit: true);

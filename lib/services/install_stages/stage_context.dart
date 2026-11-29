@@ -5,6 +5,7 @@ import '../helper_protocol.dart';
 import '../../models/approved_full_disk_plan.dart';
 import '../../models/approved_free_space_plan.dart';
 import '../../models/detected_systems.dart';
+import '../../models/gpt_disk_snapshot.dart';
 import 'dart:convert';
 import '../command_runner.dart';
 import '../mount_session.dart';
@@ -89,6 +90,9 @@ class StageContext {
 
   /// Set by stage 9; null while nothing was decided.
   SelinuxRelabel? selinuxRelabel;
+
+  /// The full-disk table read back after partitioning; null until then.
+  GptDiskSnapshot? verifiedFullDiskLayout;
   CreatedManualLayout? _createdManualLayout;
   CreatedManualLayout? get createdManualLayout => _createdManualLayout;
   bool get reusesEsp => approvedManualPlan?.plan.esp.formatOnInstall == false;

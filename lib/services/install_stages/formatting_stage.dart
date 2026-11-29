@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../../models/standard_storage_layout.dart';
 import '../../models/storage_plan.dart';
 import '../storage_topology_guard.dart';
+import 'full_disk_readiness.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -144,6 +145,9 @@ class FormattingStage {
       target: efiPart,
     );
     if (planFailure != null) return planFailure;
+    if (!await _fullDiskTargetUnchanged(ctx)) {
+      return StageResult.fail('Biçimlendirme öncesi hedef disk değişti.');
+    }
     if (!await ctx.runCmd(
       'mkfs.fat',
       ['-F32', efiPart],
@@ -159,6 +163,9 @@ class FormattingStage {
       target: bootPart,
     );
     if (planFailure != null) return planFailure;
+    if (!await _fullDiskTargetUnchanged(ctx)) {
+      return StageResult.fail('Biçimlendirme öncesi hedef disk değişti.');
+    }
     if (!await _formatPartition(ctx, bootPart, 'ext4')) {
       return StageResult.fail('/boot bölümü biçimlendirilemedi: $bootPart');
     }
@@ -170,6 +177,9 @@ class FormattingStage {
       target: rootPart,
     );
     if (planFailure != null) return planFailure;
+    if (!await _fullDiskTargetUnchanged(ctx)) {
+      return StageResult.fail('Biçimlendirme öncesi hedef disk değişti.');
+    }
     if (!await _formatPartition(ctx, rootPart, rootFs)) {
       return StageResult.fail('Root bölümü biçimlendirilemedi: $rootPart');
     }
@@ -185,6 +195,13 @@ class FormattingStage {
       ),
     );
   }
+
+  /// Only a mock run or the helper-less legacy path has no approved plan to
+  /// compare with; partitioning skips its readiness check for the same two.
+  Future<bool> _fullDiskTargetUnchanged(StageContext ctx) async =>
+      ctx.isMock ||
+      ctx.approvedPlan == null ||
+      await fullDiskLayoutUnchanged(ctx);
 
   /// Alongside (yanına kurulum) modunda SWAP ve Root bölümlerini biçimlendirir
   Future<StageResult> _formatAlongside(

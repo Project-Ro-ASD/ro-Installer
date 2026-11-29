@@ -10,6 +10,7 @@ import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 import 'package:ro_installer/services/install_stages/full_disk_readiness.dart';
 import 'package:ro_installer/services/install_stages/layout_readiness_bounds.dart';
+import 'package:ro_installer/services/install_stages/formatting_stage.dart';
 import 'package:ro_installer/services/install_stages/partitioning_stage.dart';
 
 Map<String, dynamic> snapshot([int index = 0]) =>
@@ -510,4 +511,107 @@ with open(sys.argv[2],'rb') as image:
       );
     },
   );
+
+  group('full-disk formatting rechecks the created layout', () {
+    final formats = [
+      'mkfs.fat -F32 /dev/vda1',
+      'mkfs.ext4 -F -L RoASD_Boot /dev/vda2',
+      'mkfs.btrfs -f /dev/vda3',
+    ];
+    Future<(FakeCommandRunner, IdentitySession, StageContext)> created() async {
+      final runner = FakeCommandRunner();
+      final session = IdentitySession(runner);
+      final ctx = context(runner, session);
+      response(runner);
+      expect(await waitForFullDiskLayout(ctx), true);
+      return (runner, session, ctx);
+    }
+
+    List<String> made(FakeCommandRunner runner) => [
+      for (final c in runner.commandLog)
+        if (c.command.startsWith('mkfs.')) c.commandLine,
+    ];
+    test('identity and GPT are read before each of the three', () async {
+      final (runner, session, ctx) = await created();
+      for (var n = 0; n < 3; n++) {
+        response(runner);
+      }
+      final calls = session.calls;
+      expect((await const FormattingStage().execute(ctx)).success, true);
+      expect(made(runner), formats);
+      expect(session.calls, calls + 6);
+      final order = [
+        for (final c in runner.commandLog)
+          if (c.command == '/usr/bin/python3')
+            'probe'
+          else if (c.command.startsWith('mkfs.'))
+            c.command,
+      ];
+      expect(order, [
+        'probe', // readiness
+        for (final tool in ['mkfs.fat', 'mkfs.ext4', 'mkfs.btrfs']) ...[
+          'probe',
+          tool,
+        ],
+      ]);
+    });
+    for (var step = 0; step < 3; step++) {
+      test('a changed table or device before format $step stops it', () async {
+        for (final mutate in <void Function(Map<String, dynamic>)>[
+          // Same geometry, other partition: only the identity differs.
+          (v) => v['partitions'][step]['partitionGuid'] =
+              '99999999-8888-7777-6666-555555555555',
+          (v) => v['diskGuid'] = '99999999-8888-7777-6666-555555555555',
+          (v) => v['device']['diskSequence'] += 1,
+          (v) => (v['partitions'] as List).removeLast(),
+        ]) {
+          final (runner, _, ctx) = await created();
+          for (var n = 0; n < step; n++) {
+            response(runner);
+          }
+          final value = snapshot();
+          mutate(value);
+          response(runner, value: value);
+          expect((await const FormattingStage().execute(ctx)).success, false);
+          expect(made(runner), formats.take(step));
+        }
+        final (runner, session, ctx) = await created();
+        session.failAt = session.calls + 2 * step + 1;
+        for (var n = 0; n < 3; n++) {
+          response(runner);
+        }
+        expect((await const FormattingStage().execute(ctx)).success, false);
+        expect(made(runner), formats.take(step));
+      });
+    }
+    test('an unreadable probe never becomes permission', () async {
+      final (runner, _, ctx) = await created();
+      response(runner, raw: 'x');
+      expect((await const FormattingStage().execute(ctx)).success, false);
+      response(runner, started: false);
+      expect((await const FormattingStage().execute(ctx)).success, false);
+      expect(made(runner), isEmpty);
+    });
+    test('a transient probe failure is retried', () async {
+      final (runner, _, ctx) = await created();
+      response(runner, code: 2, raw: '');
+      for (var n = 0; n < 3; n++) {
+        response(runner);
+      }
+      expect((await const FormattingStage().execute(ctx)).success, true);
+      expect(made(runner), formats);
+    });
+    test(
+      'an approved plan without a verified layout formats nothing',
+      () async {
+        final runner = FakeCommandRunner();
+        for (var n = 0; n < 3; n++) {
+          response(runner);
+        }
+        final ctx = context(runner, IdentitySession(runner));
+        expect((await const FormattingStage().execute(ctx)).success, false);
+        expect(made(runner), isEmpty);
+      },
+    );
+  });
 }
