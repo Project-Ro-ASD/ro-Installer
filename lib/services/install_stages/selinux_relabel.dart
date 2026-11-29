@@ -51,23 +51,30 @@ Future<SelinuxRelabel?> relabelTarget(StageContext ctx) async {
   return ctx.selinuxRelabel = marked ? SelinuxRelabel.firstBoot : null;
 }
 
-/// [table] is /proc/mounts as setfiles reads it inside the target.
-bool _everyTargetMountIsLabelled(String table) {
+/// Every labelled mount of the target, or null if one of them has no labels or
+/// a required one is missing. [table] is /proc/mounts as setfiles reads it
+/// inside the target.
+List<String>? _labelledTargetMounts(String table) {
   final seen = <String>{};
   for (final line in table.trimRight().split('\n')) {
     final fields = line.split(' ');
-    if (fields.length != 6) return false;
+    if (fields.length != 6) return null;
     final target = MountRecord.unescape(fields[1]);
     if (_excluded.any((path) => VerifiedMountSession.below(target, path))) {
       continue;
     }
-    if (!fields[3].split(',').contains('seclabel')) return false;
+    if (!fields[3].split(',').contains('seclabel')) return null;
     seen.add(target);
   }
-  return seen.containsAll({
+  // Nothing that could be read as an option or mangled on the way.
+  final plain = RegExp(r'^/[A-Za-z0-9/._-]*$');
+  final complete = seen.containsAll({
     ...StandardStorageLayout.subvolumes.values,
     '/boot',
   });
+  return complete && seen.every(plain.hasMatch)
+      ? (seen.toList()..sort())
+      : null;
 }
 
 /// Null on success, otherwise a fixed reason. Never file names or tool output.
@@ -100,9 +107,10 @@ Future<String?> _relabel(StageContext ctx) async {
     isMock: ctx.isMock,
     timeout: const Duration(seconds: 30),
   );
-  if (!mounts.started ||
-      mounts.exitCode != 0 ||
-      !_everyTargetMountIsLabelled(mounts.stdout)) {
+  final roots = mounts.started && mounts.exitCode == 0
+      ? _labelledTargetMounts(mounts.stdout)
+      : null;
+  if (roots == null) {
     return 'bağlı dosya sistemlerinin etiket desteği doğrulanamadı';
   }
   List<String> arguments({required bool dryRun}) => [
@@ -114,7 +122,8 @@ Future<String?> _relabel(StageContext ctx) async {
     '0',
     for (final path in _excluded) ...['-e', path],
     contexts,
-    '/',
+    // setfiles does not descend into other mounts, so each one is named.
+    ...roots,
   ];
   const timeout = Duration(minutes: 10);
   final written = await ctx.commandRunner.run(

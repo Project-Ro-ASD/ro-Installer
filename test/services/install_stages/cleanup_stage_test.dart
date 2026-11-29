@@ -24,6 +24,15 @@ const excludes = [
   '-e',
   '/boot/efi',
 ];
+// setfiles does not descend into other mounts: each one is named.
+const targetMounts = [
+  '/',
+  '/boot',
+  '/home',
+  '/var/cache',
+  '/var/log',
+  '/var/tmp',
+];
 const relabel = [
   '/mnt',
   'setfiles',
@@ -32,7 +41,7 @@ const relabel = [
   '0',
   ...excludes,
   contexts,
-  '/',
+  ...targetMounts,
 ];
 const dryRun = [
   '/mnt',
@@ -44,7 +53,7 @@ const dryRun = [
   '0',
   ...excludes,
   contexts,
-  '/',
+  ...targetMounts,
 ];
 const config = '# comment\nSELINUX=enforcing\nSELINUXTYPE=targeted\n\n';
 
@@ -211,6 +220,19 @@ void main() {
     });
   }
 
+  test('a further labelled mount is relabelled and checked too', () async {
+    final fake = healthy(
+      mounts: mountTable(extra: ['/dev/x /srv ext4 rw,seclabel 0 0']),
+    );
+    for (final args in [relabel, dryRun]) {
+      final at = args.indexOf('/home') + 1;
+      fake.addResponse('chroot', [...args.take(at), '/srv', ...args.skip(at)]);
+    }
+    final (ok, ctx, _, _) = await run(fake);
+    expect(ok, true);
+    expect(ctx.selinuxRelabel, SelinuxRelabel.done);
+  });
+
   // setfiles skips such a mount without a word and still exits 0.
   for (final (name, fake) in [
     ('unreadable', healthy(mountsExit: 1)),
@@ -246,6 +268,15 @@ void main() {
         mounts: mountTable(extra: ['/dev/x /boot/efi2 ext4 rw,relatime 0 0']),
       ),
     ),
+    for (final name in [r'/srv\040data', r'/srv\134x'])
+      (
+        'a mount name that is not plain: $name',
+        healthy(
+          mounts: mountTable(
+            extra: ['/dev/x $name ext4 rw,seclabel,relatime 0 0'],
+          ),
+        ),
+      ),
     (
       'stacked mount without seclabel',
       healthy(mounts: mountTable(extra: ['/dev/x /boot ext4 rw,relatime 0 0'])),
