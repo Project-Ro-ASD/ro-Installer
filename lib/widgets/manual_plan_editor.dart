@@ -25,15 +25,10 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
   GptDiskSnapshot? _snapshot;
   int? _revision;
   bool _loading = false, _invalid = false, _formatEsp = false;
-  final _selected = <String, String?>{'esp': null, 'root': null};
-  final _start = {
-    'esp': TextEditingController(),
-    'root': TextEditingController(),
-  };
-  final _size = {
-    'esp': TextEditingController(),
-    'root': TextEditingController(),
-  };
+  static const _roles = ['esp', 'boot', 'root'];
+  final _selected = <String, String?>{for (final role in _roles) role: null};
+  final _start = {for (final role in _roles) role: TextEditingController()};
+  final _size = {for (final role in _roles) role: TextEditingController()};
   InstallerState get state => widget.state;
   bool get _current =>
       _snapshot != null && _revision == state.diskSelectionRevision;
@@ -70,11 +65,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       _snapshot = snapshot;
       _revision = revision;
       _formatEsp = false;
-      for (final role in ['esp', 'root']) {
-        final options = _options(role);
-        _selected[role] = options.isEmpty ? null : options.keys.first;
-        _setRange(role);
-      }
+      _selectDefaults();
       _publish();
     } on HelperException catch (error) {
       if (mounted && state.diskSelectionRevision == revision) {
@@ -88,15 +79,61 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
   }
 
   int get _sectorsPerMiB => 1048576 ~/ _snapshot!.logicalSectorBytes;
+  (int, int) _gapMiB(int index) {
+    final gap = _snapshot!.freeExtents[index];
+    return (
+      (gap.startSector + _sectorsPerMiB - 1) ~/ _sectorsPerMiB,
+      (gap.endSector + 1) ~/ _sectorsPerMiB,
+    );
+  }
+
+  int _minMiB(String role) =>
+      ManualInstallationPlan.minimumBytesOf(
+        ManualPartitionRole.values.byName(role),
+      ) ~/
+      1048576;
+
+  /// Choosing an existing partition for boot or root means erasing it, so only
+  /// the user does that; by default they go to free space or stay empty. An
+  /// existing ESP is preselected because it is kept, not formatted.
+  void _selectDefaults() {
+    for (final role in _roles) {
+      _selected[role] = null;
+    }
+    final esp = _options('esp').keys.where((k) => k.startsWith('existing:'));
+    if (esp.isNotEmpty) _selected['esp'] = esp.first;
+    final open = _roles.where((role) => _selected[role] == null).toList();
+    final total = open.fold(0, (sum, role) => sum + _minMiB(role));
+    final left = [
+      for (var i = 0; i < _snapshot!.freeExtents.length; i++)
+        _gapMiB(i).$2 - _gapMiB(i).$1,
+    ];
+    final together = left.indexWhere((size) => size >= total);
+    // Largest role first, so a small one cannot take the only gap it needs.
+    for (final role in open.reversed) {
+      final gap = together >= 0
+          ? together
+          : left.indexWhere((size) => size >= _minMiB(role));
+      if (gap < 0) continue;
+      left[gap] -= _minMiB(role);
+      _selected[role] = 'gap:$gap';
+    }
+    _selected.values.toSet().forEach(_layOutGap);
+  }
+
   Map<String, String> _options(String role) {
     final snapshot = _snapshot!;
     final options = <String, String>{};
-    final type = role == 'esp'
-        ? ManualInstallationPlan.espTypeGuid
-        : ManualInstallationPlan.rootTypeGuid;
-    final minMiB = role == 'esp' ? 512 : 40960;
+    final type = ManualInstallationPlan.typeGuidOf(
+      ManualPartitionRole.values.byName(role),
+    );
+    final minMiB = _minMiB(role);
     for (final p in snapshot.partitions) {
       if (p.typeGuid != type ||
+          _roles.any(
+            (other) =>
+                other != role && _selected[other] == 'existing:${p.number}',
+          ) ||
           p.attributesHex != '0000000000000000' ||
           (p.endSector - p.startSector + 1) * snapshot.logicalSectorBytes <
               minMiB * 1048576) {
@@ -114,28 +151,23 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
           '${snapshot.device.path}$suffix${p.number} · $size MiB';
     }
     for (var i = 0; i < snapshot.freeExtents.length; i++) {
-      final gap = snapshot.freeExtents[i];
-      final start = (gap.startSector + _sectorsPerMiB - 1) ~/ _sectorsPerMiB;
-      final end = (gap.endSector + 1) ~/ _sectorsPerMiB;
+      final (start, end) = _gapMiB(i);
       if (end - start < minMiB) continue;
       options['gap:$i'] = '${state.t('manual_new')} · $start–$end MiB';
     }
     return options;
   }
 
-  void _setRange(String role) {
-    final selected = _selected[role];
+  /// Default ranges for every role placed in one gap: ESP, boot, root = rest.
+  void _layOutGap(String? selected) {
     if (selected == null || !selected.startsWith('gap:')) return;
-    final gap = _snapshot!.freeExtents[int.parse(selected.split(':').last)];
-    var start = (gap.startSector + _sectorsPerMiB - 1) ~/ _sectorsPerMiB;
-    final end = (gap.endSector + 1) ~/ _sectorsPerMiB;
-    if (role == 'root' && _selected['esp'] == selected) {
-      final espStart = int.tryParse(_start['esp']!.text),
-          espSize = int.tryParse(_size['esp']!.text);
-      if (espStart != null && espSize != null) start = espStart + espSize;
+    var (start, end) = _gapMiB(int.parse(selected.split(':').last));
+    for (final role in _roles.where((role) => _selected[role] == selected)) {
+      final size = role == 'root' ? end - start : _minMiB(role);
+      _start[role]!.text = '$start';
+      _size[role]!.text = '$size';
+      start += size;
     }
-    _start[role]!.text = '$start';
-    _size[role]!.text = '${role == 'esp' ? 512 : end - start}';
   }
 
   ManualPartitionChoice _choice(String role) {
@@ -144,7 +176,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     if (selected.startsWith('existing:')) {
       return ManualPartitionChoice.existing(
         number: int.parse(selected.split(':').last),
-        formatOnInstall: role == 'root' || _formatEsp,
+        formatOnInstall: role != 'esp' || _formatEsp,
       );
     }
     final start = int.parse(_start[role]!.text),
@@ -167,6 +199,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       final plan = ManualInstallationPlan.build(
         snapshot: _snapshot!,
         esp: _choice('esp'),
+        boot: _choice('boot'),
         root: _choice('root'),
       );
       if (!state.selectManualPlan(plan)) return;
@@ -186,12 +219,20 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const SizedBox(height: 12),
-        Text(role == 'esp' ? 'EFI · /boot/efi · FAT32' : 'Root · / · Btrfs'),
+        Text(switch (role) {
+          'esp' => 'EFI · /boot/efi · FAT32',
+          'boot' => 'Boot · /boot · ext4',
+          _ => 'Root · / · Btrfs',
+        }),
         DropdownButton<String>(
           key: ValueKey('manual-$role'),
           isExpanded: true,
           value: _selected[role],
-          hint: Text(state.t('manual_no_target')),
+          hint: Text(
+            state.t(
+              options.isEmpty ? 'manual_no_target' : 'manual_choose_target',
+            ),
+          ),
           items: options.entries
               .map(
                 (entry) => DropdownMenuItem(
@@ -205,7 +246,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
               : (value) {
                   _selected[role] = value;
                   if (role == 'esp') _formatEsp = false;
-                  _setRange(role);
+                  _layOutGap(value);
                   _publish();
                 },
         ),
@@ -271,8 +312,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
         onPressed: _loading || !widget.enabled ? null : _scan,
       ),
       if (_current) ...[
-        _role('esp'),
-        _role('root'),
+        for (final role in _roles) _role(role),
         const SizedBox(height: 8),
         Text(
           state.t(

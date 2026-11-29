@@ -244,6 +244,10 @@ void main() {
       await scan(tester, state);
       expect(state.selectedManualPlan!.esp.formatOnInstall, false);
       expect(state.selectedManualPlan!.root.formatOnInstall, true);
+      expect(state.selectedManualPlan!.esp.isNew, false);
+      // Erasing an existing partition is never a default.
+      expect(state.selectedManualPlan!.boot.isNew, true);
+      expect(state.selectedManualPlan!.root.isNew, true);
       final revision = state.diskSelectionRevision;
       final checkbox = find.byType(CheckboxListTile);
       await tester.ensureVisible(checkbox);
@@ -254,6 +258,136 @@ void main() {
       expect(state.confirmedManualPlan, isNull);
     },
   );
+  Future<void> choose(WidgetTester tester, String role, String value) async {
+    final dropdown = tester.widget<DropdownButton<String>>(
+      find.byKey(ValueKey('manual-$role')),
+    );
+    expect(dropdown.items!.map((i) => i.value), contains(value));
+    dropdown.onChanged!(value);
+    await tester.pumpAndSettle();
+  }
+
+  List<String?> options(WidgetTester tester, String role) => tester
+      .widget<DropdownButton<String>>(find.byKey(ValueKey('manual-$role')))
+      .items!
+      .map((i) => i.value)
+      .toList();
+
+  testWidgets('three roles in one gap default to ESP, /boot, rest = root', (
+    tester,
+  ) async {
+    final state = await show(tester, Probe());
+    await scan(tester, state);
+    final plan = state.selectedManualPlan!;
+    int mib(ManualPartitionBinding p) =>
+        (p.endSector - p.startSector + 1) ~/ 2048;
+    expect(plan.parts.every((p) => p.isNew), true);
+    expect(mib(plan.esp), 512);
+    expect(mib(plan.boot), 2048);
+    expect(plan.boot.startSector, plan.esp.endSector + 1);
+    expect(plan.root.startSector, plan.boot.endSector + 1);
+    final gap = plan.snapshot.freeExtents.firstWhere(
+      (g) =>
+          plan.esp.startSector >= g.startSector &&
+          plan.esp.endSector <= g.endSector,
+    );
+    expect(plan.root.endSector, lessThanOrEqualTo(gap.endSector));
+    expect(gap.endSector - plan.root.endSector, lessThan(2048));
+  });
+  testWidgets('with no free space boot and root stay unselected', (
+    tester,
+  ) async {
+    final json = existingSnapshot().json;
+    var number = 20;
+    for (final gap in existingSnapshot().freeExtents) {
+      (json['partitions'] as List).add({
+        'number': number,
+        'startSector': gap.startSector,
+        'endSector': gap.endSector,
+        'typeGuid': 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7',
+        'partitionGuid':
+            '$number$number$number$number-0000-4000-8000-000000000000',
+        'attributesHex': '0000000000000000',
+      });
+      number++;
+    }
+    final probe = Probe()..value = GptDiskSnapshot.fromJson(json);
+    final state = await show(tester, probe);
+    await scan(tester, state);
+    for (final (role, value) in [
+      ('esp', 'existing:1'),
+      ('boot', null),
+      ('root', null),
+    ]) {
+      expect(
+        tester
+            .widget<DropdownButton<String>>(
+              find.byKey(ValueKey('manual-$role')),
+            )
+            .value,
+        value,
+      );
+    }
+    expect(state.selectedManualPlan, isNull);
+    expect(find.text(state.t('manual_choose_target')), findsWidgets);
+    expect(options(tester, 'boot'), ['existing:2', 'existing:8']);
+    await choose(tester, 'boot', 'existing:8');
+    expect(state.selectedManualPlan, isNull);
+    await choose(tester, 'root', 'existing:2');
+    final plan = state.selectedManualPlan!;
+    expect(plan.parts.map((p) => p.number), [1, 8, 2]);
+    expect(plan.boot.formatOnInstall, true);
+  });
+  testWidgets('a partition chosen for one role is not offered to another', (
+    tester,
+  ) async {
+    final state = await show(tester, Probe()..value = existingSnapshot());
+    await scan(tester, state);
+    expect(options(tester, 'boot'), contains('existing:2'));
+    await choose(tester, 'root', 'existing:2');
+    expect(options(tester, 'boot'), isNot(contains('existing:2')));
+    await choose(tester, 'boot', 'existing:8');
+    expect(state.selectedManualPlan!.parts.map((p) => p.number), [1, 8, 2]);
+  });
+  testWidgets('choosing a gap lays out every role in it again', (tester) async {
+    final state = await show(tester, Probe()..value = existingSnapshot());
+    await scan(tester, state);
+    await choose(tester, 'boot', 'existing:8');
+    final alone = state.selectedManualPlan!;
+    expect(alone.boot.isNew, false);
+    final gap = tester
+        .widget<DropdownButton<String>>(
+          find.byKey(const ValueKey('manual-root')),
+        )
+        .value!;
+    await choose(tester, 'boot', gap);
+    final plan = state.selectedManualPlan!;
+    expect(plan.boot.isNew, true);
+    expect(plan.root.startSector, plan.boot.endSector + 1);
+  });
+  testWidgets('/boot below 2 GiB revokes the proposal', (tester) async {
+    final state = await show(tester, Probe());
+    await scan(tester, state);
+    final input = find.byKey(const ValueKey('manual-boot-size'));
+    await tester.ensureVisible(input);
+    await tester.enterText(input, '2047');
+    await tester.pumpAndSettle();
+    expect(state.selectedManualPlan, isNull);
+    await tester.enterText(input, '2048');
+    await tester.pumpAndSettle();
+    expect(state.selectedManualPlan, isNotNull);
+  });
+  testWidgets('the confirmation names /boot and its partition', (tester) async {
+    final state = await show(tester, Probe());
+    await scan(tester, state);
+    final plan = state.selectedManualPlan!;
+    await tester.tap(find.text(state.t('next')));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('/boot: ${plan.boot.target} · 2048 MiB'),
+      findsOneWidget,
+    );
+  });
   testWidgets('a changed selection cannot accept an already open dialog', (
     tester,
   ) async {
@@ -316,6 +450,10 @@ void main() {
           esp: const ManualPartitionChoice.existing(
             number: 1,
             formatOnInstall: false,
+          ),
+          boot: const ManualPartitionChoice.existing(
+            number: 8,
+            formatOnInstall: true,
           ),
           root: const ManualPartitionChoice.existing(
             number: 2,
@@ -404,6 +542,10 @@ void main() {
         esp: const ManualPartitionChoice.existing(
           number: 1,
           formatOnInstall: false,
+        ),
+        boot: const ManualPartitionChoice.existing(
+          number: 8,
+          formatOnInstall: true,
         ),
         root: const ManualPartitionChoice.existing(
           number: 2,

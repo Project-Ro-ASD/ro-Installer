@@ -27,11 +27,30 @@ void main() {
               value['root'] = m.create(100 * m.gib, 150 * m.gib, sector);
             }
             cases.add(value);
+            cases.add({
+              ...jsonDecode(jsonEncode(value)) as Map<String, dynamic>,
+              'boot': m.create(90 * m.gib, 92 * m.gib, sector),
+            });
           }
         }
         for (final mutation in <void Function(Map<String, dynamic>)>[
           (v) => v['root']['formatOnInstall'] = false,
           (v) => v['root']['formatOnInstall'] = 1,
+          (v) => v.remove('boot'),
+          (v) => v['boot']['formatOnInstall'] = false,
+          (v) => v['boot']['number'] = 2,
+          (v) => v['boot']['number'] = 1,
+          (v) => v['boot']['number'] = 7,
+          (v) => v['root']['number'] = 8,
+          (v) => v['boot'] = m.create(90 * m.gib, 92 * m.gib - 1048576, sector),
+          (v) {
+            v['boot'] = m.create(90 * m.gib, 92 * m.gib, sector);
+            v['root'] = m.create(80 * m.gib, 150 * m.gib, sector);
+          },
+          (v) {
+            v['boot'] = m.create(90 * m.gib, 92 * m.gib, sector);
+            v['esp'] = m.create(91 * m.gib, 93 * m.gib, sector);
+          },
           (v) => v['root']['number'] = true,
           (v) => v['esp']['number'] = 2,
           (v) => v['root']['number'] = 7,
@@ -97,6 +116,7 @@ void main() {
         'expectedDevice': plan.snapshot.device.expected,
         'tableFingerprint': plan.snapshot.tableFingerprint,
         'esp': plan.esp.choice.json,
+        'boot': plan.boot.choice.json,
         'root': plan.root.choice.json,
       });
     },

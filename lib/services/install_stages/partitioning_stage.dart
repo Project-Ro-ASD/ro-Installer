@@ -14,7 +14,7 @@ import 'stage_result.dart';
 /// AŞAMA 2: Bölümleme (Partitioning)
 ///
 /// Seçilen yönteme göre disk bölümlerini oluşturur:
-/// - 'full': Tüm diski silip EFI + Btrfs Root oluşturur
+/// - 'full': Tüm diski silip EFI + /boot + Btrfs Root oluşturur
 /// - 'alongside': Mevcut sisteme zarar vermeden yanına SWAP + Root oluşturur
 /// - 'manual': Kullanıcının UI'da belirlediği planı uygular (format işlemi bir sonraki aşamada)
 ///
@@ -91,7 +91,7 @@ class PartitioningStage {
   }
 
   /// Tüm diski silip yeniden bölümlendirir:
-  /// EFI (512 MiB) + Btrfs Root (kalan)
+  /// EFI (512 MiB) + /boot (2 GiB) + Btrfs Root (kalan)
   Future<StageResult> _fullDiskPartition(
     StageContext ctx,
     String selectedDisk,
@@ -158,6 +158,12 @@ class PartitioningStage {
         target: selectedDisk,
       );
       if (createEfiPlanFailure != null) return createEfiPlanFailure;
+      final createBootPlanFailure = _requirePlannedDestructiveOperation(
+        storagePlan,
+        type: 'create_boot',
+        target: selectedDisk,
+      );
+      if (createBootPlanFailure != null) return createBootPlanFailure;
       final createRootPlanFailure = _requirePlannedDestructiveOperation(
         storagePlan,
         type: 'create_btrfs_root',
@@ -178,7 +184,15 @@ class PartitioningStage {
 
       if (!await ctx.runCmd(
         'sgdisk',
-        ['-n', '1:0:+512M', '-t', '1:ef00', selectedDisk],
+        [
+          '-n',
+          '1:0:+512M',
+          '-t',
+          '1:ef00',
+          '-c',
+          '1:${StandardStorageLayout.espName}',
+          selectedDisk,
+        ],
         ctx.log,
         isMock: ctx.isMock,
       )) {
@@ -187,7 +201,32 @@ class PartitioningStage {
 
       if (!await ctx.runCmd(
         'sgdisk',
-        ['-n', '2:0:0', '-t', '2:8300', '-c', '2:RoASD_Root', selectedDisk],
+        [
+          '-n',
+          '2:0:+2048M',
+          '-t',
+          '2:8300',
+          '-c',
+          '2:${StandardStorageLayout.bootName}',
+          selectedDisk,
+        ],
+        ctx.log,
+        isMock: ctx.isMock,
+      )) {
+        return StageResult.fail('/boot bölümü oluşturulamadı.');
+      }
+
+      if (!await ctx.runCmd(
+        'sgdisk',
+        [
+          '-n',
+          '3:0:0',
+          '-t',
+          '3:8300',
+          '-c',
+          '3:${StandardStorageLayout.rootName}',
+          selectedDisk,
+        ],
         ctx.log,
         isMock: ctx.isMock,
       )) {
@@ -204,6 +243,12 @@ class PartitioningStage {
         target: selectedDisk,
       );
       if (createEfiPlanFailure != null) return createEfiPlanFailure;
+      final createBootPlanFailure = _requirePlannedDestructiveOperation(
+        storagePlan,
+        type: 'create_boot',
+        target: selectedDisk,
+      );
+      if (createBootPlanFailure != null) return createBootPlanFailure;
       final createRootPlanFailure = _requirePlannedDestructiveOperation(
         storagePlan,
         type: 'create_btrfs_root',
@@ -222,7 +267,15 @@ class PartitioningStage {
 
       if (!await ctx.runCmd(
         'parted',
-        ['-s', selectedDisk, 'mkpart', 'ESP', 'fat32', '1MiB', '513MiB'],
+        [
+          '-s',
+          selectedDisk,
+          'mkpart',
+          StandardStorageLayout.espName,
+          'fat32',
+          '1MiB',
+          '513MiB',
+        ],
         ctx.log,
         isMock: ctx.isMock,
       )) {
@@ -240,7 +293,32 @@ class PartitioningStage {
 
       if (!await ctx.runCmd(
         'parted',
-        ['-s', selectedDisk, 'mkpart', 'ROOT', '513MiB', '100%'],
+        [
+          '-s',
+          selectedDisk,
+          'mkpart',
+          StandardStorageLayout.bootName,
+          'ext4',
+          '513MiB',
+          '2561MiB',
+        ],
+        ctx.log,
+        isMock: ctx.isMock,
+      )) {
+        return StageResult.fail('/boot bölümü parted ile oluşturulamadı.');
+      }
+
+      if (!await ctx.runCmd(
+        'parted',
+        [
+          '-s',
+          selectedDisk,
+          'mkpart',
+          StandardStorageLayout.rootName,
+          'btrfs',
+          '2561MiB',
+          '100%',
+        ],
         ctx.log,
         isMock: ctx.isMock,
       )) {
@@ -259,12 +337,12 @@ class PartitioningStage {
     if (rescanFailure != null) return rescanFailure;
 
     ctx.state.remove('_resolvedSwapPart');
-    ctx.state['_resolvedRootPart'] = _partitionPath(selectedDisk, 2);
+    ctx.state['_resolvedRootPart'] = _partitionPath(selectedDisk, 3);
     ctx.log('[AŞAMA 2] Tam disk bölümleme tamamlandı.');
     return StageResult.ok(
       ctx.t(
         'stage_result_partition_full_done',
-        'Tam disk bölümleme tamamlandı: EFI + Btrfs Root',
+        'Tam disk bölümleme tamamlandı: EFI + /boot + Btrfs Root',
       ),
     );
   }
@@ -657,13 +735,16 @@ class PartitioningStage {
         return StageResult.fail('Onaylanan boş alan planı değişti.');
       }
       final lines = <String>[];
-      for (final role in ['esp', 'root']) {
+      for (final role in ['esp', 'boot', 'root']) {
         final spec = approved.plan.intentJson[role] as Map;
         final type = role == 'esp'
             ? FreeSpaceInstallationPlan.espTypeGuid
             : FreeSpaceInstallationPlan.linuxTypeGuid;
-        final guid = role == 'esp' ? approved.espGuid : approved.rootGuid;
-        final name = role == 'esp' ? 'RoASD_EFI' : 'RoASD_Root';
+        final (guid, name) = switch (role) {
+          'esp' => (approved.espGuid, StandardStorageLayout.espName),
+          'boot' => (approved.bootGuid, StandardStorageLayout.bootName),
+          _ => (approved.rootGuid, StandardStorageLayout.rootName),
+        };
         lines.add(
           '${spec['number']} : start=${spec['startSector']}, size=${(spec['endSector'] as int) - (spec['startSector'] as int) + 1}, type=$type, uuid=$guid, name="$name"',
         );
@@ -701,7 +782,9 @@ class PartitioningStage {
       ctx.bindCreatedFreeSpaceLayout(layout);
       ctx.state['_resolvedRootPart'] = layout.rootPath;
       ctx.state['_resolvedEfiPart'] = layout.espPath;
-      return StageResult.ok('Boş alanda EFI ve Btrfs bölümleri doğrulandı.');
+      return StageResult.ok(
+        'Boş alanda EFI, /boot ve Btrfs bölümleri doğrulandı.',
+      );
     } catch (_) {
       return StageResult.fail('GPT koruma ve bölüm kimliği doğrulanamadı.');
     }

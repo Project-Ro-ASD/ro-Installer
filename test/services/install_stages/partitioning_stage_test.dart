@@ -40,7 +40,7 @@ StageContext makeContext(
 void main() {
   group('PartitioningStage — full disk', () {
     test(
-      'doğru komut sırasını izler: wipefs → sgdisk -Z → sgdisk EFI → sgdisk Root → partprobe',
+      'doğru komut sırasını izler: wipefs → sgdisk -Z → sgdisk EFI → sgdisk /boot → sgdisk Root → partprobe',
       () async {
         final fake = FakeCommandRunner();
         final state = {'selectedDisk': '/dev/sda', 'partitionMethod': 'full'};
@@ -64,8 +64,9 @@ void main() {
         expect(cmds[0], 'wipefs');
         expect(cmds[1], 'sgdisk'); // -Z (sıfırlama)
         expect(cmds[2], 'sgdisk'); // EFI bölümü
-        expect(cmds[3], 'sgdisk'); // Root bölümü
-        expect(cmds[4], 'partprobe');
+        expect(cmds[3], 'sgdisk'); // /boot bölümü
+        expect(cmds[4], 'sgdisk'); // Root bölümü
+        expect(cmds[5], 'partprobe');
 
         // wipefs argüman kontrolü
         expect(
@@ -84,11 +85,28 @@ void main() {
         expect(sgdiskCommands[1].args, contains('1:0:+512M'));
         expect(sgdiskCommands[1].args, contains('1:ef00'));
 
-        // Exactly two partitions: ESP and the remaining Btrfs system space.
-        expect(sgdiskCommands, hasLength(3));
-        expect(sgdiskCommands[2].args, contains('2:0:0'));
-        expect(sgdiskCommands[2].args, contains('2:8300'));
-        expect(state['_resolvedRootPart'], '/dev/sda2');
+        // Exactly three partitions: ESP, 2 GiB /boot, the rest for Btrfs.
+        expect(sgdiskCommands, hasLength(4));
+        expect(sgdiskCommands[1].args, contains('1:RoASD_EFI'));
+        expect(sgdiskCommands[2].args, [
+          '-n',
+          '2:0:+2048M',
+          '-t',
+          '2:8300',
+          '-c',
+          '2:RoASD_Boot',
+          '/dev/sda',
+        ]);
+        expect(sgdiskCommands[3].args, [
+          '-n',
+          '3:0:0',
+          '-t',
+          '3:8300',
+          '-c',
+          '3:RoASD_Root',
+          '/dev/sda',
+        ]);
+        expect(state['_resolvedRootPart'], '/dev/sda3');
         expect(state.containsKey('_resolvedSwapPart'), isFalse);
         expect(fake.wasCommandCalled('grep'), isFalse);
 
@@ -101,8 +119,10 @@ void main() {
         expect(destructiveTypes, [
           'wipe_disk',
           'create_efi',
+          'create_boot',
           'create_btrfs_root',
           'format_efi',
+          'format_boot',
           'format_btrfs_root',
         ]);
       },
@@ -194,7 +214,7 @@ void main() {
 
       expect(result.success, true);
 
-      expect(state['_resolvedRootPart'], '/dev/nvme0n1p2');
+      expect(state['_resolvedRootPart'], '/dev/nvme0n1p3');
       expect(state.containsKey('_resolvedSwapPart'), isFalse);
       // partprobe NVMe disk adıyla çağrılmalı
       expect(fake.wasCalledWith('partprobe', ['/dev/nvme0n1']), true);
@@ -229,46 +249,59 @@ void main() {
       expect(fake.wasCommandCalled('wipefs'), isFalse);
     });
 
-    test('parted fallback creates only ESP and Btrfs partition', () async {
-      final fake = FakeCommandRunner();
-      fake.addResponse('sh', [
-        '-c',
-        'command -v sgdisk >/dev/null 2>&1',
-      ], exitCode: 1);
-      final state = <String, dynamic>{
-        'selectedDisk': '/dev/mmcblk0',
-        'partitionMethod': 'full',
-      };
-      final result = await const PartitioningStage().execute(
-        makeContext(state, fake),
-      );
-      expect(result.success, isTrue);
-      final creates = fake.commandLog
-          .where(
-            (cmd) => cmd.command == 'parted' && cmd.args.contains('mkpart'),
-          )
-          .toList();
-      expect(creates, hasLength(2));
-      expect(creates[0].args, [
-        '-s',
-        '/dev/mmcblk0',
-        'mkpart',
-        'ESP',
-        'fat32',
-        '1MiB',
-        '513MiB',
-      ]);
-      expect(creates[1].args, [
-        '-s',
-        '/dev/mmcblk0',
-        'mkpart',
-        'ROOT',
-        '513MiB',
-        '100%',
-      ]);
-      expect(state['_resolvedRootPart'], '/dev/mmcblk0p2');
-      expect(state.containsKey('_resolvedSwapPart'), isFalse);
-    });
+    test(
+      'parted fallback creates only ESP, /boot and Btrfs partitions',
+      () async {
+        final fake = FakeCommandRunner();
+        fake.addResponse('sh', [
+          '-c',
+          'command -v sgdisk >/dev/null 2>&1',
+        ], exitCode: 1);
+        final state = <String, dynamic>{
+          'selectedDisk': '/dev/mmcblk0',
+          'partitionMethod': 'full',
+        };
+        final result = await const PartitioningStage().execute(
+          makeContext(state, fake),
+        );
+        expect(result.success, isTrue);
+        final creates = fake.commandLog
+            .where(
+              (cmd) => cmd.command == 'parted' && cmd.args.contains('mkpart'),
+            )
+            .toList();
+        expect(creates, hasLength(3));
+        expect(creates[0].args, [
+          '-s',
+          '/dev/mmcblk0',
+          'mkpart',
+          'RoASD_EFI',
+          'fat32',
+          '1MiB',
+          '513MiB',
+        ]);
+        expect(creates[1].args, [
+          '-s',
+          '/dev/mmcblk0',
+          'mkpart',
+          'RoASD_Boot',
+          'ext4',
+          '513MiB',
+          '2561MiB',
+        ]);
+        expect(creates[2].args, [
+          '-s',
+          '/dev/mmcblk0',
+          'mkpart',
+          'RoASD_Root',
+          'btrfs',
+          '2561MiB',
+          '100%',
+        ]);
+        expect(state['_resolvedRootPart'], '/dev/mmcblk0p3');
+        expect(state.containsKey('_resolvedSwapPart'), isFalse);
+      },
+    );
   });
 
   group('PartitioningStage — alongside', () {

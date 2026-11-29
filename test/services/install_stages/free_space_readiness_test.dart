@@ -98,7 +98,7 @@ void main() {
       '/dev/vda',
     ]);
     expect(args[5], '--preserve-slots');
-    expect(jsonDecode(args[6]), [3, 4]);
+    expect(jsonDecode(args[6]), [3, 4, 5]);
   });
   test(
     'transient worker failure retries but a readable wrong proof does not',
@@ -172,6 +172,10 @@ void main() {
         (v) => v['preservationFingerprint'] = 'b' * 64,
         (v) => v['snapshot']['device']['diskSequence'] += 1,
         (v) => v['snapshot']['partitions'].removeLast(),
+        (v) => v['snapshot']['partitions'].removeWhere((p) => p['number'] == 4),
+        (v) => v['snapshot']['partitions'].firstWhere(
+          (p) => p['number'] == 4,
+        )['endSector'] -= 2048,
         (v) => v['snapshot']['partitions'].last['partitionGuid'] =
             '77777777-7777-7777-7777-777777777777',
         (v) => v['snapshot']['partitions'].last['endSector'] -= 2048,

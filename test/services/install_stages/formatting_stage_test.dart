@@ -33,7 +33,7 @@ StageContext makeContext(
 
 void main() {
   group('FormattingStage — full disk', () {
-    test('EFI ve Btrfs Root bölümleri biçimlendirilir', () async {
+    test('EFI, ext4 /boot ve Btrfs Root sırayla biçimlendirilir', () async {
       final fake = FakeCommandRunner();
       final state = {
         'selectedDisk': '/dev/sda',
@@ -50,9 +50,18 @@ void main() {
       // mkfs.fat -F32 /dev/sda1
       expect(fake.wasCalledWith('mkfs.fat', ['-F32', '/dev/sda1']), true);
       expect(fake.wasCommandCalled('mkswap'), false);
-      expect(state['_resolvedRootPart'], '/dev/sda2');
+      expect(state['_resolvedRootPart'], '/dev/sda3');
       expect(state.containsKey('_resolvedSwapPart'), isFalse);
-      expect(fake.wasCalledWith('mkfs.btrfs', ['-f', '/dev/sda2']), true);
+      expect(
+        fake.commandLog
+            .where((c) => c.command.startsWith('mkfs.'))
+            .map((c) => c.commandLine),
+        [
+          'mkfs.fat -F32 /dev/sda1',
+          'mkfs.ext4 -F -L RoASD_Boot /dev/sda2',
+          'mkfs.btrfs -f /dev/sda3',
+        ],
+      );
       final storagePlan =
           jsonDecode(state['_formatStoragePlan'] as String)
               as Map<String, dynamic>;
@@ -62,7 +71,7 @@ void main() {
               .toList();
       expect(
         destructiveTypes,
-        containsAll(['format_efi', 'format_btrfs_root']),
+        containsAll(['format_efi', 'format_boot', 'format_btrfs_root']),
       );
     });
 
@@ -140,7 +149,31 @@ void main() {
       expect(result.success, true);
       expect(fake.wasCalledWith('mkfs.fat', ['-F32', '/dev/nvme0n1p1']), true);
       expect(fake.wasCommandCalled('mkswap'), false);
-      expect(fake.wasCalledWith('mkfs.btrfs', ['-f', '/dev/nvme0n1p2']), true);
+      expect(
+        fake.wasCalledWith('mkfs.ext4', [
+          '-F',
+          '-L',
+          'RoASD_Boot',
+          '/dev/nvme0n1p2',
+        ]),
+        true,
+      );
+      expect(fake.wasCalledWith('mkfs.btrfs', ['-f', '/dev/nvme0n1p3']), true);
+    });
+
+    test('mkfs.ext4 başarısız olursa root biçimlendirilmez', () async {
+      final fake = FakeCommandRunner()
+        ..addResponseForCommand('mkfs.ext4', exitCode: 1);
+      final result = await const FormattingStage().execute(
+        makeContext({
+          'selectedDisk': '/dev/sda',
+          'partitionMethod': 'full',
+          'fileSystem': 'btrfs',
+        }, fake),
+      );
+      expect(result.success, false);
+      expect(result.message, contains('/boot'));
+      expect(fake.wasCommandCalled('mkfs.btrfs'), false);
     });
 
     test('mkfs.fat başarısız olursa stage durur', () async {

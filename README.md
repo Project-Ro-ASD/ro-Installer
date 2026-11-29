@@ -94,7 +94,11 @@ reservations, partition identities, overlap and GPT slot capacity. Plans bind
 the device sequence, table fingerprint and partition inventory to one complete
 current free extent. The normalized input is not a disk probe or authorization.
 
-The proposed layout creates a dedicated 512 MiB ESP and Btrfs root inside that
+Every supported mode uses the same layout (`layoutVersion` 2): a 512 MiB FAT32
+ESP, a 2 GiB ext4 `/boot` (plain Linux filesystem type, not XBOOTLDR) and the
+Btrfs root with its five subvolumes. `/boot` is ext4 so that GRUB and Fedora's
+stock tools share one plain `grubenv` file. Plans with `layoutVersion` 1 are
+rejected on both sides. The free-space layout creates all three inside the selected
 extent, keeping existing partitions and their EFI files separate. It uses no
 disk swap, shrinking, wiping or shared-ESP formatting. Allocation uses integer
 sector arithmetic and 1 MiB alignment; the existing temporary root-space safety
@@ -122,8 +126,8 @@ The SHA-256 fingerprint uses the `ro-gpt-snapshot-v1` domain, disk size/sector
 size/array LBAs and length-prefixed PMBR, primary header, primary reserved array,
 backup reserved array and backup header bytes. Names remain inside this digest;
 raw partition names never enter public output. The compact intent contains only
-device/table identity, selected extent and the independently computed ESP/root
-numbers and ranges.
+device/table identity, selected extent and the independently computed
+ESP/boot/root numbers and ranges.
 
 Probe limits are 512/4096-byte sectors, 4096 entries of at most 1024 bytes, up to
 32 occupied partitions and a 7168-byte snapshot. The worker has a ten-second
@@ -134,7 +138,7 @@ helper. A validated proposal alone is not a write authorization.
 ### Create-only free-space installation (GUI/helper v2)
 
 The GUI scans the selected disk, lists eligible extents and confirms a dedicated
-512 MiB FAT32 ESP plus Btrfs root. Selection changes invalidate both the proposal
+512 MiB FAT32 ESP, 2 GiB ext4 `/boot` and Btrfs root. Selection changes invalidate both the proposal
 and confirmation; delayed scans and dialogs cannot approve a superseded choice.
 `install-free-space` requires `disk`, `expectedDevice`, `confirmDestructive: true`
 and the compact `confirmedPlan`; optional `uiLanguage` and `includeCopyProgress`
@@ -144,10 +148,10 @@ rejects this operation.
 
 Under the installer lease, the helper recomputes the intent from fresh GPT data,
 allocates unique partition GUIDs and binds a private approval to the backend's
-ready/continue gate. `sfdisk --append` adds exactly the planned two entries with
+ready/continue gate. `sfdisk --append` adds exactly the planned three entries with
 signature wiping disabled. After kernel rescan, both GPT copies and sysfs must
 identify the new partitions exactly. A separate SHA-256 preservation proof masks
-only those two owned entries and the header/entry-array CRC fields; every other
+only those three owned entries and the header/entry-array CRC fields; every other
 metadata byte must remain unchanged. Existing partition identities, ranges,
 attributes and hashed names remain protected.
 
@@ -158,7 +162,7 @@ GPT restore or retry after partial creation. Existing EFI filesystems are not
 mounted or reused. This mode disables GRUB os-prober to avoid scanning existing
 systems; their firmware entries remain the route to those systems.
 
-Execution accepts at most 30 existing partitions, leaving room for the two new
+Execution accepts at most 29 existing partitions, leaving room for the three new
 entries within the probe limit. The complete private backend frame must fit
 8192 bytes; oversized inventories fail before backend launch. Damaged, hybrid or
 unsupported layouts are rejected rather than repaired. Full-disk behavior and
@@ -171,16 +175,17 @@ and the installation engine. The GUI editor selects these typed roles. Legacy
 `manualPartitions` maps cannot authorize execution. Read-only validation and
 installation admission are separate operations.
 
-Its versioned input contains one normalized GPT `snapshot` and exactly two
-choices: `esp` and `root`. Existing choices specify a partition number and an
+Its versioned input contains one normalized GPT `snapshot` and exactly three
+choices: `esp`, `boot` and `root`. Existing choices specify a partition number and an
 explicit boolean `formatOnInstall`; new choices specify integer `startSector`
 and `endSector`. See `test/fixtures/manual_installation_plan_v1.json`. Paths,
 GUIDs, flags, filesystem claims and operations cannot be overridden by a choice.
 The compact intent binds the complete source fingerprint, device identity,
 resolved role geometry and preserve/format decision to the standard Btrfs layout.
 
-Root always requires formatting, a Linux data partition type and the temporary
-40 GiB safety floor. ESP requires the ESP type and at least 512 MiB; existing ESPs
+Boot and root always require formatting and a Linux data partition type; boot
+needs at least 2 GiB, root the temporary 40 GiB safety floor. One partition can
+serve only one role. ESP requires the ESP type and at least 512 MiB; existing ESPs
 may explicitly be formatted or reused. Selected existing partitions must have
 zero GPT attributes. These conservative planning limits do not prove filesystem
 type, available EFI space or safe reuse. ESP reuse preserves the filesystem but
@@ -189,7 +194,7 @@ untouched.
 
 New partitions must lie entirely within current free extents, align to 1 MiB,
 remain disjoint and fit unused GPT slots. Slots are assigned deterministically
-with ESP first; the post-create inventory must fit the 32-partition probe limit.
+in the order ESP, boot, root; the post-create inventory must fit the 32-partition probe limit.
 There is no delete, resize, root-preservation, separate-home or disk-swap plan.
 
 ### Confirmed full-disk device readiness
@@ -197,7 +202,7 @@ There is no delete, resize, root-preservation, separate-home or disk-swap plan.
 After partition creation, confirmed full-disk installs run the existing
 `partprobe` and `udevadm settle` steps, then verify readiness instead of sleeping
 unconditionally. The isolated GPT reader checks both GPT copies, device identity
-and kernel partition geometry. The engine requires exactly the approved EFI/root
+and kernel partition geometry. The engine requires exactly the approved EFI/boot/root
 roles, types, attributes, capacity and writer-specific boundaries. `sgdisk` uses
 the last usable sector; the `parted` fallback ends at the preceding MiB boundary.
 

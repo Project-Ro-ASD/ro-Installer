@@ -2,11 +2,7 @@ import 'dart:convert';
 
 import '../../models/installer_handoff.dart';
 import 'bootloader_stage.dart'
-    show
-        grubenvEspPath,
-        grubenvLinkCheck,
-        grubenvListProblem,
-        otherSystemsScriptPath;
+    show grubenvFileCheck, grubenvListProblem, otherSystemsScriptPath;
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
@@ -120,7 +116,9 @@ if printf '%s\n' "$packages" | grep -Fxq ro-installer; then exit 1; fi
 const postInstallStandardStorageValidationScript = r'''
 set -e
 root_uuid="$1"
-efi_uuid="$2"
+boot_uuid="$2"
+efi_uuid="$3"
+boot_source="$4"
 while read -r subvol mountpoint; do
   target="/mnt$mountpoint"
   [ "$mountpoint" != / ] || target=/mnt
@@ -144,17 +142,19 @@ var_log /var/log
 var_cache /var/cache
 var_tmp /var/tmp
 LAYOUT
+actual="$(findmnt -rn -o SOURCE,FSTYPE,UUID,FSROOT --mountpoint /mnt/boot)"
+set -- $actual
+[ "$#" -eq 4 ]
+[ "$1" = "$boot_source" ] && [ "$2" = ext4 ] && [ "$3" = "$boot_uuid" ] && [ "$4" = / ] || exit 1
 actual="$(findmnt -rn -o FSTYPE,UUID --mountpoint /mnt/boot/efi)"
 set -- $actual
 [ "$#" -eq 2 ] && [ "$1" = vfat ] && [ "$2" = "$efi_uuid" ] || exit 1
-awk -v uuid="UUID=$efi_uuid" '
-  $2 == "/boot/efi" { rows++; if ($1 != uuid || $3 != "vfat") bad=1 }
-  $3 == "swap" || $2 == "/boot" { bad=1 }
-  END { exit bad || rows != 1 }
+awk -v boot="UUID=$boot_uuid /boot ext4 defaults 1 2" -v uuid="UUID=$efi_uuid" '
+  $2 == "/boot" { boots++; if ($0 != boot) bad=1 }
+  $2 == "/boot/efi" { rows++; if ($1 != uuid || $3 != "vfat") bad=1; if (boots != 1) bad=1 }
+  $3 == "swap" { bad=1 }
+  END { exit bad || rows != 1 || boots != 1 }
 ' /mnt/etc/fstab
-status=0
-findmnt -rn --mountpoint /mnt/boot >/dev/null || status=$?
-[ "$status" -eq 1 ]
 ''';
 
 /// Validate installed options everywhere, then match each prepared kernel to a
@@ -180,19 +180,11 @@ validate_options() {
 resolve_boot_path() {
   case "$1" in /*) ;; *) return 1 ;; esac
   case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
-  case "$1" in
-    # GRUB sees the Btrfs top level; validation runs inside the root subvolume.
-    /root/boot/*) boot_file="/boot/${1#/root/boot/}" ;;
-    /root|/root/*) return 1 ;;
-    *)
-      if [ -f "$1" ] && [ -s "$1" ]; then
-        boot_file="$1"
-      else
-        # Traditional BLS paths are relative to the boot filesystem.
-        boot_file="/boot$1"
-      fi
-      ;;
-  esac
+  # Paths are relative to the /boot filesystem. A /boot or Btrfs subvolume
+  # prefix means the entry was written for another layout; GRUB would not
+  # find the file.
+  case "$1" in /boot|/boot/*|/root|/root/*) return 1 ;; esac
+  boot_file="/boot$1"
   test -f "$boot_file" && test -s "$boot_file" || return 1
   printf '%s\n' "$boot_file"
 }
@@ -202,6 +194,20 @@ for entry in /boot/loader/entries/*.conf; do
   test -r "$entry"
   options="$(awk '$1 == "options" { $1=""; print }' "$entry")"
   printf '%s\n' "$options" | validate_options
+  # Every entry, the rescue one included, must name files GRUB can read.
+  linux="$(awk '$1 == "linux" { print $2 }' "$entry")"
+  resolve_boot_path "$linux" >/dev/null
+  initrds="$(awk '$1 == "initrd" { for (i=2; i<=NF; i++) print $i }' "$entry")"
+  while IFS= read -r initrd; do
+    [ -n "$initrd" ] || continue
+    case "$initrd" in
+      '$tuned_initrd') continue ;;
+      *'$'*) exit 1 ;;
+    esac
+    resolve_boot_path "$initrd" >/dev/null
+  done <<INITRDS
+$initrds
+INITRDS
 done
 candidates="$(discover_prepared_kernels)"
 while IFS="$(printf '\t')" read -r kver image; do
@@ -244,26 +250,21 @@ const postInstallBlsEntryPresenceCheck =
 
 const postInstallGrubStubValidationScript = r'''
 set -e
-root_uuid="$1"
+boot_uuid="$1"
 stub=/mnt/boot/efi/EFI/fedora/grub.cfg
 test -r "$stub"
-# The ESP stub must be exactly these six lines (blank lines ignored), in order:
-# prefix stays on the Btrfs root subvolume, where blscfg finds the BLS entries;
-# env_block names the ESP environment file.
-awk -v search="search --no-floppy --fs-uuid --set=ro_root $root_uuid" '
+# The ESP stub must be exactly Fedora's four lines (blank lines ignored).
+awk -v search="search --no-floppy --root-dev-only --fs-uuid --set=dev $boot_uuid" '
   BEGIN {
     want[1] = search
-    want[2] = "set prefix=($ro_root)/root/boot/grub2"
-    want[3] = "export prefix"
-    want[4] = "set env_block=/EFI/fedora/grubenv"
-    want[5] = "export env_block"
-    want[6] = "configfile $prefix/grub.cfg"
+    want[2] = "set prefix=($dev)/grub2"
+    want[3] = "export $prefix"
+    want[4] = "configfile $prefix/grub.cfg"
   }
   /^[[:space:]]*$/ { next }
-  { n++; if (n > 6 || $0 != want[n]) bad=1 }
-  END { exit bad || n != 6 }
+  { n++; if (n > 4 || $0 != want[n]) bad=1 }
+  END { exit bad || n != 4 }
 ' "$stub"
-if grep -Fq '/@/boot/grub2' "$stub"; then exit 1; fi
 test -s /mnt/boot/grub2/grub.cfg
 ''';
 
@@ -300,12 +301,12 @@ class PostInstallValidationStage {
       postInstallMachineIdentityValidationScript,
     ], 'Hedef machine-id veya D-Bus kimliği geçersiz.');
     if (failure != null) return failure;
-    failure = await _requireCommand(
-      ctx,
-      'chroot',
-      ['/mnt', 'sh', '-c', postInstallInstallerRemovalValidationScript],
-      'Installer RPM kaldırılması veya hedef RPM veritabanı doğrulanamadı.',
-    );
+    failure = await _requireCommand(ctx, 'chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      postInstallInstallerRemovalValidationScript,
+    ], 'Installer RPM kaldırılması veya hedef RPM veritabanı doğrulanamadı.');
     if (failure != null) return failure;
 
     for (final path in [
@@ -367,6 +368,8 @@ class PostInstallValidationStage {
     if (failure != null) return failure;
     final rootUuid = await _readUuid(ctx, '/mnt');
     if (rootUuid == null) return StageResult.fail('Root UUID okunamadı.');
+    final bootUuid = await _readUuid(ctx, '/mnt/boot');
+    if (bootUuid == null) return StageResult.fail('/boot UUID okunamadı.');
     final efiUuid = await _readUuid(ctx, '/mnt/boot/efi');
     if (efiUuid == null) return StageResult.fail('EFI UUID okunamadı.');
     failure = await _requireCommand(ctx, 'sh', [
@@ -374,8 +377,10 @@ class PostInstallValidationStage {
       postInstallStandardStorageValidationScript,
       'storage-validation',
       rootUuid,
+      bootUuid,
       efiUuid,
-    ], 'Standart Btrfs mount/fstab veya ESP sözleşmesi tutarsız.');
+      ctx.bootPartition,
+    ], 'Standart Btrfs, /boot veya ESP mount/fstab sözleşmesi tutarsız.');
     if (failure != null) return failure;
     failure = await _requireCommand(ctx, 'chroot', [
       '/mnt',
@@ -409,7 +414,7 @@ class PostInstallValidationStage {
       '-c',
       postInstallGrubStubValidationScript,
       'grub-validation',
-      rootUuid,
+      bootUuid,
     ], 'GRUB stub UUID/prefix/yönlendirme veya ana grub.cfg tutarsız.');
     if (failure != null) return failure;
     failure = await _validateBootMenu(ctx);
@@ -425,14 +430,14 @@ class PostInstallValidationStage {
   }
 
   /// Independently re-verifies the final boot menu state written by stage 7:
-  /// ESP grubenv and its link, BLS entries, the other-systems script,
+  /// grubenv, BLS entries, the other-systems script,
   /// grub.cfg and defaults.
   Future<StageResult?> _validateBootMenu(StageContext ctx) async {
     // Command-only checks also run in mock mode; stdout checks do not.
     var failure = await _requireCommand(ctx, 'sh', [
       '-c',
-      grubenvLinkCheck,
-    ], '/boot/grub2/grubenv, ESP grubenv dosyasına beklenen bağlantı değil.');
+      grubenvFileCheck,
+    ], '/boot/grub2/grubenv geçerli bir GRUB ortam dosyası değil.');
     if (failure != null) return failure;
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
@@ -458,7 +463,7 @@ class PostInstallValidationStage {
     final list = await ctx.commandRunner.run('chroot', [
       '/mnt',
       'grub2-editenv',
-      grubenvEspPath,
+      '-',
       'list',
     ]);
     if (!list.started || list.exitCode != 0) {
@@ -543,7 +548,13 @@ class PostInstallValidationStage {
   }
 
   Future<String?> _readUuid(StageContext ctx, String mountPoint) async {
-    if (ctx.isMock) return mountPoint == '/mnt' ? 'MOCK-ROOT' : 'MOCK-EFI';
+    if (ctx.isMock) {
+      return switch (mountPoint) {
+        '/mnt' => 'MOCK-ROOT',
+        '/mnt/boot' => 'MOCK-BOOT',
+        _ => 'MOCK-EFI',
+      };
+    }
     final result = await ctx.commandRunner.run('findmnt', [
       '-rn',
       '-o',

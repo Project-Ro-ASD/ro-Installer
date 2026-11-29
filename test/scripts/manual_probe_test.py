@@ -28,7 +28,7 @@ def fixture():
 
 def choices():
     f = fixture()
-    return {role: f[role] for role in ('esp', 'root')}
+    return {role: f[role] for role in gpt.ROLES}
 
 
 def request():
@@ -67,9 +67,11 @@ class AdmissionTests(unittest.TestCase):
                       {'confirmedPlan': {}}, {'tableFingerprint': True},
                       {'root': {'source': 'existing', 'number': 2, 'formatOnInstall': 1}},
                       {'root': {'source': 'existing', 'number': 2, 'formatOnInstall': False}},
+                      {'boot': {'source': 'existing', 'number': 8, 'formatOnInstall': False}}, {'boot': None},
                       {'esp': {**choices()['esp'], 'path': '/dev/vdb1'}}]:
             self.error('INVALID_REQUEST', self.parse, {**request(), **patch})
         self.error('INVALID_REQUEST', self.parse, {**request(), 'protocolVersion': 1}, 1)
+        self.error('INVALID_REQUEST', self.parse, {k: v for k, v in request().items() if k != 'boot'})
         for op in ('install-manual', 'install-manual-plan'):
             self.error('INVALID_REQUEST', self.parse, {**request(), 'operation': op})
 
@@ -127,6 +129,52 @@ class AdmissionTests(unittest.TestCase):
                 os.close(lease)
 
 
+class ThreeRolePlanTests(unittest.TestCase):
+    G = 1024**3 // 512
+
+    def new(self, start, size, mib=0):
+        return {'source': 'create', 'startSector': start * self.G, 'endSector': (start + size) * self.G + mib * 2048 - 1}
+
+    def test_roles_are_told_apart_by_number_not_type(self):
+        plan = gpt.manual_plan(fixture()['snapshot'], choices())
+        self.assertEqual([plan[r]['number'] for r in gpt.ROLES], [1, 8, 2])
+        self.assertEqual(plan['boot']['typeGuid'], plan['root']['typeGuid'])
+        self.assertEqual((plan['boot']['fileSystem'], plan['boot']['mountPoint'], plan['boot']['formatOnInstall']), ('ext4', '/boot', True))
+        self.assertEqual(plan['layoutVersion'], 2)
+
+    def test_three_new_roles_take_slots_in_fixed_role_order(self):
+        plan = gpt.manual_plan(fixture()['snapshot'], {'esp': self.new(172, 1), 'boot': self.new(80, 2), 'root': self.new(100, 50)})
+        self.assertEqual([plan[r]['number'] for r in gpt.ROLES], [3, 4, 5])
+
+    def test_shared_partition_overlap_small_boot_wrong_type_and_missing_role_are_rejected(self):
+        s = fixture()['snapshot']; base = choices()
+        existing = lambda n: {'source': 'existing', 'number': n, 'formatOnInstall': True}
+        for patch in [{'boot': existing(2)}, {'root': existing(8)}, {'boot': existing(1)}, {'boot': existing(7)},
+                      {'boot': {**existing(8), 'formatOnInstall': False}}, {'boot': self.new(80, 2, -1)},
+                      {'boot': self.new(100, 2), 'root': self.new(80, 60)}, {'boot': self.new(80, 2), 'esp': self.new(81, 1)},
+                      {'boot': self.new(80, 2, 0) | {'startSector': 80 * self.G + 1}}]:
+            with self.assertRaises(ValueError): gpt.manual_plan(s, {**base, **patch})
+        for missing in gpt.ROLES:
+            with self.assertRaises(ValueError): gpt.manual_plan(s, {r: v for r, v in base.items() if r != missing})
+        gpt.manual_plan(s, {**base, 'boot': self.new(80, 2)})
+
+    def test_xbootldr_partition_is_not_accepted_as_boot(self):
+        s = fixture()['snapshot']
+        s['partitions'][-1]['typeGuid'] = 'bc13c2ff-59e6-4262-a352-b275fd6f7172'
+        with self.assertRaises(ValueError): gpt.manual_plan(s, choices())
+
+    def test_worst_case_inventory_fits_the_worker_output_limit(self):
+        s = fixture()['snapshot']; first = 180 * self.G
+        s['device']['path'] = '/dev/nvme0n1'
+        for n in range(9, 9 + 28):
+            start = first + (n - 9) * 2048
+            s['partitions'].append({'number': n, 'startSector': start, 'endSector': start + 2047, 'typeGuid': gpt.LINUX_TYPE,
+                                    'partitionGuid': f'{n:08d}-0000-4000-8000-000000000000', 'attributesHex': '0' * 16})
+        s = gpt.normalize_snapshot(s)
+        value = {'snapshot': s, 'plan': gpt.manual_plan(s, choices())}
+        self.assertLessEqual(len(json.dumps(value, separators=(',', ':')).encode()), 8191)
+
+
 class FilesystemTests(unittest.TestCase):
     def test_export_allowlist_rejects_crypto_raid_missing_ambiguous_and_duplicate_fields(self):
         self.assertEqual(worker.parse_blkid(b'TYPE=vfat\nVERSION=FAT32\nUSAGE=filesystem\nLABEL=PRIVATE\n'), 'vfat')
@@ -140,17 +188,18 @@ class FilesystemTests(unittest.TestCase):
     def test_roles_require_fs_eligibility_and_reprobe_entire_gpt_afterwards(self):
         source = fixture()['snapshot']; device = source['device']
         with mock.patch.object(worker, 'probe_device', return_value=source) as probe, \
-             mock.patch.object(worker, 'probe_filesystem', side_effect=['vfat', 'ext4']) as fs:
+             mock.patch.object(worker, 'probe_filesystem', side_effect=['vfat', 'xfs', 'ext4']) as fs:
             result = worker.probe_manual('/dev/vda', device, choices())
             self.assertEqual(result['plan'], gpt.manual_plan(source, choices()))
-            self.assertEqual(probe.call_count, 2); self.assertEqual(fs.call_count, 2)
-        for types in (['ext4', 'btrfs'], ['vfat', 'vfat']):
+            self.assertEqual(probe.call_count, 2); self.assertEqual(fs.call_count, 3)
+            self.assertEqual([c.args[1]['mountPoint'] for c in fs.call_args_list], ['/boot/efi', '/boot', '/'])
+        for types in (['ext4', 'ext4', 'btrfs'], ['vfat', 'vfat', 'btrfs'], ['vfat', 'ext4', 'vfat']):
             with mock.patch.object(worker, 'probe_device', return_value=source), \
                  mock.patch.object(worker, 'probe_filesystem', side_effect=types):
                 with self.assertRaises(ValueError): worker.probe_manual('/dev/vda', device, choices())
         changed = copy.deepcopy(source); changed['tableFingerprint'] = 'b'*64
         with mock.patch.object(worker, 'probe_device', side_effect=[source, changed]), \
-             mock.patch.object(worker, 'probe_filesystem', side_effect=['vfat', 'xfs']):
+             mock.patch.object(worker, 'probe_filesystem', side_effect=['vfat', 'ext4', 'xfs']):
             with self.assertRaises(ValueError): worker.probe_manual('/dev/vda', device, choices())
 
     def test_partition_descriptor_uses_fd_identity_size_sequence_and_kernel_geometry(self):
@@ -200,6 +249,7 @@ class FilesystemTests(unittest.TestCase):
     def test_new_roles_skip_all_existing_filesystem_probes(self):
         source=fixture()['snapshot']
         selected={'esp':{'source':'create','startSector':80*1024**3//512,'endSector':81*1024**3//512-1},
+                  'boot':{'source':'create','startSector':90*1024**3//512,'endSector':92*1024**3//512-1},
                   'root':{'source':'create','startSector':100*1024**3//512,'endSector':150*1024**3//512-1}}
         with mock.patch.object(worker,'probe_device',return_value=source),mock.patch.object(worker,'probe_filesystem') as fs:
             self.assertEqual(worker.probe_manual('/dev/vda',source['device'],selected)['plan'],gpt.manual_plan(source,selected))

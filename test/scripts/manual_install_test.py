@@ -53,7 +53,11 @@ class ManualTests(unittest.TestCase):
                        {'confirmedPlan':fixture()['approval']}]:
             self.error('INVALID_REQUEST',self.parse,{**request(),**change})
         for mutate in [lambda p:p.update(schemaVersion=True),lambda p:p.update(diskSwap=1),
-                       lambda p:p['root'].update(formatOnInstall=False),lambda p:p['root'].update(path='/dev/vdb2')]:
+                       lambda p:p['root'].update(formatOnInstall=False),lambda p:p['root'].update(path='/dev/vdb2'),
+                       lambda p:p.update(layoutVersion=1),lambda p:p.update(layoutVersion=True),lambda p:p.pop('boot'),
+                       lambda p:p['boot'].update(formatOnInstall=False),lambda p:p['boot'].update(fileSystem='btrfs'),
+                       lambda p:p['boot'].update(mountPoint='/'),lambda p:p['boot'].update(typeGuid='bc13c2ff-59e6-4262-a352-b275fd6f7172'),
+                       lambda p:p.update(boot=p['root'],root=p['boot'])]:
             r=request();mutate(r['confirmedPlan']);self.error('INVALID_REQUEST',self.parse,r)
         self.error('INVALID_REQUEST',self.parse,{**request(),'protocolVersion':1},1)
     def run_child(self,system):
@@ -68,13 +72,13 @@ print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),fl
 '''
         with tempfile.TemporaryDirectory() as td:
             path=Path(td)/'backend.py';path.write_text(body)
-            ids=[uuid.UUID(f['approval']['allocationGuids'][role]) for role in ('esp','root') if role in f['approval']['allocationGuids']]
+            ids=[uuid.UUID(f['approval']['allocationGuids'][role]) for role in ('esp','boot','root') if role in f['approval']['allocationGuids']]
             with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock, \
                  mock.patch.object(helper,'BACKEND_ARGV',(sys.executable,'-I',str(path))),mock.patch.object(helper.uuid,'uuid4',side_effect=ids):
                 lock.return_value.__enter__.return_value.fd=None
                 return helper.handle(self.parse(request(system.index)),system)
     def test_all_role_combinations_are_revalidated_at_real_ready_continue_gate(self):
-        for index in range(4):
+        for index in range(6):
             system=System(index)
             self.assertEqual(self.run_child(system),{'installed':True});self.assertEqual(system.calls,4)
             self.assertFalse(hasattr(system,'lease_fd'))
@@ -93,7 +97,7 @@ print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),fl
     def handle_with(self,data,system,scan):
         system.systems=scan;data={**data,'confirmedSystemsFingerprint':scan['systemsFingerprint']}
         with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock, \
-             mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend,mock.patch.object(helper.uuid,'uuid4',side_effect=[uuid.UUID(int=1),uuid.UUID(int=2)]):
+             mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend,mock.patch.object(helper.uuid,'uuid4',side_effect=[uuid.UUID(int=n) for n in (1,2,3)]):
             lock.return_value.__enter__.return_value.fd=123
             try:return helper.handle(self.parse(data),system),backend
             finally:self.assertFalse(hasattr(system,'lease_fd'))

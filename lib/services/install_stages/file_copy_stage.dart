@@ -48,6 +48,20 @@ class FileCopyStage {
     '/mnt/', // Hedef
   ];
 
+  /// Read-only inventory of what [mainCopyArguments] puts on /boot.
+  static const bootInventoryArguments = [
+    '-aAX',
+    '--numeric-ids',
+    '--dry-run',
+    '--stats',
+    '--no-human-readable',
+    '--exclude=/efi/*',
+    '--exclude=/loader/entries/*',
+    '--exclude=/grub2/grubenv',
+    '/boot/',
+    '/mnt/boot/',
+  ];
+
   Future<StageResult> execute(StageContext ctx) async {
     if (ctx.reusesEsp &&
         (!ctx.approvedStateMatches ||

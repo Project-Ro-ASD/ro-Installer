@@ -7,11 +7,12 @@ final class ApprovedFreeSpacePlan {
   ApprovedFreeSpacePlan._(
     this.plan,
     this.espGuid,
+    this.bootGuid,
     this.rootGuid,
     this.preservationFingerprint,
   );
   final FreeSpaceInstallationPlan plan;
-  final String espGuid, rootGuid, preservationFingerprint;
+  final String espGuid, bootGuid, rootGuid, preservationFingerprint;
   factory ApprovedFreeSpacePlan.fromJson(Object? input) {
     if (input is! Map<String, dynamic> ||
         !exactFields(input, {'snapshot', 'approval'}) ||
@@ -44,22 +45,24 @@ final class ApprovedFreeSpacePlan {
       throw const FormatException('Plan mismatch');
     }
     final ids = approval['allocationGuids'] as Map<String, dynamic>;
-    if (!exactFields(ids, {'esp', 'root'})) {
+    if (!exactFields(ids, {'esp', 'boot', 'root'})) {
       throw const FormatException('Invalid allocation identities');
     }
-    final esp = snapshotGuid(ids['esp']), root = snapshotGuid(ids['root']);
+    final esp = snapshotGuid(ids['esp']);
+    final boot = snapshotGuid(ids['boot']);
+    final root = snapshotGuid(ids['root']);
     final used = {
       snapshot.diskGuid,
       ...snapshot.partitions.map((p) => p.partitionGuid),
     };
-    if (esp == root || used.contains(esp) || used.contains(root)) {
+    if (![esp, boot, root].every(used.add)) {
       throw const FormatException('Reused allocation identity');
     }
     final proof = approval['preservationFingerprint'];
     if (proof is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(proof)) {
       throw const FormatException('Invalid preservation fingerprint');
     }
-    final result = ApprovedFreeSpacePlan._(plan, esp, root, proof);
+    final result = ApprovedFreeSpacePlan._(plan, esp, boot, root, proof);
     if (!samePlanValue(result.approval, approval)) {
       throw const FormatException('Noncanonical approval');
     }
@@ -67,7 +70,7 @@ final class ApprovedFreeSpacePlan {
   }
   Map<String, dynamic> get approval => {
     'intent': plan.intentJson,
-    'allocationGuids': {'esp': espGuid, 'root': rootGuid},
+    'allocationGuids': {'esp': espGuid, 'boot': bootGuid, 'root': rootGuid},
     'preservationFingerprint': preservationFingerprint,
   };
   Map<String, dynamic> get json => {
@@ -90,7 +93,7 @@ final class ApprovedFreeSpacePlan {
       ..remove('partitions')
       ..remove('tableFingerprint');
     if (!samePlanValue(before, after) ||
-        current.partitions.length != plan.snapshot.partitions.length + 2) {
+        current.partitions.length != plan.snapshot.partitions.length + 3) {
       throw const FormatException('Unexpected GPT changes');
     }
     for (final old in plan.snapshot.partitions) {
@@ -99,7 +102,8 @@ final class ApprovedFreeSpacePlan {
         throw const FormatException('Existing partition changed');
       }
     }
-    for (final role in ['esp', 'root']) {
+    final guids = approval['allocationGuids'] as Map;
+    for (final role in ['esp', 'boot', 'root']) {
       final spec = plan.intentJson[role] as Map;
       final rows = current.partitions.where((p) => p.number == spec['number']);
       if (rows.length != 1) {
@@ -108,7 +112,7 @@ final class ApprovedFreeSpacePlan {
       final p = rows.single;
       if (p.startSector != spec['startSector'] ||
           p.endSector != spec['endSector'] ||
-          p.partitionGuid != (role == 'esp' ? espGuid : rootGuid) ||
+          p.partitionGuid != guids[role] ||
           p.typeGuid !=
               (role == 'esp'
                   ? FreeSpaceInstallationPlan.espTypeGuid
@@ -131,5 +135,6 @@ final class CreatedFreeSpaceLayout {
   }
 
   String get rootPath => path(approved.plan.rootNumber);
+  String get bootPath => path(approved.plan.bootNumber);
   String get espPath => path(approved.plan.espNumber);
 }

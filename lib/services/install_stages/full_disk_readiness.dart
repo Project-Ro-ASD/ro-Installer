@@ -16,25 +16,31 @@ bool matchesFullDiskLayout(
   FullDiskPartitionWriter writer = FullDiskPartitionWriter.sgdisk,
 }) {
   if (!samePlanValue(approved.device.json, value.device.json) ||
-      value.partitions.length != 2) {
+      value.partitions.length != 3) {
     return false;
   }
-  final esp = value.partitions[0], root = value.partitions[1];
+  final [esp, boot, root] = value.partitions;
   final sector = value.logicalSectorBytes;
   final align = 1048576 ~/ sector;
   final expectedEnd = writer == FullDiskPartitionWriter.parted
       ? (value.lastUsableSector + 1) ~/ align * align - 1
       : value.lastUsableSector;
   return esp.number == 1 &&
-      root.number == 2 &&
+      boot.number == 2 &&
+      root.number == 3 &&
       esp.typeGuid == ManualInstallationPlan.espTypeGuid &&
+      boot.typeGuid == ManualInstallationPlan.bootTypeGuid &&
       root.typeGuid == ManualInstallationPlan.rootTypeGuid &&
       esp.attributesHex == '0000000000000000' &&
+      boot.attributesHex == '0000000000000000' &&
       root.attributesHex == '0000000000000000' &&
       esp.startSector * sector == 1048576 &&
       (esp.endSector - esp.startSector + 1) * sector ==
           StandardStorageLayout.espBytes &&
-      root.startSector == esp.endSector + 1 &&
+      boot.startSector == esp.endSector + 1 &&
+      (boot.endSector - boot.startSector + 1) * sector ==
+          StandardStorageLayout.bootBytes &&
+      root.startSector == boot.endSector + 1 &&
       root.endSector == expectedEnd &&
       (root.endSector - root.startSector + 1) * sector >=
           StandardStorageLayout.temporaryMinimumRootBytes;

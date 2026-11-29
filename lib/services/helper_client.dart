@@ -206,6 +206,7 @@ class HelperClient {
       'expectedDevice': proposed.snapshot.device.expected,
       'tableFingerprint': proposed.snapshot.tableFingerprint,
       'esp': proposed.esp.choice.json,
+      'boot': proposed.boot.choice.json,
       'root': proposed.root.choice.json,
     });
     if (!exactFields(result, {

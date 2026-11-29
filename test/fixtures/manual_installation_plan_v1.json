@@ -42,6 +42,14 @@
         "typeGuid": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
         "partitionGuid": "44444444-4444-4444-4444-444444444444",
         "attributesHex": "0000000000000000"
+      },
+      {
+        "number": 8,
+        "startSector": 356515840,
+        "endSector": 360710143,
+        "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "partitionGuid": "88888888-8888-8888-8888-888888888888",
+        "attributesHex": "0000000000000000"
       }
     ]
   },
@@ -49,6 +57,11 @@
     "source": "existing",
     "number": 1,
     "formatOnInstall": false
+  },
+  "boot": {
+    "source": "existing",
+    "number": 8,
+    "formatOnInstall": true
   },
   "root": {
     "source": "existing",

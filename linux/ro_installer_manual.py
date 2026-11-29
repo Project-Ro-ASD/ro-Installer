@@ -149,7 +149,7 @@ def probe_filesystem(snapshot, binding, *, admission=False):
 def probe_manual(path, expected, choices, *, admission=False):
     snapshot = probe_device(path, expected)
     plan = manual_plan(snapshot, choices)
-    for role in ('esp', 'root'):
+    for role in gpt.ROLES:
         binding = plan[role]
         if binding['source'] == 'existing':
             fs = probe_filesystem(snapshot, binding, admission=True) if admission else probe_filesystem(snapshot, binding)
@@ -162,7 +162,7 @@ def probe_manual(path, expected, choices, *, admission=False):
 
 
 def probe_layout(path, expected, slots):
-    if (not isinstance(slots,list) or len(slots)>2
+    if (not isinstance(slots,list) or len(slots)>len(gpt.ROLES)
             or any(type(n) is not int or not 1<=n<=4096 for n in slots)
             or len(set(slots))!=len(slots)):
         raise ValueError('Invalid owned GPT slots')

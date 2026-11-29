@@ -237,6 +237,22 @@ void main() {
             'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7',
         (s) => s['partitions'][0]['attributesHex'] = '8000000000000000',
         (s) => s['partitions'].removeLast(),
+        (s) => s['partitions'].removeAt(1), // the old two-partition layout
+        (s) => s['partitions'][2]['startSector'] += 2048,
+        (s) => s['partitions'][2]['endSector'] -= 2048,
+        (s) => s['partitions'][2]['typeGuid'] =
+            'bc13c2ff-59e6-4262-a352-b275fd6f7172',
+        (s) => s['partitions'][1]['attributesHex'] = '0000000000000001',
+        (s) {
+          // /boot one MiB larger than 2 GiB, root moved accordingly.
+          s['partitions'][1]['endSector'] += 2048;
+          s['partitions'][2]['startSector'] += 2048;
+        },
+        (s) {
+          // Same ranges, boot and root numbers swapped.
+          s['partitions'][1]['number'] = 3;
+          s['partitions'][2]['number'] = 2;
+        },
       ]) {
         final s = snapshot();
         mutate(s);
@@ -327,9 +343,18 @@ void main() {
         expect(file.statSync().type, FileSystemEntityType.file);
         for (final args in [
           ['-s', file.path, 'mklabel', 'gpt'],
-          ['-s', file.path, 'mkpart', 'ESP', 'fat32', '1MiB', '513MiB'],
+          ['-s', file.path, 'mkpart', 'RoASD_EFI', 'fat32', '1MiB', '513MiB'],
           ['-s', file.path, 'set', '1', 'esp', 'on'],
-          ['-s', file.path, 'mkpart', 'ROOT', '513MiB', '100%'],
+          [
+            '-s',
+            file.path,
+            'mkpart',
+            'RoASD_Boot',
+            'ext4',
+            '513MiB',
+            '2561MiB',
+          ],
+          ['-s', file.path, 'mkpart', 'RoASD_Root', 'btrfs', '2561MiB', '100%'],
         ]) {
           final process = await Process.run('parted', args);
           expect(process.exitCode, 0, reason: '${process.stderr}');
@@ -381,7 +406,7 @@ with open(sys.argv[2],'rb') as image:
     () {
       final s = snapshot(), sector = s['logicalSectorBytes'] as int;
       final align = 1048576 ~/ sector;
-      s['partitions'][1]['endSector'] =
+      s['partitions'][2]['endSector'] =
           (s['lastUsableSector'] + 1) ~/ align * align - 1;
       final value = GptDiskSnapshot.fromJson(s);
       expect(matchesFullDiskLayout(approval(), value), false);
@@ -393,7 +418,7 @@ with open(sys.argv[2],'rb') as image:
         ),
         true,
       );
-      s['partitions'][1]['endSector'] -= align;
+      s['partitions'][2]['endSector'] -= align;
       expect(
         matchesFullDiskLayout(
           approval(),

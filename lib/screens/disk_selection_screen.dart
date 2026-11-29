@@ -7,6 +7,7 @@ import '../services/helper_protocol.dart';
 import '../models/approved_full_disk_plan.dart';
 import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
+import '../models/manual_installation_plan.dart';
 import '../state/installer_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/nebula_ui.dart';
@@ -231,8 +232,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
           !identical(plan, state.selectedManualPlan)) {
         return;
       }
-      String describe(bool esp) {
-        final part = esp ? plan.esp : plan.root;
+      String describe(ManualPartitionBinding part) {
         final bytes =
             (part.endSector - part.startSector + 1) *
             plan.snapshot.logicalSectorBytes;
@@ -250,7 +250,8 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
         icon: Icons.tune_rounded,
         title: state.t('manual_confirm'),
         message:
-            '${plan.snapshot.device.path}\nEFI: ${describe(true)}\nRoot: ${describe(false)}\n\n'
+            '${plan.snapshot.device.path}\nEFI: ${describe(plan.esp)}\n'
+            '/boot: ${describe(plan.boot)}\nRoot: ${describe(plan.root)}\n\n'
             '${state.t('manual_root_warning')}\n'
             '${state.t(plan.esp.formatOnInstall ? 'manual_esp_warning' : 'manual_reuse_warning')}',
         confirmLabel: state.t('manual_install'),

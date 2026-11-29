@@ -19,7 +19,7 @@ ApprovedManualPlan approved(Map<String, dynamic> v) =>
     });
 
 void main() {
-  for (var i = 0; i < 4; i++) {
+  for (var i = 0; i < 6; i++) {
     test('ownership case $i resolves only exact old and new targets', () {
       final v = fixtures()[i], plan = approved(fixtures()[i]);
       final layout = plan.verifyCreated(
@@ -27,6 +27,7 @@ void main() {
         v['created']['preservationFingerprint'],
       );
       expect(layout.rootPath, plan.plan.root.target);
+      expect(layout.bootPath, plan.plan.boot.target);
       expect(layout.espPath, plan.plan.esp.target);
       expect(layout.reusesEsp, !plan.plan.esp.formatOnInstall);
       expect(
@@ -43,14 +44,7 @@ void main() {
             .map((o) => o.partition.number)
             .toSet(),
       );
-      expect(
-        plan.newSlots.length,
-        i == 0
-            ? 0
-            : i == 3
-            ? 2
-            : 1,
-      );
+      expect(plan.newSlots.length, const [0, 1, 1, 2, 1, 3][i]);
       expect(approved(plan.json).approval, plan.approval);
     });
   }
@@ -58,6 +52,17 @@ void main() {
     'ownership parser rejects altered geometry, stale types and GUID injection',
     () {
       for (final mutate in <void Function(Map<String, dynamic>)>[
+        (v) => v['approval']['intent']['layoutVersion'] = 1,
+        (v) => v['approval']['intent'].remove('boot'),
+        (v) => v['approval']['intent']['boot']['formatOnInstall'] = false,
+        (v) => v['approval']['intent']['boot']['fileSystem'] = 'btrfs',
+        (v) => v['approval']['intent']['boot']['number'] = 2,
+        (v) {
+          final intent = v['approval']['intent'];
+          final boot = intent['boot'];
+          intent['boot'] = intent['root'];
+          intent['root'] = boot;
+        },
         (v) => v['approval']['intent']['root']['formatOnInstall'] = false,
         (v) => v['approval']['intent']['esp']['number'] = 7,
         (v) => v['approval']['intent']['root']['startSector'] =
@@ -114,7 +119,7 @@ void main() {
   test(
     'every existing GPT entry is preserved, even root selected for formatting',
     () {
-      for (final index in [0, 1, 2, 3]) {
+      for (final index in [0, 1, 2, 3, 4, 5]) {
         for (final field in ['startSector', 'partitionGuid', 'attributesHex']) {
           final v = fixtures()[index], plan = approved(fixtures()[index]);
           final old = v['created']['snapshot']['partitions'].firstWhere(
@@ -155,6 +160,23 @@ void main() {
           () => plan.verifyCreated(
             GptDiskSnapshot.fromJson(v['created']['snapshot']),
             v['created']['preservationFingerprint'],
+          ),
+          throwsFormatException,
+        );
+      }
+      for (final (number, key) in [(4, 'startSector'), (4, 'partitionGuid')]) {
+        final three = fixtures()[5], owner = approved(fixtures()[5]);
+        final boot = (three['created']['snapshot']['partitions'] as List)
+            .firstWhere((p) => p['number'] == number);
+        if (key == 'startSector') {
+          boot[key] += 2048;
+        } else {
+          boot[key] = '99999999-9999-9999-9999-999999999999';
+        }
+        expect(
+          () => owner.verifyCreated(
+            GptDiskSnapshot.fromJson(three['created']['snapshot']),
+            three['created']['preservationFingerprint'],
           ),
           throwsFormatException,
         );

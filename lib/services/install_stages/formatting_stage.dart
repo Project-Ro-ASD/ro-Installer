@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../models/standard_storage_layout.dart';
 import '../../models/storage_plan.dart';
 import '../storage_topology_guard.dart';
 import 'stage_context.dart';
@@ -9,6 +10,7 @@ import 'stage_result.dart';
 ///
 /// Bölümleri dosya sistemiyle biçimlendirir:
 /// - EFI → FAT32
+/// - /boot → ext4 (Btrfs değil: GRUB ortam dosyasını yazabilsin)
 /// - Root → BTRFS
 /// - SWAP → linux-swap
 /// - Manuel modda: Kullanıcının planladığı bölümler biçimlendirilir
@@ -37,6 +39,12 @@ class FormattingStage {
         }
       }
       if (!await ctx.verifyManualLayoutNow()) {
+        return StageResult.fail('/boot öncesi manuel hedef değişti.');
+      }
+      if (!await _formatPartition(ctx, ctx.bootPartition, 'ext4')) {
+        return StageResult.fail('Seçilen /boot biçimlendirilemedi.');
+      }
+      if (!await ctx.verifyManualLayoutNow()) {
         return StageResult.fail('Root öncesi manuel hedef değişti.');
       }
       if (!await _formatPartition(ctx, ctx.rootPartition, 'btrfs')) {
@@ -59,12 +67,18 @@ class FormattingStage {
         return StageResult.fail('Yeni EFI biçimlendirilemedi.');
       }
       if (!await ctx.verifyFreeSpaceLayoutNow()) {
+        return StageResult.fail('/boot biçimlendirme öncesi GPT değişti.');
+      }
+      if (!await _formatPartition(ctx, ctx.bootPartition, 'ext4')) {
+        return StageResult.fail('Yeni /boot biçimlendirilemedi.');
+      }
+      if (!await ctx.verifyFreeSpaceLayoutNow()) {
         return StageResult.fail('Root biçimlendirme öncesi GPT değişti.');
       }
       if (!await _formatPartition(ctx, ctx.rootPartition, 'btrfs')) {
         return StageResult.fail('Yeni Btrfs root biçimlendirilemedi.');
       }
-      return StageResult.ok('Yeni EFI ve Btrfs biçimlendirildi.');
+      return StageResult.ok('Yeni EFI, /boot ve Btrfs biçimlendirildi.');
     }
     if (rootFs != 'btrfs') {
       return StageResult.fail(
@@ -120,7 +134,8 @@ class FormattingStage {
     );
 
     final efiPart = _partitionPath(selectedDisk, 1);
-    final rootPart = _partitionPath(selectedDisk, 2);
+    final bootPart = _partitionPath(selectedDisk, 2);
+    final rootPart = _partitionPath(selectedDisk, 3);
 
     // EFI bölümünü FAT32 olarak biçimlendir
     var planFailure = _requirePlannedDestructiveOperation(
@@ -136,6 +151,16 @@ class FormattingStage {
       isMock: ctx.isMock,
     )) {
       return StageResult.fail('EFI bölümü biçimlendirilemedi: $efiPart');
+    }
+
+    planFailure = _requirePlannedDestructiveOperation(
+      storagePlan,
+      type: 'format_boot',
+      target: bootPart,
+    );
+    if (planFailure != null) return planFailure;
+    if (!await _formatPartition(ctx, bootPart, 'ext4')) {
+      return StageResult.fail('/boot bölümü biçimlendirilemedi: $bootPart');
     }
 
     // Root bölümünü seçilen dosya sistemiyle biçimlendir
@@ -303,6 +328,13 @@ class FormattingStage {
         return ctx.runCmd(
           'mkfs.fat',
           ['-F32', partition],
+          ctx.log,
+          isMock: ctx.isMock,
+        );
+      case 'ext4':
+        return ctx.runCmd(
+          'mkfs.ext4',
+          ['-F', '-L', StandardStorageLayout.bootName, partition],
           ctx.log,
           isMock: ctx.isMock,
         );

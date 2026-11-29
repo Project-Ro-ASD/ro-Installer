@@ -128,10 +128,10 @@ def full_disk_plan(device):
     disk=device['path']
     partition=lambda n: disk+('p' if any(word in disk for word in ('nvme','loop','mmcblk')) else '')+str(n)
     operations=[{'type':kind,'target':target,'destructive':True} for kind,target in (
-        ('wipe_disk',disk),('create_efi',disk),('create_btrfs_root',disk),
-        ('format_efi',partition(1)),('format_btrfs_root',partition(2)))]
-    return {'schemaVersion':1,'layoutVersion':1,'device':dict(device),'partitionTable':'gpt',
-            'espBytes':512*1024*1024,'espFileSystem':'fat32','diskSwap':False,
+        ('wipe_disk',disk),('create_efi',disk),('create_boot',disk),('create_btrfs_root',disk),
+        ('format_efi',partition(1)),('format_boot',partition(2)),('format_btrfs_root',partition(3)))]
+    return {'schemaVersion':1,'layoutVersion':2,'device':dict(device),'partitionTable':'gpt',
+            'espBytes':512*1024*1024,'espFileSystem':'fat32','bootBytes':2*1024**3,'bootFileSystem':'ext4','diskSwap':False,
             'subvolumes':{'root':'/','home':'/home','var_log':'/var/log','var_cache':'/var/cache','var_tmp':'/var/tmp'},
             'storagePlan':{'planId':'full-'+re.sub(r'[^A-Za-z0-9._-]','_',disk),
                            'mode':'full','targetDisk':disk,'fileSystem':'btrfs',
@@ -163,7 +163,7 @@ def parse_request(raw, version=1):
     if operation == 'validate-free-space-plan':
         allowed.update({'expectedDevice','tableFingerprint','selectedExtent'})
     if operation == 'validate-manual-plan':
-        allowed.update({'expectedDevice','tableFingerprint','esp','root'})
+        allowed.update({'expectedDevice','tableFingerprint','esp','boot','root'})
     if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
         allowed.update({'expectedDevice','tableFingerprint','sourceNumber','espNumber','rootBytes'})
     if operation == 'prepare-ntfs-shrink':allowed.add('inspectionFingerprint')
@@ -218,13 +218,14 @@ def parse_request(raw, version=1):
         if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit free-space confirmation required.')
         plan=data['confirmedPlan']
         try:
-            if (not isinstance(plan,dict) or set(plan)!={'schemaVersion','mode','device','tableFingerprint','selectedExtent','fileSystem','diskSwap','esp','root'}
+            if (not isinstance(plan,dict) or set(plan)!={'schemaVersion','layoutVersion','mode','device','tableFingerprint','selectedExtent','fileSystem','diskSwap','esp','boot','root'}
                     or type(plan['schemaVersion']) is not int or plan['schemaVersion']!=1 or plan['mode']!='free_space'
+                    or type(plan['layoutVersion']) is not int or plan['layoutVersion']!=gpt_module().LAYOUT_VERSION
                     or plan['fileSystem']!='btrfs' or plan['diskSwap'] is not False
                     or not same_plan_value(plan['device'],{'path':disk,**expected})
                     or not isinstance(plan['tableFingerprint'],str) or not re.fullmatch('[0-9a-f]{64}',plan['tableFingerprint'])
                     or not isinstance(plan['selectedExtent'],dict) or set(plan['selectedExtent'])!={'startSector','endSector'}):raise ValueError()
-            for key in ('esp','root'):
+            for key in gpt_module().ROLES:
                 row=plan[key]
                 if not isinstance(row,dict) or set(row)!={'number','startSector','endSector'}:raise ValueError()
                 if type(row['number']) is not int or not 1<=row['number']<=4096:raise ValueError()
@@ -254,8 +255,8 @@ def parse_request(raw, version=1):
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
             fail('INVALID_REQUEST', 'Invalid source fingerprint.')
         try:
-            choices = {role: gpt_module().manual_choice(data[role]) for role in ('esp', 'root')}
-            if choices['root'].get('formatOnInstall', True) is not True:
+            choices = {role: gpt_module().manual_choice(data[role]) for role in gpt_module().ROLES}
+            if any(choices[role].get('formatOnInstall', True) is not True for role in ('boot', 'root')):
                 raise ValueError()
         except (ValueError, TypeError, KeyError):
             fail('INVALID_REQUEST', 'Invalid manual role choices.')
@@ -1207,7 +1208,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                             if request.operation=='install-manual':
                                 approval=request.confirmed_plan;intent=approval['intent']
                                 verified=system.gpt_snapshot(confirmed,manual_roles=request.manual_choices,admit_manual=True)
-                                slots=[intent[role]['number'] for role in ('esp','root') if intent[role]['source']=='create']
+                                slots=[intent[role]['number'] for role in gpt_module().ROLES if intent[role]['source']=='create']
                                 fresh=system.gpt_snapshot(confirmed,layout_slots=slots)
                                 if (not same_plan_value(verified['snapshot'],request.source_snapshot)
                                         or not same_plan_value(verified['plan'],intent)
@@ -1215,7 +1216,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                                         or fresh['preservationFingerprint']!=approval['preservationFingerprint']):
                                     fail('DEVICE_CHANGED','Manual plan changed before mutation.')
                             elif request.operation=='install-free-space':
-                                approval=request.confirmed_plan;intent=approval['intent'];slots=[intent['esp']['number'],intent['root']['number']]
+                                approval=request.confirmed_plan;intent=approval['intent'];slots=[intent[role]['number'] for role in gpt_module().ROLES]
                                 fresh=system.gpt_snapshot(confirmed,preserve_slots=slots)
                                 if (fresh['snapshot']['tableFingerprint']!=request.source_snapshot['tableFingerprint']
                                         or fresh['preservationFingerprint']!=approval['preservationFingerprint']
@@ -1356,11 +1357,11 @@ def handle(request, system, emit=lambda _: None):
                 verified=system.gpt_snapshot(before,manual_roles=request.manual_choices,admit_manual=True)
                 initial=verified['snapshot'];intent=verified['plan']
                 if not same_plan_value(intent,request.confirmed_plan):fail('DEVICE_CHANGED','Manual plan changed since confirmation.')
-                slots=[intent[role]['number'] for role in ('esp','root') if intent[role]['source']=='create']
+                slots=[intent[role]['number'] for role in gpt_module().ROLES if intent[role]['source']=='create']
                 proof=system.gpt_snapshot(before,layout_slots=slots)
                 if not same_plan_value(initial,proof['snapshot']):fail('DEVICE_CHANGED','GPT changed during manual admission.')
                 used={p['partitionGuid'] for p in initial['partitions']}|{initial['diskGuid']};ids={}
-                for role in ('esp','root'):
+                for role in gpt_module().ROLES:
                     if intent[role]['source']=='create':
                         value=str(uuid.uuid4())
                         if value in used:fail('SYSTEM_ERROR','Partition identity allocation failed.')
@@ -1383,12 +1384,12 @@ def handle(request, system, emit=lambda _: None):
                 try:computed=gpt_module().compact_plan(initial,intent['selectedExtent'])
                 except (ValueError,KeyError,TypeError):fail('INVALID_REQUEST','Invalid free-space allocation.')
                 if not same_plan_value(computed,intent):fail('DEVICE_CHANGED','Selected partition table changed.')
-                if len(initial['partitions'])>30:fail('INVALID_REQUEST','Free-space installation exceeds the verified inventory limit.')
-                proof=system.gpt_snapshot(before,preserve_slots=[intent['esp']['number'],intent['root']['number']])
+                if len(initial['partitions'])>gpt_module().MAX_PARTITIONS-len(gpt_module().ROLES):fail('INVALID_REQUEST','Free-space installation exceeds the verified inventory limit.')
+                proof=system.gpt_snapshot(before,preserve_slots=[intent[role]['number'] for role in gpt_module().ROLES])
                 if proof['snapshot']['tableFingerprint']!=initial['tableFingerprint']:fail('DEVICE_CHANGED','GPT changed during admission.')
                 used={p['partitionGuid'] for p in initial['partitions']}|{initial['diskGuid']}
                 ids={}
-                for role in ('esp','root'):
+                for role in gpt_module().ROLES:
                     value=str(uuid.uuid4())
                     if value in used:fail('SYSTEM_ERROR','Partition identity allocation failed.')
                     ids[role]=value;used.add(value)

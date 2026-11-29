@@ -44,6 +44,7 @@ Requires:       systemd
 Requires:       util-linux
 Requires:       btrfs-progs
 Requires:       dosfstools
+Requires:       e2fsprogs
 Requires:       gdisk
 Requires:       %{_sbindir}/sgdisk
 Requires:       parted

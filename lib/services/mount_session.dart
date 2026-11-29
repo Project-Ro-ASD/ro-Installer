@@ -194,6 +194,7 @@ class VerifiedMountSession implements MountSession {
   bool _espProtected = false, _preparingEsp = false;
   static const espProbeTarget = '/mnt/.ro-installer-esp-probe';
   static const espStageTarget = '/mnt/.ro-installer-esp-stage';
+  static const bootTarget = '/mnt/boot';
   static const espTarget = '/mnt/boot/efi';
   static const espOwnedTarget = '/mnt/boot/efi/EFI/fedora';
   bool _unsafe = false, _attempted = false, _verified = false;
@@ -254,13 +255,34 @@ class VerifiedMountSession implements MountSession {
     _disk = disk;
   }
 
-  String _part(int n) => _ntfsLayout != null
-      ? (n == 1 ? _ntfsLayout!.espPath : _ntfsLayout!.rootPath)
-      : _manualLayout != null
-      ? (n == 1 ? _manualLayout!.espPath : _manualLayout!.rootPath)
-      : _freeLayout != null
-      ? (n == 1 ? _freeLayout!.espPath : _freeLayout!.rootPath)
-      : '${_disk!}${_disk!.contains('nvme') || _disk!.contains('mmcblk') || _disk!.contains('loop') ? 'p' : ''}$n';
+  String _fullPart(int n) =>
+      '${_disk!}${_disk!.contains('nvme') || _disk!.contains('mmcblk') || _disk!.contains('loop') ? 'p' : ''}$n';
+  String get _espPart =>
+      _ntfsLayout?.espPath ??
+      _manualLayout?.espPath ??
+      _freeLayout?.espPath ??
+      _fullPart(1);
+
+  /// Null for the NTFS layout, which has no separate /boot (and no install op).
+  String? get _bootPart => _ntfsLayout != null
+      ? null
+      : _manualLayout?.bootPath ?? _freeLayout?.bootPath ?? _fullPart(2);
+  String get _rootPart =>
+      _ntfsLayout?.rootPath ??
+      _manualLayout?.rootPath ??
+      _freeLayout?.rootPath ??
+      _fullPart(3);
+
+  /// The final root subvolume, not the temporary top-level (subvolid=5) mount.
+  bool get _rootMounted => _owned.values.any(
+    (m) => m.target == '/mnt' && m.type == 'btrfs' && m.root == '/root',
+  );
+  bool get _bootMounted => _owned.values.any(
+    (m) => m.target == bootTarget && m.type == 'ext4' && m.root == '/',
+  );
+  bool get _espParentMounted =>
+      _rootMounted && (_bootPart == null || _bootMounted);
+
   @override
   void bindCreatedFreeSpaceLayout(CreatedFreeSpaceLayout layout) {
     if (!_verified ||
@@ -511,7 +533,7 @@ class VerifiedMountSession implements MountSession {
         _espProtected ||
         _espProbe != null ||
         !_reusesEsp ||
-        !_owned.values.any((m) => m.target == '/mnt' && m.type == 'btrfs') ||
+        !_espParentMounted ||
         _owned.values.any(
           (m) => const [
             espTarget,
@@ -532,7 +554,7 @@ class VerifiedMountSession implements MountSession {
         'vfat',
         '-o',
         'rw,nosuid,nodev,noexec,umask=0077',
-        _part(1),
+        _espPart,
         espStageTarget,
       ])) {
         return false;
@@ -631,7 +653,7 @@ class VerifiedMountSession implements MountSession {
         args.length == 4 &&
         args[0] == '-o' &&
         rootOptions.contains(args[1]) &&
-        args[2] == _part(2) &&
+        args[2] == _rootPart &&
         const [
           '/mnt',
           '/mnt/home',
@@ -642,8 +664,13 @@ class VerifiedMountSession implements MountSession {
     final efi =
         !_reusesEsp &&
         args.length == 2 &&
-        args[0] == _part(1) &&
-        target == '/mnt/boot/efi';
+        args[0] == _espPart &&
+        target == espTarget;
+    final boot =
+        args.length == 2 && args[0] == _bootPart && target == bootTarget;
+    // Root, then /boot, then the ESP: mounted in any other order, files would
+    // land in a directory that a later mount hides.
+    if ((boot && !_rootMounted) || (efi && !_espParentMounted)) return false;
     final probe =
         _espProbe != null &&
         _owned.isEmpty &&
@@ -655,7 +682,7 @@ class VerifiedMountSession implements MountSession {
         _reusesEsp &&
         args.length == 6 &&
         args.join(' ') ==
-            '-t vfat -o rw,nosuid,nodev,noexec,umask=0077 ${_part(1)} $espStageTarget';
+            '-t vfat -o rw,nosuid,nodev,noexec,umask=0077 $_espPart $espStageTarget';
     final espBind =
         _preparingEsp &&
         _reusesEsp &&
@@ -680,6 +707,7 @@ class VerifiedMountSession implements MountSession {
         !tmp &&
         !root &&
         !efi &&
+        !boot &&
         !private &&
         !probe &&
         !stage &&
@@ -701,15 +729,17 @@ class VerifiedMountSession implements MountSession {
       return false;
     }
     String? device;
-    if (root || efi || probe || stage || espBind) {
+    if (root || boot || efi || probe || stage || espBind) {
       final read = await runner.run('lsblk', [
         '-dnro',
         'MAJ:MIN',
         root
-            ? _part(2)
+            ? _rootPart
+            : boot
+            ? _bootPart!
             : probe
             ? _espProbe!.target
-            : _part(1),
+            : _espPart,
       ]);
       device = read.stdout.trim();
       if (!read.started ||
@@ -776,7 +806,12 @@ class VerifiedMountSession implements MountSession {
                       (root && args[1] != 'subvolid=5'
                           ? '/${args[1].split('subvol=').last}'
                           : '/') &&
-                  m.type == (root ? 'btrfs' : 'vfat');
+                  m.type ==
+                      (root
+                          ? 'btrfs'
+                          : boot
+                          ? 'ext4'
+                          : 'vfat');
         if (!below(m.target, target) || !sourceMatches || private) {
           _unsafe = true;
           return false;

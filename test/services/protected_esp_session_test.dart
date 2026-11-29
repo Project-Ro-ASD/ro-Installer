@@ -171,7 +171,7 @@ Future<VerifiedMountSession> ready(EspGraph g) async {
   return s;
 }
 
-Future<VerifiedMountSession> rooted(EspGraph g) async {
+Future<VerifiedMountSession> rooted(EspGraph g, {bool boot = true}) async {
   final s = await ready(g);
   expect(await s.inspectEspReuse(approval()), true);
   s.bindCreatedManualLayout(layout());
@@ -179,6 +179,7 @@ Future<VerifiedMountSession> rooted(EspGraph g) async {
     await s.mount(['-o', 'compress=zstd:1,subvol=root', '/dev/vda2', '/mnt']),
     true,
   );
+  if (boot) expect(await s.mount(['/dev/vda8', '/mnt/boot']), true);
   return s;
 }
 
@@ -238,6 +239,17 @@ void main() {
       await cleaned(g, s);
     },
   );
+  test('the reused ESP is refused until /boot is mounted', () async {
+    final g = EspGraph();
+    final s = await rooted(g, boot: false);
+    final count = g.commandLog.length;
+    expect(await s.mountProtectedEsp(), false);
+    expect(g.commandLog.length, count);
+    expect(await s.mount(['/dev/vda2', '/mnt/boot']), false);
+    expect(await s.mount(['/dev/vda8', '/mnt/boot']), true);
+    expect(await s.mountProtectedEsp(), true);
+    await cleaned(g, s);
+  });
   test(
     'only new fedora subtree remains writable and full staging disappears',
     () async {
@@ -280,7 +292,7 @@ void main() {
           .where((c) => c.command == 'umount')
           .map((c) => c.args.single)
           .toList();
-      expect(unmounts, [probe, stage, owned, base, '/mnt']);
+      expect(unmounts, [probe, stage, owned, base, '/mnt/boot', '/mnt']);
     },
   );
   test(

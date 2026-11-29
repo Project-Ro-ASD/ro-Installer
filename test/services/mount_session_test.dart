@@ -11,7 +11,9 @@ Future<VerifiedMountSession> ready(MountGraph graph) async {
 }
 
 Future<bool> root(VerifiedMountSession s) =>
-    s.mount(['-o', 'compress=zstd:1,subvol=root', '/dev/fixture2', '/mnt']);
+    s.mount(['-o', 'compress=zstd:1,subvol=root', '/dev/fixture3', '/mnt']);
+Future<bool> boot(VerifiedMountSession s) =>
+    s.mount(['/dev/fixture2', '/mnt/boot']);
 void main() {
   group('btrfs mounts bind by source with anonymous 0:N device', () {
     test(
@@ -24,19 +26,19 @@ void main() {
           await s.mount([
             '-o',
             'compress=zstd:1,subvol=home',
-            '/dev/fixture2',
+            '/dev/fixture3',
             '/mnt/home',
           ]),
           isTrue,
         );
         final btrfs = g.rows.where((r) => r.type == 'btrfs').toList();
         expect(btrfs.map((r) => r.device).toSet(), {'0:38'});
-        expect(btrfs.map((r) => r.source).toSet(), {'/dev/fixture2'});
+        expect(btrfs.map((r) => r.source).toSet(), {'/dev/fixture3'});
         expect((await s.cleanup()).success, isTrue);
       },
     );
     test('btrfs mount from a different partition fails closed', () async {
-      final g = MountGraph()..btrfsSourceOverride = '/dev/fixture3';
+      final g = MountGraph()..btrfsSourceOverride = '/dev/fixture9';
       final s = await ready(g);
       expect(await root(s), isFalse);
       expect(await s.mount(['/dev/fixture1', '/mnt/boot/efi']), isFalse);
@@ -50,10 +52,12 @@ void main() {
       final g = MountGraph();
       final s = await ready(g);
       expect(await root(s), isTrue);
+      expect(await boot(s), isTrue);
       expect(await s.mount(['/dev/fixture1', '/mnt/boot/efi']), isTrue);
       final bad = MountGraph();
       final s2 = await ready(bad);
       expect(await root(s2), isTrue);
+      expect(await boot(s2), isTrue);
       bad.rows.removeWhere((r) => r.target == '/mnt/boot/efi');
       // Wrong-device vfat: emulate by making lsblk disagree with mountinfo.
       bad.espDeviceOverride = '8:77';
@@ -81,17 +85,112 @@ void main() {
       expect(g.commandLog, isEmpty);
     });
   }
-  test('root/EFI are tracked and removed deepest first', () async {
+  group('separate /boot', () {
+    test(
+      'order is root, /boot, ESP; anything else is refused unmounted',
+      () async {
+        for (final steps in <List<Future<bool> Function(VerifiedMountSession)>>[
+          [boot],
+          [
+            (s) => s.mount(['/dev/fixture1', '/mnt/boot/efi']),
+          ],
+          [
+            root,
+            (s) => s.mount(['/dev/fixture1', '/mnt/boot/efi']),
+          ],
+          [
+            // The temporary top-level mount is not the root subvolume.
+            (s) => s.mount(['-o', 'subvolid=5', '/dev/fixture3', '/mnt']),
+            boot,
+          ],
+        ]) {
+          final g = MountGraph();
+          final s = await ready(g);
+          for (final step in steps.take(steps.length - 1)) {
+            expect(await step(s), isTrue);
+          }
+          final before = g.text();
+          final mounts = g.commandLog.where((c) => c.command == 'mount').length;
+          expect(await steps.last(s), isFalse);
+          expect(g.text(), before);
+          expect(
+            g.commandLog.where((c) => c.command == 'mount'),
+            hasLength(mounts),
+          );
+          expect((await s.cleanup()).success, isTrue);
+        }
+      },
+    );
+    test('only exactly "<boot partition> /mnt/boot" is accepted', () async {
+      for (final args in [
+        ['/dev/fixture3', '/mnt/boot'],
+        ['/dev/fixture1', '/mnt/boot'],
+        ['/dev/fixture4', '/mnt/boot'],
+        ['/dev/fixture2', '/mnt/boot/'],
+        ['/dev/fixture2', '/mnt/srv'],
+        ['-o', 'rw', '/dev/fixture2', '/mnt/boot'],
+        ['-t', 'ext4', '/dev/fixture2', '/mnt/boot'],
+        ['--bind', '/dev/fixture2', '/mnt/boot'],
+      ]) {
+        final g = MountGraph();
+        final s = await ready(g);
+        expect(await root(s), isTrue);
+        expect(await s.mount(args), isFalse, reason: '$args');
+        expect(g.rows.any((r) => r.target.startsWith('/mnt/')), isFalse);
+      }
+    });
+    test('roles cannot be swapped', () async {
+      final g = MountGraph();
+      final s = await ready(g);
+      expect(
+        await s.mount([
+          '-o',
+          'compress=zstd:1,subvol=root',
+          '/dev/fixture2',
+          '/mnt',
+        ]),
+        isFalse,
+      );
+      expect(await root(s), isTrue);
+      expect(await boot(s), isTrue);
+      expect(await s.mount(['/dev/fixture2', '/mnt/boot/efi']), isFalse);
+    });
+    for (final type in ['vfat', 'btrfs', 'xfs']) {
+      test('a $type filesystem on /boot is unsafe', () async {
+        final g = MountGraph()..bootType = type;
+        final s = await ready(g);
+        expect(await root(s), isTrue);
+        expect(await boot(s), isFalse);
+        expect(await s.mount(['/dev/fixture1', '/mnt/boot/efi']), isFalse);
+      });
+    }
+    test('a different device under /boot is unsafe', () async {
+      final g = MountGraph()..bootDeviceOverride = '8:9';
+      final s = await ready(g);
+      expect(await root(s), isTrue);
+      expect(await boot(s), isFalse);
+      expect((await s.cleanup()).success, isFalse);
+    });
+    test('/boot is mounted once', () async {
+      final g = MountGraph();
+      final s = await ready(g);
+      expect(await root(s), isTrue);
+      expect(await boot(s), isTrue);
+      expect(await boot(s), isFalse);
+    });
+  });
+  test('root, /boot and EFI are tracked and removed deepest first', () async {
     final g = MountGraph();
     final s = await ready(g);
     expect(await root(s), isTrue);
+    expect(await boot(s), isTrue);
     expect(await s.mount(['/dev/fixture1', '/mnt/boot/efi']), isTrue);
     expect((await s.cleanup()).success, isTrue);
     expect(
       g.commandLog
           .where((c) => c.command == 'umount')
           .map((c) => c.args.single),
-      ['/mnt/boot/efi', '/mnt'],
+      ['/mnt/boot/efi', '/mnt/boot', '/mnt'],
     );
     expect(g.rows.where((r) => r.target.startsWith('/mnt')), isEmpty);
   });
@@ -101,7 +200,7 @@ void main() {
       final g = MountGraph();
       final s = await ready(g);
       expect(
-        await s.mount(['-o', 'subvolid=5', '/dev/fixture2', '/mnt']),
+        await s.mount(['-o', 'subvolid=5', '/dev/fixture3', '/mnt']),
         isTrue,
       );
       expect(await s.unmount('/mnt'), isTrue);
@@ -126,19 +225,22 @@ void main() {
     },
   );
   for (final source in ['/dev', '/proc', '/sys']) {
-    test('$source must be bound recursively; plain --bind is rejected', () async {
-      final g = MountGraph();
-      final s = await ready(g);
-      await root(s);
-      expect(await s.mount(['--bind', source, '/mnt$source']), isFalse);
-      expect(g.rows.any((r) => r.target == '/mnt$source'), isFalse);
-      expect(
-        g.commandLog.any(
-          (c) => c.command == 'mount' && c.args.contains('--bind'),
-        ),
-        isFalse,
-      );
-    });
+    test(
+      '$source must be bound recursively; plain --bind is rejected',
+      () async {
+        final g = MountGraph();
+        final s = await ready(g);
+        await root(s);
+        expect(await s.mount(['--bind', source, '/mnt$source']), isFalse);
+        expect(g.rows.any((r) => r.target == '/mnt$source'), isFalse);
+        expect(
+          g.commandLog.any(
+            (c) => c.command == 'mount' && c.args.contains('--bind'),
+          ),
+          isFalse,
+        );
+      },
+    );
   }
   test(
     '/run is bound non-recursively so live per-user fuse mounts are not owned',

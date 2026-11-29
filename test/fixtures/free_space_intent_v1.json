@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "layoutVersion": 2,
   "mode": "free_space",
   "device": {
     "path": "/dev/vda",
@@ -19,9 +20,14 @@
     "startSector": 167772160,
     "endSector": 168820735
   },
-  "root": {
+  "boot": {
     "number": 4,
     "startSector": 168820736,
+    "endSector": 173015039
+  },
+  "root": {
+    "number": 5,
+    "startSector": 173015040,
     "endSector": 335544319
   }
 }

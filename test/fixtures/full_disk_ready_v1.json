@@ -28,9 +28,17 @@
       {
         "number": 2,
         "startSector": 1050624,
-        "endSector": 167772126,
+        "endSector": 5244927,
         "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
         "partitionGuid": "33333333-3333-3333-3333-333333333333",
+        "attributesHex": "0000000000000000"
+      },
+      {
+        "number": 3,
+        "startSector": 5244928,
+        "endSector": 167772126,
+        "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "partitionGuid": "44444444-4444-4444-4444-444444444444",
         "attributesHex": "0000000000000000"
       }
     ]
@@ -64,9 +72,17 @@
       {
         "number": 2,
         "startSector": 131328,
-        "endSector": 20971514,
+        "endSector": 655615,
         "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
         "partitionGuid": "33333333-3333-3333-3333-333333333333",
+        "attributesHex": "0000000000000000"
+      },
+      {
+        "number": 3,
+        "startSector": 655616,
+        "endSector": 20971514,
+        "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "partitionGuid": "44444444-4444-4444-4444-444444444444",
         "attributesHex": "0000000000000000"
       }
     ]

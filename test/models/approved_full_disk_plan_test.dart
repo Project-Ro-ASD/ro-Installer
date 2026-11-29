@@ -44,8 +44,11 @@ void main() {
       final value = plan();
       expect(value.json, fixture());
       expect(value.json['espBytes'], 512 * 1024 * 1024);
+      expect(value.json['layoutVersion'], 2);
+      expect(value.json['bootBytes'], 2 * 1024 * 1024 * 1024);
+      expect(value.json['bootFileSystem'], 'ext4');
       expect(value.json['diskSwap'], false);
-      expect((value.json['storagePlan'] as Map)['operations'], hasLength(5));
+      expect((value.json['storagePlan'] as Map)['operations'], hasLength(7));
       final reordered = Map<String, dynamic>.fromEntries(
         fixture().entries.toList().reversed,
       );
@@ -59,7 +62,7 @@ void main() {
         ),
       );
       expect(
-        (nvme.json['storagePlan'] as Map)['operations'][3]['target'],
+        (nvme.json['storagePlan'] as Map)['operations'][4]['target'],
         '/dev/nvme0n1p1',
       );
     },
@@ -79,7 +82,12 @@ void main() {
       final mutations = <void Function(Map<String, dynamic>)>[
         (v) => v.remove('schemaVersion'),
         (v) => v['schemaVersion'] = 1.0,
-        (v) => v['layoutVersion'] = 2,
+        (v) => v['layoutVersion'] = 1,
+        (v) => v['layoutVersion'] = 2.0,
+        (v) => v.remove('layoutVersion'),
+        (v) => v.remove('bootBytes'),
+        (v) => v['bootBytes'] = 1,
+        (v) => v['bootFileSystem'] = 'btrfs',
         (v) => v['diskSwap'] = 0,
         (v) => v['diskSwap'] = true,
         (v) => v['espBytes'] = 1,
@@ -93,7 +101,8 @@ void main() {
         (v) => v['storagePlan']['operations'] = v['storagePlan']['operations']
             .reversed
             .toList(),
-        (v) => v['storagePlan']['operations'][3]['target'] = '/dev/vdb1',
+        (v) => v['storagePlan']['operations'][4]['target'] = '/dev/vdb1',
+        (v) => v['storagePlan']['operations'][5]['target'] = '/dev/vda3',
       ];
       for (final mutate in mutations) {
         final v = fixture();
@@ -204,8 +213,17 @@ void main() {
       expect(graph.wasCalledWith('wipefs', ['-a', '/dev/vda']), true);
       expect(graph.wasCalledWith('mkfs.fat', ['-F32', '/dev/vda1']), true);
       expect(
+        graph.wasCalledWith('mkfs.ext4', [
+          '-F',
+          '-L',
+          'RoASD_Boot',
+          '/dev/vda2',
+        ]),
+        true,
+      );
+      expect(
         graph.commandLog.any(
-          (c) => c.command == 'mkfs.btrfs' && c.args.last == '/dev/vda2',
+          (c) => c.command == 'mkfs.btrfs' && c.args.last == '/dev/vda3',
         ),
         true,
       );

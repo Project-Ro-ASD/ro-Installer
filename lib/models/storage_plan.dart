@@ -132,6 +132,11 @@ class StoragePlanBuilder {
       destructive: true,
     ),
     StoragePlanOperation(
+      type: 'create_boot',
+      target: targetDisk,
+      destructive: true,
+    ),
+    StoragePlanOperation(
       type: 'create_btrfs_root',
       target: targetDisk,
       destructive: true,
@@ -142,8 +147,13 @@ class StoragePlanBuilder {
       destructive: true,
     ),
     StoragePlanOperation(
-      type: 'format_btrfs_root',
+      type: 'format_boot',
       target: _partitionPath(targetDisk, 2),
+      destructive: true,
+    ),
+    StoragePlanOperation(
+      type: 'format_btrfs_root',
+      target: _partitionPath(targetDisk, 3),
       destructive: true,
     ),
   ];

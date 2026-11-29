@@ -41,7 +41,7 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
         self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).confirmed_plan,plan)
         for version in [1]:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,'protocolVersion':version}).encode(),version=version)
-        for wrong in [None,{},True,{**plan,'schemaVersion':1.0},{**plan,'diskSwap':0},{**plan,'espBytes':1},{**plan,'extra':'sh'},
+        for wrong in [None,{},True,{**plan,'schemaVersion':1.0},{**plan,'diskSwap':0},{**plan,'espBytes':1},{**plan,'layoutVersion':1},{**plan,'bootBytes':1},{**plan,'bootFileSystem':'btrfs'},{k:v for k,v in plan.items() if k!='bootBytes'},{**plan,'extra':'sh'},
                       {**plan,'device':{**plan['device'],'diskSequence':99}},
                       {**plan,'storagePlan':{**plan['storagePlan'],'operations':plan['storagePlan']['operations'][:-1]}}]:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,'confirmedPlan':wrong}).encode(),version=2)
@@ -355,13 +355,13 @@ class SystemsBindingTests(unittest.TestCase):
         request=helper.parse_request(json.dumps(data).encode(),2)
         with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend:
             helper.handle(request,system);sizes['full']=helper.backend_payload(*backend.call_args.args[:2])
-        for module,data,system in [(free,free.public_request(),free.System()),(manual,manual.request(0),manual.System(0))]:
+        for module,data,system in [(free,free.public_request(),free.System()),(manual,manual.request(0),manual.System(0)),(manual,manual.request(5),manual.System(5))]:
             system.systems=scan
             data={**data,'confirmedSystemsFingerprint':scan['systemsFingerprint'],'uiLanguage':'pt_BR','includeCopyProgress':True}
             with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend, \
-                 mock.patch.object(helper.uuid,'uuid4',side_effect=[helper.uuid.UUID(int=1),helper.uuid.UUID(int=2)]):
+                 mock.patch.object(helper.uuid,'uuid4',side_effect=[helper.uuid.UUID(int=n) for n in (1,2,3)]):
                 helper.handle(helper.parse_request(json.dumps(data).encode(),2),system)
-                sizes[data['operation']]=helper.backend_payload(*backend.call_args.args[:2])
+                sizes[data['operation'],data['confirmedPlan']['boot'].get('source')]=helper.backend_payload(*backend.call_args.args[:2])
         for operation,encoded in sizes.items():
             with self.subTest(operation=operation,size=len(encoded)):
                 self.assertLessEqual(len(encoded),helper.MAX_MESSAGE_BYTES)

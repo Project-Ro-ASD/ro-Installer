@@ -1,3 +1,4 @@
+import '../command_runner.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
@@ -26,34 +27,55 @@ final bootloaderManualKernelInstallScript = bootloaderKernelInstallScript
 
 const otherSystemsScriptPath = '/mnt/etc/grub.d/41_ro_other_systems';
 
-/// The GRUB environment is a regular file on the ESP, which GRUB can write as a
-/// file; `/boot/grub2/grubenv` is the relative link to it, so grub2-mkconfig,
-/// kernel-install and grub2-set-bootflag (which writes only the file, never a
-/// raw Btrfs block) all reach the same environment. The ESP stub names it in
-/// `env_block`; a key of that name inside the file would override the stub.
-///
-/// Every grub2-editenv call uses [grubenvEspPath]: for the default path it
-/// probes the filesystem of /boot/grub2 (Btrfs) and adds a raw
-/// `env_block=512+1`, whatever the link points to.
+/// A regular file on the ext4 /boot, as on stock Fedora: GRUB, grub2-editenv and
+/// grub2-set-bootflag all read and write this one file. On Btrfs, Fedora's tools
+/// split it between the file and a raw block.
 const grubenvPath = '/boot/grub2/grubenv';
-const grubenvEspPath = '/boot/efi/EFI/fedora/grubenv';
-const grubenvStubPath = '/EFI/fedora/grubenv';
-const grubenvLinkTarget = '../efi/EFI/fedora/grubenv';
-const grubenvLinkCheck =
-    '[ -L /mnt$grubenvPath ] && '
-    '[ "\$(readlink /mnt$grubenvPath)" = "$grubenvLinkTarget" ] && '
-    '[ -f /mnt$grubenvEspPath ] && [ ! -L /mnt$grubenvEspPath ]';
 
-const grubenvBlsdir = '/root/boot/loader/entries';
+/// rsync never copies the live environment; only a missing file is created, so
+/// an existing one keeps its keys. Runs in the target.
+const grubenvCreateScript = r'''
+set -e
+env=/boot/grub2/grubenv
+if [ -L "$env" ]; then rm -f -- "$env"; fi
+[ -e "$env" ] || grub2-editenv "$env" create
+[ -f "$env" ] && [ ! -L "$env" ]
+''';
+
+/// Regular file, exactly 1024 bytes, GRUB's signature line. Runs on the live
+/// system against the mounted target.
+const grubenvFileCheck =
+    'set -e; env=/mnt$grubenvPath; '
+    r'[ -f "$env" ] && [ ! -L "$env" ]; '
+    r'[ "$(stat -c %s "$env")" = 1024 ]; '
+    r'[ "$(head -n 1 "$env")" = "# GRUB Environment Block" ]';
+
+/// [boot] is the approved /boot partition: it must be mounted as ext4, whole.
+bool isApprovedBootMount(CommandResult result, String boot) {
+  final fields = result.stdout.trim().split(RegExp(r'\s+'));
+  return result.started &&
+      result.exitCode == 0 &&
+      fields.length == 3 &&
+      fields[0] == boot &&
+      fields[1] == 'ext4' &&
+      fields[2] == '/';
+}
+
+const bootMountQuery = [
+  '-rn',
+  '-o',
+  'SOURCE,FSTYPE,FSROOT',
+  '--mountpoint',
+  '/mnt/boot',
+];
+
 final _savedEntryPattern = RegExp(r'^[A-Za-z0-9._:+-]{1,200}$');
 final _controlChars = RegExp(r'[\x00-\x1f\x7f]');
 
-/// Checks `grub2-editenv` `list` output. Required:
-/// `blsdir=/root/boot/loader/entries` (grub2-mkconfig's value; /boot lives in
-/// the `root` subvolume, so without it blscfg finds no entries),
-/// `boot_success=1` and, iff [hidden], `menu_auto_hide=1`.
-/// Optional Fedora keys: `saved_entry`, `boot_indeterminate`, `kernelopts`.
-/// `env_block` and every other key fail.
+/// Checks `grub2-editenv - list` output. Required: `boot_success=1` and, iff
+/// [hidden], `menu_auto_hide=1`. Optional Fedora keys: `saved_entry`,
+/// `boot_indeterminate`, `kernelopts`. `env_block` and `blsdir` belong to a
+/// Btrfs /boot; they and every other key fail.
 /// Returns the failure message, or null when it passes.
 String? grubenvListProblem(String output, {required bool hidden}) {
   final lines = output
@@ -61,8 +83,10 @@ String? grubenvListProblem(String output, {required bool hidden}) {
       .map((line) => line.trim())
       .where((line) => line.isNotEmpty)
       .toList();
-  if (lines.any((l) => l.startsWith('env_block='))) {
-    return 'grubenv env_block içeriyor; ESP yönlendirmesini geçersiz kılar.';
+  for (final key in ['env_block', 'blsdir']) {
+    if (lines.any((l) => l.startsWith('$key='))) {
+      return 'grubenv $key içeriyor; /boot ayrı ext4 bölümü gibi görünmüyor.';
+    }
   }
   final values = <String, String>{};
   for (final line in lines) {
@@ -71,10 +95,6 @@ String? grubenvListProblem(String output, {required bool hidden}) {
       return 'grubenv içinde geçersiz satır var.';
     }
     values[line.substring(0, eq)] = line.substring(eq + 1);
-  }
-  if (values['blsdir'] != grubenvBlsdir) {
-    return 'grubenv blsdir=$grubenvBlsdir değil veya eksik; '
-        'GRUB BLS girdilerini bulamaz.';
   }
   if (values['boot_success'] != '1') {
     return 'grubenv içinde boot_success=1 eksik.';
@@ -99,7 +119,6 @@ String? grubenvListProblem(String output, {required bool hidden}) {
     return 'grubenv kernelopts değeri geçersiz.';
   }
   const allowed = {
-    'blsdir',
     'boot_success',
     'menu_auto_hide',
     'saved_entry',
@@ -142,9 +161,8 @@ CANDIDATES
 /// - dracut ile initramfs imajlarını yeniden oluşturur (grub'dan ÖNCE)
 /// - kernel-install ile BLS girdilerini üretir
 /// - korunan diğer sistemler için sabit chainload girdileri yazar (41_ro_other_systems)
-/// - ESP üzerindeki grub.cfg stub dosyasını /boot/grub2/grub.cfg'ye yönlendirir
-/// - grubenv'i ESP üzerinde oluşturur, /boot/grub2/grubenv'i ona bağlar ve menü
-///   anahtarlarını yazar (menü gizli/görünür)
+/// - ESP üzerindeki grub.cfg stub dosyasını ext4 /boot'taki grub2/grub.cfg'ye yönlendirir
+/// - /boot/grub2/grubenv dosyasına menü anahtarlarını yazar (menü gizli/görünür)
 /// - UEFI firmware kaydını shimx64.efi'ye yazar
 /// - grub2-mkconfig ile grub.cfg üretir
 ///
@@ -182,21 +200,16 @@ class BootloaderStage {
         '--mountpoint',
         '/mnt',
       ]);
-      final separateBoot = await ctx.commandRunner.run('findmnt', [
-        '-rn',
-        '--mountpoint',
-        '/mnt/boot',
-      ]);
+      final bootMount = await ctx.commandRunner.run('findmnt', bootMountQuery);
       final rootFields = rootMount.stdout.trim().split(RegExp(r'\s+'));
       if (!rootMount.started ||
           rootMount.exitCode != 0 ||
           (rootFields.length != 2 ||
               rootFields[0] != 'btrfs' ||
               rootFields[1] != '/root') ||
-          !separateBoot.started ||
-          separateBoot.exitCode != 1) {
+          !isApprovedBootMount(bootMount, ctx.bootPartition)) {
         return StageResult.fail(
-          'Bootloader requires root subvolume root and no separate /boot mount.',
+          'Bootloader requires root subvolume root and the approved ext4 /boot.',
         );
       }
     }
@@ -248,6 +261,22 @@ class BootloaderStage {
     if ((!uuidResult.started || uuidResult.exitCode != 0 || rootUuid.isEmpty) &&
         !ctx.isMock) {
       return StageResult.fail('Root bölümü UUID tespiti başarısız.');
+    }
+    final bootUuidResult = await ctx.commandRunner.run('findmnt', [
+      '-rn',
+      '-o',
+      'UUID',
+      '--mountpoint',
+      '/mnt/boot',
+    ]);
+    final bootUuid = ctx.isMock ? '5678-ef01' : bootUuidResult.stdout.trim();
+    if (!ctx.isMock &&
+        (!bootUuidResult.started ||
+            bootUuidResult.exitCode != 0 ||
+            !RegExp(
+              r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+            ).hasMatch(bootUuid))) {
+      return StageResult.fail('/boot bölümü UUID tespiti başarısız.');
     }
     final cmdlineUuid = ctx.isMock ? '1234-abcd' : rootUuid;
     final cmdlineWrite = await _requireCommand(ctx, 'sh', [
@@ -319,9 +348,13 @@ EOF
       'Bootloader girişleri oluşturuluyor (BLS)...',
     );
 
-    // The link must exist first: kernel-install's saved_entry and
-    // grub2-mkconfig's blsdir are written through it.
-    final grubenvSetup = await _createGrubenv(ctx);
+    // kernel-install writes saved_entry into it.
+    final grubenvSetup = await _requireCommand(ctx, 'chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      grubenvCreateScript,
+    ], '$grubenvPath oluşturulamadı.');
     if (grubenvSetup != null) return grubenvSetup;
 
     // Prepare every complete kernel supplied by Compose without selecting a channel.
@@ -354,24 +387,17 @@ EOF
     ], 'grubx64.efi ESP üzerinde bulunamadı.');
     if (failure != null) return failure;
 
-    final prefixUuid = cmdlineUuid;
-
     if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
       return StageResult.fail('EFI yazı koruması geçersiz.');
     }
-    // prefix must stay on Btrfs: Fedora's 10_linux points blscfg at the BLS
-    // entries relative to it (an ESP prefix leaves the menu without kernels).
-    // env_block has no device: Fedora's 00_header prepends (${dev}) when that
-    // variable is set, else (${root}) (the ESP), so nothing here is named dev.
+    // Fedora's stock stub (grub2 gen_grub_cfgstub / Anaconda), unchanged.
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       '''
 cat > /mnt/boot/efi/EFI/fedora/grub.cfg << 'EOF'
-search --no-floppy --fs-uuid --set=ro_root $prefixUuid
-set prefix=(\$ro_root)/root/boot/grub2
-export prefix
-set env_block=$grubenvStubPath
-export env_block
+search --no-floppy --root-dev-only --fs-uuid --set=dev $bootUuid
+set prefix=(\$dev)/grub2
+export \$prefix
 configfile \$prefix/grub.cfg
 EOF
       ''',
@@ -498,44 +524,8 @@ EOF
     ], 'Eski diğer sistemler menü betiği hâlâ mevcut.');
   }
 
-  /// Creates the empty ESP environment and points [grubenvPath] at it.
-  Future<StageResult?> _createGrubenv(StageContext ctx) async {
-    if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
-      return StageResult.fail('EFI yazı koruması geçersiz.');
-    }
-    return await _requireCommand(ctx, 'chroot', [
-          '/mnt',
-          'grub2-editenv',
-          grubenvEspPath,
-          'create',
-        ], 'ESP grubenv oluşturulamadı.') ??
-        // No -r: a directory here is unexpected and must fail, not disappear.
-        await _requireCommand(ctx, 'rm', [
-          '-f',
-          '/mnt$grubenvPath',
-        ], 'Eski $grubenvPath silinemedi.') ??
-        await _requireCommand(ctx, 'ln', [
-          '-sT',
-          grubenvLinkTarget,
-          '/mnt$grubenvPath',
-        ], '$grubenvPath bağlantısı oluşturulamadı.');
-  }
-
   Future<StageResult?> _writeGrubenv(StageContext ctx) async {
-    if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
-      return StageResult.fail('EFI yazı koruması geçersiz.');
-    }
-    final link = await _requireCommand(
-      ctx,
-      'sh',
-      ['-c', grubenvLinkCheck],
-      'grub2-mkconfig sonrası $grubenvPath, ESP grubenv dosyasına beklenen '
-          'bağlantı değil.',
-    );
-    if (link != null) return link;
-    // kernel-install and 10_linux use the default path, which adds env_block.
     for (final args in [
-      ['unset', 'env_block'],
       ['set', 'boot_success=1'],
       if (ctx.bootMenuHidden)
         ['set', 'menu_auto_hide=1']
@@ -545,17 +535,22 @@ EOF
       final failure = await _requireCommand(ctx, 'chroot', [
         '/mnt',
         'grub2-editenv',
-        grubenvEspPath,
+        '-',
         ...args,
       ], 'grubenv yazılamadı.');
       if (failure != null) return failure;
     }
+    final file = await _requireCommand(ctx, 'sh', [
+      '-c',
+      grubenvFileCheck,
+    ], '$grubenvPath geçerli bir GRUB ortam dosyası değil.');
+    if (file != null) return file;
     if (ctx.isMock) return null;
 
     final list = await ctx.commandRunner.run('chroot', [
       '/mnt',
       'grub2-editenv',
-      grubenvEspPath,
+      '-',
       'list',
     ]);
     if (!list.started || list.exitCode != 0) {
@@ -567,7 +562,7 @@ EOF
       return StageResult.fail(problem);
     }
     ctx.log(
-      '✓ ESP grubenv hazır (menü: '
+      '✓ grubenv hazır (menü: '
       '${ctx.bootMenuHidden ? 'gizli' : 'görünür'}).',
     );
     return null;

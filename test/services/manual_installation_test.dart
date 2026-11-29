@@ -55,7 +55,11 @@ class ManualGraph extends e.EspGraph {
     if (stdinText != null && args.isNotEmpty) writes[args.last] = stdinText;
     if (command == 'lsblk' && args.first == '-dnro') {
       commandLog.add(RecordedCommand(command: command, args: args));
-      return result(args.last == approved.plan.esp.target ? '8:1' : '8:2');
+      return result(
+        args.last == approved.plan.esp.target
+            ? '8:1'
+            : '8:${args.last[args.last.length - 1]}',
+      );
     }
     if (command == '/usr/bin/python3' && args.contains('--new-efi-budget')) {
       commandLog.add(RecordedCommand(command: command, args: args));
@@ -122,7 +126,7 @@ void empty(ManualGraph graph) => expect(
 );
 
 void main() {
-  for (var index = 0; index < 4; index++) {
+  for (var index = 0; index < 6; index++) {
     test(
       'manual case $index completes all nine stages with only approved targets',
       () async {
@@ -151,6 +155,34 @@ void main() {
         expect(
           g.wasCommandCalled('mkfs.fat'),
           g.approved.plan.esp.formatOnInstall,
+        );
+        final boot = g.approved.plan.boot.target;
+        expect(
+          g.commandLog
+              .where((c) => c.command.startsWith('mkfs.'))
+              .map((c) => c.args.last),
+          [
+            if (g.approved.plan.esp.formatOnInstall) g.approved.plan.esp.target,
+            boot,
+            g.approved.plan.root.target,
+          ],
+        );
+        expect(
+          g.wasCalledWith('mkfs.ext4', ['-F', '-L', 'RoASD_Boot', boot]),
+          true,
+        );
+        expect(g.wasCalledWith('mount', [boot, '/mnt/boot']), true);
+        expect(
+          g.appendInput?.contains('name="RoASD_Boot"') ?? false,
+          g.approved.plan.boot.isNew,
+        );
+        expect(
+          const LineSplitter()
+              .convert(g.writes['/mnt/etc/fstab']!)
+              .where((l) => l.contains(' /boot ')),
+          [
+            'UUID=MOCK-${boot.split('/').last.toUpperCase()} /boot ext4 defaults 1 2',
+          ],
         );
         if (g.appendInput != null) {
           expect(

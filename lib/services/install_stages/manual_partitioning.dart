@@ -1,5 +1,7 @@
 import '../../models/approved_full_disk_plan.dart';
 import '../../models/gpt_disk_snapshot.dart';
+import '../../models/manual_installation_plan.dart';
+import '../../models/standard_storage_layout.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -30,11 +32,12 @@ Future<StageResult> partitionApprovedManual(StageContext ctx) async {
     }
     if (approved.newSlots.isNotEmpty) {
       final lines = <String>[];
-      for (final part in [
-        approved.plan.esp,
-        approved.plan.root,
-      ].where((p) => p.isNew)) {
-        final name = part.role.name == 'esp' ? 'RoASD_EFI' : 'RoASD_Root';
+      for (final part in approved.plan.parts.where((p) => p.isNew)) {
+        final name = switch (part.role) {
+          ManualPartitionRole.esp => StandardStorageLayout.espName,
+          ManualPartitionRole.boot => StandardStorageLayout.bootName,
+          ManualPartitionRole.root => StandardStorageLayout.rootName,
+        };
         lines.add(
           '${part.number} : start=${part.startSector}, size=${part.endSector - part.startSector + 1}, type=${part.typeGuid}, uuid=${approved.allocationGuids[part.role.name]}, name="$name"',
         );

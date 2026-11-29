@@ -216,6 +216,11 @@ class StageContext {
       ? _createdManualLayout!.rootPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.rootPath
+      : _fullPartition(3);
+  String get bootPartition => state['partitionMethod'] == 'manual'
+      ? _createdManualLayout!.bootPath
+      : state['partitionMethod'] == 'free_space'
+      ? _createdFreeSpaceLayout!.bootPath
       : _fullPartition(2);
   String get espPartition => state['partitionMethod'] == 'manual'
       ? _createdManualLayout!.espPath
@@ -233,7 +238,11 @@ class StageContext {
       approved.plan.snapshot.device.path,
       jsonEncode(approved.plan.snapshot.device.json),
       '--preserve-slots',
-      jsonEncode([approved.plan.espNumber, approved.plan.rootNumber]),
+      jsonEncode([
+        approved.plan.espNumber,
+        approved.plan.bootNumber,
+        approved.plan.rootNumber,
+      ]),
     ], timeout: timeout);
     if (!result.started || utf8.encode(result.stdout).length > 8192) {
       throw const FormatException('GPT verification failed');
