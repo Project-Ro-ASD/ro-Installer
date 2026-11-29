@@ -43,6 +43,9 @@ class FileCopyStage {
     '--exclude=/var/log/audit/*',
     '--exclude=/boot/loader/entries/*',
     '--exclude=/boot/grub2/grubenv',
+    // The live image's own rescue pair; stage 7 makes the target's.
+    '--exclude=/boot/vmlinuz-0-rescue-*',
+    '--exclude=/boot/initramfs-0-rescue-*',
     ...dynamicExcludes,
     '/', // Kaynak: Çalışan Live Kök
     '/mnt/', // Hedef
@@ -58,6 +61,8 @@ class FileCopyStage {
     '--exclude=/efi/*',
     '--exclude=/loader/entries/*',
     '--exclude=/grub2/grubenv',
+    '--exclude=/vmlinuz-0-rescue-*',
+    '--exclude=/initramfs-0-rescue-*',
     '/boot/',
     '/mnt/boot/',
   ];
