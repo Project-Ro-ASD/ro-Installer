@@ -24,8 +24,9 @@ final class PreparedBootCapacity {
       rescueReserveBytes +
       operationalReserveBytes;
 
-  /// Journal, inode tables and the 5% root reserve take just under 10% of a
-  /// default 2 GiB ext4.
+  /// Journal, inode tables and the 5% root reserve take just over 10% of a
+  /// default 2 GiB ext4 (1842.9 MiB are left to other users, 1843.2 here). The
+  /// difference is harmless: the installer runs as root and may use the reserve.
   static int usableBytes(int partitionBytes) =>
       partitionBytes - partitionBytes ~/ 10;
 
