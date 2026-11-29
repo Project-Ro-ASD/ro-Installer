@@ -56,6 +56,46 @@ class Tree {
   void dispose() => Directory(root).deleteSync(recursive: true);
 }
 
+/// From the source of v259.9 (kernel-install.c, help()).
+const help259 = '''
+kernel-install [OPTIONS...] COMMAND ...
+
+Add and remove kernel and initrd images to and from the boot partition.
+
+Usage:
+  kernel-install [OPTIONS...] add [[[KERNEL-VERSION] KERNEL-IMAGE] [INITRD ...]]
+  kernel-install [OPTIONS...] add-all
+  kernel-install [OPTIONS...] remove KERNEL-VERSION
+  kernel-install [OPTIONS...] inspect [[[KERNEL-VERSION] KERNEL-IMAGE]
+                                      [INITRD ...]]
+  kernel-install [OPTIONS...] list
+
+Options:
+  -h --help                    Show this help
+     --version                 Show package version''';
+
+/// Vertical table of v259.9, continuation rows included.
+String report259(String bootRoot, String layout) =>
+    '''
+        Machine ID: 0123456789abcdef0123456789abcdef
+ Kernel Image Type: pe
+            Layout: $layout
+         Boot Root: $bootRoot
+  Entry Token Type: machine-id
+       Entry Token: 0123456789abcdef0123456789abcdef
+   Entry Directory: $bootRoot/0123456789abcdef0123456789abcdef/6.1-x
+    Kernel Version: 6.1-x
+            Kernel: /boot/vmlinuz-6.1-x
+           Initrds: (unset)
+  Initrd Generator: (unset)
+     UKI Generator: (unset)
+           Plugins: /usr/lib/kernel/install.d/20-grub.install
+                    /usr/lib/kernel/install.d/90-loaderentry.install
+Plugin Environment: LC_COLLATE=C.UTF-8
+                    KERNEL_INSTALL_LAYOUT=$layout
+                    KERNEL_INSTALL_BOOT_ROOT=$bootRoot
+  Plugin Arguments: add|remove''';
+
 void main() {
   late Tree t;
   setUp(() => t = Tree());
@@ -159,56 +199,87 @@ void main() {
   });
 
   group('validate', () {
-    /// Stub with the real option names; reports what it was given.
+    /// Help and report as systemd 259 (Fedora 44) prints them.
     void inspecting({
       String? bootRoot,
       String layout = 'other',
-      String help = '  [inspect [[[KERNEL-VERSION]  Print details',
+      String? report,
       int status = 0,
     }) => t.tool('kernel-install', '''
-if [ "\$1" = --help ]; then printf '%s\\n' 'Commands:' '$help'; exit 0; fi
+if [ "\$1" = --help ]; then
+  cat <<'HELP'
+$help259
+HELP
+  exit 0
+fi
 [ "\$1" = inspect ] || exit 9
-printf '%s|%s|%s\\n' "\${BOOT_ROOT-unset}" "\${KERNEL_INSTALL_CONF_ROOT-unset}" "\$*" > ${t.root}/inspect-log
-printf '        Machine ID: x\\n            Layout: $layout\\n         Boot Root: ${bootRoot ?? '${t.root}/boot'}\\n Plugin Arguments: add|remove\\n'
+env > ${t.root}/inspect-env
+printf '%s\\n' "\$*" > ${t.root}/inspect-log
+cat <<'REPORT'
+${report ?? report259(bootRoot ?? '${t.root}/boot', layout)}
+REPORT
 exit $status''');
 
     setUp(() {
       expect(t.write_().exitCode, 0);
       inspecting();
     });
-    test('passes, and inspect runs without the variable', () {
-      final result = t.check(
-        env: {'BOOT_ROOT': '/boot/efi', 'KERNEL_INSTALL_CONF_ROOT': '/x'},
-      );
+    test('passes, and inspect runs in a clean environment', () {
+      const given = {
+        'BOOT_ROOT': '/boot/efi',
+        'KERNEL_INSTALL_CONF_ROOT': '/x',
+        'KERNEL_INSTALL_BYPASS': '1',
+        'KERNEL_INSTALL_LAYOUT': 'bls',
+        'SYSTEMD_COLORS': '1',
+        'MACHINE_ID': 'x',
+      };
+      final result = t.check(env: given);
       expect(result.exitCode, 0, reason: '${result.stderr}');
       expect(
         File('${t.root}/inspect-log').readAsStringSync().trim(),
-        'unset|unset|inspect 6.1-x ${t.root}/boot/vmlinuz-6.1-x',
+        'inspect 6.1-x ${t.root}/boot/vmlinuz-6.1-x',
       );
+      final seen = File('${t.root}/inspect-env').readAsLinesSync();
+      expect(seen, contains('LC_ALL=C'));
+      for (final name in given.keys) {
+        expect(seen.where((l) => l.startsWith('$name=')), isEmpty);
+      }
     });
-    test('without inspect the file checks alone decide', () {
-      inspecting(help: '  list  List installed kernels');
-      expect(t.check().exitCode, 0);
-      expect(File('${t.root}/inspect-log').existsSync(), false);
-      File(t.conf).deleteSync();
+    test('the 259 help text does not decide anything', () {
+      inspecting(bootRoot: '/boot/efi', layout: 'bls');
       expect(t.check().exitCode, isNot(0));
+      expect(File('${t.root}/inspect-log').existsSync(), true);
     });
     test('what kernel-install reports must match', () {
+      final good = report259('${t.root}/boot', 'other');
       for (final prepare in [
         () => inspecting(bootRoot: '/boot/efi'),
         () => inspecting(bootRoot: '${t.root}/boot x'),
         () => inspecting(layout: 'bls'),
-        () => inspecting(layout: 'other\\n Layout: other'),
+        () => inspecting(layout: 'other\n            Layout: other'),
         () => inspecting(status: 1),
-        () => t.tool('kernel-install', '[ "\$1" != --help ]'),
-        () => t.tool(
-          'kernel-install',
-          '[ "\$1" = --help ] && echo "  inspect x"; exit 0',
+        () => inspecting(report: ''),
+        () => inspecting(report: 'Unknown command verb inspect.'),
+        () =>
+            inspecting(report: good.replaceFirst(RegExp(' *Layout:.*\\n'), '')),
+        () => inspecting(
+          report: good.replaceFirst(RegExp(' *Boot Root:.*\\n'), ''),
         ),
+        () => t.tool('kernel-install', 'exit 1'),
+        () => t.tool('kernel-install', 'exit 0'),
       ]) {
         prepare();
         expect(t.check().exitCode, isNot(0));
       }
+      File('${t.root}/bin/kernel-install').deleteSync();
+      final path = '${t.root}/bin';
+      for (final tool in [
+        'sh', 'awk', 'grep', 'env', 'head', 'sort', 'cat', //
+      ]) {
+        final real = Process.runSync('sh', ['-c', 'command -v $tool']);
+        Link('$path/$tool').createSync('${real.stdout}'.trim());
+      }
+      expect(t.check(env: {'PATH': path}).exitCode, 127);
     });
     test('the file must be regular, root 0644, with exactly these keys', () {
       expect(t.check(env: {'OWNER': '0:0:600'}).exitCode, isNot(0));
@@ -236,6 +307,11 @@ exit $status''');
         expect(t.check().exitCode, 0);
         t.write('$place/kernel/install.conf.d/60.conf', ' layout = uki\n');
         expect(t.check().exitCode, isNot(0));
+      });
+      test('a continued line in a drop-in of $place is refused', () {
+        t.write('$place/kernel/install.conf.d/60.conf', 'lay\\\nout=bls\n');
+        expect(t.check().exitCode, isNot(0));
+        expect(File('${t.root}/inspect-log').existsSync(), false);
       });
     }
   });

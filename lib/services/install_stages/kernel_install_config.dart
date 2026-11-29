@@ -13,7 +13,7 @@ const kernelInstallConfigScript = r'''
 set -e
 dir=/etc/kernel
 conf="$dir/install.conf"
-[ -d "$dir" ] && [ ! -L "$dir" ]
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
 if [ -d "$conf" ]; then exit 1; fi
 source=""
 for file in "$conf" /usr/local/lib/kernel/install.conf /usr/lib/kernel/install.conf; do
@@ -45,7 +45,7 @@ const postInstallKernelInstallConfigValidationScript =
     'set -e\n$preparedKernelDiscoveryScript'
     r'''
 conf=/etc/kernel/install.conf
-[ -f "$conf" ] && [ ! -L "$conf" ]
+[ -f "$conf" ] && [ ! -L "$conf" ] || exit 1
 [ "$(stat -c '%u:%g:%a' "$conf")" = 0:0:644 ]
 awk '
   /^[[:space:]]*(BOOT_ROOT|layout)[[:space:]]*=/ { keys++ }
@@ -55,18 +55,16 @@ awk '
 ' "$conf"
 for file in /etc/kernel/install.conf.d/*.conf /usr/local/lib/kernel/install.conf.d/*.conf /usr/lib/kernel/install.conf.d/*.conf; do
   [ -f "$file" ] || continue
-  if grep -Eq '^[[:space:]]*(BOOT_ROOT|layout)[[:space:]]*=' "$file"; then exit 1; fi
+  # A continued line could hide a key from the simple match.
+  status=0
+  grep -Eq '^[[:space:]]*(BOOT_ROOT|layout)[[:space:]]*=|\\$' "$file" || status=$?
+  [ "$status" -eq 1 ] || exit 1
 done
-help="$(LC_ALL=C kernel-install --help)"
-# Older systemd has no inspect command.
-printf '%s\n' "$help" | grep -Eq '^[[:space:]]*\[?inspect([[:space:]]|$)' || exit 0
 candidates="$(discover_prepared_kernels)"
 tab="$(printf '\t')"
 first="$(printf '%s\n' "$candidates" | head -n 1)"
-report="$(
-  unset BOOT_ROOT KERNEL_INSTALL_CONF_ROOT
-  LC_ALL=C kernel-install inspect "${first%%"$tab"*}" "${first#*"$tab"}"
-)"
+# Every supported systemd has inspect. Nothing from outside may help it.
+report="$(env -i PATH="$PATH" LC_ALL=C kernel-install inspect "${first%%"$tab"*}" "${first#*"$tab"}")"
 printf '%s\n' "$report" | awk '
   $1 == "Layout:" { layouts++; if ($2 != "other" || NF != 2) bad=1 }
   $1 == "Boot" && $2 == "Root:" { roots++; if ($3 != "/boot" || NF != 3) bad=1 }
