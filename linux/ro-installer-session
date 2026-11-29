@@ -312,7 +312,8 @@ def verify_mount_target(target):
 
 
 
-# Helper errors that say the topology could not be read, not that it differs.
+# The topology could not be read, or not consistently (lsblk and sysfs disagree,
+# conflicting or stacked entries). It may settle; nothing is accepted meanwhile.
 TARGET_UNREADABLE_CODES = frozenset({'SYSTEM_ERROR', 'AMBIGUOUS_TOPOLOGY', 'DEVICE_NOT_FOUND'})
 
 
@@ -383,7 +384,7 @@ class Supervisor:
                         try:
                             identity = self.gate.validate_device(self.system, request['disk'])
                         except Exception as error:
-                            # Nothing was read, as opposed to something different.
+                            # Not settled, as opposed to a target that differs.
                             if (request['commit'] is not True
                                     or getattr(error, 'code', None) not in TARGET_UNREADABLE_CODES):
                                 raise

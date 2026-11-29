@@ -6,14 +6,14 @@ import 'helper_protocol.dart';
 import '../models/approved_ntfs_shrink_plan.dart';
 import '../models/ntfs_transaction_result.dart';
 
-/// Internal root-to-root transport, never part of the GUI/helper protocol.
-/// The root supervisor verifies SO_PEERCRED against its exact engine child.
-/// The target topology could not be read just now. Not a mismatch, and never
-/// permission: callers may only ask again.
+/// The target topology could not be read, or not read consistently, just now.
+/// Never permission: callers may only ask again.
 final class TargetUnreadable implements Exception {
   const TargetUnreadable();
 }
 
+/// Internal root-to-root transport, never part of the GUI/helper protocol.
+/// The root supervisor verifies SO_PEERCRED against its exact engine child.
 class SessionCommandRunner extends CommandRunner {
   SessionCommandRunner(this.socketPath);
   final String socketPath;
