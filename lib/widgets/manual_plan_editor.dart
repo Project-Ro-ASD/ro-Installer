@@ -32,6 +32,8 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
   final _start = {for (final role in _roles) role: TextEditingController()};
   final _size = {for (final role in _roles) role: TextEditingController()};
 
+  /// Roles whose range the user typed, as opposed to a suggested one.
+  final _typed = <String>{};
   InstallerState get state => widget.state;
   bool get _current =>
       _snapshot != null && _revision == state.diskSelectionRevision;
@@ -111,6 +113,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
   /// the user does that; by default they go to free space or stay empty. An
   /// existing ESP is preselected because it is kept, not formatted.
   void _selectDefaults() {
+    _typed.clear();
     for (final role in _roles) {
       _selected[role] = null;
     }
@@ -198,15 +201,54 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     return options;
   }
 
-  /// Default ranges for every role placed in one gap: ESP, boot, root = rest.
+  /// Suggested ranges for the roles placed in one gap: ESP, boot, root = rest.
+  /// Typed ranges stay where they are, unless nothing fits beside them.
   void _layOutGap(String? selected) {
     if (selected == null || !selected.startsWith('gap:')) return;
-    var (start, end) = _gapMiB(int.parse(selected.split(':').last));
-    for (final role in _roles.where((role) => _selected[role] == selected)) {
-      final size = role == 'root' ? end - start : _minMiB(role);
-      _start[role]!.text = '$start';
-      _size[role]!.text = '$size';
-      start += size;
+    final (gapStart, gapEnd) = _gapMiB(int.parse(selected.split(':').last));
+    final roles = _roles.where((role) => _selected[role] == selected).toList();
+    while (true) {
+      final free = [(gapStart, gapEnd)];
+      for (final role in roles.where(_typed.contains)) {
+        final start = int.tryParse(_start[role]!.text);
+        final size = int.tryParse(_size[role]!.text);
+        if (start != null && size != null) _take(free, start, start + size);
+      }
+      final ranges = <String, (int, int)>{};
+      var fits = true;
+      for (final role in roles.where((role) => !_typed.contains(role))) {
+        final minimum = _minMiB(role);
+        final open = free.where((r) => r.$2 - r.$1 >= minimum).toList();
+        if (open.isEmpty) {
+          fits = false;
+          break;
+        }
+        final (start, end) = role == 'root'
+            ? open.reduce((a, b) => b.$2 - b.$1 > a.$2 - a.$1 ? b : a)
+            : open.first;
+        ranges[role] = (start, role == 'root' ? end : start + minimum);
+        _take(free, start, ranges[role]!.$2);
+      }
+      if (!fits && roles.any(_typed.contains)) {
+        _typed.removeAll(roles);
+        continue;
+      }
+      ranges.forEach((role, range) {
+        _start[role]!.text = '${range.$1}';
+        _size[role]!.text = '${range.$2 - range.$1}';
+      });
+      return;
+    }
+  }
+
+  static void _take(List<(int, int)> free, int start, int end) {
+    for (var i = free.length - 1; i >= 0; i--) {
+      final (from, to) = free[i];
+      if (end <= from || start >= to) continue;
+      free.replaceRange(i, i + 1, [
+        if (start > from) (from, start),
+        if (end < to) (end, to),
+      ]);
     }
   }
 
@@ -286,7 +328,9 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
             onChanged: !widget.enabled
                 ? null
                 : (value) {
+                    if (value == _selected[role]) return;
                     _selected[role] = value;
+                    _typed.remove(role);
                     if (role == 'esp') _formatEsp = false;
                     _layOutGap(value);
                     _publish();
@@ -315,7 +359,10 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
                     decoration: InputDecoration(
                       labelText: state.t('manual_${entry.key}'),
                     ),
-                    onChanged: (_) => _publish(),
+                    onChanged: (_) {
+                      _typed.add(role);
+                      _publish();
+                    },
                   ),
                 ),
             ],

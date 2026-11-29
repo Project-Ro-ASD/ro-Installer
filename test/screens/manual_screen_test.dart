@@ -546,6 +546,73 @@ void main() {
     }
     expect(plans[0], plans[1]);
   });
+  Future<void> type(WidgetTester tester, String field, String value) async {
+    final input = find.byKey(ValueKey('manual-$field'));
+    await tester.ensureVisible(input);
+    await tester.enterText(input, value);
+    await tester.pumpAndSettle();
+  }
+
+  String typed(WidgetTester tester, String field) => tester
+      .widget<TextField>(find.byKey(ValueKey('manual-$field')))
+      .controller!
+      .text;
+  testWidgets('moving one role keeps the values typed for the others', (
+    tester,
+  ) async {
+    final state = await show(tester, Probe()..value = existingSnapshot());
+    await scan(tester, state);
+    final gap = tester
+        .widget<DropdownButton<String>>(
+          find.byKey(const ValueKey('manual-root')),
+        )
+        .value!;
+    await choose(tester, 'boot', 'existing:8');
+    final start = int.parse(typed(tester, 'root-start'));
+    // Leaves 3000 MiB free before the root partition.
+    await type(tester, 'root-start', '${start + 3000}');
+    await type(tester, 'root-size', '41000');
+    expect(state.selectedManualPlan, isNotNull);
+    await choose(tester, 'boot', gap);
+    expect(typed(tester, 'root-start'), '${start + 3000}');
+    expect(typed(tester, 'root-size'), '41000');
+    expect(typed(tester, 'boot-start'), isNot('${start + 3000}'));
+    final plan = state.selectedManualPlan!;
+    expect(plan.boot.isNew, true);
+    // Away again: still kept.
+    await choose(tester, 'boot', 'existing:8');
+    expect(typed(tester, 'root-size'), '41000');
+    // The same choice once more is no move at all.
+    await choose(tester, 'root', gap);
+    expect(typed(tester, 'root-size'), '41000');
+  });
+  testWidgets('values that would overlap are laid out again', (tester) async {
+    final state = await show(tester, Probe()..value = existingSnapshot());
+    await scan(tester, state);
+    final gap = tester
+        .widget<DropdownButton<String>>(
+          find.byKey(const ValueKey('manual-root')),
+        )
+        .value!;
+    await choose(tester, 'boot', 'existing:8');
+    final start = int.parse(typed(tester, 'root-start'));
+    // Nothing is left in this gap once root takes all of it.
+    final size = int.parse(typed(tester, 'root-size'));
+    await type(tester, 'root-start', '$start');
+    await type(tester, 'root-size', '${size - 100}');
+    await choose(tester, 'boot', gap);
+    final plan = state.selectedManualPlan!;
+    expect(plan.boot.isNew, true);
+    expect(plan.root.startSector, plan.boot.endSector + 1);
+  });
+  testWidgets('a new scan forgets typed values', (tester) async {
+    final state = await show(tester, Probe());
+    await scan(tester, state);
+    final size = typed(tester, 'root-size');
+    await type(tester, 'root-size', '41000');
+    await scan(tester, state);
+    expect(typed(tester, 'root-size'), size);
+  });
   testWidgets('choosing a gap lays out every role in it again', (tester) async {
     final state = await show(tester, Probe()..value = existingSnapshot());
     await scan(tester, state);
