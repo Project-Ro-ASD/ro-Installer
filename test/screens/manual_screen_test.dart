@@ -365,6 +365,132 @@ void main() {
     expect(plan.boot.isNew, true);
     expect(plan.root.startSector, plan.boot.endSector + 1);
   });
+  const guideKeys = [
+    'manual_guide_title',
+    'manual_guide_efi',
+    'manual_guide_boot',
+    'manual_guide_root',
+    'manual_guide_warning',
+  ];
+  testWidgets('the layout guidance is shown above the roles, without hover', (
+    tester,
+  ) async {
+    final state = await show(tester, Probe());
+    for (final key in guideKeys) {
+      expect(find.text(state.t(key)), findsOneWidget);
+    }
+    await scan(tester, state);
+    final firstRole = tester.getTopLeft(
+      find.byKey(const ValueKey('manual-esp')),
+    );
+    var last = double.negativeInfinity;
+    for (final key in guideKeys) {
+      final top = tester.getTopLeft(find.text(state.t(key))).dy;
+      expect(top, greaterThan(last));
+      expect(top, lessThan(firstRole.dy));
+      last = top;
+    }
+    expect(
+      find.byType(Tooltip).evaluate().where((e) {
+        final message = (e.widget as Tooltip).message ?? '';
+        return guideKeys.any((key) => message.contains(state.t(key)));
+      }),
+      isEmpty,
+    );
+  });
+  test('the guidance states the limits the planner enforces', () {
+    const mib = 1048576;
+    final limits = {
+      for (final role in ManualPartitionRole.values)
+        role: ManualInstallationPlan.minimumBytesOf(role),
+    };
+    expect(limits[ManualPartitionRole.esp], 512 * mib);
+    expect(limits[ManualPartitionRole.boot], 2 * 1024 * mib);
+    expect(limits[ManualPartitionRole.root], 40 * 1024 * mib);
+    for (final locale in catalog.locales.map((l) => l.code)) {
+      for (final (key, parts) in [
+        ('manual_guide_efi', ['EFI', '512 MiB', 'FAT32']),
+        ('manual_guide_boot', ['/boot', '2 GiB', 'ext4']),
+        ('manual_guide_root', ['/', '40 GiB', 'Btrfs']),
+      ]) {
+        for (final part in parts) {
+          expect(
+            catalog.translate(locale, key),
+            contains(part),
+            reason: '$locale $key',
+          );
+        }
+      }
+      expect(catalog.missingKeys(locale), isEmpty, reason: locale);
+      if (locale != 'en') {
+        for (final key in [...guideKeys, 'manual_no_target']) {
+          expect(
+            catalog.translate(locale, key),
+            isNot(catalog.translate('en', key)),
+            reason: '$locale $key',
+          );
+        }
+      }
+    }
+  });
+  for (final locale in [
+    'ar',
+    'de',
+    'en',
+    'es',
+    'fa',
+    'fr',
+    'it',
+    'ja',
+    'pt_BR',
+    'ru',
+    'tr',
+    'zh_CN',
+  ]) {
+    for (final size in const [Size(1000, 800), Size(800, 600)]) {
+      testWidgets('guidance fits $locale at ${size.width}x${size.height}', (
+        tester,
+      ) async {
+        final state = await show(tester, Probe(), viewport: size);
+        state.updateLanguage(locale);
+        await tester.pumpAndSettle();
+        await scan(tester, state);
+        for (final key in guideKeys) {
+          final text = find.text(state.t(key));
+          await tester.ensureVisible(text);
+          await tester.pumpAndSettle();
+          final box = tester.getRect(text);
+          expect(box.left, greaterThanOrEqualTo(0));
+          expect(box.right, lessThanOrEqualTo(size.width));
+        }
+        await tester.ensureVisible(find.byKey(const ValueKey('manual-root')));
+        // Overflow would already have been thrown by the framework.
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+  testWidgets('a role without any candidate shows the hint', (tester) async {
+    final json = snapshotJson();
+    json['partitions'] = [
+      {
+        'number': 1,
+        'startSector': json['firstUsableSector'],
+        'endSector': json['lastUsableSector'],
+        'typeGuid': 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7',
+        'partitionGuid': '22222222-2222-2222-2222-222222222222',
+        'attributesHex': '0000000000000000',
+      },
+    ];
+    final state = await show(
+      tester,
+      Probe()..value = GptDiskSnapshot.fromJson(json),
+      viewport: const Size(800, 600),
+    );
+    await scan(tester, state);
+    expect(find.text(state.t('manual_no_target')), findsNWidgets(3));
+    expect(state.selectedManualPlan, isNull);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('/boot below 2 GiB revokes the proposal', (tester) async {
     final state = await show(tester, Probe());
     await scan(tester, state);

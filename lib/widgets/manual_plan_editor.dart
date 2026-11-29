@@ -224,32 +224,32 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
           'boot' => 'Boot · /boot · ext4',
           _ => 'Root · / · Btrfs',
         }),
-        DropdownButton<String>(
-          key: ValueKey('manual-$role'),
-          isExpanded: true,
-          value: _selected[role],
-          hint: Text(
-            state.t(
-              options.isEmpty ? 'manual_no_target' : 'manual_choose_target',
-            ),
+        // Without candidates a dropdown cannot open; say what to do instead.
+        if (options.isEmpty)
+          Text(state.t('manual_no_target'), key: ValueKey('manual-$role-none'))
+        else
+          DropdownButton<String>(
+            key: ValueKey('manual-$role'),
+            isExpanded: true,
+            value: _selected[role],
+            hint: Text(state.t('manual_choose_target')),
+            items: options.entries
+                .map(
+                  (entry) => DropdownMenuItem(
+                    value: entry.key,
+                    child: Text(entry.value, overflow: TextOverflow.ellipsis),
+                  ),
+                )
+                .toList(),
+            onChanged: !widget.enabled
+                ? null
+                : (value) {
+                    _selected[role] = value;
+                    if (role == 'esp') _formatEsp = false;
+                    _layOutGap(value);
+                    _publish();
+                  },
           ),
-          items: options.entries
-              .map(
-                (entry) => DropdownMenuItem(
-                  value: entry.key,
-                  child: Text(entry.value, overflow: TextOverflow.ellipsis),
-                ),
-              )
-              .toList(),
-          onChanged: !widget.enabled
-              ? null
-              : (value) {
-                  _selected[role] = value;
-                  if (role == 'esp') _formatEsp = false;
-                  _layOutGap(value);
-                  _publish();
-                },
-        ),
         if (_selected[role]?.startsWith('gap:') == true)
           Wrap(
             spacing: 12,
@@ -301,6 +301,16 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
+      const SizedBox(height: 12),
+      Text(
+        state.t('manual_guide_title'),
+        style: Theme.of(context).textTheme.titleSmall,
+      ),
+      for (final part in ['efi', 'boot', 'root', 'warning'])
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Text(state.t('manual_guide_$part')),
+        ),
       const SizedBox(height: 12),
       Text(state.t('manual_root_warning')),
       const SizedBox(height: 12),
