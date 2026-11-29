@@ -238,10 +238,8 @@ class BootloaderStage {
         return StageResult.fail('EFI bölümü /mnt/boot/efi\'ye bağlı değil.');
       }
     }
-    if (const ['free_space', 'manual'].contains(ctx.state['partitionMethod']) &&
-        !ctx.isMock &&
-        efiCheckResult.stdout.trim() != ctx.espPartition) {
-      return StageResult.fail('EFI kaynağı onaylanan yeni bölümle eşleşmiyor.');
+    if (!ctx.isMock && efiCheckResult.stdout.trim() != ctx.espPartition) {
+      return StageResult.fail('EFI kaynağı onaylanan bölümle eşleşmiyor.');
     }
     ctx.log('EFI doğrulandı: ${efiCheckResult.stdout.trim()} → /mnt/boot/efi');
 

@@ -400,6 +400,18 @@ void main() {
   });
 
   group('BootloaderStage', () {
+    for (final esp in ['/dev/sda2', '/dev/sdb1', '/dev/sda10', 'tmpfs']) {
+      test('full mode refuses an ESP mounted from $esp', () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake, esp: esp);
+        final result = await const BootloaderStage().execute(
+          makeContext({'partitionMethod': 'full', 'fileSystem': 'btrfs'}, fake),
+        );
+        expect(result.success, false);
+        expect(fake.wasCommandCalled('efibootmgr'), false);
+        expect(fake.wasCommandCalled('chroot'), false);
+      });
+    }
     test('standard cmdline, /boot GRUB prefix and boot ordering', () async {
       final fake = FakeCommandRunner();
       mountResponses(fake);
@@ -465,15 +477,19 @@ void main() {
     });
     for (final entry in {
       '/dev/sda1': ['/dev/sda', '1'],
-      '/dev/nvme0n1p2': ['/dev/nvme0n1', '2'],
-      '/dev/mmcblk0p3': ['/dev/mmcblk0', '3'],
+      '/dev/nvme0n1p1': ['/dev/nvme0n1', '1'],
+      '/dev/mmcblk0p1': ['/dev/mmcblk0', '1'],
     }.entries) {
       test('UEFI parsing ${entry.key}', () async {
         final fake = FakeCommandRunner();
-        mountResponses(fake, esp: entry.key);
+        mountResponses(
+          fake,
+          esp: entry.key,
+          boot: '${entry.key.replaceFirst(RegExp(r'1$'), '2')} ext4 /',
+        );
         expect(
           (await const BootloaderStage().execute(
-            makeContext({}, fake),
+            makeContext({'selectedDisk': entry.value[0]}, fake),
           )).success,
           true,
         );
