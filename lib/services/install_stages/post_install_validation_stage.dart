@@ -3,9 +3,9 @@ import 'dart:convert';
 import '../../models/installer_handoff.dart';
 import 'bootloader_stage.dart'
     show
+        grubenvEspPath,
+        grubenvLinkCheck,
         grubenvListProblem,
-        grubenvPath,
-        grubenvRegularFileCheck,
         otherSystemsScriptPath;
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
@@ -247,18 +247,21 @@ set -e
 root_uuid="$1"
 stub=/mnt/boot/efi/EFI/fedora/grub.cfg
 test -r "$stub"
-# The ESP stub must be exactly these four lines (blank lines ignored), in order:
-# prefix stays on the Btrfs root subvolume, where blscfg finds the BLS entries.
-awk -v search="search --no-floppy --fs-uuid --set=dev $root_uuid" '
+# The ESP stub must be exactly these six lines (blank lines ignored), in order:
+# prefix stays on the Btrfs root subvolume, where blscfg finds the BLS entries;
+# env_block names the ESP environment file.
+awk -v search="search --no-floppy --fs-uuid --set=ro_root $root_uuid" '
   BEGIN {
     want[1] = search
-    want[2] = "set prefix=($dev)/root/boot/grub2"
+    want[2] = "set prefix=($ro_root)/root/boot/grub2"
     want[3] = "export prefix"
-    want[4] = "configfile $prefix/grub.cfg"
+    want[4] = "set env_block=/EFI/fedora/grubenv"
+    want[5] = "export env_block"
+    want[6] = "configfile $prefix/grub.cfg"
   }
   /^[[:space:]]*$/ { next }
-  { n++; if (n > 4 || $0 != want[n]) bad=1 }
-  END { exit bad || n != 4 }
+  { n++; if (n > 6 || $0 != want[n]) bad=1 }
+  END { exit bad || n != 6 }
 ' "$stub"
 if grep -Fq '/@/boot/grub2' "$stub"; then exit 1; fi
 test -s /mnt/boot/grub2/grub.cfg
@@ -422,14 +425,14 @@ class PostInstallValidationStage {
   }
 
   /// Independently re-verifies the final boot menu state written by stage 7:
-  /// Btrfs grubenv (env_block), BLS entries, the other-systems script,
+  /// ESP grubenv and its link, BLS entries, the other-systems script,
   /// grub.cfg and defaults.
   Future<StageResult?> _validateBootMenu(StageContext ctx) async {
     // Command-only checks also run in mock mode; stdout checks do not.
     var failure = await _requireCommand(ctx, 'sh', [
       '-c',
-      grubenvRegularFileCheck,
-    ], '/boot/grub2/grubenv gerçek bir dosya değil.');
+      grubenvLinkCheck,
+    ], '/boot/grub2/grubenv, ESP grubenv dosyasına beklenen bağlantı değil.');
     if (failure != null) return failure;
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
@@ -455,7 +458,7 @@ class PostInstallValidationStage {
     final list = await ctx.commandRunner.run('chroot', [
       '/mnt',
       'grub2-editenv',
-      grubenvPath,
+      grubenvEspPath,
       'list',
     ]);
     if (!list.started || list.exitCode != 0) {

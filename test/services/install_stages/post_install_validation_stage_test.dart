@@ -63,11 +63,20 @@ StageContext context(
 }
 
 const grubenvFileCheck =
-    '[ -f /mnt/boot/grub2/grubenv ] && [ ! -L /mnt/boot/grub2/grubenv ]';
+    '[ -L /mnt/boot/grub2/grubenv ] && '
+    '[ "\$(readlink /mnt/boot/grub2/grubenv)" = '
+    '"../efi/EFI/fedora/grubenv" ] && '
+    '[ -f /mnt/boot/efi/EFI/fedora/grubenv ] && '
+    '[ ! -L /mnt/boot/efi/EFI/fedora/grubenv ]';
 const blsEntriesCheck =
     'for f in /mnt/boot/loader/entries/*.conf; do '
     '[ -f "\$f" ] && [ ! -L "\$f" ] && exit 0; done; exit 1';
-const grubenvList = ['/mnt', 'grub2-editenv', '/boot/grub2/grubenv', 'list'];
+const grubenvList = [
+  '/mnt',
+  'grub2-editenv',
+  '/boot/efi/EFI/fedora/grubenv',
+  'list',
+];
 const otherScript = '/mnt/etc/grub.d/41_ro_other_systems';
 const winGuid = '11111111-2222-3333-4444-555555555555';
 const otherGuid = '66666666-7777-8888-9999-aaaaaaaaaaaa';
@@ -86,9 +95,9 @@ DetectedSystem system({
   'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
 });
 
-/// `grub2-editenv list` output of a Fedora grubenv created on Btrfs.
+/// `grub2-editenv list` output of a Fedora grubenv created on the ESP.
 String grubenvText({bool hidden = false, String extra = ''}) =>
-    'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n'
+    'blsdir=/root/boot/loader/entries\nboot_success=1\n'
     '${hidden ? 'menu_auto_hide=1\n' : ''}$extra';
 
 /// Registers the final boot-menu state of a healthy target. Each override
@@ -281,10 +290,12 @@ class TechnicalTarget {
     write('boot/grub2/grub.cfg', 'generated grub config\n');
     write(
       'boot/efi/EFI/fedora/grub.cfg',
-      'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
-          r'set prefix=($dev)/root/boot/grub2'
+      'search --no-floppy --fs-uuid --set=ro_root $rootUuid\n'
+          r'set prefix=($ro_root)/root/boot/grub2'
           '\n\n'
           'export prefix\n'
+          'set env_block=/EFI/fedora/grubenv\n'
+          'export env_block\n'
           r'configfile $prefix/grub.cfg'
           '\n',
     );
@@ -477,24 +488,15 @@ void main() {
     test('two retained systems pass', () async {
       expect(await run(retained: two, hidden: false), isNull);
     });
-    test('grubenv that is not a regular btrfs file fails', () async {
-      expect(await run(envIsRegularFile: false), contains('gerçek'));
+    test('grubenv that is not the exact link to a regular ESP file fails', () async {
+      expect(await run(envIsRegularFile: false), contains('bağlantı'));
     });
-    test('grubenv without btrfs env_block fails', () async {
-      expect(
-        await run(env: 'boot_success=1\n'),
-        'grubenv has no btrfs env_block; GRUB could not persist boot state',
-      );
-    });
-    for (final bad in [
-      'env_block=512\nboot_success=1\n',
-      'env_block=+1\nboot_success=1\n',
-      'env_block=512+0\nboot_success=1\n',
-      'env_block=0x200+1\nboot_success=1\n',
-      'env_block=512+1\nenv_block=1024+1\nboot_success=1\n',
-    ]) {
-      test('malformed env_block rejected: ${bad.split('\n').first}', () async {
-        expect(await run(env: bad), contains('env_block'));
+    for (final value in ['512+1', '(hd0,gpt2)512+1', '/EFI/fedora/grubenv', '']) {
+      test('any env_block key fails: "$value"', () async {
+        expect(
+          await run(env: grubenvText(extra: 'env_block=$value\n')),
+          contains('env_block'),
+        );
       });
     }
     test('missing BLS entry fails', () async {
@@ -527,7 +529,7 @@ void main() {
         await run(
           hidden: true,
           env:
-              'env_block=512+1\nblsdir=/root/boot/loader/entries\n'
+              'blsdir=/root/boot/loader/entries\n'
               'boot_success=1\nmenu_auto_hide=0\n',
         ),
         contains('menu_auto_hide=1 eksik'),
@@ -537,7 +539,7 @@ void main() {
       expect(
         await run(
           env:
-              'env_block=512+1\nblsdir=/root/boot/loader/entries\nsaved_entry=x\n',
+              'blsdir=/root/boot/loader/entries\nsaved_entry=x\n',
         ),
         contains('boot_success'),
       );
@@ -550,7 +552,7 @@ void main() {
     });
     test('control disk key set passes (visible and hidden)', () async {
       const control =
-          'env_block=512+1\nblsdir=/root/boot/loader/entries\n'
+          'blsdir=/root/boot/loader/entries\n'
           'saved_entry=0123abcd-6.19.4-300.fc44.x86_64\n'
           'boot_indeterminate=1\nboot_success=1\n';
       expect(await run(env: control), isNull);
@@ -562,14 +564,14 @@ void main() {
     });
     test('missing blsdir fails', () async {
       expect(
-        await run(env: 'env_block=512+1\nboot_success=1\n'),
+        await run(env: 'boot_success=1\n'),
         contains('blsdir'),
       );
     });
     test('wrong blsdir fails', () async {
       expect(
         await run(
-          env: 'env_block=512+1\nblsdir=/boot/loader/entries\nboot_success=1\n',
+          env: 'blsdir=/boot/loader/entries\nboot_success=1\n',
         ),
         contains('blsdir'),
       );
@@ -648,7 +650,7 @@ void main() {
       );
     });
     test('unreadable grubenv fails closed', () async {
-      expect(await run(env: ''), contains('env_block'));
+      expect(await run(env: ''), contains('blsdir'));
       expect(await run(envReadable: false), contains('okunamadı'));
     });
     test('mock mode skips only stdout-dependent checks', () async {
@@ -1514,10 +1516,10 @@ void main() {
     test('GRUB rejects the rejected ESP-prefix stub', () async {
       target.write(
         'boot/efi/EFI/fedora/grub.cfg',
-        'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
+        'search --no-floppy --fs-uuid --set=ro_root $rootUuid\n'
             r'set prefix=($root)/EFI/fedora'
             '\nexport prefix\n'
-            r'configfile ($dev)/root/boot/grub2/grub.cfg'
+            r'configfile ($ro_root)/root/boot/grub2/grub.cfg'
             '\n',
       );
       expect(
@@ -1530,12 +1532,12 @@ void main() {
     });
     for (final change in {
       'wrong UUID': [rootUuid, 'wrong-uuid'],
-      'ESP prefix': [r'($dev)/root/boot/grub2', r'($root)/EFI/fedora'],
+      'ESP prefix': [r'($ro_root)/root/boot/grub2', r'($root)/EFI/fedora'],
       'old prefix': ['/root/boot/grub2', '/@/boot/grub2'],
       'wrong prefix': ['/root/boot/grub2', '/boot/grub2'],
       'absolute redirect': [
         r'configfile $prefix/grub.cfg',
-        r'configfile ($dev)/root/boot/grub2/grub.cfg',
+        r'configfile ($ro_root)/root/boot/grub2/grub.cfg',
       ],
       'missing redirect': [r'configfile $prefix/grub.cfg', ''],
       'missing export': ['export prefix\n', ''],
@@ -1544,7 +1546,17 @@ void main() {
         'export prefix\n',
         'export prefix\nexport prefix\n',
       ],
-      'set=root search': ['--set=dev', '--set=root'],
+      'set=root search': ['--set=ro_root', '--set=root'],
+      'dev variable': ['ro_root', 'dev'],
+      'missing env_block': ['set env_block=/EFI/fedora/grubenv\n', ''],
+      'wrong env_block path': ['/EFI/fedora/grubenv', '/grubenv'],
+      'raw env_block': ['/EFI/fedora/grubenv', '512+1'],
+      'device in env_block': ['=/EFI/fedora', r'=($root)/EFI/fedora'],
+      'missing env_block export': ['export env_block\n', ''],
+      'env_block exported before it is set': [
+        'set env_block=/EFI/fedora/grubenv\nexport env_block\n',
+        'export env_block\nset env_block=/EFI/fedora/grubenv\n',
+      ],
       'trailing space': ['export prefix\n', 'export prefix \n'],
       'extra command': ['export prefix\n', 'export prefix\nload_env\n'],
     }.entries) {

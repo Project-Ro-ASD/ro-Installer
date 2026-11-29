@@ -7,6 +7,7 @@ import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
 import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
+import 'package:ro_installer/services/mount_session.dart';
 
 StageContext makeContext(
   Map<String, dynamic> state,
@@ -35,13 +36,47 @@ StageContext makeContext(
   );
 }
 
+/// Protected ESP reuse whose protection is lost at verification [failAt].
+class ProtectedSession extends SimulatedMountSession {
+  ProtectedSession(super.runner, this.failAt);
+  final int failAt;
+  int calls = 0;
+  @override
+  Future<bool> verifyProtectedEsp() async => ++calls != failAt;
+}
+
+class ReusedEspContext extends StageContext {
+  ReusedEspContext(FakeCommandRunner runner, MountSession session)
+    : super(
+        state: {},
+        mountSession: session,
+        log: (_) {},
+        onProgress: (_, _) {},
+        commandRunner: runner,
+        runCmd:
+            (
+              cmd,
+              args,
+              onLog, {
+              bool isMock = false,
+              List<int> allowedExitCodes = const [0],
+            }) async {
+              final result = await runner.run(cmd, args);
+              return result.started &&
+                  allowedExitCodes.contains(result.exitCode);
+            },
+      );
+  @override
+  bool get reusesEsp => true;
+}
+
 void mountResponses(
   FakeCommandRunner fake, {
   String esp = '/dev/sda1',
   String root = 'btrfs   /root',
   int bootExit = 1,
   String grubenv =
-      'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+      'blsdir=/root/boot/loader/entries\nboot_success=1\n',
   String grubCfg = '',
 }) {
   fake.addResponse('findmnt', [
@@ -72,14 +107,19 @@ void mountResponses(
   fake.addResponse('cat', ['/mnt/boot/grub2/grub.cfg'], stdout: grubCfg);
 }
 
+const editenv = 'chroot /mnt grub2-editenv /boot/efi/EFI/fedora/grubenv';
 const grubenvListArgs = [
   '/mnt',
   'grub2-editenv',
-  '/boot/grub2/grubenv',
+  '/boot/efi/EFI/fedora/grubenv',
   'list',
 ];
-const grubenvRegularFileCheck =
-    '[ -f /mnt/boot/grub2/grubenv ] && [ ! -L /mnt/boot/grub2/grubenv ]';
+const grubenvCheck =
+    '[ -L /mnt/boot/grub2/grubenv ] && '
+    '[ "\$(readlink /mnt/boot/grub2/grubenv)" = '
+    '"../efi/EFI/fedora/grubenv" ] && '
+    '[ -f /mnt/boot/efi/EFI/fedora/grubenv ] && '
+    '[ ! -L /mnt/boot/efi/EFI/fedora/grubenv ]';
 
 const winGuid = '11111111-2222-3333-4444-555555555555';
 
@@ -347,9 +387,9 @@ void main() {
       final stub = commands[index('/mnt/boot/efi/EFI/fedora/grub.cfg')];
       expect(
         stub,
-        contains('search --no-floppy --fs-uuid --set=dev root-uuid-1234'),
+        contains('search --no-floppy --fs-uuid --set=ro_root root-uuid-1234'),
       );
-      expect(stub, contains(r'set prefix=($dev)/root/boot/grub2'));
+      expect(stub, contains(r'set prefix=($ro_root)/root/boot/grub2'));
       expect(stub, contains(r'configfile $prefix/grub.cfg'));
       expect(
         index(bootloaderDracutScript),
@@ -568,20 +608,15 @@ void main() {
       mountResponses(
         fake,
         grubenv:
-            'env_block=512+1\nblsdir=/root/boot/loader/entries\nmenu_auto_hide=1\nboot_success=1\n',
+            'blsdir=/root/boot/loader/entries\nmenu_auto_hide=1\nboot_success=1\n',
       );
       expect(await run(fake, hidden: true), true);
       final lines = commandLines(fake);
-      const env = 'chroot /mnt grub2-editenv /boot/grub2/grubenv';
-      final check = lines.indexOf('sh -c $grubenvRegularFileCheck');
-      final success = lines.indexOf('$env set boot_success=1');
-      final hide = lines.indexOf('$env set menu_auto_hide=1');
-      final list = lines.indexOf('$env list');
-      expect(
-        lines.any((c) => c.contains('grub2-editenv') && c.endsWith(' create')),
-        false,
-      );
-      expect(lines.contains('$env unset menu_auto_hide'), false);
+      final check = lines.indexOf('sh -c $grubenvCheck');
+      final success = lines.indexOf('$editenv set boot_success=1');
+      final hide = lines.indexOf('$editenv set menu_auto_hide=1');
+      final list = lines.indexOf('$editenv list');
+      expect(lines.contains('$editenv unset menu_auto_hide'), false);
       expect(check, greaterThanOrEqualTo(0));
       expect(success, greaterThan(check));
       expect(hide, greaterThan(check));
@@ -600,22 +635,20 @@ void main() {
       final joined = commandLines(fake).join('\n');
       expect(
         joined,
-        contains('grub2-editenv /boot/grub2/grubenv set boot_success=1'),
+        contains('$editenv set boot_success=1'),
       );
       expect(joined, isNot(contains('menu_auto_hide=')));
       expect(
         commandLines(fake),
-        contains(
-          'chroot /mnt grub2-editenv /boot/grub2/grubenv unset menu_auto_hide',
-        ),
+        contains('$editenv unset menu_auto_hide'),
       );
     });
 
     test(
-      'grubenv missing after mkconfig fails with specific message',
+      'grubenv link replaced by mkconfig fails with specific message',
       () async {
         final fake = FakeCommandRunner();
-        fake.addResponse('sh', ['-c', grubenvRegularFileCheck], exitCode: 1);
+        fake.addResponse('sh', ['-c', grubenvCheck], exitCode: 1);
         mountResponses(fake);
         final logs = <String>[];
         final ctx = StageContext(
@@ -642,7 +675,7 @@ void main() {
         expect(
           commandLines(
             fake,
-          ).any((c) => c.startsWith('chroot /mnt grub2-editenv')),
+          ).any((c) => c.startsWith('$editenv set')),
           false,
         );
         expect(fake.wasCommandCalled('efibootmgr'), false);
@@ -652,50 +685,54 @@ void main() {
     for (final entry in {
       'visible env carries menu_auto_hide': (
         false,
-        'env_block=512+1\nblsdir=/root/boot/loader/entries\nmenu_auto_hide=1\nboot_success=1\n',
+        'blsdir=/root/boot/loader/entries\nmenu_auto_hide=1\nboot_success=1\n',
       ),
       'hidden env lacks menu_auto_hide': (
         true,
-        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+        'blsdir=/root/boot/loader/entries\nboot_success=1\n',
       ),
       'missing boot_success': (
         false,
-        'env_block=512+1\nblsdir=/root/boot/loader/entries\n',
+        'blsdir=/root/boot/loader/entries\n',
       ),
       'unsafe saved_entry': (
         false,
-        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\nsaved_entry=a b\n',
+        'blsdir=/root/boot/loader/entries\nboot_success=1\nsaved_entry=a b\n',
       ),
       'boot_success wrong value': (
         false,
-        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=0\n',
+        'blsdir=/root/boot/loader/entries\nboot_success=0\n',
       ),
-      'env_block without count': (
+      'env_block present': (
         false,
-        'env_block=512\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
       ),
-      'env_block non-numeric': (
+      'env_block file path': (
         false,
-        'env_block=a+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+        'env_block=/EFI/fedora/grubenv\n'
+            'blsdir=/root/boot/loader/entries\nboot_success=1\n',
       ),
-      'env_block zero count': (
+      'empty env_block': (
         false,
-        'env_block=512+0\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+        'blsdir=/root/boot/loader/entries\nboot_success=1\nenv_block=\n',
       ),
-      'missing blsdir': (false, 'env_block=512+1\nboot_success=1\n'),
+      'missing blsdir': (false, 'boot_success=1\n'),
       'wrong blsdir': (
         false,
-        'env_block=512+1\nblsdir=/boot/loader/entries\nboot_success=1\n',
+        'blsdir=/boot/loader/entries\nboot_success=1\n',
       ),
       'unknown key': (
         false,
-        'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\nfoo=bar\n',
+        'blsdir=/root/boot/loader/entries\nboot_success=1\nfoo=bar\n',
       ),
-      'env_block twice': (
+      'menu_auto_hide not 1 in hidden mode': (
+        true,
+        'blsdir=/root/boot/loader/entries\nboot_success=1\nmenu_auto_hide=0\n',
+      ),
+      'duplicate key': (
         false,
-        'env_block=512+1\nblsdir=/root/boot/loader/entries\nenv_block=1024+1\nboot_success=1\n',
+        'blsdir=/root/boot/loader/entries\nboot_success=1\nboot_success=1\n',
       ),
-      'env_block trailing junk': (false, 'env_block=512+1 x\nboot_success=1\n'),
     }.entries) {
       test('grubenv list mismatch fails: ${entry.key}', () async {
         final fake = FakeCommandRunner();
@@ -706,10 +743,15 @@ void main() {
     }
 
     test(
-      'grubenv without btrfs env_block fails with specific message',
+      'grubenv with an env_block key fails with specific message',
       () async {
         final fake = FakeCommandRunner();
-        mountResponses(fake, grubenv: 'boot_success=1\n');
+        mountResponses(
+          fake,
+          grubenv:
+              'env_block=512+1\nblsdir=/root/boot/loader/entries\n'
+              'boot_success=1\n',
+        );
         final logs = <String>[];
         final ctx = StageContext(
           state: {},
@@ -730,11 +772,7 @@ void main() {
         );
         final result = await const BootloaderStage().execute(ctx);
         expect(result.success, false);
-        expect(result.message, grubenvNoEnvBlockMessage);
-        expect(
-          grubenvNoEnvBlockMessage,
-          'grubenv has no btrfs env_block; GRUB could not persist boot state',
-        );
+        expect(result.message, contains('env_block'));
         expect(fake.wasCommandCalled('efibootmgr'), false);
       },
     );
@@ -777,70 +815,177 @@ void main() {
         stub,
         contains(
           "cat > /mnt/boot/efi/EFI/fedora/grub.cfg << 'EOF'\n"
-          'search --no-floppy --fs-uuid --set=dev root-uuid-1234\n'
-          r'set prefix=($dev)/root/boot/grub2'
-          '\n\n'
+          'search --no-floppy --fs-uuid --set=ro_root root-uuid-1234\n'
+          r'set prefix=($ro_root)/root/boot/grub2'
+          '\n'
           'export prefix\n'
+          'set env_block=/EFI/fedora/grubenv\n'
+          'export env_block\n'
           r'configfile $prefix/grub.cfg'
           '\nEOF',
         ),
       );
-      expect(stub, isNot(contains('EFI/fedora\n')));
-      expect(stub.split('\n').where((l) => l.isNotEmpty).length, 6);
+      expect(stub, isNot(contains(RegExp(r'\bdev\b'))));
+      expect(stub.split('\n').where((l) => l.isNotEmpty).length, 8);
     });
 
-    test('grubenv is a real file on btrfs, never on the ESP', () async {
+    test('grubenv is a real ESP file behind a relative symlink', () async {
       final fake = FakeCommandRunner();
       mountResponses(fake);
       expect(await run(fake), true);
       final lines = commandLines(fake);
-      final joined = lines.join('\n');
-      expect(joined, isNot(contains('EFI/fedora/grubenv')));
-      expect(lines.any((c) => c.startsWith('ln ')), false);
-      expect(lines.any((c) => c.startsWith('readlink ')), false);
-      expect(joined, isNot(contains('rm -f /mnt/boot/grub2/grubenv')));
-      final check = lines.indexOf('sh -c $grubenvRegularFileCheck');
-      expect(
-        check,
-        greaterThan(lines.indexWhere((c) => c.contains('grub2-mkconfig'))),
-      );
-      expect(
-        lines.indexOf(
-          'chroot /mnt grub2-editenv /boot/grub2/grubenv set boot_success=1',
-        ),
-        greaterThan(check),
-      );
-      expect(
-        lines.indexOf('chroot /mnt grub2-editenv /boot/grub2/grubenv list'),
-        greaterThan(check),
-      );
-    });
+      int at(String line) {
+        final index = lines.indexOf(line);
+        expect(index, greaterThanOrEqualTo(0), reason: line);
+        return index;
+      }
 
-    test('grubenv that is not a regular file fails', () async {
-      final fake = FakeCommandRunner();
-      fake.addResponse('sh', ['-c', grubenvRegularFileCheck], exitCode: 1);
-      mountResponses(fake);
-      expect(await run(fake), false);
-      expect(fake.wasCommandCalled('efibootmgr'), false);
-    });
-
-    test('grubenv is written after grub2-mkconfig', () async {
-      final fake = FakeCommandRunner();
-      mountResponses(fake);
-      expect(await run(fake), true);
-      final lines = commandLines(fake);
+      final create = at('$editenv create');
+      final rm = at('rm -f /mnt/boot/grub2/grubenv');
+      final link = at(
+        'ln -sT ../efi/EFI/fedora/grubenv /mnt/boot/grub2/grubenv',
+      );
+      final kernel = lines.indexWhere(
+        (c) => c.contains(bootloaderKernelInstallScript.trim()),
+      );
+      final mkconfig = at('chroot /mnt grub2-mkconfig -o /boot/grub2/grub.cfg');
+      // kernel-install writes saved_entry and grub2-mkconfig writes blsdir
+      // through the link, so it must exist before both and not be recreated.
+      expect([create, rm, link, kernel, mkconfig], [
+        create,
+        greaterThan(create),
+        greaterThan(rm),
+        greaterThan(link),
+        greaterThan(kernel),
+      ]);
+      expect(lines.where((c) => c.endsWith(' create')), hasLength(1));
+      final check = at('sh -c $grubenvCheck');
+      expect(check, greaterThan(mkconfig));
+      // The default path makes grub2-editenv add a Btrfs env_block.
       expect(
         lines.any(
-          (c) => c.endsWith('grub2-editenv /boot/grub2/grubenv create'),
+          (c) =>
+              c.contains('grub2-editenv /boot/grub2/grubenv') ||
+              c.contains('grub2-editenv - '),
         ),
         false,
       );
+      final drop = at('$editenv unset env_block');
+      final success = at('$editenv set boot_success=1');
+      final list = at('$editenv list');
+      expect(drop, greaterThan(check));
+      expect(success, greaterThan(drop));
+      expect(list, greaterThan(success));
       expect(
-        lines.indexOf(
-          'chroot /mnt grub2-editenv /boot/grub2/grubenv set boot_success=1',
-        ),
-        greaterThan(lines.indexWhere((c) => c.contains('grub2-mkconfig'))),
+        lines.any((c) => c.startsWith('rm ') && c.contains('-r')),
+        false,
       );
+    });
+
+    for (final step in [
+      (
+        'chroot',
+        ['/mnt', 'grub2-editenv', '/boot/efi/EFI/fedora/grubenv', 'create'],
+      ),
+      ('rm', ['-f', '/mnt/boot/grub2/grubenv']),
+      (
+        'ln',
+        ['-sT', '../efi/EFI/fedora/grubenv', '/mnt/boot/grub2/grubenv'],
+      ),
+    ]) {
+      test('failed grubenv setup ${step.$1} aborts before mkconfig', () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        fake.addResponse(step.$1, step.$2, exitCode: 1);
+        expect(await run(fake), false);
+        expect(fake.wasCalledWith(step.$1, step.$2), true);
+        expect(
+          commandLines(fake).any((c) => c.contains('grub2-mkconfig')),
+          false,
+        );
+      });
+    }
+
+    test('protected ESP is verified before every grubenv write', () async {
+      Future<(bool, List<String>)> attempt(int failAt) async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        final result = await const BootloaderStage().execute(
+          ReusedEspContext(fake, ProtectedSession(fake, failAt)),
+        );
+        return (result.success, commandLines(fake));
+      }
+
+      expect((await attempt(0)).$1, true);
+      final (created, beforeCreate) = await attempt(2);
+      expect(created, false);
+      expect(beforeCreate, isNot(contains('$editenv create')));
+      final (written, beforeSet) = await attempt(4);
+      expect(written, false);
+      expect(beforeSet, contains('$editenv create'));
+      expect(beforeSet, isNot(contains('$editenv set boot_success=1')));
+    });
+
+    test('grubenv check accepts only the exact link to a real file', () async {
+      for (final (name, expected, setup) in <(String, int, void Function(String))>[
+        ('exact', 0, (_) {}),
+        (
+          'regular file instead of link',
+          1,
+          (r) {
+            Link('$r/boot/grub2/grubenv').deleteSync();
+            File('$r/boot/grub2/grubenv').writeAsStringSync('x');
+          },
+        ),
+        (
+          'absolute link',
+          1,
+          (r) {
+            Link('$r/boot/grub2/grubenv').deleteSync();
+            Link(
+              '$r/boot/grub2/grubenv',
+            ).createSync('$r/boot/efi/EFI/fedora/grubenv');
+          },
+        ),
+        (
+          'missing ESP file',
+          1,
+          (r) => File('$r/boot/efi/EFI/fedora/grubenv').deleteSync(),
+        ),
+        (
+          'ESP path is a symlink',
+          1,
+          (r) {
+            final esp = File('$r/boot/efi/EFI/fedora/grubenv');
+            esp.renameSync('$r/real');
+            Link(esp.path).createSync('$r/real');
+          },
+        ),
+      ]) {
+        final root = Directory.systemTemp.createTempSync('ro-grubenv-').path;
+        addTearDown(() => Directory(root).deleteSync(recursive: true));
+        Directory('$root/boot/grub2').createSync(recursive: true);
+        Directory('$root/boot/efi/EFI/fedora').createSync(recursive: true);
+        File('$root/boot/efi/EFI/fedora/grubenv').writeAsStringSync('env');
+        Link(
+          '$root/boot/grub2/grubenv',
+        ).createSync('../efi/EFI/fedora/grubenv');
+        setup(root);
+        final result = await Process.run('sh', [
+          '-c',
+          grubenvLinkCheck.replaceAll('/mnt', root),
+        ]);
+        expect(result.exitCode == 0 ? 0 : 1, expected, reason: name);
+      }
+      expect(grubenvLinkCheck, grubenvCheck);
+    });
+
+    test('grubenv that is not the exact link fails', () async {
+      final fake = FakeCommandRunner();
+      fake.addResponse('sh', ['-c', grubenvCheck], exitCode: 1);
+      mountResponses(fake);
+      expect(await run(fake), false);
+      expect(fake.wasCommandCalled('efibootmgr'), false);
     });
 
     test('writes chainload script for retained systems', () async {
