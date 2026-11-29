@@ -61,14 +61,15 @@ Future<bool> waitForFullDiskLayout(
     if (!ctx.approvedStateMatches) return false;
     try {
       await session.validateTarget(approved.device.path, commit: true);
-      if (elapsed() >= layoutReadinessWindow) return false;
+      final timeout = boundedProbeTimeout(elapsed());
+      if (timeout == null) return false;
       final result = await ctx.commandRunner.run('/usr/bin/python3', [
         '-I',
         '/usr/libexec/ro_installer_gpt.py',
         '--probe',
         approved.device.path,
         jsonEncode(approved.device.json),
-      ], timeout: layoutProbeTimeout);
+      ], timeout: timeout);
       if (elapsed() >= layoutReadinessWindow) return false;
       if (result.started && result.exitCode == 0) {
         if (utf8.encode(result.stdout).length > 4096) return false;
@@ -84,8 +85,7 @@ Future<bool> waitForFullDiskLayout(
     } catch (_) {
       return false;
     }
-    if (attempt < 19 &&
-        elapsed() < layoutReadinessWindow - layoutRetryDelay) {
+    if (attempt < 19 && elapsed() < layoutReadinessWindow - layoutRetryDelay) {
       await Future<void>.delayed(layoutRetryDelay);
     }
   }

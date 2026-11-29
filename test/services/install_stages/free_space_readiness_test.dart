@@ -139,6 +139,23 @@ void main() {
     );
     expect(runner.commandLog, hasLength(3));
   });
+  test('a hung last probe cannot outlive the readiness window', () async {
+    final runner = ProbeRunner();
+    for (var n = 0; n < 20; n++) {
+      response(runner, code: -124, raw: '');
+    }
+    Duration spent() =>
+        runner.timeouts.fold(Duration.zero, (sum, value) => sum + value!);
+    expect(
+      await waitForFreeSpaceLayout(
+        context(runner, f.IdentitySession(runner)),
+        monotonicElapsed: spent,
+      ),
+      isNull,
+    );
+    expect(runner.timeouts.length, greaterThan(1));
+    expect(spent(), layoutReadinessWindow);
+  });
   for (final failAt in [1, 2]) {
     test('device change at identity check $failAt rejects readiness', () async {
       final runner = ProbeRunner();

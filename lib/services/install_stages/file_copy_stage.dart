@@ -194,7 +194,16 @@ class FileCopyStage {
     Future<bool> action() async {
       for (var attempt = 0; ; attempt++) {
         final code = await _rsyncExitCode(ctx, args, sample);
-        if (code != 24 || attempt >= vanishedRetries) return code == 0;
+        final outcome = code == null
+            ? 'rsync başlatılamadı'
+            : 'rsync çıkış kodu $code';
+        ctx.log('$operation (deneme ${attempt + 1}): $outcome');
+        if (code != 24 || attempt >= vanishedRetries) {
+          if (code != 0) {
+            ctx.log('HATA: $operation başarısız; son durum: $outcome');
+          }
+          return code == 0;
+        }
         ctx.log(
           'UYARI: Kopyalama sırasında kaynak dosyalar silindi; '
           'aktarım tekrarlanıyor (${attempt + 1}/$vanishedRetries).',

@@ -40,11 +40,9 @@ Future<CreatedFreeSpaceLayout?> waitForFreeSpaceLayout(
         approved.plan.snapshot.device.path,
         commit: true,
       );
-      if (elapsed() >= layoutReadinessWindow) return null;
-      final layout = await readCreatedFreeSpaceLayout(
-        ctx,
-        timeout: layoutProbeTimeout,
-      );
+      final timeout = boundedProbeTimeout(elapsed());
+      if (timeout == null) return null;
+      final layout = await readCreatedFreeSpaceLayout(ctx, timeout: timeout);
       if (layout == null || elapsed() >= layoutReadinessWindow) {
         return null;
       }
@@ -60,8 +58,7 @@ Future<CreatedFreeSpaceLayout?> waitForFreeSpaceLayout(
     } catch (_) {
       return null;
     }
-    if (attempt < 19 &&
-        elapsed() < layoutReadinessWindow - layoutRetryDelay) {
+    if (attempt < 19 && elapsed() < layoutReadinessWindow - layoutRetryDelay) {
       await Future<void>.delayed(layoutRetryDelay);
     }
   }

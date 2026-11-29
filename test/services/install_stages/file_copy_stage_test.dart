@@ -252,6 +252,55 @@ void main() {
     expect((await stage.execute(context(fake))).success, isFalse);
     expect(rsyncs(fake), hasLength(2));
   });
+  test(
+    'the rsync exit code of every attempt is logged, nothing else',
+    () async {
+      final fake = healthyRunner();
+      for (final code in [24, 23]) {
+        fake.addResponseForCommand(
+          'rsync',
+          exitCode: code,
+          stdout: 'home/secret-name-$code',
+          stderr: 'rsync: fixture-secret-$code',
+        );
+      }
+      final logs = <String>[];
+      final result = await stage.execute(context(fake, logs: logs));
+      expect(result.success, isFalse);
+      final lines = logs.where((l) => l.contains('rsync çıkış kodu')).toList();
+      expect(lines, hasLength(3));
+      expect(lines[0], contains('copy.main (deneme 1): rsync çıkış kodu 24'));
+      expect(lines[1], contains('copy.main (deneme 2): rsync çıkış kodu 23'));
+      expect(lines[2], contains('copy.main başarısız'));
+      expect(lines[2], contains('rsync çıkış kodu 23'));
+      expect(
+        '${result.message}\n${logs.join('\n')}',
+        isNot(contains('secret')),
+      );
+    },
+  );
+  test('an rsync that cannot start is logged as such', () async {
+    final fake = healthyRunner()
+      ..addResponseForCommand('rsync', exitCode: 24, started: false);
+    final logs = <String>[];
+    final result = await stage.execute(context(fake, logs: logs));
+    expect(result.success, isFalse);
+    expect(
+      logs.join('\n'),
+      contains('copy.main (deneme 1): rsync başlatılamadı'),
+    );
+  });
+  test('the EFI rsync exit code is logged too', () async {
+    final logs = <String>[];
+    expect(
+      (await stage.execute(context(healthyRunner(), logs: logs))).success,
+      isTrue,
+    );
+    expect(
+      logs.join('\n'),
+      contains('copy.efi (deneme 1): rsync çıkış kodu 0'),
+    );
+  });
   test('progress never goes backwards across an exit 24 retry', () async {
     String line(int bytes) =>
         '  $bytes 20% 1.00MB/s 0:00:12 (xfr#1, to-chk=3/10)\r';

@@ -110,19 +110,69 @@ void main() {
       '/dev/vda',
     ]);
   });
-  test('readiness bounds leave room for a retry', () {
-    expect(layoutProbeTimeout, const Duration(seconds: 30));
-    expect(layoutReadinessWindow, const Duration(seconds: 75));
-  });
-  test('the GPT probe tolerates a slow loaded disk but stays bounded', () async {
+  test('a hung last probe cannot outlive the readiness window', () async {
+    // Each probe uses up exactly the timeout it was given, like a hung one.
     final runner = FakeCommandRunner(defaultSuccess: false);
-    response(runner);
-    expect(
-      await waitForFullDiskLayout(context(runner, IdentitySession(runner))),
-      true,
+    for (var n = 0; n < 20; n++) {
+      response(runner, code: -124, raw: '');
+    }
+    Duration spent() => runner.commandLog.fold(
+      Duration.zero,
+      (sum, command) => sum + command.timeout!,
     );
-    expect(runner.commandLog.single.timeout, const Duration(seconds: 30));
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, IdentitySession(runner)),
+        monotonicElapsed: spent,
+      ),
+      false,
+    );
+    expect(runner.commandLog.length, greaterThan(1));
+    expect(spent(), layoutReadinessWindow);
   });
+  test('no probe starts with less than a millisecond left', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    var elapsed = Duration.zero;
+    final session = IdentitySession(runner)
+      ..onValidate = (_) =>
+          elapsed = layoutReadinessWindow - const Duration(microseconds: 1);
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, session),
+        monotonicElapsed: () => elapsed,
+      ),
+      false,
+    );
+    expect(runner.commandLog, isEmpty);
+  });
+  test('time spent in an identity check shortens the probe', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    response(runner, code: -124, raw: '');
+    var elapsed = Duration.zero;
+    final session = IdentitySession(runner)
+      ..onValidate = (_) =>
+          elapsed += layoutReadinessWindow - const Duration(seconds: 2);
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, session),
+        monotonicElapsed: () => elapsed,
+      ),
+      false,
+    );
+    expect(runner.commandLog.single.timeout, const Duration(seconds: 2));
+  });
+  test(
+    'the GPT probe tolerates a slow loaded disk but stays bounded',
+    () async {
+      final runner = FakeCommandRunner(defaultSuccess: false);
+      response(runner);
+      expect(
+        await waitForFullDiskLayout(context(runner, IdentitySession(runner))),
+        true,
+      );
+      expect(runner.commandLog.single.timeout, const Duration(seconds: 30));
+    },
+  );
   test('a probe that hangs once is retried and can still succeed', () async {
     final runner = FakeCommandRunner(defaultSuccess: false);
     response(runner, code: -124, raw: '');
