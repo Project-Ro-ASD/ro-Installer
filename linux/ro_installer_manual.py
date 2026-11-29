@@ -269,6 +269,19 @@ def probe_layout(path, expected, slots):
     return gpt.probe_device(path,expected,preserve_slots=slots)
 
 
+def mount_id(fd):
+    """Mount an open descriptor lies on.
+
+    st_dev cannot tell: on the live overlay root regular files report another
+    device than directories although no mount boundary is crossed.
+    """
+    with open(f'/proc/self/fdinfo/{fd}') as info:
+        rows = [line.split() for line in info if line.startswith('mnt_id:')]
+    if len(rows) != 1 or len(rows[0]) != 2 or not rows[0][1].isdigit():
+        raise ValueError('Mount identity unavailable')
+    return int(rows[0][1])
+
+
 def source_budget(path, cluster):
     if type(cluster) is not int or not 512 <= cluster <= 1048576 or cluster & (cluster - 1):
         raise ValueError('Unsupported filesystem allocation size')
@@ -289,14 +302,19 @@ def source_budget(path, cluster):
                 if lower in names:
                     raise ValueError('Case-colliding EFI source names')
                 names.add(lower)
-                info = entry.stat(follow_symlinks=False)
-                if info.st_dev != root_device:
-                    raise ValueError('EFI source crosses a mount boundary')
+                handle = os.open(entry.name, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    info = os.fstat(handle)
+                    if mount_id(handle) != root_mount:
+                        raise ValueError('EFI source crosses a mount boundary')
+                finally:
+                    os.close(handle)
                 if stat.S_ISDIR(info.st_mode):
                     child = os.open(entry.name, flags, dir_fd=fd)
                     try:
                         opened = os.fstat(child)
-                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                                or mount_id(child) != root_mount):
                             raise ValueError('EFI source changed during traversal')
                         walk(child, depth + 1)
                     finally:
@@ -313,7 +331,7 @@ def source_budget(path, cluster):
                     raise ValueError('EFI source symlink or special file')
     fd = os.open(path, flags)
     try:
-        root_device = os.fstat(fd).st_dev
+        root_mount = mount_id(fd)
         walk(fd, 0)
     finally:
         os.close(fd)
