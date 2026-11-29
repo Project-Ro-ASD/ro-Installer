@@ -173,6 +173,15 @@ class MountingStage {
     );
   }
 
+  /// Stock Fedora modes (rpm filesystem) of the mount-point directories that
+  /// the installer creates; the root directory itself is fixed after its mount.
+  static const _mountPointModes = {
+    '/home': '0755',
+    '/var/log': '0755',
+    '/var/cache': '0755',
+    '/var/tmp': '1777',
+  };
+
   Future<bool> _mountStandardRoot(StageContext ctx, String rootPart) async {
     if (!await ctx.runCmd(
       'mkdir',
@@ -206,12 +215,15 @@ class MountingStage {
     }
     for (final entry in StandardStorageLayout.subvolumes.entries) {
       final target = entry.value == '/' ? '/mnt' : '/mnt${entry.value}';
-      if (!await ctx.runCmd(
-        'mkdir',
-        ['-p', target],
-        ctx.log,
-        isMock: ctx.isMock,
-      )) {
+      final mode = _mountPointModes[entry.value];
+      // The session runs with umask 077: a bare mkdir would leave 0700.
+      if (mode != null &&
+          !await ctx.runCmd(
+            'mkdir',
+            ['-p', '-m', mode, target],
+            ctx.log,
+            isMock: ctx.isMock,
+          )) {
         return false;
       }
       if (!await _mount(
@@ -220,6 +232,17 @@ class MountingStage {
         ctx.log,
         isMock: ctx.isMock,
       )) {
+        return false;
+      }
+      // A new subvolume root also gets 0700, and rsync copies the live /mnt
+      // (this very root) into the target as /mnt, so fix it before the copy.
+      if (entry.value == '/' &&
+          !await ctx.runCmd(
+            'chmod',
+            ['0755', '/mnt'],
+            ctx.log,
+            isMock: ctx.isMock,
+          )) {
         return false;
       }
     }
@@ -303,6 +326,14 @@ class MountingStage {
     )) {
       return false;
     }
+    if (!await ctx.runCmd(
+      'chmod',
+      ['0555', '/mnt/boot'],
+      ctx.log,
+      isMock: ctx.isMock,
+    )) {
+      return false;
+    }
     return _mount(ctx, [bootPart, '/mnt/boot'], ctx.log, isMock: ctx.isMock);
   }
 
@@ -310,7 +341,7 @@ class MountingStage {
   Future<bool> _mountEfi(StageContext ctx, String efiPart) async {
     if (!await ctx.runCmd(
       'mkdir',
-      ['-p', '/mnt/boot/efi'],
+      ['-p', '-m', '0700', '/mnt/boot/efi'],
       ctx.log,
       isMock: ctx.isMock,
     )) {

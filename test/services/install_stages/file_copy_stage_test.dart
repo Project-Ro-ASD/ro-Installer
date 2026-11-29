@@ -164,6 +164,8 @@ void main() {
         '--exclude=/home/liveuser',
         '--exclude=/boot/loader/entries/*',
         '--exclude=/boot/grub2/grubenv',
+        '--exclude=/boot/vmlinuz-0-rescue-*',
+        '--exclude=/boot/initramfs-0-rescue-*',
         '--exclude=/boot/efi',
         '--exclude=/boot/efi/*',
         '--exclude=/mnt/*',
@@ -575,8 +577,7 @@ void main() {
         final fake = FakeCommandRunner();
         if (phase == 'main') fake.addResponseForCommand('rsync', exitCode: 23);
         if (phase == 'mkdir') {
-          // MountingStage creates the same EFI directory once before copying.
-          fake.addResponse('mkdir', ['-p', '/mnt/boot/efi']);
+          // MountingStage's own mkdir names a mode; this is the copy stage's.
           fake.addResponse('mkdir', ['-p', '/mnt/boot/efi'], exitCode: 1);
         }
         if (phase == 'efi') {

@@ -103,12 +103,50 @@ void main() {
         'mount -o compress=zstd:1,subvol=var_tmp /dev/sda3 /mnt/var/tmp',
         'sh -c $emptyBootMountpointScript'.trim(),
         'mount /dev/sda2 /mnt/boot',
-        'mkdir -p /mnt/boot/efi',
+        'mkdir -p -m 0700 /mnt/boot/efi',
         'mount /dev/sda1 /mnt/boot/efi',
       ].map(lines.indexOf).toList();
       expect(order, isNot(contains(-1)));
       expect(order, List.of(order)..sort());
     });
+    test(
+      'mount points get the stock Fedora modes despite the 077 umask',
+      () async {
+        final fake = FakeCommandRunner();
+        expect(
+          (await const MountingStage().execute(
+            makeContext(Map.of(full), fake),
+          )).success,
+          isTrue,
+        );
+        final lines = fake.commandLog.map((c) => c.commandLine).toList();
+        for (final line in [
+          'chmod 0755 /mnt',
+          'mkdir -p -m 0755 /mnt/home',
+          'mkdir -p -m 0755 /mnt/var/log',
+          'mkdir -p -m 0755 /mnt/var/cache',
+          'mkdir -p -m 1777 /mnt/var/tmp',
+          'chmod 0555 /mnt/boot',
+          'mkdir -p -m 0700 /mnt/boot/efi',
+        ]) {
+          expect(lines, contains(line));
+        }
+        // The live /mnt that rsync copies is the root mount: fix it before /boot.
+        expect(
+          lines.indexOf('chmod 0755 /mnt'),
+          lessThan(lines.indexOf('mount /dev/sda2 /mnt/boot')),
+        );
+        expect(
+          lines.indexOf('chmod 0555 /mnt/boot'),
+          lessThan(lines.indexOf('mount /dev/sda2 /mnt/boot')),
+        );
+        expect(
+          lines.where((l) => l.startsWith('mkdir -p /mnt/')),
+          isEmpty,
+          reason: 'no mount point is made with the bare umask',
+        );
+      },
+    );
     test('a non-empty /boot directory stops before any /boot mount', () async {
       final fake = FakeCommandRunner()
         ..addResponse('sh', ['-c', emptyBootMountpointScript], exitCode: 1);
