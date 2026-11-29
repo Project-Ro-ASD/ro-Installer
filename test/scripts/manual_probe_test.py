@@ -129,6 +129,180 @@ class AdmissionTests(unittest.TestCase):
                 os.close(lease)
 
 
+def candidates_request():
+    s = fixture()['snapshot']
+    return {'protocolVersion': 2, 'operation': 'describe-manual-candidates', 'disk': s['device']['path'],
+            'expectedDevice': {k: v for k, v in s['device'].items() if k != 'path'},
+            'tableFingerprint': s['tableFingerprint']}
+
+
+def described():
+    """One row per partition of the fixture that a role could use."""
+    rows = [{'number': p['number'], 'state': 'known', 'fileSystem': 'vfat' if p['typeGuid'] == gpt.ESP_TYPE else 'ext4',
+             'label': 'home', 'usable': True} for p in fixture()['snapshot']['partitions']
+            if p['typeGuid'] in (gpt.ESP_TYPE, gpt.LINUX_TYPE) and p['attributesHex'] == '0' * 16]
+    return {'tableFingerprint': fixture()['snapshot']['tableFingerprint'], 'candidates': sorted(rows, key=lambda r: r['number'])}
+
+
+class CandidateSystem(FakeGptSystem):
+    def __init__(self, value=None):
+        super().__init__(); self.snapshot = fixture()['snapshot']; self.value = value or described()
+
+    def gpt_snapshot(self, device, candidates=False):
+        return copy.deepcopy(self.value if candidates else self.snapshot)
+
+
+class CandidateDescriptionTests(unittest.TestCase):
+    def error(self, code, action, *args):
+        with self.assertRaises(helper.HelperError) as caught: action(*args)
+        self.assertEqual(caught.exception.code, code)
+
+    def parse(self, value=None, version=2):
+        return helper.parse_request(json.dumps(value or candidates_request()).encode(), version)
+
+    def handle(self, value=None, request=None):
+        system = CandidateSystem(value)
+        with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock'), \
+             mock.patch.object(helper, 'run_backend') as backend:
+            try: return helper.handle(self.parse(request), system)
+            finally:
+                backend.assert_not_called(); self.assertFalse(hasattr(system, 'lease_fd'))
+
+    def test_request_is_strict_v2_and_carries_no_choice_or_authority(self):
+        self.assertEqual(self.parse().operation, 'describe-manual-candidates')
+        for patch in [{'number': 2}, {'esp': choices()['esp']}, {'confirmedPlan': {}}, {'confirmDestructive': True},
+                      {'tableFingerprint': 'x'}, {'tableFingerprint': None}, {'expectedDevice': {}}, {'disk': '/dev/../vda'}]:
+            self.error('INVALID_REQUEST', self.parse, {**candidates_request(), **patch})
+        for missing in ('expectedDevice', 'tableFingerprint', 'disk'):
+            self.error('INVALID_REQUEST', self.parse, {k: v for k, v in candidates_request().items() if k != missing})
+        self.error('INVALID_REQUEST', self.parse, {**candidates_request(), 'protocolVersion': 1}, 1)
+
+    def test_rows_are_returned_for_exactly_the_possible_targets(self):
+        self.assertEqual(self.handle(), {'candidates': described()['candidates']})
+        self.assertGreater(len(described()['candidates']), 1)
+
+    def test_stale_device_or_table_is_refused(self):
+        self.error('DEVICE_CHANGED', self.handle, None, {**candidates_request(), 'tableFingerprint': 'b' * 64})
+        self.error('DEVICE_CHANGED', self.handle, None,
+                   {**candidates_request(), 'expectedDevice': {**candidates_request()['expectedDevice'], 'diskSequence': 12}})
+        self.error('DEVICE_CHANGED', self.handle, {**described(), 'tableFingerprint': 'b' * 64})
+
+    def test_malformed_worker_rows_never_leave_the_helper(self):
+        def first(**patch):
+            value = described(); value['candidates'][0].update(patch); return value
+        def rows(change):
+            value = described(); change(value['candidates']); return value
+        for value in [first(number=True), first(number=999), first(state='mounted'), first(state='empty'), first(state='unknown'),
+                      first(fileSystem=None), first(fileSystem='x' * 21), first(fileSystem='a b'), first(label=''), first(label='x' * 25),
+                      first(label='a\nb'), first(label='a\u202eb'), first(label=1), first(usable=1), first(extra=1),
+                      first(fileSystem='ext4'), first(state='empty', fileSystem=None, label=None),
+                      rows(lambda r: r.pop()), rows(lambda r: r.append(dict(r[0]))), rows(lambda r: r.reverse()),
+                      {**described(), 'snapshot': {}}, {'candidates': []}, {**described(), 'candidates': {}}]:
+            self.error('AMBIGUOUS_TOPOLOGY', self.handle, value)
+
+    def test_worst_case_answer_fits_every_transport_limit(self):
+        rows = [{'number': 4065 + n, 'state': 'unknown', 'fileSystem': 'x' * 20, 'label': '\u6f22' * 24, 'usable': False} for n in range(32)]
+        raw = json.dumps({'tableFingerprint': 'a' * 64, 'candidates': rows}, separators=(',', ':'))
+        self.assertLessEqual(len(raw.encode()), 8191)
+        out = json.dumps({'protocolVersion': 2, 'operation': 'describe-manual-candidates', 'ok': True, 'candidates': rows, 'type': 'result'}, separators=(',', ':'))
+        self.assertLessEqual(len(out.encode()) + 1, helper.MAX_MESSAGE_BYTES)
+
+    def test_worker_transport_uses_its_own_read_only_mode_and_the_lease(self):
+        system = helper.System()
+        device = helper.Device('/dev/vda', '252:0', fixture()['snapshot']['device']['size'], 11, '/sys/mock/vda')
+        with tempfile.TemporaryDirectory() as td:
+            lease = os.open(Path(td) / 'lease', os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                system.lease_fd = lease; stub = Path(td) / 'worker.py'
+                stub.write_text("import os,sys\nos.fstat(int(os.environ['RO_INSTALLER_LEASE_FD']))\n"
+                                f"assert sys.argv[1:3]==['--candidates','/dev/vda'] and len(sys.argv)==4\nprint({json.dumps(described())!r})\n")
+                with mock.patch.object(helper, 'MANUAL_ARGV', (sys.executable, '-I', str(stub))):
+                    self.assertEqual(system.gpt_snapshot(device, candidates=True), described())
+                    stub.write_text("print('X'*9000)\n")
+                    self.error('AMBIGUOUS_TOPOLOGY', lambda: system.gpt_snapshot(device, candidates=True))
+                    self.error('INVALID_REQUEST', lambda: system.gpt_snapshot(device, manual_roles=choices(), candidates=True))
+            finally: os.close(lease)
+
+    def describe(self, prepare, part=None, **patches):
+        """Runs the real tools on a regular file; no device is involved."""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'part.img'
+            with path.open('wb') as stream: stream.truncate(patches.pop('size', 64) * 1048576)
+            prepare(path); before = path.read_bytes()[:1048576]
+            local_os = SimpleNamespace(**vars(os))
+            local_os.open = lambda name, flags: os.open(name, flags & ~os.O_EXCL)
+            with mock.patch.object(worker, 'os', local_os), \
+                 mock.patch.object(worker, 'partition_descriptor', return_value=(str(path), '252:1'), **patches):
+                row = worker.describe_candidate(fixture()['snapshot'], part or {'number': 2, 'typeGuid': gpt.LINUX_TYPE})
+            self.assertEqual(path.read_bytes()[:1048576], before)
+            return row
+
+    @staticmethod
+    def tool(*argv):
+        return lambda path: subprocess.run([*argv, str(path)], capture_output=True, check=True, timeout=20)
+
+    def test_real_filesystems_are_described_like_the_admission_decides(self):
+        known = lambda fs, label, usable: {'number': 2, 'state': 'known', 'fileSystem': fs, 'label': label, 'usable': usable}
+        self.assertEqual(self.describe(self.tool('mkfs.ext4', '-q', '-F', '-L', 'home é "x\\')), known('ext4', 'home é "x\\', True))
+        self.assertEqual(self.describe(self.tool('mkfs.ext4', '-q', '-F')), known('ext4', None, True))
+        self.assertEqual(self.describe(self.tool('mkfs.btrfs', '-q', '-f', '-L', 'x' * 60), size=128), known('btrfs', 'x' * 24, True))
+        self.assertEqual(self.describe(self.tool('mkswap')), known('swap', None, False))
+        self.assertEqual(self.describe(self.tool('mkfs.fat', '-F32', '-n', 'ESP')), known('vfat', 'ESP', False))
+        esp = {'number': 2, 'typeGuid': gpt.ESP_TYPE}
+        self.assertEqual(self.describe(self.tool('mkfs.fat', '-F32', '-n', 'ESP'), esp), known('vfat', 'ESP', True))
+        self.assertEqual(self.describe(self.tool('mkfs.fat', '-F16'), esp), known('vfat', None, False))
+        self.assertEqual(self.describe(self.tool('mkfs.ext4', '-q', '-F'), esp), known('ext4', None, False))
+        self.assertEqual(self.describe(lambda path: None), {'number': 2, 'state': 'empty', 'fileSystem': None, 'label': None, 'usable': False})
+
+    def test_hostile_labels_are_cleaned(self):
+        row = self.describe(self.tool('mkfs.btrfs', '-q', '-f', '-L', 'a\tb\u202ec\u2028ID_FS_LABEL_ENC=z\U0001f600'), size=128)
+        self.assertEqual(row['label'], 'abcID_FS_LABEL_ENC=z')
+        self.assertIsNone(self.describe(self.tool('mkfs.btrfs', '-q', '-f', '-L', '\u202e\u200b'), size=128)['label'])
+
+    def test_any_doubt_becomes_unknown_and_unusable(self):
+        unknown = {'number': 2, 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
+        part = {'number': 2, 'typeGuid': gpt.LINUX_TYPE}
+        for error in (ValueError(), OSError(16, 'busy'), subprocess.TimeoutExpired('x', 1)):
+            with mock.patch.object(worker, 'partition_descriptor', side_effect=error):
+                self.assertEqual(worker.describe_candidate({}, part), unknown)
+        # The identity changes between the check before and the one after reading.
+        ok = ('/dev/null', '252:1')
+        with mock.patch.object(worker, 'partition_descriptor', side_effect=[ok, ok, ValueError()]), \
+             mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), \
+             mock.patch.object(worker, 'run_probe', return_value=b'TYPE=ext4\nUSAGE=filesystem\n'):
+            self.assertEqual(worker.describe_candidate({}, part), unknown)
+        for raw in (b'PTTYPE=gpt\n', b'TYPE=a b\n', b'TYPE=' + b'x' * 21 + b'\n', b'junk', b'\xff'):
+            with mock.patch.object(worker, 'partition_descriptor', return_value=ok), \
+                 mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), \
+                 mock.patch.object(worker, 'run_probe', return_value=raw):
+                self.assertEqual(worker.describe_candidate({}, part), unknown)
+
+    def test_multi_device_btrfs_is_shown_but_not_usable(self):
+        def probe(kind, fd, inherited, uuid=None):
+            if kind == 'btrfs-super': raise ValueError('two devices')
+            return b'TYPE=btrfs\nUSAGE=filesystem\n' if kind == 'signature' else b'ID_FS_LABEL_ENC=data\n'
+        with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/null', '252:1')), \
+             mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), mock.patch.object(worker, 'run_probe', side_effect=probe):
+            self.assertEqual(worker.describe_candidate({}, {'number': 2, 'typeGuid': gpt.LINUX_TYPE}),
+                             {'number': 2, 'state': 'known', 'fileSystem': 'btrfs', 'label': 'data', 'usable': False})
+
+    def test_only_possible_targets_are_opened_and_the_table_is_read_again(self):
+        source = fixture()['snapshot']; device = source['device']; want = described()
+        seen = []
+        def describe(snapshot, part):
+            seen.append(part['number']); return next(r for r in want['candidates'] if r['number'] == part['number'])
+        with mock.patch.object(worker, 'probe_device', return_value=source) as probe, mock.patch.object(worker, 'describe_candidate', side_effect=describe):
+            self.assertEqual(worker.probe_candidates('/dev/vda', device), want)
+            self.assertEqual(probe.call_count, 2)
+        self.assertEqual(seen, [r['number'] for r in want['candidates']])
+        with mock.patch.object(worker, 'probe_device', side_effect=[source, {**source, 'tableFingerprint': 'b' * 64}]), \
+             mock.patch.object(worker, 'describe_candidate', side_effect=describe):
+            with self.assertRaises(ValueError): worker.probe_candidates('/dev/vda', device)
+        with mock.patch.object(worker, 'probe_device', return_value=source), mock.patch.object(worker, 'describe_candidate', side_effect=describe), \
+             mock.patch.object(worker.time, 'monotonic', side_effect=[0, 0, worker.CANDIDATES_TIMEOUT + 1]):
+            with self.assertRaises(ValueError): worker.probe_candidates('/dev/vda', device)
+
+
 class ThreeRolePlanTests(unittest.TestCase):
     G = 1024**3 // 512
 

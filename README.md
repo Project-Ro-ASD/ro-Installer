@@ -478,7 +478,19 @@ The fixed `blkid -p -o export` child receives the verified descriptor through
 4096-byte combined output cap. Only unambiguous FAT32 ESPs and Btrfs/ext4/XFS
 root filesystems are eligible; encrypted, RAID/LVM, missing and ambiguous
 signatures fail closed. Newly planned partitions need no existing filesystem.
-Raw labels, UUIDs and probe diagnostics remain inside the worker.
+UUIDs and probe diagnostics remain inside the worker, as do labels during
+validation and installation.
+
+`describe-manual-candidates` (v2 only) accepts `disk`, `expectedDevice` and
+`tableFingerprint` and returns one display row for every partition a manual role
+could use: `number`, `state` (`known`, `empty` or `unknown`), `fileSystem`,
+`label` and `usable`. The same worker reads them through the same verified
+descriptors and reads the GPT again afterwards. Labels are untrusted disk
+content: at most 24 printable characters, without control or direction
+characters. `usable` repeats the filesystem decision of the admission probe, so
+the editor does not offer a partition that the helper would refuse; it is never
+part of a plan and authorizes nothing. Any reading problem is `unknown` and not
+usable; a changed device or table fails the whole request.
 
 Both GPT copies and kernel geometry are reprobed after filesystem checks, and
 the helper rechecks the whole device before returning. The GPT reader retains

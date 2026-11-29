@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """Bounded, read-only manual role eligibility worker. No installation API."""
+import contextlib
 import fcntl
 import importlib.util
 import json
@@ -12,8 +13,13 @@ import struct
 import subprocess
 import sys
 import time
+import unicodedata
 
 FILESYSTEM_TIMEOUT = 2
+CANDIDATES_TIMEOUT = 15
+MAX_LABEL = 24
+LINUX_FILESYSTEMS = {'btrfs', 'ext4', 'xfs'}
+ROLE_SIGNATURES = {'esp': {'vfat'}, 'boot': LINUX_FILESYSTEMS, 'root': LINUX_FILESYSTEMS}
 EFI_SOURCE = '/boot/efi/EFI/fedora'
 ESP_MOUNT_TARGETS = {'/mnt/.ro-installer-esp-probe', '/mnt/.ro-installer-esp-stage'}
 sys.dont_write_bytecode = True
@@ -24,8 +30,11 @@ probe_device = gpt.probe_device
 manual_plan = gpt.manual_plan
 
 
-def parse_blkid(raw):
-    # Export labels and UUIDs never leave the worker. Keep only filesystem class.
+class NoSignature(ValueError):
+    """blkid read the partition and recognised nothing on it."""
+
+
+def blkid_fields(raw):
     if len(raw) > 4096:
         raise ValueError('Filesystem probe output limit')
     fields = {}
@@ -34,6 +43,12 @@ def parse_blkid(raw):
         if not separator or not re.fullmatch('[A-Z_0-9]+', key) or key in fields:
             raise ValueError('Invalid filesystem probe')
         fields[key] = value
+    return fields
+
+
+def parse_blkid(raw):
+    # Admission keeps only the filesystem class, never a label or UUID.
+    fields = blkid_fields(raw)
     if fields.get('USAGE') != 'filesystem' or fields.get('TYPE') not in {'vfat', 'btrfs', 'ext4', 'xfs'}:
         raise ValueError('Unsupported or ambiguous filesystem')
     if fields['TYPE'] == 'vfat' and fields.get('VERSION') != 'FAT32':
@@ -69,6 +84,8 @@ def run_probe(kind, fd, inherited, uuid=None):
     node = '/proc/self/fd/' + str(fd)
     commands = {
         'signature': ('/usr/sbin/blkid', '-p', '-o', 'export', '--', node),
+        # Export mode encodes labels lossily; only this one is reversible.
+        'label': ('/usr/sbin/blkid', '-p', '-o', 'udev', '--', node),
         'fat-check': ('/usr/sbin/fsck.fat', '-n', node),
         'btrfs-super': ('/usr/bin/btrfs', 'inspect-internal', 'dump-super', '--super', '0', node),
     }
@@ -78,11 +95,11 @@ def run_probe(kind, fd, inherited, uuid=None):
         argv = ('/usr/sbin/blkid', '-c', '/dev/null', '-t', 'UUID=' + uuid, '-o', 'device')
     else:
         argv = commands[kind]
-    limit = 4096 if kind == 'signature' else 65536
+    limit = 4096 if kind in ('signature', 'label') else 65536
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         close_fds=True, pass_fds=inherited, env={'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'})
     output = bytearray(); total = 0; streams = [process.stdout, process.stderr]
-    deadline = time.monotonic() + (FILESYSTEM_TIMEOUT if kind == 'signature' else 8)
+    deadline = time.monotonic() + (FILESYSTEM_TIMEOUT if kind in ('signature', 'label') else 8)
     try:
         while streams:
             remaining = deadline - time.monotonic()
@@ -95,7 +112,10 @@ def run_probe(kind, fd, inherited, uuid=None):
                     raise ValueError('Filesystem probe output limit')
                 if not chunk: streams.remove(stream)
                 elif stream is process.stdout: output.extend(chunk)
-        if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
+        status = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        if kind == 'signature' and status == 2 and not output:
+            raise NoSignature()
+        if status != 0:
             raise ValueError('Filesystem probe failed or found inconsistency')
         return bytes(output)
     finally:
@@ -116,7 +136,9 @@ def require_single_btrfs(raw):
         raise ValueError('Only a healthy non-seeding single-device Btrfs root is supported')
 
 
-def probe_filesystem(snapshot, binding, *, admission=False):
+@contextlib.contextmanager
+def opened_partition(snapshot, binding):
+    """Read-only and exclusive; identity is checked before and after the body."""
     path, number = partition_descriptor(snapshot, binding)
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_EXCL)
     try:
@@ -127,6 +149,15 @@ def probe_filesystem(snapshot, binding, *, admission=False):
         if lease is not None:
             lease_fd = int(lease); os.fstat(lease_fd)
             inherited += (lease_fd,)
+        yield path, fd, inherited
+        if partition_descriptor(snapshot, binding, fd) != (path, number):
+            raise ValueError('Partition changed during probe')
+    finally:
+        os.close(fd)
+
+
+def probe_filesystem(snapshot, binding, *, admission=False):
+    with opened_partition(snapshot, binding) as (path, fd, inherited):
         raw = run_probe('signature', fd, inherited)
         result = parse_blkid(raw)
         if admission and binding['mountPoint'] == '/boot/efi' and not binding['formatOnInstall']:
@@ -139,11 +170,66 @@ def probe_filesystem(snapshot, binding, *, admission=False):
                 raise ValueError('Reusable ESP UUID is ambiguous')
         if admission and result == 'btrfs':
             require_single_btrfs(run_probe('btrfs-super', fd, inherited))
-        if partition_descriptor(snapshot, binding, fd) != (path, number):
-            raise ValueError('Partition changed during probe')
         return result
-    finally:
-        os.close(fd)
+
+
+def clean_label(raw):
+    """Short printable text for display, or None. Untrusted disk content."""
+    rows = [line.partition('=')[2] for line in raw.decode('utf-8', errors='replace').split('\n') if line.startswith('ID_FS_LABEL_ENC=')]
+    if len(rows) != 1:
+        return None
+    data = re.sub(rb'\\x([0-9a-f]{2})', lambda m: bytes.fromhex(m[1].decode()), rows[0].encode())
+    text = unicodedata.normalize('NFC', data.decode('utf-8', errors='replace'))
+    # No controls, joiners or direction overrides; BMP only, as JSON escapes
+    # count against a bounded answer.
+    text = ''.join(c for c in text if ord(c) < 0x10000 and (c == ' ' or unicodedata.category(c)[0] in 'LNPS'))
+    return text.strip()[:MAX_LABEL].strip() or None
+
+
+def describe_candidate(snapshot, part):
+    """What is on one partition, for display. Authorizes nothing: `usable` only
+    repeats what the admission probe would decide about the filesystem."""
+    unknown = {'number': part['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
+    try:
+        with opened_partition(snapshot, part) as (_, fd, inherited):
+            try:
+                raw = run_probe('signature', fd, inherited)
+            except NoSignature:
+                found = dict(unknown, state='empty')
+            else:
+                kind = blkid_fields(raw).get('TYPE', '')
+                if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind):
+                    raise ValueError('Unknown content')
+                found = dict(unknown, state='known', fileSystem=kind)
+                try:
+                    found['label'] = clean_label(run_probe('label', fd, inherited))
+                except (ValueError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    signature = parse_blkid(raw)
+                    if signature == 'btrfs':
+                        require_single_btrfs(run_probe('btrfs-super', fd, inherited))
+                    role = 'esp' if part['typeGuid'] == gpt.ESP_TYPE else 'root'
+                    found['usable'] = signature in ROLE_SIGNATURES[role]
+                except (ValueError, subprocess.TimeoutExpired):
+                    pass
+        return found
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return unknown
+
+
+def probe_candidates(path, expected):
+    deadline = time.monotonic() + CANDIDATES_TIMEOUT
+    snapshot = probe_device(path, expected)
+    rows = []
+    for part in sorted(snapshot['partitions'], key=lambda row: row['number']):
+        if part['typeGuid'] in gpt.ROLE_TYPES.values() and part['attributesHex'] == '0' * 16:
+            if time.monotonic() > deadline:
+                raise ValueError('Candidate probe deadline')
+            rows.append(describe_candidate(snapshot, part))
+    if probe_device(path, expected) != snapshot:
+        raise ValueError('GPT changed during candidate probe')
+    return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
 
 
 def probe_manual(path, expected, choices, *, admission=False):
@@ -153,8 +239,7 @@ def probe_manual(path, expected, choices, *, admission=False):
         binding = plan[role]
         if binding['source'] == 'existing':
             fs = probe_filesystem(snapshot, binding, admission=True) if admission else probe_filesystem(snapshot, binding)
-            allowed = {'vfat'} if role == 'esp' else {'btrfs', 'ext4', 'xfs'}
-            if fs not in allowed:
+            if fs not in ROLE_SIGNATURES[role]:
                 raise ValueError('Filesystem does not match selected role')
     if probe_device(path, expected) != snapshot:
         raise ValueError('GPT changed during filesystem eligibility probe')
@@ -258,6 +343,8 @@ def main():
             result={**budget,'availableBytes':available,'sufficient':available>=budget['requiredBytes']}
         elif len(sys.argv)==5 and sys.argv[1]=='--admit':
             result=probe_manual(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),admission=True)
+        elif len(sys.argv)==4 and sys.argv[1]=='--candidates':
+            result=probe_candidates(sys.argv[2],json.loads(sys.argv[3]))
         elif len(sys.argv)==4 and sys.argv[1]=='--efi-budget':
             result=mounted_esp_budget(sys.argv[2],sys.argv[3])
         elif len(sys.argv)==5 and sys.argv[1]=='--layout':

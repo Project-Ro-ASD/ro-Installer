@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 
 
@@ -43,7 +44,7 @@ STAGE_KEYS = (
     "install_stage_post_validation", "install_stage_cleanup",
 )
 OPERATIONS = frozenset({"audit-live", "probe-disk", "install-full-disk"})
-V2_READ_OPERATIONS = frozenset({'probe-systems','probe-free-space','validate-free-space-plan','validate-manual-plan','assess-ntfs-shrink','prepare-ntfs-shrink'})
+V2_READ_OPERATIONS = frozenset({'probe-systems','probe-free-space','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink'})
 V2_INSTALL_OPERATIONS = frozenset({'install-free-space','install-manual'})
 GPT_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_gpt.py','--probe')
 MANUAL_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py')
@@ -162,6 +163,8 @@ def parse_request(raw, version=1):
         allowed.add("disk")
     if operation == 'validate-free-space-plan':
         allowed.update({'expectedDevice','tableFingerprint','selectedExtent'})
+    if operation == 'describe-manual-candidates':
+        allowed.update({'expectedDevice','tableFingerprint'})
     if operation == 'validate-manual-plan':
         allowed.update({'expectedDevice','tableFingerprint','esp','boot','root'})
     if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
@@ -200,7 +203,7 @@ def parse_request(raw, version=1):
         if (data["partitionMethod"] != "full" or data["fileSystem"] != "btrfs"
                 or data["confirmDestructive"] is not True):
             fail("INVALID_REQUEST", "Only explicitly confirmed full/Btrfs installation is supported.")
-    if operation in ('install-full-disk','install-free-space','install-manual','validate-free-space-plan','validate-manual-plan','assess-ntfs-shrink','prepare-ntfs-shrink'):
+    if operation in ('install-full-disk','install-free-space','install-manual','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink'):
         expected = data["expectedDevice"]
         if (not isinstance(expected, dict)
                 or set(expected) != {"majorMinor", "size", "diskSequence"}
@@ -260,6 +263,10 @@ def parse_request(raw, version=1):
                 raise ValueError()
         except (ValueError, TypeError, KeyError):
             fail('INVALID_REQUEST', 'Invalid manual role choices.')
+    if operation == 'describe-manual-candidates':
+        fingerprint = data['tableFingerprint']
+        if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
+            fail('INVALID_REQUEST', 'Invalid source fingerprint.')
     ntfs_choices = observed_fingerprint = None
     if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
         fingerprint = data['tableFingerprint']
@@ -400,6 +407,32 @@ def refuse_occupied_esp(scan, disk, number, guid):
         fail('INVALID_REQUEST', 'ESP contains another operating system.')
     if any(row['disk'] == disk and row['partitionNumber'] == number for row in scan['unreadable']):
         fail('INVALID_REQUEST', 'ESP could not be inspected and cannot be formatted.')
+
+
+def normalize_manual_candidates(value, snapshot):
+    """Display rows for exactly the partitions a manual role could use."""
+    module = gpt_module()
+    types = {p['number']: p['typeGuid'] for p in snapshot['partitions']
+             if p['typeGuid'] in module.ROLE_TYPES.values() and p['attributesHex'] == '0' * 16}
+    rows = value['candidates']
+    if not isinstance(rows, list) or [row['number'] for row in rows] != sorted(types):
+        raise ValueError('Candidate inventory mismatch')
+    for row in rows:
+        kind, label = row['fileSystem'], row['label']
+        if (set(row) != {'number', 'state', 'fileSystem', 'label', 'usable'} or type(row['number']) is not int
+                or type(row['usable']) is not bool or row['state'] not in ('known', 'empty', 'unknown')):
+            raise ValueError('Invalid candidate')
+        if row['state'] != 'known':
+            if kind is not None or label is not None or row['usable']:
+                raise ValueError('Inconsistent candidate')
+            continue
+        usable = {'vfat'} if types[row['number']] == module.ESP_TYPE else {'btrfs', 'ext4', 'xfs'}
+        if (not isinstance(kind, str) or not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind)
+                or row['usable'] and kind not in usable
+                or label is not None and (not isinstance(label, str) or not 1 <= len(label) <= 24
+                    or any(ord(c) > 0xffff or c != ' ' and unicodedata.category(c)[0] not in 'LNPS' for c in label))):
+            raise ValueError('Invalid candidate')
+    return rows
 
 
 def normalize_ntfs_inspection(value, snapshot, source):
@@ -596,8 +629,8 @@ class System:
             except subprocess.TimeoutExpired:pass
             process.stdout.close(); process.stderr.close()
 
-    def gpt_snapshot(self, device, preserve_slots=None, manual_roles=None, layout_slots=None, admit_manual=False, ntfs_layout=None):
-        if sum(value is not None for value in (preserve_slots,manual_roles,layout_slots,ntfs_layout)) > 1:
+    def gpt_snapshot(self, device, preserve_slots=None, manual_roles=None, layout_slots=None, admit_manual=False, ntfs_layout=None, candidates=False):
+        if sum(value is not None for value in (preserve_slots,manual_roles,layout_slots,ntfs_layout)) + candidates > 1:
             fail('INVALID_REQUEST','Conflicting probe modes.')
         if ntfs_layout is not None:
             try:ntfs_layout=gpt_module().normalize_ntfs_layout(ntfs_layout)
@@ -614,8 +647,10 @@ class System:
         if layout_slots is not None:
             if preserve_slots is not None or manual_roles is not None:fail('INVALID_REQUEST','Conflicting probe modes.')
             gpt_args=(*MANUAL_ARGV,'--layout',device.path,json.dumps(device.public(),separators=(',',':')),json.dumps(layout_slots,separators=(',',':')))
+        if candidates:
+            gpt_args=(*MANUAL_ARGV,'--candidates',device.path,json.dumps(device.public(),separators=(',',':')))
         child_env=CHILD_ENV
-        if manual_roles is not None and getattr(self,'lease_fd',None) is not None:
+        if (candidates or manual_roles is not None) and getattr(self,'lease_fd',None) is not None:
             child_env=dict(CHILD_ENV,RO_INSTALLER_LEASE_FD=str(self.lease_fd))
         process=subprocess.Popen(gpt_args,
             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=child_env,close_fds=True,
@@ -635,6 +670,9 @@ class System:
                 fail('AMBIGUOUS_TOPOLOGY','GPT metadata could not be verified.')
             try:
                 value=json.loads(output,object_pairs_hook=unique_object,parse_constant=lambda _:fail('AMBIGUOUS_TOPOLOGY','Invalid GPT number.'))
+                if candidates:
+                    if not isinstance(value,dict) or set(value)!={'tableFingerprint','candidates'}:raise ValueError()
+                    return value
                 if manual_roles is not None:
                     if not isinstance(value,dict) or set(value)!={'snapshot','plan'}:raise ValueError()
                     snapshot=gpt_module().normalize_snapshot(value['snapshot'],device.public())
@@ -1297,6 +1335,15 @@ def handle(request, system, emit=lambda _: None):
                 except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid GPT snapshot.')
                 if request.operation=='probe-free-space':return {'snapshot':snapshot}
                 if snapshot['tableFingerprint']!=request.table_fingerprint:fail('DEVICE_CHANGED','Partition table changed since selection.')
+                if request.operation=='describe-manual-candidates':
+                    described=system.gpt_snapshot(before,candidates=True)
+                    try:
+                        if set(described)!={'tableFingerprint','candidates'}:raise ValueError()
+                        changed=described['tableFingerprint']!=snapshot['tableFingerprint']
+                        rows=None if changed else normalize_manual_candidates(described,snapshot)
+                    except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid candidate description.')
+                    if changed or validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during candidate probe.')
+                    return {'candidates':rows}
                 if request.operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
                     proposal = {'schemaVersion': 1, 'snapshot': snapshot, **request.ntfs_choices}
                     try:
