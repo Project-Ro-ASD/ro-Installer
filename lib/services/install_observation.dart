@@ -20,9 +20,14 @@ class BootReport {
 /// Timings belong to this engine only. No wall-clock arithmetic or raw text.
 /// Every observer call is isolated from installation control flow.
 class InstallObservation {
-  InstallObservation({ObservationSink? sink, int Function()? microseconds})
-    : _sink = sink,
-      _read = microseconds ?? _clock() {
+  InstallObservation({
+    ObservationSink? sink,
+    int Function()? microseconds,
+    this.callerWait = const Duration(milliseconds: 500),
+    this.hardTimeout = const Duration(seconds: 30),
+    this.drainWait = const Duration(seconds: 5),
+  }) : _sink = sink,
+       _read = microseconds ?? _clock() {
     _started = _now();
   }
   static int Function() _clock() {
@@ -49,12 +54,49 @@ class InstallObservation {
   final _stages = <int, int>{};
   final _spans = <String, int>{};
   int _ms(int start) => (_now() - start).clamp(0, 86400000000) ~/ 1000;
-  Future<void> _send(Map<String, dynamic> value) async {
+
+  /// How long one call may hold up the installation, never more.
+  final Duration callerWait;
+
+  /// A request unanswered this long is abandoned for good: it could still land
+  /// later, so nothing after it may be sent without breaking the order.
+  final Duration hardTimeout;
+
+  /// How long finish() waits for earlier events and the outcome to be taken.
+  final Duration drainWait;
+  static const _maxQueued = 256;
+  Future<void> _tail = Future<void>.value();
+  int _queued = 0;
+
+  /// Requests go out strictly one at a time and in order, so the session's
+  /// sequence and span checks stay valid. A slow answer (the session fsyncs
+  /// its summary on stage ends) only delays the callers by [callerWait]; the
+  /// request stays queued and later ones follow once it is answered. Only an
+  /// abandoned request or an overflow loses events: [available] then turns
+  /// false for good, no outcome is sent, and the session records the gap as
+  /// LOG_OBSERVATION_LOST instead of a complete-looking record.
+  Future<void> _send(Map<String, dynamic> value, {bool last = false}) async {
     if (!available || _sink == null) return;
-    try {
-      await _sink(value).timeout(const Duration(milliseconds: 500));
-    } catch (_) {
+    if (_queued >= _maxQueued) {
       available = false;
+      return;
+    }
+    _queued++;
+    final done = _tail.then((_) async {
+      try {
+        if (!available) return;
+        await _sink(value).timeout(hardTimeout);
+      } catch (_) {
+        available = false;
+      } finally {
+        _queued--;
+      }
+    });
+    _tail = done;
+    try {
+      await done.timeout(last ? drainWait : callerWait);
+    } catch (_) {
+      /* still queued; never blocks the installation */
     }
   }
 
@@ -168,7 +210,7 @@ class InstallObservation {
             },
     };
     if (validSchema(outcome, ['object', 'outcome'])) {
-      await _send({'op': 'outcome', 'outcome': outcome});
+      await _send({'op': 'outcome', 'outcome': outcome}, last: true);
     }
   }
 }

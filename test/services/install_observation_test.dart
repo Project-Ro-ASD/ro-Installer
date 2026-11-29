@@ -1,4 +1,5 @@
 import 'package:ro_installer/services/install_preflight.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'package:test/test.dart';
 import 'package:ro_installer/services/install_observation.dart';
@@ -229,5 +230,87 @@ void main() {
     final observer = InstallObservation(sink: (e) async => events.add(e));
     await observer.finish(success: false, primary: null, cleanup: true);
     expect(events.last['outcome']['boot'], isNull);
+  });
+
+  group('slow observation channel', () {
+    const wait = Duration(milliseconds: 20);
+    InstallObservation make(
+      ObservationSink sink, {
+      Duration hard = const Duration(milliseconds: 400),
+    }) => InstallObservation(
+      sink: sink,
+      callerWait: wait,
+      hardTimeout: hard,
+      drainWait: const Duration(milliseconds: 300),
+    );
+
+    test('a late answer does not poison later events or the outcome', () async {
+      final seen = <Map<String, dynamic>>[];
+      var inFlight = 0, maxInFlight = 0;
+      final observer = make((e) async {
+        maxInFlight = ++inFlight > maxInFlight ? inFlight : maxInFlight;
+        if (e['event']?['eventType'] == 'stage.end') {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        }
+        seen.add(e);
+        inFlight--;
+      });
+      await observer.beginStage(6);
+      final slow = Stopwatch()..start();
+      await observer.endStage(6, true);
+      expect(slow.elapsedMilliseconds, lessThan(70));
+      await observer.beginStage(7);
+      await observer.endStage(7, true);
+      await observer.finish(success: true, primary: null, cleanup: true);
+      expect(maxInFlight, 1);
+      expect(seen.map((e) => e['event']?['eventType'] ?? e['op']).toList(), [
+        'stage.start',
+        'stage.end',
+        'stage.start',
+        'stage.end',
+        'span.end',
+        'outcome',
+      ]);
+      expect(observer.available, isTrue);
+    });
+
+    test(
+      'a hung channel loses events, never blocks, sends no outcome',
+      () async {
+        final seen = <Map<String, dynamic>>[];
+        final hang = Completer<void>();
+        final observer = make((e) async {
+          seen.add(e);
+          await hang.future;
+        }, hard: const Duration(milliseconds: 100));
+        final watch = Stopwatch()..start();
+        await observer.beginStage(1);
+        await observer.endStage(1, true);
+        await observer.beginStage(2);
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        await observer.endStage(2, true);
+        await observer.finish(success: true, primary: null, cleanup: true);
+        expect(watch.elapsedMilliseconds, lessThan(900));
+        expect(seen, hasLength(1));
+        expect(seen.any((e) => e['op'] == 'outcome'), isFalse);
+        expect(observer.available, isFalse);
+        hang.complete();
+      },
+    );
+
+    test('a lost event is never followed by a success outcome', () async {
+      var n = 0;
+      final seen = <Map<String, dynamic>>[];
+      final observer = make((e) async {
+        if (++n == 2) throw StateError('transport');
+        seen.add(e);
+      });
+      await observer.beginStage(1);
+      await observer.endStage(1, true);
+      await observer.beginStage(2);
+      await observer.finish(success: true, primary: null, cleanup: true);
+      expect(seen.where((e) => e['op'] == 'outcome'), isEmpty);
+      expect(seen, hasLength(1));
+    });
   });
 }
