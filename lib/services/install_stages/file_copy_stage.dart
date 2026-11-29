@@ -94,15 +94,9 @@ class FileCopyStage {
     final rsyncArgs = mainCopyArguments(dynamicExcludes);
 
     // rsync exit 24 = "some source files vanished" (the live session deletes
-    // temp files while copying). It is accepted for the main copy ONLY, and
-    // only because the required-file verification below still runs; every
-    // other non-zero code (23 partial transfer etc.) stays a failure.
-    if (!await _copy(
-      ctx,
-      'copy.main',
-      rsyncArgs,
-      allowedExitCodes: const [0, 24],
-    )) {
+    // temp files while copying). Re-run the same rsync; only a final exit 0
+    // counts as a complete copy.
+    if (!await _copy(ctx, 'copy.main', rsyncArgs, vanishedRetries: 2)) {
       return StageResult.fail(
         'Ana dosya aktarımı başarısız; eksik veya kısmi kopya kabul edilmedi.',
       );
@@ -179,9 +173,11 @@ class FileCopyStage {
     StageContext ctx,
     String operation,
     List<String> args, {
-    List<int> allowedExitCodes = const [0],
+    int vanishedRetries = 0,
   }) async {
     final observer = ctx.observation;
+    // One parser for every attempt: it drops smaller byte counts, so a retry
+    // (which restarts at 0) can never report progress going backwards.
     final parser = RsyncProgressParser(
       operation == 'copy.main' ? 'main' : 'efi',
     );
@@ -195,45 +191,51 @@ class FileCopyStage {
       }
     }
 
-    if (observer == null) {
-      return _runChecked(
-        ctx,
-        'rsync',
-        args,
-        onOutput: sample,
-        allowedExitCodes: allowedExitCodes,
-      );
+    Future<bool> action() async {
+      for (var attempt = 0; ; attempt++) {
+        final code = await _rsyncExitCode(ctx, args, sample);
+        if (code != 24 || attempt >= vanishedRetries) return code == 0;
+        ctx.log(
+          'UYARI: Kopyalama sırasında kaynak dosyalar silindi; '
+          'aktarım tekrarlanıyor (${attempt + 1}/$vanishedRetries).',
+        );
+      }
     }
-    return observer.span(
-      operation,
-      () => _runChecked(
-        ctx,
+
+    if (observer == null) return action();
+    return observer.span(operation, action, success: (ok) => ok);
+  }
+
+  /// Exit code of one rsync run, or null when it could not be started.
+  /// Raw filenames/stderr can contain secrets, so output only reaches the
+  /// anchored progress parser; callers report a fixed operation failure.
+  Future<int?> _rsyncExitCode(
+    StageContext ctx,
+    List<String> args,
+    void Function(String) onOutput,
+  ) async {
+    try {
+      final result = await ctx.commandRunner.run(
         'rsync',
         args,
-        onOutput: sample,
-        allowedExitCodes: allowedExitCodes,
-      ),
-      success: (ok) => ok,
-    );
+        isMock: ctx.isMock,
+        onLog: (event) => onOutput(event.displayMessage),
+      );
+      return result.started ? result.exitCode : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<bool> _runChecked(
     StageContext ctx,
     String cmd,
-    List<String> args, {
-    void Function(String)? onOutput,
-    List<int> allowedExitCodes = const [0],
-  }) async {
+    List<String> args,
+  ) async {
     try {
       // Raw filenames/stderr can contain secrets. Report only the fixed
       // operation failure above; do not introduce another raw-output channel.
-      return await ctx.runCmd(
-        cmd,
-        args,
-        onOutput ?? (_) {},
-        isMock: ctx.isMock,
-        allowedExitCodes: allowedExitCodes,
-      );
+      return await ctx.runCmd(cmd, args, (_) {}, isMock: ctx.isMock);
     } catch (_) {
       return false;
     }
