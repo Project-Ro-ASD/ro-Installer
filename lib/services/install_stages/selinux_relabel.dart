@@ -1,3 +1,5 @@
+import '../../models/standard_storage_layout.dart';
+import '../mount_session.dart';
 import 'stage_context.dart';
 
 /// How the target gets its SELinux labels. [firstBoot] costs the user one
@@ -16,9 +18,13 @@ final _policyName = RegExp(r'^[a-z][a-z0-9_-]{0,31}$');
 /// proves it with a dry run. Must run after every other write into the target.
 ///
 /// Any doubt (no policy, no tool, failure, a non-empty dry run) leaves the tree
-/// as it is and asks the first boot to relabel instead. selinuxfs is present
-/// because stage 6 binds /sys recursively; without it setfiles is expected to
-/// fail its context checks, which ends in the same fallback.
+/// as it is and asks the first boot to relabel instead.
+///
+/// The dry run alone is not enough: on an SELinux system setfiles skips a mount
+/// without `seclabel` silently, in both passes. So every target mount must have
+/// it first. A missing selinuxfs is no safety net either: setfiles then works
+/// without a complaint. A live system without SELinux has no `seclabel` at all
+/// and therefore takes the fallback.
 ///
 /// Returns null only if the marker could not be written either.
 Future<SelinuxRelabel?> relabelTarget(StageContext ctx) async {
@@ -45,6 +51,25 @@ Future<SelinuxRelabel?> relabelTarget(StageContext ctx) async {
   return ctx.selinuxRelabel = marked ? SelinuxRelabel.firstBoot : null;
 }
 
+/// [table] is /proc/mounts as setfiles reads it inside the target.
+bool _everyTargetMountIsLabelled(String table) {
+  final seen = <String>{};
+  for (final line in table.trimRight().split('\n')) {
+    final fields = line.split(' ');
+    if (fields.length != 6) return false;
+    final target = MountRecord.unescape(fields[1]);
+    if (_excluded.any((path) => VerifiedMountSession.below(target, path))) {
+      continue;
+    }
+    if (!fields[3].split(',').contains('seclabel')) return false;
+    seen.add(target);
+  }
+  return seen.containsAll({
+    ...StandardStorageLayout.subvolumes.values,
+    '/boot',
+  });
+}
+
 /// Null on success, otherwise a fixed reason. Never file names or tool output.
 Future<String?> _relabel(StageContext ctx) async {
   final config = await ctx.commandRunner.run('cat', [
@@ -68,6 +93,17 @@ Future<String?> _relabel(StageContext ctx) async {
     isMock: ctx.isMock,
   )) {
     return 'etiket dosyası yok';
+  }
+  final mounts = await ctx.commandRunner.run(
+    'chroot',
+    ['/mnt', 'cat', '/proc/mounts'],
+    isMock: ctx.isMock,
+    timeout: const Duration(seconds: 30),
+  );
+  if (!mounts.started ||
+      mounts.exitCode != 0 ||
+      !_everyTargetMountIsLabelled(mounts.stdout)) {
+    return 'bağlı dosya sistemlerinin etiket desteği doğrulanamadı';
   }
   List<String> arguments({required bool dryRun}) => [
     '/mnt',

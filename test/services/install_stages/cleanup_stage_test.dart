@@ -45,6 +45,40 @@ const dryRun = [
 ];
 const config = '# comment\nSELINUX=enforcing\nSELINUXTYPE=targeted\n\n';
 
+const mountArgs = ['/mnt', 'cat', '/proc/mounts'];
+const btrfs = 'rw,seclabel,relatime,compress=zstd:1,subvol=/x';
+
+/// What setfiles sees inside the target, ESP and kernel views included.
+String mountTable({
+  Map<String, String> options = const {},
+  List<String> without = const [],
+  List<String> extra = const [],
+}) {
+  final rows = {
+    '/': 'btrfs $btrfs',
+    '/home': 'btrfs $btrfs',
+    '/var/log': 'btrfs $btrfs',
+    '/var/cache': 'btrfs $btrfs',
+    '/var/tmp': 'btrfs $btrfs',
+    '/boot': 'ext4 rw,seclabel,relatime',
+    '/boot/efi': 'vfat rw,relatime,fmask=0077',
+    '/boot/efi/EFI/fedora': 'vfat rw,relatime,fmask=0077',
+    '/proc': 'proc rw,nosuid',
+    '/sys': 'sysfs rw,seclabel,nosuid',
+    '/sys/firmware/efi/efivars': 'efivarfs rw,nosuid',
+    '/dev': 'devtmpfs rw,seclabel,nosuid',
+    '/run': 'tmpfs rw,nosuid',
+    '/tmp': 'tmpfs rw,nosuid',
+  };
+  return [
+    for (final row in rows.entries)
+      if (!without.contains(row.key))
+        '/dev/x ${row.key} ${options[row.key] ?? row.value} 0 0',
+    ...extra,
+    '',
+  ].join('\n');
+}
+
 class RecordingSession extends SimulatedMountSession {
   RecordingSession(this.fake) : super(fake);
   final FakeCommandRunner fake;
@@ -65,6 +99,8 @@ FakeCommandRunner healthy({
   int dryExit = 0,
   String dryOut = '',
   String dryErr = '',
+  String? mounts,
+  int mountsExit = 0,
 }) => FakeCommandRunner(defaultSuccess: false)
   ..addResponse(
     'cat',
@@ -73,6 +109,12 @@ FakeCommandRunner healthy({
     exitCode: configExit,
   )
   ..addResponse('test', ['-s', '/mnt$contexts'], exitCode: contextsExit)
+  ..addResponse(
+    'chroot',
+    mountArgs,
+    stdout: mounts ?? mountTable(),
+    exitCode: mountsExit,
+  )
   ..addResponse(
     'chroot',
     relabel,
@@ -128,6 +170,7 @@ void main() {
     expect(lines, [
       'cat /mnt/etc/selinux/config',
       'test -s /mnt$contexts',
+      'chroot ${mountArgs.join(' ')}',
       'chroot ${relabel.join(' ')}',
       'chroot ${dryRun.join(' ')}',
       'rm -f /mnt/.autorelabel',
@@ -164,6 +207,58 @@ void main() {
     });
   }
 
+  // setfiles skips such a mount without a word and still exits 0.
+  for (final (name, fake) in [
+    ('unreadable', healthy(mountsExit: 1)),
+    ('empty', healthy(mounts: '')),
+    ('malformed', healthy(mounts: '${mountTable()}/dev/x /srv ext4\n')),
+    for (final target in [
+      '/',
+      '/boot',
+      '/home',
+      '/var/log',
+      '/var/cache',
+      '/var/tmp',
+    ]) ...[
+      (
+        '$target without seclabel',
+        healthy(mounts: mountTable(options: {target: 'ext4 rw,relatime'})),
+      ),
+      ('$target not mounted', healthy(mounts: mountTable(without: [target]))),
+    ],
+    (
+      'seclabel only as part of another option',
+      healthy(
+        mounts: mountTable(options: {'/boot': 'ext4 rw,noseclabel,x=seclabel'}),
+      ),
+    ),
+    (
+      'another mount without seclabel',
+      healthy(mounts: mountTable(extra: ['/dev/x /srv xfs rw,relatime 0 0'])),
+    ),
+    (
+      'a name that only starts like an excluded path',
+      healthy(
+        mounts: mountTable(extra: ['/dev/x /boot/efi2 ext4 rw,relatime 0 0']),
+      ),
+    ),
+    (
+      'stacked mount without seclabel',
+      healthy(mounts: mountTable(extra: ['/dev/x /boot ext4 rw,relatime 0 0'])),
+    ),
+  ]) {
+    test('no relabel unless every target mount has labels: $name', () async {
+      final (ok, ctx, session, logs) = await run(fake);
+      expect(ok, true);
+      expect(ctx.selinuxRelabel, SelinuxRelabel.firstBoot);
+      expect(fake.commandLog.any((c) => c.args.contains('setfiles')), false);
+      expect(fake.wasCommandCalled('rm'), false);
+      expect(fake.commandLog.last.commandLine, 'touch /mnt/.autorelabel');
+      expect(session.cleanedAfter, fake.commandLog.length);
+      expect(logs, contains('UYARI'));
+    });
+  }
+
   for (final value in [
     '',
     'SELINUX=enforcing\n',
@@ -193,6 +288,7 @@ void main() {
       final fake = FakeCommandRunner(defaultSuccess: false)
         ..addResponse('cat', ['/mnt/etc/selinux/config'], stdout: config)
         ..addResponse('test', ['-s', '/mnt$contexts'])
+        ..addResponse('chroot', mountArgs, stdout: mountTable())
         ..addResponse('chroot', relabel)
         ..addResponse('chroot', dryRun)
         ..addResponse('rm', ['-f', '/mnt/.autorelabel'], exitCode: 1)
