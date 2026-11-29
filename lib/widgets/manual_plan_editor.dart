@@ -121,7 +121,13 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       'esp',
     ).entries.where((e) => e.key.startsWith('existing:') && e.value.usable);
     if (esp.isNotEmpty) _selected['esp'] = esp.first.key;
-    final open = _roles.where((role) => _selected[role] == null).toList();
+    // An ESP that could not be read may well be the right one: no suggestion.
+    final undecided = _unreadEsp != null;
+    final open = _roles
+        .where(
+          (role) => _selected[role] == null && !(role == 'esp' && undecided),
+        )
+        .toList();
     final total = open.fold(0, (sum, role) => sum + _minMiB(role));
     final left = [
       for (var i = 0; i < _snapshot!.freeExtents.length; i++)
@@ -140,22 +146,50 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     _selected.values.toSet().forEach(_layOutGap);
   }
 
+  /// The line of an ESP that could not be read, while no ESP is chosen.
+  String? get _unreadEsp {
+    if (_selected['esp'] != null) return null;
+    for (final entry in _options('esp').entries) {
+      if (!entry.key.startsWith('existing:')) continue;
+      final number = int.parse(entry.key.split(':').last);
+      if (const {
+        ManualCandidateState.unknown,
+        ManualCandidateState.busy,
+      }.contains(_candidates[number]!.state)) {
+        return entry.value.text;
+      }
+    }
+    return null;
+  }
+
   /// Filesystem and label, then why it cannot be chosen if the helper would
   /// refuse it. The label is disk content: isolated, so that its direction
   /// cannot rearrange the rest of the line.
-  String _content(String role, ManualCandidate candidate) => [
-    switch (candidate.state) {
-      ManualCandidateState.known => candidate.fileSystem!,
-      ManualCandidateState.empty => state.t('manual_fs_empty'),
-      ManualCandidateState.unknown ||
-      ManualCandidateState.busy => state.t('manual_fs_unknown'),
-    },
-    if (candidate.label != null) '“\u2068${candidate.label}\u2069”',
-    if (!candidate.usable)
-      state.t('manual_fs_unusable', {
-        'types': role == 'esp' ? 'FAT32' : 'ext4, XFS, Btrfs',
-      }),
-  ].join(' · ');
+  String _content(String role, ManualCandidate candidate) {
+    final fileSystem = candidate.fileSystem;
+    final unsupported = state.t('manual_fs_unusable', {
+      'types': role == 'esp' ? 'FAT32' : 'ext4, XFS, Btrfs',
+    });
+    return [
+      ...switch (candidate.state) {
+        ManualCandidateState.known => [fileSystem!],
+        ManualCandidateState.empty => [state.t('manual_fs_empty'), unsupported],
+        ManualCandidateState.unknown => [
+          state.t('manual_fs_unknown'),
+          state.t('manual_fs_unverified'),
+        ],
+        ManualCandidateState.busy => [state.t('manual_fs_busy')],
+      },
+      if (candidate.label != null) '“\u2068${candidate.label}\u2069”',
+      if (fileSystem != null && !candidate.usable)
+        switch (fileSystem) {
+          // The type is right; the admission probe still says no.
+          'btrfs' when role != 'esp' => state.t('manual_fs_multi'),
+          'ext4' || 'xfs' when role != 'esp' => state.t('manual_fs_unverified'),
+          _ => unsupported,
+        },
+    ].join(' · ');
+  }
 
   Map<String, ({String text, bool usable})> _options(String role) {
     final snapshot = _snapshot!;
@@ -226,7 +260,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
         }
         final (start, end) = role == 'root'
             ? open.reduce((a, b) => b.$2 - b.$1 > a.$2 - a.$1 ? b : a)
-            : open.first;
+            : open.reduce((a, b) => b.$2 - b.$1 < a.$2 - a.$1 ? b : a);
         ranges[role] = (start, role == 'root' ? end : start + minimum);
         _take(free, start, ranges[role]!.$2);
       }
@@ -310,6 +344,8 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
         // Without candidates a dropdown cannot open; say what to do instead.
         if (options.values.every((option) => !option.usable))
           Text(state.t('manual_no_target'), key: ValueKey('manual-$role-none')),
+        if (role == 'esp' && _unreadEsp != null)
+          Text(_unreadEsp!, key: const ValueKey('manual-esp-unread')),
         if (options.isNotEmpty)
           DropdownButton<String>(
             key: ValueKey('manual-$role'),

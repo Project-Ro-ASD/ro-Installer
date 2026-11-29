@@ -413,45 +413,129 @@ void main() {
   testWidgets('a target the helper would refuse is explained, not offered', (
     tester,
   ) async {
-    for (final (content, shown) in [
-      (
-        {'state': 'empty', 'fileSystem': null, 'usable': false},
-        'manual_fs_empty',
-      ),
-      (
-        {'state': 'unknown', 'fileSystem': null, 'usable': false},
-        'manual_fs_unknown',
-      ),
-      ({'fileSystem': 'swap', 'usable': false}, null),
-      ({'fileSystem': 'btrfs', 'usable': false}, null),
-    ]) {
-      final probe = Probe()
-        ..value = existingSnapshot()
-        ..content = {1: content, 8: content};
-      final state = await show(tester, probe);
+    Map<String, Object?> row(String state, [String? fs]) => {
+      'state': state,
+      'fileSystem': fs,
+      'usable': false,
+    };
+    String unusable(InstallerState s, String types) =>
+        s.t('manual_fs_unusable', {'types': types});
+    const linux = 'ext4, XFS, Btrfs';
+    for (final (content, role, number, reason)
+        in <
+          (
+            Map<String, Object?>,
+            String,
+            int,
+            List<String> Function(InstallerState),
+          )
+        >[
+          (
+            row('empty'),
+            'boot',
+            8,
+            (s) => [s.t('manual_fs_empty'), unusable(s, linux)],
+          ),
+          (
+            row('known', 'swap'),
+            'boot',
+            8,
+            (s) => ['swap', unusable(s, linux)],
+          ),
+          (
+            row('known', 'vfat'),
+            'boot',
+            8,
+            (s) => ['vfat', unusable(s, linux)],
+          ),
+          // A supported type that is refused: never "supported: Btrfs".
+          (
+            row('known', 'btrfs'),
+            'boot',
+            8,
+            (s) => ['btrfs', s.t('manual_fs_multi')],
+          ),
+          (
+            row('unknown'),
+            'boot',
+            8,
+            (s) => [s.t('manual_fs_unknown'), s.t('manual_fs_unverified')],
+          ),
+          (row('busy'), 'boot', 8, (s) => [s.t('manual_fs_busy')]),
+          (
+            row('empty'),
+            'esp',
+            1,
+            (s) => [s.t('manual_fs_empty'), unusable(s, 'FAT32')],
+          ),
+          (
+            row('known', 'vfat'),
+            'esp',
+            1,
+            (s) => ['vfat', unusable(s, 'FAT32')],
+          ),
+          (row('busy'), 'esp', 1, (s) => [s.t('manual_fs_busy')]),
+        ]) {
+      final state = await show(
+        tester,
+        Probe()
+          ..value = existingSnapshot()
+          ..content = {number: content},
+      );
       await scan(tester, state);
-      for (final (role, value, types) in [
-        ('esp', 'existing:1', 'FAT32'),
-        ('boot', 'existing:8', 'ext4, XFS, Btrfs'),
-        ('root', 'existing:8', 'ext4, XFS, Btrfs'),
-      ]) {
-        // Below the root minimum the partition is no candidate at all.
-        if (!options(tester, role).contains(value)) {
-          expect(role, 'root');
-          continue;
-        }
-        expect(option(tester, role, value).enabled, false);
-        final text = optionText(tester, role, value);
-        expect(
-          text,
-          contains(shown == null ? content['fileSystem'] : state.t(shown)),
-        );
-        expect(text, endsWith(state.t('manual_fs_unusable', {'types': types})));
-      }
-      // A refused ESP is not preselected either.
-      expect(state.selectedManualPlan?.esp.isNew, true);
+      final value = 'existing:$number';
+      expect(option(tester, role, value).enabled, false);
+      expect(
+        optionText(tester, role, value),
+        endsWith(' MiB · ${reason(state).join(' · ')}'),
+      );
       await tester.pumpWidget(const SizedBox());
     }
+  });
+  for (final stateName in ['unknown', 'busy']) {
+    testWidgets('an ESP that is $stateName is shown, the choice is left open', (
+      tester,
+    ) async {
+      final state = await show(
+        tester,
+        Probe()
+          ..value = existingSnapshot()
+          ..content = {
+            1: {'state': stateName, 'fileSystem': null, 'usable': false},
+          },
+      );
+      await scan(tester, state);
+      final dropdown = tester.widget<DropdownButton<String>>(
+        find.byKey(const ValueKey('manual-esp')),
+      );
+      expect(dropdown.value, isNull);
+      expect(state.selectedManualPlan, isNull);
+      // Visible without opening the list.
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('manual-esp-unread')))
+            .data,
+        optionText(tester, 'esp', 'existing:1'),
+      );
+      final gap = options(tester, 'esp').firstWhere((v) => v != 'existing:1')!;
+      await choose(tester, 'esp', gap);
+      expect(state.selectedManualPlan!.esp.isNew, true);
+      expect(find.byKey(const ValueKey('manual-esp-unread')), findsNothing);
+    });
+  }
+  testWidgets('a readable ESP that is no FAT32 still allows a new one', (
+    tester,
+  ) async {
+    final state = await show(
+      tester,
+      Probe()
+        ..value = existingSnapshot()
+        ..content = {
+          1: {'state': 'empty', 'fileSystem': null, 'usable': false},
+        },
+    );
+    await scan(tester, state);
+    expect(state.selectedManualPlan!.esp.isNew, true);
   });
   testWidgets('without one usable target the hint is shown as well', (
     tester,
@@ -605,6 +689,28 @@ void main() {
     expect(plan.boot.isNew, true);
     expect(plan.root.startSector, plan.boot.endSector + 1);
   });
+  testWidgets('a small role takes the smallest piece beside typed ranges', (
+    tester,
+  ) async {
+    final state = await show(tester, Probe()..value = existingSnapshot());
+    await scan(tester, state);
+    final gap = tester
+        .widget<DropdownButton<String>>(
+          find.byKey(const ValueKey('manual-root')),
+        )
+        .value!;
+    final start = int.parse(typed(tester, 'boot-start'));
+    final end =
+        int.parse(typed(tester, 'root-start')) +
+        int.parse(typed(tester, 'root-size'));
+    await choose(tester, 'root', 'existing:2');
+    // Pieces around the typed /boot: a large one, then 1000 MiB.
+    await type(tester, 'boot-start', '${end - 3048}');
+    await choose(tester, 'esp', gap);
+    expect(typed(tester, 'boot-start'), '${end - 3048}');
+    expect(typed(tester, 'esp-start'), '${end - 1000}');
+    expect(end - 3048 - start, greaterThan(1000));
+  });
   testWidgets('a new scan forgets typed values', (tester) async {
     final state = await show(tester, Probe());
     await scan(tester, state);
@@ -693,6 +799,9 @@ void main() {
           'manual_fs_empty',
           'manual_fs_unknown',
           'manual_fs_unusable',
+          'manual_fs_unverified',
+          'manual_fs_multi',
+          'manual_fs_busy',
         ]) {
           expect(
             catalog.translate(locale, key),
