@@ -235,20 +235,16 @@ class HelperClient {
       'expectedDevice': snapshot.device.expected,
       'tableFingerprint': snapshot.tableFingerprint,
     });
-    try {
-      if (!exactFields(result, {
-        'protocolVersion',
-        'type',
-        'operation',
-        'ok',
-        'candidates',
-      })) {
-        throw const FormatException();
-      }
-      return ManualCandidate.listFromJson(result['candidates'], snapshot);
-    } on FormatException {
+    if (!exactFields(result, {
+      'protocolVersion',
+      'type',
+      'operation',
+      'ok',
+      'candidates',
+    })) {
       throw const HelperException('PROTOCOL_ERROR');
     }
+    return ManualCandidate.listFromJson(result['candidates'], snapshot);
   }
 
   Future<NtfsShrinkAssessment> assessNtfsShrink({

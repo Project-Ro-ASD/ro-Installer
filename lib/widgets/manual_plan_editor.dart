@@ -147,7 +147,8 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     switch (candidate.state) {
       ManualCandidateState.known => candidate.fileSystem!,
       ManualCandidateState.empty => state.t('manual_fs_empty'),
-      ManualCandidateState.unknown => state.t('manual_fs_unknown'),
+      ManualCandidateState.unknown ||
+      ManualCandidateState.busy => state.t('manual_fs_unknown'),
     },
     if (candidate.label != null) '“\u2068${candidate.label}\u2069”',
     if (!candidate.usable)

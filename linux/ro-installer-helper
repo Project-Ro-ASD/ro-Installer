@@ -17,7 +17,6 @@ import struct
 import subprocess
 import sys
 import time
-import unicodedata
 import uuid
 
 
@@ -410,29 +409,32 @@ def refuse_occupied_esp(scan, disk, number, guid):
 
 
 def normalize_manual_candidates(value, snapshot):
-    """Display rows for exactly the partitions a manual role could use."""
+    """Display rows for exactly the partitions a manual role could use. A row
+    that is not understood becomes unknown; it never blocks the others."""
     module = gpt_module()
+    label_text = re.compile('[' + manual_module().LABEL_CHARACTERS + ']{1,24}')
     types = {p['number']: p['typeGuid'] for p in snapshot['partitions']
              if p['typeGuid'] in module.ROLE_TYPES.values() and p['attributesHex'] == '0' * 16}
     rows = value['candidates']
-    if not isinstance(rows, list) or [row['number'] for row in rows] != sorted(types):
-        raise ValueError('Candidate inventory mismatch')
+    if (not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get('number')) is not int for row in rows)
+            or [row['number'] for row in rows] != sorted(types)):
+        rows = [{'number': number} for number in sorted(types)]
+    result = []
     for row in rows:
-        kind, label = row['fileSystem'], row['label']
-        if (set(row) != {'number', 'state', 'fileSystem', 'label', 'usable'} or type(row['number']) is not int
-                or type(row['usable']) is not bool or row['state'] not in ('known', 'empty', 'unknown')):
-            raise ValueError('Invalid candidate')
-        if row['state'] != 'known':
-            if kind is not None or label is not None or row['usable']:
-                raise ValueError('Inconsistent candidate')
-            continue
-        usable = {'vfat'} if types[row['number']] == module.ESP_TYPE else {'btrfs', 'ext4', 'xfs'}
-        if (not isinstance(kind, str) or not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind)
-                or row['usable'] and kind not in usable
-                or label is not None and (not isinstance(label, str) or not 1 <= len(label) <= 24
-                    or any(ord(c) > 0xffff or c != ' ' and unicodedata.category(c)[0] not in 'LNPS' for c in label))):
-            raise ValueError('Invalid candidate')
-    return rows
+        unknown = {'number': row['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
+        kind, label, usable = row.get('fileSystem'), row.get('label'), row.get('usable')
+        accepted = {'vfat'} if types[row['number']] == module.ESP_TYPE else {'btrfs', 'ext4', 'xfs'}
+        if set(row) != set(unknown) or type(usable) is not bool:
+            result.append(unknown)
+        elif row['state'] in ('empty', 'busy') and kind is None and label is None and not usable:
+            result.append(dict(unknown, state=row['state']))
+        elif (row['state'] == 'known' and isinstance(kind, str) and re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind)
+                and (not usable or kind in accepted)):
+            valid = isinstance(label, str) and label_text.fullmatch(label)
+            result.append(dict(unknown, state='known', fileSystem=kind, label=label if valid else None, usable=usable))
+        else:
+            result.append(unknown)
+    return result
 
 
 def normalize_ntfs_inspection(value, snapshot, source):

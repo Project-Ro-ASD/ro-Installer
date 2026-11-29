@@ -4,7 +4,9 @@ import copy
 import io
 import json
 import os
+import errno
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -152,6 +154,11 @@ class CandidateSystem(FakeGptSystem):
         return copy.deepcopy(self.value if candidates else self.snapshot)
 
 
+# What low-level blkid prints for a partition, blank or not (util-linux).
+PART_ENTRY = (b'DEVNAME=/proc/self/fd/3\nPART_ENTRY_SCHEME=gpt\nPART_ENTRY_NAME=Linux\\ filesystem\nPART_ENTRY_UUID=0a1b2c3d-0000-4000-8000-000000000000\n'
+              b'PART_ENTRY_TYPE=0fc63daf-8483-4772-8e79-3d69d8477de4\nPART_ENTRY_NUMBER=4\nPART_ENTRY_OFFSET=2048\nPART_ENTRY_SIZE=4194304\nPART_ENTRY_DISK=252:0\n')
+
+
 class CandidateDescriptionTests(unittest.TestCase):
     def error(self, code, action, *args):
         with self.assertRaises(helper.HelperError) as caught: action(*args)
@@ -187,18 +194,36 @@ class CandidateDescriptionTests(unittest.TestCase):
                    {**candidates_request(), 'expectedDevice': {**candidates_request()['expectedDevice'], 'diskSequence': 12}})
         self.error('DEVICE_CHANGED', self.handle, {**described(), 'tableFingerprint': 'b' * 64})
 
-    def test_malformed_worker_rows_never_leave_the_helper(self):
+    def test_malformed_worker_rows_become_unknown_and_block_nothing(self):
+        good = described()['candidates']
+        blank = lambda n: {'number': n, 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
         def first(**patch):
             value = described(); value['candidates'][0].update(patch); return value
         def rows(change):
             value = described(); change(value['candidates']); return value
-        for value in [first(number=True), first(number=999), first(state='mounted'), first(state='empty'), first(state='unknown'),
-                      first(fileSystem=None), first(fileSystem='x' * 21), first(fileSystem='a b'), first(label=''), first(label='x' * 25),
-                      first(label='a\nb'), first(label='a\u202eb'), first(label=1), first(usable=1), first(extra=1),
-                      first(fileSystem='ext4'), first(state='empty', fileSystem=None, label=None),
-                      rows(lambda r: r.pop()), rows(lambda r: r.append(dict(r[0]))), rows(lambda r: r.reverse()),
-                      {**described(), 'snapshot': {}}, {'candidates': []}, {**described(), 'candidates': {}}]:
+        for patch in [dict(state='mounted'), dict(state='empty'), dict(state='busy'), dict(state='unknown'), dict(state=[]), dict(fileSystem=None),
+                      dict(fileSystem='x' * 21), dict(fileSystem='a b'), dict(usable=1), dict(extra=1), dict(fileSystem='ext4')]:
+            self.assertEqual(self.handle(first(**patch)), {'candidates': [blank(good[0]['number']), *good[1:]]}, patch)
+        for label in ['', 'x' * 25, 'a\nb', 'a\u202eb', 'a\u088fb', 1, [], 'a\n']:
+            self.assertEqual(self.handle(first(label=label)), {'candidates': [dict(good[0], label=None), *good[1:]]})
+        for value in [first(number=True), first(number=999), rows(lambda r: r.pop()), rows(lambda r: r.append(dict(r[0]))),
+                      rows(lambda r: r.reverse()), rows(lambda r: r.__setitem__(0, 'x')), {**described(), 'candidates': {}}]:
+            self.assertEqual(self.handle(value), {'candidates': [blank(r['number']) for r in good]})
+        for state in ('empty', 'busy'):
+            want = dict(blank(good[0]['number']), state=state)
+            self.assertEqual(self.handle(first(**want))['candidates'][0], want)
+        # Without the bound table nothing is believed.
+        for value in [{**described(), 'snapshot': {}}, {'candidates': []}]:
             self.error('AMBIGUOUS_TOPOLOGY', self.handle, value)
+
+    def test_label_allow_list_is_one_text_and_the_worker_stays_inside_it(self):
+        dart = (legacy.ROOT / 'lib/models/manual_candidate.dart').read_text()
+        self.assertEqual(dart.count("r'" + worker.LABEL_CHARACTERS + "'"), 1)
+        allowed = re.compile('[' + worker.LABEL_CHARACTERS + ']{1,24}')
+        for code in range(0x110000):
+            if 0xd800 <= code <= 0xdfff: continue
+            label = worker.clean_label(b'ID_FS_LABEL_ENC=' + chr(code).encode() + b'\n')
+            if label is not None: self.assertTrue(allowed.fullmatch(label), hex(code))
 
     def test_worst_case_answer_fits_every_transport_limit(self):
         rows = [{'number': 4065 + n, 'state': 'unknown', 'fileSystem': 'x' * 20, 'label': '\u6f22' * 24, 'usable': False} for n in range(32)]
@@ -256,13 +281,19 @@ class CandidateDescriptionTests(unittest.TestCase):
 
     def test_hostile_labels_are_cleaned(self):
         row = self.describe(self.tool('mkfs.btrfs', '-q', '-f', '-L', 'a\tb\u202ec\u2028ID_FS_LABEL_ENC=z\U0001f600'), size=128)
-        self.assertEqual(row['label'], 'abcID_FS_LABEL_ENC=z')
-        self.assertIsNone(self.describe(self.tool('mkfs.btrfs', '-q', '-f', '-L', '\u202e\u200b'), size=128)['label'])
+        self.assertEqual(row['label'], 'a?b?c?ID_FS_LABEL_ENC=z?')
+        # A letter one Unicode version knows and another does not.
+        self.assertEqual(worker.clean_label('ID_FS_LABEL_ENC=a\u088fb\n'.encode()), 'a?b')
+        self.assertIsNone(worker.clean_label(b'ID_FS_LABEL_ENC=\\x20\n'))
 
     def test_any_doubt_becomes_unknown_and_unusable(self):
         unknown = {'number': 2, 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
         part = {'number': 2, 'typeGuid': gpt.LINUX_TYPE}
-        for error in (ValueError(), OSError(16, 'busy'), subprocess.TimeoutExpired('x', 1)):
+        for code in (errno.EBUSY, errno.EIO):
+            with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/null', '252:1')), \
+                 mock.patch.object(worker.os, 'open', side_effect=OSError(code, 'x')):
+                self.assertEqual(worker.describe_candidate({}, part), dict(unknown, state='busy' if code == errno.EBUSY else 'unknown'))
+        for error in (ValueError(), OSError(errno.EIO, 'x'), subprocess.TimeoutExpired('x', 1)):
             with mock.patch.object(worker, 'partition_descriptor', side_effect=error):
                 self.assertEqual(worker.describe_candidate({}, part), unknown)
         # The identity changes between the check before and the one after reading.
@@ -271,11 +302,22 @@ class CandidateDescriptionTests(unittest.TestCase):
              mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), \
              mock.patch.object(worker, 'run_probe', return_value=b'TYPE=ext4\nUSAGE=filesystem\n'):
             self.assertEqual(worker.describe_candidate({}, part), unknown)
-        for raw in (b'PTTYPE=gpt\n', b'TYPE=a b\n', b'TYPE=' + b'x' * 21 + b'\n', b'junk', b'\xff'):
+        for raw in (b'', b'PTTYPE=gpt\n', PART_ENTRY + b'PTTYPE=dos\n', PART_ENTRY + b'USAGE=other\n', b'TYPE=a b\n', b'TYPE=' + b'x' * 21 + b'\n', b'junk', b'\xff'):
             with mock.patch.object(worker, 'partition_descriptor', return_value=ok), \
                  mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), \
                  mock.patch.object(worker, 'run_probe', return_value=raw):
                 self.assertEqual(worker.describe_candidate({}, part), unknown)
+
+    def test_realistic_partition_output_with_and_without_content(self):
+        def describe(signature, part=None):
+            def probe(kind, fd, inherited, uuid=None): return signature if kind == 'signature' else b'ID_FS_LABEL_ENC=data\n'
+            with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/null', '252:1')), \
+                 mock.patch.object(worker.os, 'open', return_value=os.open('/dev/null', os.O_RDONLY)), mock.patch.object(worker, 'run_probe', side_effect=probe):
+                return worker.describe_candidate({}, part or {'number': 4, 'typeGuid': gpt.LINUX_TYPE})
+        self.assertEqual(describe(PART_ENTRY), {'number': 4, 'state': 'empty', 'fileSystem': None, 'label': None, 'usable': False})
+        ext4 = b'DEVNAME=/proc/self/fd/3\nUUID=x\nVERSION=1.0\nFSBLOCKSIZE=4096\nBLOCK_SIZE=4096\nTYPE=ext4\nUSAGE=filesystem\n'
+        self.assertEqual(describe(ext4 + PART_ENTRY[len(b'DEVNAME=/proc/self/fd/3\n'):]),
+                         {'number': 4, 'state': 'known', 'fileSystem': 'ext4', 'label': 'data', 'usable': True})
 
     def test_multi_device_btrfs_is_shown_but_not_usable(self):
         def probe(kind, fd, inherited, uuid=None):
@@ -298,9 +340,12 @@ class CandidateDescriptionTests(unittest.TestCase):
         with mock.patch.object(worker, 'probe_device', side_effect=[source, {**source, 'tableFingerprint': 'b' * 64}]), \
              mock.patch.object(worker, 'describe_candidate', side_effect=describe):
             with self.assertRaises(ValueError): worker.probe_candidates('/dev/vda', device)
+        # Out of time: the rest is unknown, not refused.
         with mock.patch.object(worker, 'probe_device', return_value=source), mock.patch.object(worker, 'describe_candidate', side_effect=describe), \
-             mock.patch.object(worker.time, 'monotonic', side_effect=[0, 0, worker.CANDIDATES_TIMEOUT + 1]):
-            with self.assertRaises(ValueError): worker.probe_candidates('/dev/vda', device)
+             mock.patch.object(worker.time, 'monotonic', side_effect=[0, 0] + [worker.CANDIDATES_TIMEOUT + 1] * 30):
+            rows = worker.probe_candidates('/dev/vda', device)['candidates']
+            self.assertEqual(rows[0], want['candidates'][0])
+            self.assertEqual({r['state'] for r in rows[1:]}, {'unknown'}); self.assertFalse(any(r['usable'] for r in rows[1:]))
 
 
 class ThreeRolePlanTests(unittest.TestCase):

@@ -178,48 +178,97 @@ void main() {
       expect(value[2]!.label, 'home é');
       expect(value[2]!.usable, true);
     });
-    test('anything else is a protocol error', () async {
+    test('what is not understood is unknown and blocks nothing', () async {
       List<Map<String, dynamic>> first(Map<String, dynamic> patch) =>
           rows()..first.addAll(patch);
+      void isUnknown(ManualCandidate c) {
+        expect(c.state, ManualCandidateState.unknown);
+        expect([c.fileSystem, c.label, c.usable], [null, null, false]);
+      }
+
+      for (final bad in <List<Map<String, dynamic>>>[
+        first({'number': 999}),
+        first({'number': true}),
+        first({'state': 'mounted'}),
+        first({'state': 'empty'}),
+        first({'state': 'busy'}),
+        first({'state': 'unknown'}),
+        first({'fileSystem': null}),
+        first({'fileSystem': 'ext4'}),
+        first({'fileSystem': 'x' * 21}),
+        first({'fileSystem': 'a b'}),
+        first({'usable': 1}),
+        first({'extra': 1}),
+        rows()..first.remove('label'),
+      ]) {
+        final value = await call(bad);
+        isUnknown(value.values.first);
+        expect(value.values.skip(1).every((c) => c.usable), true);
+      }
       for (final bad in <Object?>[
         null,
         {},
         <Object?>[],
         rows()..removeLast(),
         [...rows(), rows().first],
-        rows().reversed.toList(),
-        first({'number': 999}),
-        first({'number': true}),
-        first({'state': 'mounted'}),
-        first({'state': 'empty'}),
-        first({'state': 'unknown', 'fileSystem': null, 'label': null}),
-        first({'fileSystem': null}),
-        first({'fileSystem': 'ext4'}),
-        first({'fileSystem': 'x' * 21}),
-        first({'fileSystem': 'a b'}),
-        first({'label': ''}),
-        first({'label': 'x' * 25}),
-        first({'label': 'a\nb'}),
-        first({'label': 'a\u202eb'}),
-        first({'label': 'a\u200bb'}),
-        first({'label': 'a\u2028b'}),
-        first({'label': 1}),
-        first({'usable': 1}),
-        first({'extra': 1}),
-        rows()..first.remove('label'),
       ]) {
-        await expectLater(
-          call(bad),
-          throwsA(
-            isA<HelperException>().having(
-              (e) => e.code,
-              'code',
-              'PROTOCOL_ERROR',
-            ),
-          ),
-          reason: '$bad',
-        );
+        final value = await call(bad);
+        expect(value.keys, rows().map((r) => r['number']));
+        value.values.forEach(isUnknown);
       }
+    });
+    test('an odd label costs only the label', () async {
+      for (final label in <Object?>[
+        '',
+        'x' * 25,
+        'a\nb',
+        'a\u202eb',
+        'a\u200bb',
+        'a\u2028b',
+        'a\u088fb', // Newer than Dart's Unicode tables.
+        'a\u{1f600}',
+        1,
+      ]) {
+        final value = await call(rows()..first['label'] = label);
+        expect(value.values.first.label, isNull, reason: '$label');
+        expect(value.values.first.usable, true);
+      }
+      final kept = await call(rows()..first['label'] = 'Ev ğüşİ Дом 家 بيت');
+      expect(kept.values.first.label, 'Ev ğüşİ Дом 家 بيت');
+    });
+    for (final state in ['empty', 'busy']) {
+      test('$state is passed through', () async {
+        final value = await call(
+          rows()
+            ..first.addAll({
+              'state': state,
+              'fileSystem': null,
+              'label': null,
+              'usable': false,
+            }),
+        );
+        expect(value.values.first.state.name, state);
+      });
+    }
+    test('an envelope with other fields is still refused', () async {
+      final process = f.FakeHelperProcess(
+        f.messages([
+          {
+            ...f.result('describe-manual-candidates', {
+              'candidates': rows(),
+              'snapshot': {},
+            }),
+            'protocolVersion': 2,
+          },
+        ]),
+      );
+      await expectLater(
+        HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async => process,
+        ).describeManualCandidates(snapshot),
+        throwsA(isA<HelperException>()),
+      );
     });
     test('v1 is refused before any process starts', () async {
       var starts = 0;

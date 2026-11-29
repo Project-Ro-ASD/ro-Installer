@@ -483,14 +483,16 @@ validation and installation.
 
 `describe-manual-candidates` (v2 only) accepts `disk`, `expectedDevice` and
 `tableFingerprint` and returns one display row for every partition a manual role
-could use: `number`, `state` (`known`, `empty` or `unknown`), `fileSystem`,
+could use: `number`, `state` (`known`, `empty`, `unknown` or
+`busy`), `fileSystem`,
 `label` and `usable`. The same worker reads them through the same verified
 descriptors and reads the GPT again afterwards. Labels are untrusted disk
-content: at most 24 printable characters, without control or direction
-characters. `usable` repeats the filesystem decision of the admission probe, so
+content: at most 24 characters from a fixed list of code points that helper and
+GUI share; anything else is replaced. `usable` repeats the filesystem decision of the admission probe, so
 the editor does not offer a partition that the helper would refuse; it is never
-part of a plan and authorizes nothing. Any reading problem is `unknown` and not
-usable; a changed device or table fails the whole request.
+part of a plan and authorizes nothing. Anything unreadable or malformed is
+`unknown` and not usable without affecting the other rows; a changed device or
+table fails the whole request.
 
 Both GPT copies and kernel geometry are reprobed after filesystem checks, and
 the helper rechecks the whole device before returning. The GPT reader retains

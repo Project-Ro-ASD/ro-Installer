@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Bounded, read-only manual role eligibility worker. No installation API."""
 import contextlib
+import errno
 import fcntl
 import importlib.util
 import json
@@ -18,6 +19,9 @@ import unicodedata
 FILESYSTEM_TIMEOUT = 2
 CANDIDATES_TIMEOUT = 15
 MAX_LABEL = 24
+# Fixed code points, not categories: Python and Dart know different Unicode
+# versions. lib/models/manual_candidate.dart has the same text; a test compares.
+LABEL_CHARACTERS = r' -~\u00c0-\u024f\u0400-\u0481\u0621-\u063a\u0641-\u064a\u067e\u0686\u0698\u06a9\u06af\u06cc\u3041-\u3096\u30a1-\u30fa\u30fc\u4e00-\u9fff'
 LINUX_FILESYSTEMS = {'btrfs', 'ext4', 'xfs'}
 ROLE_SIGNATURES = {'esp': {'vfat'}, 'boot': LINUX_FILESYSTEMS, 'root': LINUX_FILESYSTEMS}
 EFI_SOURCE = '/boot/efi/EFI/fedora'
@@ -182,7 +186,7 @@ def clean_label(raw):
     text = unicodedata.normalize('NFC', data.decode('utf-8', errors='replace'))
     # No controls, joiners or direction overrides; BMP only, as JSON escapes
     # count against a bounded answer.
-    text = ''.join(c for c in text if ord(c) < 0x10000 and (c == ' ' or unicodedata.category(c)[0] in 'LNPS'))
+    text = re.sub('[^' + LABEL_CHARACTERS + ']', '?', text)
     return text.strip()[:MAX_LABEL].strip() or None
 
 
@@ -192,30 +196,40 @@ def describe_candidate(snapshot, part):
     unknown = {'number': part['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
     try:
         with opened_partition(snapshot, part) as (_, fd, inherited):
-            try:
-                raw = run_probe('signature', fd, inherited)
-            except NoSignature:
-                found = dict(unknown, state='empty')
-            else:
-                kind = blkid_fields(raw).get('TYPE', '')
-                if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind):
-                    raise ValueError('Unknown content')
-                found = dict(unknown, state='known', fileSystem=kind)
-                try:
-                    found['label'] = clean_label(run_probe('label', fd, inherited))
-                except (ValueError, subprocess.TimeoutExpired):
-                    pass
-                try:
-                    signature = parse_blkid(raw)
-                    if signature == 'btrfs':
-                        require_single_btrfs(run_probe('btrfs-super', fd, inherited))
-                    role = 'esp' if part['typeGuid'] == gpt.ESP_TYPE else 'root'
-                    found['usable'] = signature in ROLE_SIGNATURES[role]
-                except (ValueError, subprocess.TimeoutExpired):
-                    pass
+            found = describe_content(part, fd, inherited, unknown)
         return found
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except OSError as error:
+        return dict(unknown, state='busy') if error.errno == errno.EBUSY else unknown
+    except (ValueError, subprocess.TimeoutExpired):
         return unknown
+
+
+def describe_content(part, fd, inherited, unknown):
+    try:
+        raw = run_probe('signature', fd, inherited)
+    except NoSignature:
+        return dict(unknown, state='empty')
+    fields = blkid_fields(raw)
+    # On a partition blkid reports its table entry even when nothing is inside.
+    if fields and all(key == 'DEVNAME' or key.startswith('PART_ENTRY_') for key in fields):
+        return dict(unknown, state='empty')
+    kind = fields.get('TYPE', '')
+    if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind):
+        raise ValueError('Unknown content')
+    found = dict(unknown, state='known', fileSystem=kind)
+    try:
+        found['label'] = clean_label(run_probe('label', fd, inherited))
+    except (ValueError, subprocess.TimeoutExpired):
+        pass
+    try:
+        signature = parse_blkid(raw)
+        if signature == 'btrfs':
+            require_single_btrfs(run_probe('btrfs-super', fd, inherited))
+        role = 'esp' if part['typeGuid'] == gpt.ESP_TYPE else 'root'
+        found['usable'] = signature in ROLE_SIGNATURES[role]
+    except (ValueError, subprocess.TimeoutExpired):
+        pass
+    return found
 
 
 def probe_candidates(path, expected):
@@ -224,9 +238,9 @@ def probe_candidates(path, expected):
     rows = []
     for part in sorted(snapshot['partitions'], key=lambda row: row['number']):
         if part['typeGuid'] in gpt.ROLE_TYPES.values() and part['attributesHex'] == '0' * 16:
-            if time.monotonic() > deadline:
-                raise ValueError('Candidate probe deadline')
-            rows.append(describe_candidate(snapshot, part))
+            late = time.monotonic() > deadline
+            rows.append({'number': part['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
+                        if late else describe_candidate(snapshot, part))
     if probe_device(path, expected) != snapshot:
         raise ValueError('GPT changed during candidate probe')
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
