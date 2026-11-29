@@ -125,6 +125,21 @@ void main() {
       );
     },
   );
+  for (final source in ['/dev', '/proc', '/sys']) {
+    test('$source must be bound recursively; plain --bind is rejected', () async {
+      final g = MountGraph();
+      final s = await ready(g);
+      await root(s);
+      expect(await s.mount(['--bind', source, '/mnt$source']), isFalse);
+      expect(g.rows.any((r) => r.target == '/mnt$source'), isFalse);
+      expect(
+        g.commandLog.any(
+          (c) => c.command == 'mount' && c.args.contains('--bind'),
+        ),
+        isFalse,
+      );
+    });
+  }
   test(
     '/run is bound non-recursively so live per-user fuse mounts are not owned',
     () async {

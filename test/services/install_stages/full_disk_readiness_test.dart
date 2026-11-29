@@ -9,6 +9,7 @@ import 'package:ro_installer/services/mount_session.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 import 'package:ro_installer/services/install_stages/full_disk_readiness.dart';
+import 'package:ro_installer/services/install_stages/layout_readiness_bounds.dart';
 import 'package:ro_installer/services/install_stages/partitioning_stage.dart';
 
 Map<String, dynamic> snapshot([int index = 0]) =>
@@ -109,6 +110,10 @@ void main() {
       '/dev/vda',
     ]);
   });
+  test('readiness bounds leave room for a retry', () {
+    expect(layoutProbeTimeout, const Duration(seconds: 30));
+    expect(layoutReadinessWindow, const Duration(seconds: 75));
+  });
   test('the GPT probe tolerates a slow loaded disk but stays bounded', () async {
     final runner = FakeCommandRunner(defaultSuccess: false);
     response(runner);
@@ -116,9 +121,34 @@ void main() {
       await waitForFullDiskLayout(context(runner, IdentitySession(runner))),
       true,
     );
-    final timeout = runner.commandLog.single.timeout!;
-    expect(timeout, greaterThanOrEqualTo(const Duration(seconds: 30)));
-    expect(timeout, lessThanOrEqualTo(const Duration(seconds: 60)));
+    expect(runner.commandLog.single.timeout, const Duration(seconds: 30));
+  });
+  test('a probe that hangs once is retried and can still succeed', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    response(runner, code: -124, raw: '');
+    response(runner);
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, IdentitySession(runner)),
+        monotonicElapsed: () => layoutProbeTimeout * runner.commandLog.length,
+      ),
+      true,
+    );
+    expect(runner.commandLog, hasLength(2));
+  });
+  test('a probe that always hangs ends without readiness', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    for (var n = 0; n < 20; n++) {
+      response(runner, code: -124, raw: '');
+    }
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, IdentitySession(runner)),
+        monotonicElapsed: () => layoutProbeTimeout * runner.commandLog.length,
+      ),
+      false,
+    );
+    expect(runner.commandLog, hasLength(3));
   });
   test(
     'a transient kernel/GPT probe failure is retried before formatting',
@@ -336,7 +366,7 @@ with open(sys.argv[2],'rb') as image:
         session.onValidate = (call) {
           if (call == 2) {
             if (late) {
-              elapsed = fullDiskReadinessWindow;
+              elapsed = layoutReadinessWindow;
             } else {
               ctx.state.remove('_approvedFullDiskPlan');
             }

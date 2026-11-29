@@ -1,5 +1,6 @@
 import '../../models/approved_free_space_plan.dart';
 import '../../models/gpt_disk_snapshot.dart';
+import 'layout_readiness_bounds.dart';
 import 'stage_context.dart';
 
 Future<CreatedFreeSpaceLayout?> readCreatedFreeSpaceLayout(
@@ -30,7 +31,7 @@ Future<CreatedFreeSpaceLayout?> waitForFreeSpaceLayout(
   final elapsed = monotonicElapsed ?? (() => clock.elapsed);
   for (
     var attempt = 0;
-    attempt < 20 && elapsed() < const Duration(seconds: 5);
+    attempt < 20 && elapsed() < layoutReadinessWindow;
     attempt++
   ) {
     if (!ctx.approvedStateMatches) return null;
@@ -39,19 +40,19 @@ Future<CreatedFreeSpaceLayout?> waitForFreeSpaceLayout(
         approved.plan.snapshot.device.path,
         commit: true,
       );
-      if (elapsed() >= const Duration(seconds: 5)) return null;
+      if (elapsed() >= layoutReadinessWindow) return null;
       final layout = await readCreatedFreeSpaceLayout(
         ctx,
-        timeout: const Duration(seconds: 1),
+        timeout: layoutProbeTimeout,
       );
-      if (layout == null || elapsed() >= const Duration(seconds: 5)) {
+      if (layout == null || elapsed() >= layoutReadinessWindow) {
         return null;
       }
       await session.validateTarget(
         approved.plan.snapshot.device.path,
         commit: true,
       );
-      return elapsed() < const Duration(seconds: 5) && ctx.approvedStateMatches
+      return elapsed() < layoutReadinessWindow && ctx.approvedStateMatches
           ? layout
           : null;
     } on FreeSpaceProbeNotReady {
@@ -59,8 +60,9 @@ Future<CreatedFreeSpaceLayout?> waitForFreeSpaceLayout(
     } catch (_) {
       return null;
     }
-    if (attempt < 19 && elapsed() < const Duration(milliseconds: 4900)) {
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+    if (attempt < 19 &&
+        elapsed() < layoutReadinessWindow - layoutRetryDelay) {
+      await Future<void>.delayed(layoutRetryDelay);
     }
   }
   return null;

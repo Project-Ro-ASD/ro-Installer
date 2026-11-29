@@ -5,6 +5,7 @@ import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 import 'package:ro_installer/services/install_stages/free_space_readiness.dart';
+import 'package:ro_installer/services/install_stages/layout_readiness_bounds.dart';
 import 'package:ro_installer/services/install_stages/partitioning_stage.dart';
 import '../free_space_installation_test.dart' as p;
 import 'full_disk_readiness_test.dart' as f;
@@ -88,7 +89,7 @@ void main() {
     await tester.pump();
     expect(ready, true);
     expect(session.calls, 2);
-    expect(runner.timeouts, [const Duration(seconds: 1)]);
+    expect(runner.timeouts, [const Duration(seconds: 30)]);
     final args = runner.commandLog.single.args;
     expect(args.take(4), [
       '-I',
@@ -111,6 +112,33 @@ void main() {
       expect(session.calls, 3);
     },
   );
+  test('a probe that hangs once is retried and can still succeed', () async {
+    final runner = ProbeRunner();
+    response(runner, code: -124, raw: '');
+    response(runner);
+    expect(
+      await waitForFreeSpaceLayout(
+        context(runner, f.IdentitySession(runner)),
+        monotonicElapsed: () => layoutProbeTimeout * runner.commandLog.length,
+      ),
+      isNotNull,
+    );
+    expect(runner.commandLog, hasLength(2));
+  });
+  test('a probe that always hangs ends without readiness', () async {
+    final runner = ProbeRunner();
+    for (var n = 0; n < 20; n++) {
+      response(runner, code: -124, raw: '');
+    }
+    expect(
+      await waitForFreeSpaceLayout(
+        context(runner, f.IdentitySession(runner)),
+        monotonicElapsed: () => layoutProbeTimeout * runner.commandLog.length,
+      ),
+      isNull,
+    );
+    expect(runner.commandLog, hasLength(3));
+  });
   for (final failAt in [1, 2]) {
     test('device change at identity check $failAt rejects readiness', () async {
       final runner = ProbeRunner();
@@ -217,7 +245,7 @@ void main() {
       expect(
         await waitForFreeSpaceLayout(
           context(runner, f.IdentitySession(runner)),
-          monotonicElapsed: () => const Duration(seconds: 5),
+          monotonicElapsed: () => layoutReadinessWindow,
         ),
         isNull,
       );

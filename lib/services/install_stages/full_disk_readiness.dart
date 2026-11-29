@@ -3,6 +3,7 @@ import '../../models/approved_full_disk_plan.dart';
 import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_installation_plan.dart';
 import '../../models/standard_storage_layout.dart';
+import 'layout_readiness_bounds.dart';
 import 'stage_context.dart';
 
 enum FullDiskPartitionWriter { sgdisk, parted }
@@ -39,12 +40,6 @@ bool matchesFullDiskLayout(
           StandardStorageLayout.temporaryMinimumRootBytes;
 }
 
-/// Hard bound for one probe attempt and for the whole readiness wait. A loaded
-/// VM or slow disk can take far longer than one second to answer; the wait is
-/// still finite, and an expired deadline never grants readiness.
-const fullDiskProbeTimeout = Duration(seconds: 30);
-const fullDiskReadinessWindow = Duration(seconds: 30);
-
 /// Retry transient probe failures; a successfully read wrong layout fails now.
 /// No formatting, repair or fallback is authorized by an unsuccessful probe.
 Future<bool> waitForFullDiskLayout(
@@ -60,21 +55,21 @@ Future<bool> waitForFullDiskLayout(
   final elapsed = monotonicElapsed ?? (() => clock.elapsed);
   for (
     var attempt = 0;
-    attempt < 20 && elapsed() < fullDiskReadinessWindow;
+    attempt < 20 && elapsed() < layoutReadinessWindow;
     attempt++
   ) {
     if (!ctx.approvedStateMatches) return false;
     try {
       await session.validateTarget(approved.device.path, commit: true);
-      if (elapsed() >= fullDiskReadinessWindow) return false;
+      if (elapsed() >= layoutReadinessWindow) return false;
       final result = await ctx.commandRunner.run('/usr/bin/python3', [
         '-I',
         '/usr/libexec/ro_installer_gpt.py',
         '--probe',
         approved.device.path,
         jsonEncode(approved.device.json),
-      ], timeout: fullDiskProbeTimeout);
-      if (elapsed() >= fullDiskReadinessWindow) return false;
+      ], timeout: layoutProbeTimeout);
+      if (elapsed() >= layoutReadinessWindow) return false;
       if (result.started && result.exitCode == 0) {
         if (utf8.encode(result.stdout).length > 4096) return false;
         final snapshot = GptDiskSnapshot.fromJson(jsonDecode(result.stdout));
@@ -83,15 +78,15 @@ Future<bool> waitForFullDiskLayout(
           return false;
         }
         await session.validateTarget(approved.device.path, commit: true);
-        return elapsed() < fullDiskReadinessWindow &&
-            ctx.approvedStateMatches;
+        return elapsed() < layoutReadinessWindow && ctx.approvedStateMatches;
       }
       if (!result.started) return false;
     } catch (_) {
       return false;
     }
-    if (attempt < 19 && elapsed() < fullDiskReadinessWindow - const Duration(milliseconds: 100)) {
-      await Future<void>.delayed(const Duration(milliseconds: 100));
+    if (attempt < 19 &&
+        elapsed() < layoutReadinessWindow - layoutRetryDelay) {
+      await Future<void>.delayed(layoutRetryDelay);
     }
   }
   return false;
