@@ -498,6 +498,8 @@
   "manual_erase": "Formater et effacer",
   "manual_reuse": "Réutiliser EFI",
   "manual_root_warning": "Toutes les données du /boot et de la racine choisis, y compris /home, seront effacées. Les partitions non sélectionnées restent inchangées.",
+  "manual_new_only": "Seules de nouvelles partitions sont créées. Les existantes restent inchangées.",
+  "manual_install_new": "Installer",
   "manual_esp_warning": "Formater EFI efface tous ses fichiers de démarrage ; les autres systèmes risquent de ne plus démarrer.",
   "manual_reuse_warning": "Réutiliser EFI conserve les fichiers et ajoute un nouveau dossier de démarrage. Un dossier EFI/fedora existant est refusé.",
   "manual_confirm": "Confirmer l’installation manuelle",

@@ -498,6 +498,8 @@
   "manual_erase": "Format and erase",
   "manual_reuse": "Reuse EFI",
   "manual_root_warning": "All data on the selected /boot and root, including /home, will be erased. Unselected partitions remain unchanged.",
+  "manual_new_only": "Only new partitions are created. Existing ones remain unchanged.",
+  "manual_install_new": "Install",
   "manual_esp_warning": "Formatting EFI erases all its boot files; other systems may no longer boot.",
   "manual_reuse_warning": "EFI reuse preserves existing files and adds a new boot directory. An existing EFI/fedora directory is rejected.",
   "manual_confirm": "Confirm manual installation",

@@ -240,9 +240,9 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
             part.startSector * plan.snapshot.logicalSectorBytes / 1048576;
         final end =
             (part.endSector + 1) * plan.snapshot.logicalSectorBytes / 1048576;
-        return '${part.target} · ${(bytes / 1048576).toStringAsFixed(0)} MiB ($start–$end MiB) · '
-            '${state.t(part.isNew ? 'manual_new' : 'manual_existing')} · '
-            '${state.t(part.formatOnInstall ? 'manual_erase' : 'manual_reuse')}';
+        return '${part.target} · ${(bytes / 1048576).toStringAsFixed(0)} MiB (${start.round()}–${end.round()} MiB) · '
+            // Nothing is erased where a new partition is made.
+            '${part.isNew ? state.t('manual_new') : '${state.t('manual_existing')} · ${state.t(part.formatOnInstall ? 'manual_erase' : 'manual_reuse')}'}';
       }
 
       final accepted = await _showDecisionDialog(
@@ -252,9 +252,12 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
         message:
             '${plan.snapshot.device.path}\nEFI: ${describe(plan.esp)}\n'
             '/boot: ${describe(plan.boot)}\nRoot: ${describe(plan.root)}\n\n'
-            '${state.t('manual_root_warning')}\n'
-            '${state.t(plan.esp.formatOnInstall ? 'manual_esp_warning' : 'manual_reuse_warning')}',
-        confirmLabel: state.t('manual_install'),
+            '${manualPlanWarnings(plan).map(state.t).join('\n')}',
+        confirmLabel: state.t(
+          plan.parts.any((p) => !p.isNew && p.formatOnInstall)
+              ? 'manual_install'
+              : 'manual_install_new',
+        ),
         cancelLabel: state.t('cancel'),
       );
       if (mounted &&

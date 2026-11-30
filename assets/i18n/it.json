@@ -498,6 +498,8 @@
   "manual_erase": "Formatta e cancella",
   "manual_reuse": "Riutilizza EFI",
   "manual_root_warning": "Tutti i dati in /boot e root selezionati, incluso /home, saranno cancellati. Le partizioni non selezionate restano invariate.",
+  "manual_new_only": "Vengono create solo nuove partizioni. Quelle esistenti restano invariate.",
+  "manual_install_new": "Installa",
   "manual_esp_warning": "Formattare EFI cancella tutti i file di avvio; altri sistemi potrebbero non avviarsi più.",
   "manual_reuse_warning": "Il riutilizzo EFI conserva i file e aggiunge una nuova cartella di avvio. Una EFI/fedora esistente viene rifiutata.",
   "manual_confirm": "Conferma installazione manuale",

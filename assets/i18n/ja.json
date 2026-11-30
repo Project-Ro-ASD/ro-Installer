@@ -498,6 +498,8 @@
   "manual_erase": "フォーマットして消去",
   "manual_reuse": "EFI を再利用",
   "manual_root_warning": "選択した /boot とルートの /home を含む全データが消去されます。選択していないパーティションは変更されません。",
+  "manual_new_only": "新しいパーティションのみ作成します。既存のものは変更されません。",
+  "manual_install_new": "インストール",
   "manual_esp_warning": "EFI のフォーマットは全起動ファイルを消去します。他のシステムが起動しなくなる場合があります。",
   "manual_reuse_warning": "EFI の再利用は既存ファイルを保持し、新しい起動ディレクトリを追加します。既存の EFI/fedora は拒否されます。",
   "manual_confirm": "手動インストールの確認",

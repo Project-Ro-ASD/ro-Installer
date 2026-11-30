@@ -498,6 +498,8 @@
   "manual_erase": "格式化并清除",
   "manual_reuse": "复用 EFI",
   "manual_root_warning": "所选 /boot 和根分区上的所有数据（包括 /home）将被清除。未选中的分区保持不变。",
+  "manual_new_only": "只会创建新分区。现有分区保持不变。",
+  "manual_install_new": "安装",
   "manual_esp_warning": "格式化 EFI 会清除所有启动文件；其他系统可能无法启动。",
   "manual_reuse_warning": "复用 EFI 会保留现有文件并添加新的启动目录。已有 EFI/fedora 目录时会拒绝操作。",
   "manual_confirm": "确认手动安装",

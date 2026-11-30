@@ -18,6 +18,7 @@ import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/widgets/manual_plan_editor.dart';
 import '../services/helper_client_test.dart' as f;
 
 Map<String, dynamic> snapshotJson() =>
@@ -167,15 +168,23 @@ void main() {
       await tester.tap(find.text(state.t('next')));
       await tester.pumpAndSettle();
       expect(probe.calls.last, 'validate');
-      expect(find.textContaining(state.t('manual_root_warning')), findsWidgets);
+      // Nothing existing is touched: no talk of erasing or of broken systems.
+      expect(find.textContaining(state.t('manual_new_only')), findsWidgets);
+      for (final key in [
+        'manual_root_warning',
+        'manual_esp_warning',
+        'manual_erase',
+      ]) {
+        expect(find.textContaining(state.t(key)), findsNothing, reason: key);
+      }
       await tester.tap(find.text(state.t('cancel')));
       await tester.pumpAndSettle();
       expect(state.currentStep, 1);
       expect(state.confirmedManualPlan, isNull);
       await tester.tap(find.text(state.t('next')));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text(state.t('manual_install')));
-      await tester.tap(find.text(state.t('manual_install')));
+      await tester.ensureVisible(find.text(state.t('manual_install_new')));
+      await tester.tap(find.text(state.t('manual_install_new')));
       await tester.pumpAndSettle();
       expect(state.currentStep, 2);
       expect(identical(state.confirmedManualPlan, plan), true);
@@ -598,6 +607,27 @@ void main() {
     }
     expect(state.selectedManualPlan, isNull);
   });
+  testWidgets('warnings name exactly what happens to existing partitions', (
+    tester,
+  ) async {
+    final state = await show(tester, Probe()..value = existingSnapshot());
+    await scan(tester, state);
+    List<String> warnings() => manualPlanWarnings(state.selectedManualPlan!);
+    expect(warnings(), ['manual_reuse_warning']);
+    final checkbox = find.byType(CheckboxListTile);
+    await tester.ensureVisible(checkbox);
+    await tester.tap(checkbox);
+    await tester.pumpAndSettle();
+    expect(warnings(), ['manual_esp_warning']);
+    await tester.tap(find.text(state.t('next')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining(state.t('manual_erase')), findsOneWidget);
+    expect(find.text(state.t('manual_install')), findsOneWidget);
+    await tester.tap(find.text(state.t('cancel')));
+    await tester.pumpAndSettle();
+    await choose(tester, 'root', 'existing:2');
+    expect(warnings(), ['manual_root_warning', 'manual_esp_warning']);
+  });
   testWidgets('a small EFI partition is shown with the reason, never chosen', (
     tester,
   ) async {
@@ -866,6 +896,8 @@ void main() {
           'manual_fs_btrfs',
           'manual_fs_busy',
           'manual_too_small',
+          'manual_new_only',
+          'manual_install_new',
         ]) {
           expect(
             catalog.translate(locale, key),
@@ -966,8 +998,8 @@ void main() {
     await tester.pumpAndSettle();
     state.updatePartitionMethod('full');
     state.updatePartitionMethod('manual');
-    await tester.ensureVisible(find.text(state.t('manual_install')));
-    await tester.tap(find.text(state.t('manual_install')));
+    await tester.ensureVisible(find.text(state.t('manual_install_new')));
+    await tester.tap(find.text(state.t('manual_install_new')));
     await tester.pumpAndSettle();
     expect(state.currentStep, 1);
     expect(state.confirmedManualPlan, isNull);
@@ -1095,8 +1127,8 @@ void main() {
     expect(state.selectedManualPlan, isNotNull);
     await tester.tap(find.text(state.t('next')));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text(state.t('manual_install')));
-    await tester.tap(find.text(state.t('manual_install')));
+    await tester.ensureVisible(find.text(state.t('manual_install_new')));
+    await tester.tap(find.text(state.t('manual_install_new')));
     await tester.pumpAndSettle();
     expect(state.confirmedManualPlan, isNotNull);
   });

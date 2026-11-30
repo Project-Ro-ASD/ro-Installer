@@ -498,6 +498,8 @@
   "manual_erase": "Formatieren und löschen",
   "manual_reuse": "EFI wiederverwenden",
   "manual_root_warning": "Alle Daten auf der gewählten /boot- und Root-Partition einschließlich /home werden gelöscht. Nicht ausgewählte Partitionen bleiben unverändert.",
+  "manual_new_only": "Nur neue Partitionen werden angelegt. Vorhandene bleiben unverändert.",
+  "manual_install_new": "Installieren",
   "manual_esp_warning": "EFI-Formatierung löscht alle Startdateien; andere Systeme starten möglicherweise nicht mehr.",
   "manual_reuse_warning": "EFI-Wiederverwendung erhält Dateien und ergänzt ein neues Startverzeichnis. Ein vorhandenes EFI/fedora wird abgelehnt.",
   "manual_confirm": "Manuelle Installation bestätigen",

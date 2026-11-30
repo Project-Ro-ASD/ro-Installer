@@ -7,6 +7,14 @@ import '../services/helper_client.dart';
 import '../state/installer_state.dart';
 import 'nebula_ui.dart';
 
+/// What a manual plan does to existing partitions, as text keys.
+List<String> manualPlanWarnings(ManualInstallationPlan plan) => [
+  if (!plan.boot.isNew || !plan.root.isNew) 'manual_root_warning',
+  if (!plan.esp.isNew)
+    plan.esp.formatOnInstall ? 'manual_esp_warning' : 'manual_reuse_warning',
+  if (plan.parts.every((part) => part.isNew)) 'manual_new_only',
+];
+
 /// An editor for typed role selections; legacy partition maps are never read.
 class ManualPlanEditor extends StatefulWidget {
   const ManualPlanEditor({
@@ -371,7 +379,12 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
                   (entry) => DropdownMenuItem(
                     value: entry.key,
                     enabled: entry.value.usable,
-                    child: Text(entry.value.text),
+                    child: Text(
+                      entry.value.text,
+                      style: entry.value.usable
+                          ? null
+                          : TextStyle(color: Theme.of(context).disabledColor),
+                    ),
                   ),
                 )
                 .toList(),
@@ -386,7 +399,9 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
                     _publish();
                   },
           ),
-        if (_selected[role]?.startsWith('gap:') == true)
+        if (_selected[role]?.startsWith('gap:') == true) ...[
+          // Room for the floating field labels below the dropdown's line.
+          const SizedBox(height: 10),
           Wrap(
             spacing: 12,
             runSpacing: 8,
@@ -417,6 +432,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
                 ),
             ],
           ),
+        ],
         if (role == 'esp' && _selected[role]?.startsWith('existing:') == true)
           Material(
             type: MaterialType.transparency,
@@ -451,8 +467,6 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
           child: Text(state.t('manual_guide_$part')),
         ),
       const SizedBox(height: 12),
-      Text(state.t('manual_root_warning')),
-      const SizedBox(height: 12),
       NebulaSecondaryButton(
         label: state.t(
           _loading ? 'disk_free_space_loading' : 'disk_free_space_probe',
@@ -463,13 +477,12 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       if (_current) ...[
         for (final role in _roles) _role(role),
         const SizedBox(height: 8),
-        Text(
-          state.t(
-            _formatEsp || _selected['esp']?.startsWith('gap:') == true
-                ? 'manual_esp_warning'
-                : 'manual_reuse_warning',
+        if (!_invalid && state.selectedManualPlan != null)
+          Text(
+            manualPlanWarnings(
+              state.selectedManualPlan!,
+            ).map(state.t).join('\n'),
           ),
-        ),
         if (_invalid)
           Text(
             state.t('manual_invalid'),

@@ -498,6 +498,8 @@
   "manual_erase": "Formatear y borrar",
   "manual_reuse": "Reutilizar EFI",
   "manual_root_warning": "Se borrarán todos los datos de /boot y de la raíz seleccionados, incluido /home. Las particiones no seleccionadas no cambian.",
+  "manual_new_only": "Solo se crean particiones nuevas. Las existentes no cambian.",
+  "manual_install_new": "Instalar",
   "manual_esp_warning": "Formatear EFI borra todos sus archivos de arranque; otros sistemas podrían dejar de arrancar.",
   "manual_reuse_warning": "Reutilizar EFI conserva archivos y añade un directorio de arranque nuevo. Se rechaza un EFI/fedora existente.",
   "manual_confirm": "Confirmar instalación manual",
