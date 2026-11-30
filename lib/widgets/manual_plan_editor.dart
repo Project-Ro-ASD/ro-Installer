@@ -146,12 +146,19 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     _selected.values.toSet().forEach(_layOutGap);
   }
 
+  bool _tooSmall(String role, int number) {
+    final p = _snapshot!.partitions.firstWhere((p) => p.number == number);
+    return (p.endSector - p.startSector + 1) * _snapshot!.logicalSectorBytes <
+        _minMiB(role) * 1048576;
+  }
+
   /// The line of an ESP that could not be read, while no ESP is chosen.
   String? get _unreadEsp {
     if (_selected['esp'] != null) return null;
     for (final entry in _options('esp').entries) {
       if (!entry.key.startsWith('existing:')) continue;
       final number = int.parse(entry.key.split(':').last);
+      if (_tooSmall('esp', number)) continue;
       if (const {
         ManualCandidateState.unknown,
         ManualCandidateState.busy,
@@ -208,11 +215,13 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
             (other) =>
                 other != role && _selected[other] == 'existing:${p.number}',
           ) ||
-          p.attributesHex != '0000000000000000' ||
-          (p.endSector - p.startSector + 1) * snapshot.logicalSectorBytes <
-              minMiB * 1048576) {
+          p.attributesHex != '0000000000000000') {
         continue;
       }
+      final small = _tooSmall(role, p.number);
+      // Windows often makes a 100 MiB ESP: say why it is not offered. Every
+      // Linux partition is a boot or root candidate, so those stay hidden.
+      if (small && role != 'esp') continue;
       final suffix = RegExp(r'[0-9]$').hasMatch(snapshot.device.path)
           ? 'p'
           : '';
@@ -225,8 +234,8 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
       options['existing:${p.number}'] = (
         text:
             '${snapshot.device.path}$suffix${p.number} · $size MiB · '
-            '${_content(role, candidate)}',
-        usable: candidate.usable,
+            '${small ? state.t('manual_too_small', {'size': '$minMiB'}) : _content(role, candidate)}',
+        usable: candidate.usable && !small,
       );
     }
     for (var i = 0; i < snapshot.freeExtents.length; i++) {

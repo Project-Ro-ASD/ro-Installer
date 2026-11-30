@@ -515,6 +515,7 @@
   "manual_fs_unverified": "cannot be selected (could not be verified)",
   "manual_fs_btrfs": "cannot be selected (not confirmed as a healthy Btrfs on one disk)",
   "manual_fs_busy": "in use, cannot be selected",
+  "manual_too_small": "too small (at least {size} MiB), cannot be selected",
   "manual_no_target": "No suitable partition. Leave free space or use another installation option.",
   "manual_start": "Start (MiB)",
   "manual_size": "Size (MiB)",

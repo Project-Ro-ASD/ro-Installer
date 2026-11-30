@@ -515,6 +515,7 @@
   "manual_fs_unverified": "選択できません（確認できませんでした）",
   "manual_fs_btrfs": "選択できません（1台のディスク上の正常な Btrfs と確認できませんでした）",
   "manual_fs_busy": "使用中のため選択できません",
+  "manual_too_small": "小さすぎるため選択できません（{size} MiB 以上が必要）",
   "manual_no_target": "適切なパーティションがありません。空き領域を残すか、別のインストール方法を使用してください。",
   "manual_start": "開始位置 (MiB)",
   "manual_size": "サイズ (MiB)",

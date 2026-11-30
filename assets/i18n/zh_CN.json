@@ -515,6 +515,7 @@
   "manual_fs_unverified": "无法选择（无法验证）",
   "manual_fs_btrfs": "无法选择（无法确认是单个磁盘上完好的 Btrfs）",
   "manual_fs_busy": "正在使用，无法选择",
+  "manual_too_small": "太小（至少 {size} MiB），无法选择",
   "manual_no_target": "没有合适的分区。请留出空闲空间或使用其他安装选项。",
   "manual_start": "起点 (MiB)",
   "manual_size": "大小 (MiB)",

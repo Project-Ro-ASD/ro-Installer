@@ -515,6 +515,7 @@
   "manual_fs_unverified": "non selezionabile (verifica non riuscita)",
   "manual_fs_btrfs": "non selezionabile (non confermata come Btrfs integro su un solo disco)",
   "manual_fs_busy": "in uso, non selezionabile",
+  "manual_too_small": "troppo piccola (minimo {size} MiB), non selezionabile",
   "manual_no_target": "Nessuna partizione adatta. Lascia dello spazio libero o usa un’altra opzione di installazione.",
   "manual_start": "Inizio (MiB)",
   "manual_size": "Dimensione (MiB)",

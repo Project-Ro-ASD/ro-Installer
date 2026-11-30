@@ -515,6 +515,7 @@
   "manual_fs_unverified": "no se puede elegir (no se pudo verificar)",
   "manual_fs_btrfs": "no se puede elegir (no se confirmó como Btrfs en buen estado en un solo disco)",
   "manual_fs_busy": "en uso, no se puede elegir",
+  "manual_too_small": "demasiado pequeña (mínimo {size} MiB), no se puede elegir",
   "manual_no_target": "No hay ninguna partición adecuada. Deje espacio libre o use otra opción de instalación.",
   "manual_start": "Inicio (MiB)",
   "manual_size": "Tamaño (MiB)",

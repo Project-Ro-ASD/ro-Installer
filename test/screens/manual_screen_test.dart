@@ -598,6 +598,38 @@ void main() {
     }
     expect(state.selectedManualPlan, isNull);
   });
+  testWidgets('a small EFI partition is shown with the reason, never chosen', (
+    tester,
+  ) async {
+    for (final state0 in ['known', 'unknown', 'busy']) {
+      final json =
+          jsonDecode(jsonEncode(existingSnapshot().json))
+              as Map<String, dynamic>;
+      final esp = (json['partitions'] as List).first as Map<String, dynamic>;
+      final sector = json['logicalSectorBytes'] as int;
+      // The usual Windows layout: 100 MiB.
+      esp['endSector'] =
+          (esp['startSector'] as int) + 100 * 1048576 ~/ sector - 1;
+      final probe = Probe()..value = GptDiskSnapshot.fromJson(json);
+      if (state0 != 'known') {
+        probe.content = {
+          1: {'state': state0, 'fileSystem': null, 'usable': false},
+        };
+      }
+      final state = await show(tester, probe);
+      await scan(tester, state);
+      expect(option(tester, 'esp', 'existing:1').enabled, false);
+      expect(
+        optionText(tester, 'esp', 'existing:1'),
+        endsWith(
+          ' · 100 MiB · ${state.t('manual_too_small', {'size': '512'})}',
+        ),
+      );
+      // It is known to be useless, so a new ESP is suggested beside it.
+      expect(state.selectedManualPlan!.esp.isNew, true, reason: state0);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
   testWidgets('a disk without possible targets needs no second helper call', (
     tester,
   ) async {
@@ -833,6 +865,7 @@ void main() {
           'manual_fs_unverified',
           'manual_fs_btrfs',
           'manual_fs_busy',
+          'manual_too_small',
         ]) {
           expect(
             catalog.translate(locale, key),

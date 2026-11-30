@@ -515,6 +515,7 @@
   "manual_fs_unverified": "seçilemez (doğrulanamadı)",
   "manual_fs_btrfs": "seçilemez (tek diskteki sağlam bir Btrfs olduğu doğrulanamadı)",
   "manual_fs_busy": "kullanımda, seçilemez",
+  "manual_too_small": "çok küçük (en az {size} MiB), seçilemez",
   "manual_no_target": "Uygun bölüm yok. Boş alan bırakabilir ya da başka bir kurulum seçeneği kullanabilirsin.",
   "manual_start": "Başlangıç (MiB)",
   "manual_size": "Boyut (MiB)",
