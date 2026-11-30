@@ -130,6 +130,9 @@ class RequestTests(unittest.TestCase):
                                (dict(base, systems=[], extra=1), 'any')):
             with self.subTest(expect=expect), self.assertRaises(driver.DriverError):
                 driver.check_systems(result, expect)
+        internal = dict(base, systems=[], unreadable=[{'disk': '/dev/vdb', 'partitionNumber': 1}])
+        self.assertEqual(driver.check_systems(internal, 'none', True), FINGERPRINT)
+        with self.assertRaises(driver.DriverError):driver.check_systems(windows, 'none', True)
 
 
 class FakeProcess:

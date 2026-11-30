@@ -215,7 +215,7 @@ def manual_choices(snapshot, extent, existing_esp, format_esp=False):
     return choices
 
 
-def check_systems(result, expect):
+def check_systems(result, expect, allow_unreadable=False):
     """Result fields of HelperClient.probeSystems plus the scenario expectation."""
     if set(result) != {'protocolVersion', 'type', 'operation', 'ok', 'systems', 'unreadable', 'systemsFingerprint'}:
         raise DriverError('PROTOCOL_ERROR', 'probe-systems fields')
@@ -223,7 +223,7 @@ def check_systems(result, expect):
     if not isinstance(systems, list) or not isinstance(unreadable, list):
         raise DriverError('PROTOCOL_ERROR', 'probe-systems lists')
     require_fingerprint(result['systemsFingerprint'])
-    if unreadable:
+    if unreadable and not allow_unreadable:
         raise DriverError('UNEXPECTED_SYSTEMS', 'unreadable ESPs present')
     kinds = sorted(s.get('kind') for s in systems)
     if expect == 'none' and kinds:
@@ -320,7 +320,7 @@ def run(args, out, helper=call):
     out.line('SYSTEMS %s' % json.dumps({'systems': systems.get('systems'),
                                          'unreadable': systems.get('unreadable')},
                                         sort_keys=True, separators=(',', ':')))
-    fingerprint = check_systems(systems, args.expect_systems)
+    fingerprint = check_systems(systems, args.expect_systems, args.allow_unreadable)
     labels = ','.join(s['label'] for s in systems['systems']) or '-'
     out.line('SYSTEMS_OK count=%d labels=%s fingerprint=%s' % (len(systems['systems']), labels, fingerprint))
     if args.mode == 'full':
@@ -372,6 +372,8 @@ def main(argv=None):
     parser.add_argument('--format-esp', action='store_true')
     parser.add_argument('--disk', required=True)
     parser.add_argument('--expect-systems', choices=('none', 'windows', 'any'), default='any')
+    parser.add_argument('--allow-unreadable', action='store_true',
+                        help='live ISO on an internal disk: that disk counts as not fully read')
     parser.add_argument('--ui-language', default='en', choices=UI_LANGUAGES)
     parser.add_argument('--serial', default='/dev/ttyS0')
     parser.add_argument('--log', default='')

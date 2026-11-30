@@ -12,6 +12,7 @@ set -Eeuo pipefail
 #   t3  fake Windows ESP + free space       -> free-space install, same as t2
 #   t4  t1 system: interrupted boot -> menu shown next boot; normal boot with a
 #       desktop session (>=150 s) -> menu hidden again
+#   v1  t1 with the live ISO on a built-in disk (as Ventoy does): menu shown
 #   m1  manual install, new ESP + /boot + root beside an existing partition
 #   m2  manual install reusing the fake Windows ESP
 #   m3  manual install formatting an existing empty ESP
@@ -35,10 +36,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|m1..m3 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|m1..m3 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, m1..m3 (see header of this script).
+  --scenario NAME        t1..t4, v1, m1..m3 (see header of this script).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -92,7 +93,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|m1|m2|m3) ;;
+  t1|t2|t3|t4|v1|m1|m2|m3) ;;
   *) fail "--scenario must be one of t1, t2, t3, t4. Got: ${SCENARIO:-<none>}" ;;
 esac
 for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
@@ -377,7 +378,10 @@ live_has() { [[ " ${GRUBENV_FILE_VALUES} " == *" $1 "* ]]; }
 boot_live_and_install() {
   local serial="${RUN_DIR}/serial-live.log"
   info "Booting live ISO (SELinux permissive for the confined guest agent)."
-  start_qemu "${serial}" -cdrom "${ISO_PATH}" -boot once=d
+  local live=(-cdrom "${ISO_PATH}" -boot once=d)
+  [[ ${SCENARIO} != v1 ]] || live=(-drive "file=${ISO_PATH},format=raw,if=none,id=live,readonly=on"
+    -device virtio-blk-pci,drive=live,bootindex=0)
+  start_qemu "${serial}" "${live[@]}"
   wait_serial "${serial}" 'Start (Ro-ASD|Fedora)' 90 || fail "Live GRUB menu not seen on serial."
   sleep 2
   # Boot the default live entry from the GRUB prompt with enforcing=0: the
@@ -395,6 +399,7 @@ boot_live_and_install() {
   case "${SCENARIO}" in
     t2) expect=windows ;;
     t3) mode=free-space; expect=windows ;;
+    v1) mode='full --allow-unreadable' ;;
     m1) mode=manual ;;
     m3) mode='manual --existing-esp 1 --format-esp' ;;
     m2) mode='manual --existing-esp 1'; expect=windows ;;
@@ -712,7 +717,7 @@ esac
 foreign_hash before
 install_ok=0
 boot_live_and_install && install_ok=1
-[[ ${SCENARIO} =~ ^t[14]$ ]] || foreign_hash after-install
+[[ ${SCENARIO} =~ ^(t[14]|v1)$ ]] || foreign_hash after-install
 if (( install_ok )); then
   case "${SCENARIO}" in
     t1|m1|m3)
@@ -722,6 +727,15 @@ if (( install_ok )); then
       live_has boot_success=1 && record PASS "install: boot_success=1" ||
         record FAIL "install: boot_success=1 missing"
       check_hidden_boot boot1 && power_off ;;
+    v1)
+      read_grubenv "after-install" || true
+      live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although the live ISO ran from an internal disk" ||
+        record PASS "install: no menu_auto_hide (visible policy)"
+      boot_installed boot1
+      wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120 &&
+        record PASS "boot1: GRUB menu shown on serial" || record FAIL "boot1: menu not shown"
+      wait_booted boot1 || true
+      power_off ;;
     t2|t3|m2)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
