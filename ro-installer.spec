@@ -30,6 +30,7 @@ BuildRequires:  rsync
 BuildRequires:  acl
 BuildRequires:  util-linux
 BuildRequires:  dosfstools
+BuildRequires:  e2fsprogs
 BuildRequires:  btrfs-progs
 BuildRequires:  parted
 BuildRequires:  ntfsprogs

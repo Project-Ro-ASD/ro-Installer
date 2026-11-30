@@ -379,7 +379,8 @@ class Cli(unittest.TestCase):
         os.mkdir(base, 0o777)
         with mock.patch.object(systems, 'MOUNT_BASE', base), redirect_stdout(buffer):
             # umask-widened pre-existing dir is narrowed to 0700
-            self.assertEqual(systems.main(['x', '--probe', '[]'], runner=runner), 2)  # not uid 0 (non-root run)
+            with mock.patch.object(systems, 'EXPECTED_UID', os.getuid() + 1):  # someone else's directory
+                self.assertEqual(systems.main(['x', '--probe', '[]'], runner=runner), 2)
             with mock.patch.object(systems, 'EXPECTED_UID', os.getuid()):
                 self.assertEqual(systems.main(['x', '--probe', '[]'], runner=runner), 0)
         self.assertEqual(os.stat(base).st_mode & 0o777, 0o700)
