@@ -101,6 +101,7 @@ jobs:
             kmod \
             util-linux \
             dosfstools \
+            e2fsprogs \
             btrfs-progs \
             parted \
             ntfsprogs \
