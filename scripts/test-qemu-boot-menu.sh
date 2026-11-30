@@ -12,6 +12,19 @@ set -Eeuo pipefail
 #   t3  fake Windows ESP + free space       -> free-space install, same as t2
 #   t4  t1 system: interrupted boot -> menu shown next boot; normal boot with a
 #       desktop session (>=150 s) -> menu hidden again
+#   m1  manual install, new ESP + /boot + root beside an existing partition
+#   m2  manual install reusing the fake Windows ESP
+#   m3  manual install formatting an existing empty ESP
+# Pre-existing partitions are hashed before and after (the reused ESP differs).
+# Extra knobs for unattended campaigns, all optional environment variables:
+#   RO_RUN_TAG        name added to the run directory
+#   RO_KEEP_UNBOOTED  keep a copy of the installed disk before its first boot
+#   RO_ENFORCING      live system enforcing while the installer runs
+#   RO_ESP_MIB        size of the pre-made ESP (t3, m2, m3)
+#   RO_SREL           put loader/entries.srel (type1) on the pre-made ESP
+#   RO_NTFS           NTFS image written into the fake Windows data partition
+#   RO_KILL_COPY      kill QEMU during the copy (regex: leading GB digits)
+#   RO_DISK1_FROM, RO_VARS_FROM  start from an existing disk and variable store
 # Layout graded: ESP, 2 GiB ext4 /boot (RoASD_Boot), Btrfs root; the grubenv is
 # a plain 1024-byte file on /boot.
 # Every disk is a sparse raw image under outputs/vm/; nothing needs root.
@@ -22,10 +35,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1|t2|t3|t4 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|m1..m3 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1, t2, t3 or t4 (see header of this script).
+  --scenario NAME        t1..t4, m1..m3 (see header of this script).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -79,7 +92,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4) ;;
+  t1|t2|t3|t4|m1|m2|m3) ;;
   *) fail "--scenario must be one of t1, t2, t3, t4. Got: ${SCENARIO:-<none>}" ;;
 esac
 for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
@@ -109,7 +122,7 @@ done
 [[ -n "${OVMF_CODE}" ]] || fail "${CODE_NAME}/${VARS_NAME} not found (edk2-ovmf)."
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-RUN_REL="outputs/vm/bootmenu-${SCENARIO}-${STAMP}"
+RUN_REL="outputs/vm/bootmenu-${SCENARIO}${RO_RUN_TAG:+-${RO_RUN_TAG}}-${STAMP}"
 RUN_DIR="${REPO_ROOT}/${RUN_REL}"
 mkdir -p "${RUN_DIR}"
 chmod 700 "${RUN_DIR}"
@@ -117,8 +130,11 @@ exec > >(tee -a "${RUN_DIR}/harness.log") 2>&1
 
 HOST_MOUNT=/run/ro-host
 GUEST_STAGE=/run/ro-test-stage
-QGA_SOCKET="${RUN_DIR}/qga.sock"
-QMP_SOCKET="${RUN_DIR}/qmp.sock"
+# AF_UNIX paths are limited to 107 bytes: stay in the run directory and use
+# relative socket names.
+cd "${RUN_DIR}"
+QGA_SOCKET="qga.sock"
+QMP_SOCKET="qmp.sock"
 QGA_LOG="${RUN_DIR}/qga.log"
 RESULT="${RUN_DIR}/result.txt"
 VARS="${RUN_DIR}/OVMF_VARS.fd"
@@ -210,6 +226,45 @@ start_qemu() {
   done
 }
 
+shot() {
+  python3 - "${QMP_SOCKET}" "${RUN_DIR}/$1.png" <<'PY' >/dev/null 2>&1 || true
+import json, socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(20); s.connect(sys.argv[1]); f = s.makefile('rw', buffering=1)
+    f.readline(); f.write(json.dumps({'execute': 'qmp_capabilities'}) + '\n'); f.readline()
+    f.write(json.dumps({'execute': 'screendump', 'arguments': {'filename': sys.argv[2], 'format': 'png'}}) + '\n'); f.readline()
+PY
+}
+
+foreign_hash() {
+  # foreign_hash LABEL: sha256 and GPT row of every partition that existed
+  # before the install (disk 1) and of the whole second disk.
+  local out="${RUN_DIR}/foreign-$1.txt"
+  python3 - "${DISK1}" "${RUN_DIR}/foreign-parts.json" > "${out}" <<'PY'
+import hashlib, json, os, subprocess, sys
+img, keep = sys.argv[1:]
+run = subprocess.run(['sfdisk', '-J', img], capture_output=True, text=True)
+now = json.loads(run.stdout)['partitiontable']['partitions'] if run.returncode == 0 and run.stdout else []
+if not os.path.exists(keep): json.dump(now, open(keep, 'w'))
+rows = {p['node']: p for p in now}
+for p in json.load(open(keep)):
+    h = hashlib.sha256()
+    with open(img, 'rb') as f:
+        f.seek(p['start'] * 512); left = p['size'] * 512
+        while left:
+            b = f.read(min(left, 1 << 22)); left -= len(b); h.update(b)
+    print(p['node'].rsplit('img', 1)[1], h.hexdigest(), json.dumps(rows.get(p['node']), sort_keys=True))
+PY
+  [[ ! -f "${DISK2}" ]] || sha256sum < "${DISK2}" >> "${out}"
+  [[ "$1" == before ]] && return 0
+  if [[ "$(cut -d' ' -f1,2 "${out}")" == "$(cut -d' ' -f1,2 "${RUN_DIR}/foreign-before.txt")" ]]; then
+    record PASS "foreign $1: pre-existing partitions/disk byte-identical"
+  else record INFO "foreign $1: pre-existing content DIFFERS (see foreign-*.txt)"; fi
+  cmp -s <(cut -d' ' -f3- "${out}") <(cut -d' ' -f3- "${RUN_DIR}/foreign-before.txt") &&
+    record PASS "foreign $1: GPT rows of pre-existing partitions unchanged" ||
+    record FAIL "foreign $1: GPT rows of pre-existing partitions changed"
+}
+
 guest_to() {
   # guest_to FILE TIMEOUT SCRIPT: like guest, but the output goes to FILE.
   local file="$1" timeout="$2"; shift 2
@@ -292,7 +347,10 @@ live_grubenv() {
   else
     record FAIL "${label}: grubenv is not a regular 1024-byte file"
   fi
-  if grep -aqE ' RoASD_EFI c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat 512M$' "${out}" &&
+  local esp_row='RoASD_EFI c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat 512M'
+  # m2/m3 use an existing ESP, which keeps its own name and size.
+  [[ ! ${SCENARIO} =~ ^m[23]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat ${RO_ESP_MIB:-[0-9]+}M"
+  if grep -aqE " ${esp_row}\$" "${out}" &&
       grep -aqE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" &&
       grep -aqE ' RoASD_Root 0fc63daf-8483-4772-8e79-3d69d8477de4 btrfs ' "${out}"; then
     record PASS "${label}: ESP 512 MiB vfat, /boot 2 GiB ext4 and Btrfs root present"
@@ -337,6 +395,9 @@ boot_live_and_install() {
   case "${SCENARIO}" in
     t2) expect=windows ;;
     t3) mode=free-space; expect=windows ;;
+    m1) mode=manual ;;
+    m3) mode='manual --existing-esp 1 --format-esp' ;;
+    m2) mode='manual --existing-esp 1'; expect=windows ;;
   esac
   # The helper refuses to run while any mount with unknown backing storage
   # (the 9p share) exists, so stage everything in tmpfs and unmount first.
@@ -373,11 +434,23 @@ WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
   info "Running the helper driver (${mode}, expect systems: ${expect})."
   local status=0
-  guest "${INSTALL_TIMEOUT}" "python3 -I ${GUEST_STAGE}/qemu-helper-driver.py --mode ${mode} --disk ${disk} \
-      --expect-systems ${expect} --log ${GUEST_STAGE}/driver.log" || status=$?
+  if [[ -n "${RO_KILL_COPY:-}" ]]; then
+    ( until grep -aqE "RO_DRIVER copy phase=.* bytes=(${RO_KILL_COPY})[0-9]{9} " "${serial}"; do sleep 1; kill -0 "${QEMU_PID}" || exit; done
+      kill -9 "${QEMU_PID}"; record INFO "QEMU killed during copy: $(grep -a 'RO_DRIVER copy' "${serial}" | tail -n 1)" ) &
+  fi
+  local run_driver="python3 -I ${GUEST_STAGE}/qemu-helper-driver.py --mode ${mode} --disk ${disk} --expect-systems ${expect} --log ${GUEST_STAGE}/driver.log"
+  if [[ -n "${RO_ENFORCING:-}" ]]; then
+    # Like pkexec from the desktop: unconfined_t while the live system enforces.
+    guest "${INSTALL_TIMEOUT}" "printf '%s\n' 'setenforce 1; id -Z; echo before \$(getenforce)' '${run_driver}; rc=\$?' 'echo after \$(getenforce); setenforce 0; echo \$rc > ${GUEST_STAGE}/rc' > ${GUEST_STAGE}/enf.sh
+      systemd-run --unit=ro-enf --collect runcon unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 /bin/sh -c 'sh ${GUEST_STAGE}/enf.sh > ${GUEST_STAGE}/enf.log 2>&1'
+      until [ -s ${GUEST_STAGE}/rc ]; do sleep 2; done; cat ${GUEST_STAGE}/enf.log; journalctl -b --no-pager | grep -iE 'avc: .*denied' | tail -40; exit \$(cat ${GUEST_STAGE}/rc)" || status=$?
+  else
+    guest "${INSTALL_TIMEOUT}" "${run_driver}" || status=$?
+  fi
   guest 120 "mount -t 9p -o trans=virtio hostshare ${HOST_MOUNT} && cp ${GUEST_STAGE}/driver.log ${HOST_MOUNT}/${RUN_REL}/ && { cp ${GUEST_STAGE}/mount-watch.log ${HOST_MOUNT}/${RUN_REL}/ 2>/dev/null || true; } &&
     mkdir -p ${HOST_MOUNT}/${RUN_REL}/guest-records && cp -r /var/log/ro-installer* /run/ro-installer* ${HOST_MOUNT}/${RUN_REL}/guest-records/ 2>/dev/null;
     umount ${HOST_MOUNT}" || true
+  record INFO "report selinuxRelabel: $(grep -rhaoE '"selinuxRelabel": ?"?[A-Za-z]+"?' "${RUN_DIR}/guest-records" | sort | uniq -c | tr '\n' ' ')"
   grep -a '^RO_DRIVER' "${QGA_LOG}" > "${RUN_DIR}/driver-qga.log" || true
   if [[ ${status} -eq 0 ]]; then
     record PASS "install: $(grep -a 'INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
@@ -406,6 +479,11 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
   guest 60 "sync" || true
   qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || true
   wait_qemu_exit 180 || fail "Live VM did not power off."
+  # Campaign evidence: keep the never-booted installed disk (reflink, cheap).
+  if [[ -n "${RO_KEEP_UNBOOTED:-}" ]]; then
+    cp --reflink=auto --sparse=always "${DISK1}" "${RUN_DIR}/disk1-unbooted.img"
+    cp "${VARS}" "${RUN_DIR}/vars-unbooted.fd"
+  fi
 }
 
 prepare_session_fixture() {
@@ -469,7 +547,7 @@ check_secure_boot() {
   # The firmware variable (4 attribute bytes, then 1 = enabled).
   local out="${RUN_DIR}/secureboot-$1.txt"
   guest_to "${out}" 60 "od -An -v -t u1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c; journalctl -kb --no-pager -o cat | grep -iE 'secure boot|locked down'" || true
-  if head -n 1 "${out}" | grep -qE ' 1 *$'; then
+  if grep -qE '^ +[0-9]+ +0 +0 +0 +1 *$' "${out}"; then
     record PASS "$1: Secure Boot is enabled in the guest"
   else
     record FAIL "$1: Secure Boot is not enabled in the guest (see ${out})"
@@ -502,6 +580,7 @@ check_hidden_boot() {
   else
     record FAIL "${label}: /boot is not mounted from an ext4 partition"
   fi
+  sleep 45; shot "screen-${label}"
   if menu_seen "${BOOT_SERIAL}"; then
     record FAIL "${label}: GRUB menu was drawn on serial (expected hidden)"
   else
@@ -524,6 +603,7 @@ check_windows_entry() {
   else
     record FAIL "${label}: no \"Windows\" entry in the menu text"
   fi
+  shot "menu-${label}"
   # 41_ro_other_systems is the last generator: End selects its entry.
   keys --combo end; sleep 1
   keys --combo ret
@@ -604,25 +684,56 @@ info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
 record INFO "scenario=${SCENARIO} secure_boot=${SECURE_BOOT} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cp -f "${OVMF_VARS}" "${VARS}"
 case "${SCENARIO}" in
-  t3) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" ;;
-  *) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+  t3|m2) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" --esp-mib "${RO_ESP_MIB:-260}"
+    # MSR and a data partition with random content, like a Windows disk.
+    printf 'size=32768, type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE, name="Microsoft reserved partition"\nsize=8388608, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Basic data partition"\n' |
+      sfdisk --quiet --append --no-reread --no-tell-kernel "${DISK1}"
+    off="$(sfdisk -J "${DISK1}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["partitiontable"]["partitions"][2]["start"])')"
+    dd if=/dev/urandom of="${DISK1}" bs=1M count=256 seek=$((off / 2048 + 100)) conv=notrunc status=none
+    if [[ -n "${RO_SREL:-}" ]]; then
+      printf 'type1\n' > "${RUN_DIR}/entries.srel"
+      MTOOLS_SKIP_CHECK=1 mmd -i "${DISK1}@@1048576" ::/loader
+      MTOOLS_SKIP_CHECK=1 mcopy -i "${DISK1}@@1048576" "${RUN_DIR}/entries.srel" ::/loader/entries.srel
+    fi
+    [[ ! -f "${RO_NTFS:-/x}" ]] || dd if="${RO_NTFS}" of="${DISK1}" bs=1M seek=$((off / 2048)) conv=notrunc status=none ;;
+  m3) truncate -s "${DISK_SIZE}" "${DISK1}"
+    # an existing FAT ESP without any system, then free space
+    printf 'label: gpt\nstart=2048, size=1228800, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\n' | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+    MTOOLS_SKIP_CHECK=1 mformat -i "${DISK1}@@1048576" -F -T 1228800 -h 64 -s 32 -N 5A1E0002 -v OLDESP :: ;;
+  m1) truncate -s "${DISK_SIZE}" "${DISK1}"
+    # an existing Linux data partition (ext4 with a file) and free space
+    printf 'label: gpt\nstart=2048, size=8388608, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"\n' | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+    mkfs.ext4 -q -F -d "${REPO_ROOT}/linux" -E offset=1048576 -L userdata "${DISK1}" 4G ;;
+  *) if [[ -n "${RO_DISK1_FROM:-}" ]]; then cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; cp -f "${RO_VARS_FROM:-${OVMF_VARS}}" "${VARS}"; fi
+    truncate -s "${DISK_SIZE}" "${DISK1}" ;;
 esac
 [[ "${SCENARIO}" != t2 ]] || "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK2}" --disk-size 2G
 
-if boot_live_and_install; then
+foreign_hash before
+install_ok=0
+boot_live_and_install && install_ok=1
+[[ ${SCENARIO} =~ ^t[14]$ ]] || foreign_hash after-install
+if (( install_ok )); then
   case "${SCENARIO}" in
-    t1)
+    t1|m1|m3)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing for a single-system install"
       live_has boot_success=1 && record PASS "install: boot_success=1" ||
         record FAIL "install: boot_success=1 missing"
       check_hidden_boot boot1 && power_off ;;
-    t2|t3)
+    t2|t3|m2)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"
-      check_windows_entry boot1 ;;
+      check_windows_entry boot1
+      # The Ro-ASD entry of the same menu, on a fresh start.
+      boot_installed boot2
+      wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120 || record FAIL "boot2: menu not shown"
+      sleep 1; shot menu-boot2; keys --combo ret
+      wait_booted boot2 && { sleep 45; shot screen-boot2; } || true
+      power_off
+      foreign_hash after-boots ;;
     t4) scenario_t4 ;;
   esac
 fi

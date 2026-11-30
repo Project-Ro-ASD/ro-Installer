@@ -105,6 +105,32 @@ sector arithmetic and 1 MiB alignment; the existing temporary root-space safety
 floor applies. The legacy free-space executor is replaced by this verified
 create-only path; root-auto profiles remain full-disk only.
 
+### Other systems and the boot menu
+
+The helper's read-only `probe-systems` operation mounts every GPT EFI System
+Partition read-only in a private mount namespace and lists known Windows and Linux
+loaders. A removable live medium is left out. A live ISO started from an internal
+disk (Ventoy, loop mount) is not: that disk is scanned and counts as not fully read.
+The result is bound to the user's confirmation by a fingerprint; a change before the
+installation refuses it.
+
+Each kept system becomes a static chainload entry in
+`/etc/grub.d/41_ro_other_systems`. The entry uses its own variable and never GRUB's
+global `root`, so a loader refused by Secure Boot does not break the Ro-ASD entries
+of the same menu. A full-disk installation drops the systems of the erased disk. One
+on another disk whose files were on the erased disk cannot be recognised and may
+leave an entry that no longer starts.
+
+The menu is hidden only if no system is kept and every EFI partition could be read
+(`menu_auto_hide`); it appears after an interrupted boot and hides again after a
+successful session. Otherwise it is shown at every start. The signed Fedora shim,
+GRUB and kernel are used unchanged, with Secure Boot on or off.
+
+SELinux labels are written inside the target at the end of the installation, on
+every target mount, and proved by a dry run. If that is not possible,
+`/.autorelabel` is left as a fallback, at the cost of one extra restart during the
+first start; the session record says which way was taken.
+
 ### Read-only free-space admission (helper v2)
 
 `probe-free-space` accepts only `{protocolVersion:2, operation, disk}` and returns
@@ -159,8 +185,8 @@ Only the verified new devices enter formatting, mount ownership, fstab,
 bootloader and final validation. GPT identity and preservation are checked again
 before each format and mounting. A mismatch stops execution; there is no automatic
 GPT restore or retry after partial creation. Existing EFI filesystems are not
-mounted or reused. This mode disables GRUB os-prober to avoid scanning existing
-systems; their firmware entries remain the route to those systems.
+mounted or reused. GRUB's os-prober stays disabled in every mode; other systems
+get static entries (see [Other systems and the boot menu](#other-systems-and-the-boot-menu)).
 
 Execution accepts at most 29 existing partitions, leaving room for the three new
 entries within the probe limit. The complete private backend frame must fit
@@ -605,8 +631,9 @@ the inherited restrictive mask. Missing, empty or symlink initramfs output stops
 boot preparation before plugins run. A real-package plugin regression checks
 this reuse behavior alongside the I01 kernel-index tests.
 
-`/boot` belongs inside the root Btrfs snapshot scope. The ESP remains FAT32 and
-is mounted at `/boot/efi`.
+`/boot` is outside the root Btrfs snapshot scope: rolling the root back does not
+bring back the kernels of that time. The ESP remains FAT32 and is mounted at
+`/boot/efi`.
 
 Full-disk erase and create-only free-space installation have GUI flows. Manual
 installation has a typed GUI and helper v2 execution contract. Alongside
@@ -829,8 +856,8 @@ conversation timeout; disk enumeration's timeout is separate.
 
 The production GUI snapshots the freshly probed disk identity and the fixed
 full-disk/Btrfs plan before displaying the destructive confirmation. The dialog
-shows that all data will be erased, with a 512 MiB FAT32 ESP, Btrfs in the
-remaining space and no disk swap. Disk selection/configuration changes and
+shows that all data will be erased, with a 512 MiB FAT32 ESP, a 2 GiB ext4
+`/boot`, Btrfs in the remaining space and no disk swap. Disk selection/configuration changes and
 back navigation invalidate the approval; selection revisions also reject a
 dialog whose disk was changed away and back while it was open. Language changes
 do not alter disk approval. Production GUI v2 refuses identity-only confirmation.
@@ -838,7 +865,7 @@ do not alter disk approval. Production GUI v2 refuses identity-only confirmation
 Its install request includes `confirmedPlan` (schema version 1). The exact
 data-only shape is demonstrated in
 `test/fixtures/approved_full_disk_plan_v1.json`: disk path/major-minor/size/disk
-sequence, GPT/ESP/filesystem/layout/subvolume contract, and the five fixed
+sequence, GPT/ESP/filesystem/layout/subvolume contract, and the fixed
 destructive storage operations. Both helper and backend recompute and strictly
 compare the supported plan, including nested JSON types, unknown fields and
 operation order. The ready/continue exchange echoes that same plan alongside
@@ -1044,6 +1071,7 @@ known-good external Compose-produced live/test ISO, supplied explicitly:
 scripts/test-qemu.sh --suite check --iso /path/to/compose-test.iso
 RO_ASD_TEST_ISO=/path/to/compose-test.iso scripts/test-qemu.sh --suite smoke
 scripts/test-qemu.sh --suite install --iso /path/to/compose-test.iso
+scripts/test-qemu-boot-menu.sh --help   # boot menu, Secure Boot, manual and free-space scenarios
 RO_INSTALLER_TEST_ISO=/path/to/compose-test.iso ./test_qemu_vm.sh auto
 ```
 
