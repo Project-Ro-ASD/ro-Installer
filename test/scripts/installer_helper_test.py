@@ -79,7 +79,9 @@ class FakeSystem:
 
     @staticmethod
     def info(name, size, parents=None, partition=False, sequence=None, backing=None):
-        return {"path": "/sys/devices/fixture/block/" + name, "size": size,
+        # sda is the live USB stick: many of those report RM=0.
+        bus = "usb1/" if name.startswith("sda") else ""
+        return {"path": f"/sys/devices/fixture/{bus}block/" + name, "size": size,
                 "parents": parents or set(), "partition": partition,
                 "diskSequence": sequence, "backingFile": backing}
 

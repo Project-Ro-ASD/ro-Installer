@@ -328,9 +328,44 @@ class SystemsBindingTests(unittest.TestCase):
         self.assertEqual(kiwi.system_probes[0][0],set())  # ISO on sr0; zram swap is not the medium.
         kiwi=legacy.KiwiLiveSystem();kiwi.loop_devices['7:0']='253:0'
         kiwi.mountinfo+='36 31 253:0 / /media/source ro - ext4 /dev/vda ro\n'
-        self.probe(kiwi);self.assertEqual(kiwi.system_probes[0][0],{'/dev/vda'})
+        scan=self.probe(kiwi);self.assertEqual(kiwi.system_probes[0][0],set())  # internal: scanned, never trusted as complete
+        self.assertEqual(scan['unreadable'],[{'disk':'/dev/vda','partitionNumber':1}])
         kiwi=legacy.KiwiLiveSystem();kiwi.mountinfo+='36 31 253:0 / /mnt/data rw - ext4 /dev/vda rw\n'
         self.probe(kiwi);self.assertEqual(kiwi.system_probes[0][0],set())
+    def internal(self,system):
+        system.infos['8:0']['path']='/sys/devices/pci0000:00/ata1/block/sda';return system
+    def test_live_iso_on_an_internal_disk_keeps_the_menu_visible(self):
+        # Ventoy or a loop-mounted ISO on a built-in disk: its own systems are scanned,
+        # and the menu stays visible even if nothing is found.
+        system=self.internal(legacy.FakeSystem());scan=self.probe(system)
+        self.assertEqual(system.system_probes[0][0],set())
+        self.assertEqual(scan['unreadable'],[{'disk':'/dev/sda','partitionNumber':1}])
+        self.assertEqual(scan['systemsFingerprint'],legacy.systems_worker.fingerprint([],scan['unreadable']))
+        for mode in ('full','free_space','manual'):
+            request=helper.Request('install-full-disk','/dev/vda',protocol_version=2)
+            self.assertEqual(helper.bind_retained(request,scan,mode).boot_menu,'visible')
+        payload=self.full(self.internal(legacy.FakeSystem()),fingerprint=scan['systemsFingerprint'])
+        self.assertEqual((payload['retainedSystems'],payload['bootMenu']),([],'visible'))
+        windows={**WINDOWS,'disk':'/dev/sda'}
+        system=self.internal(legacy.FakeSystem());system.systems=legacy.systems_output([windows])
+        payload=self.full(system,fingerprint=self.probe(system)['systemsFingerprint'])
+        self.assertEqual((payload['retainedSystems'],payload['bootMenu']),([windows],'visible'))
+        # Already reported as unreadable: no second row. The confirmation is bound to the row.
+        system=self.internal(legacy.FakeSystem());system.systems=legacy.systems_output([],[{'disk':'/dev/sda','partitionNumber':3}])
+        self.assertEqual(self.probe(system)['unreadable'],[{'disk':'/dev/sda','partitionNumber':3}])
+        system=self.internal(legacy.FakeSystem())
+        with self.assertRaises(helper.HelperError) as caught:self.full(system,fingerprint=legacy.systems_output()['systemsFingerprint'])
+        self.assertEqual(caught.exception.code,'DEVICE_CHANGED')
+        system=self.internal(legacy.FakeSystem())
+        system.systems=legacy.systems_output([],[{'disk':'/dev/sdc','partitionNumber':i+1} for i in range(16)])
+        self.error('AMBIGUOUS_TOPOLOGY',self.probe,system)
+    def test_removable_live_medium_is_neither_scanned_nor_forces_the_menu(self):
+        for usb,rm in ((True,False),(False,True),(True,True)):
+            system=legacy.FakeSystem()
+            system.infos['8:0']['path']='/sys/devices/pci/'+('usb2/2-1/' if usb else 'ata1/')+'block/sda'
+            next(d for d in system.data['blockdevices'] if d['name']=='/dev/sda')['rm']=rm
+            scan=self.probe(system)
+            self.assertEqual((system.system_probes[0][0],scan['unreadable']),({'/dev/sda'},[]))
     def test_oversized_inventory_and_systems_fail_before_backend_start(self):
         import copy,free_space_install_test as free
         f=free.fixture();snapshot=copy.deepcopy(f['snapshot']);row=snapshot['partitions'][0]

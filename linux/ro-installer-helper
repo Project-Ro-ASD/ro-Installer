@@ -353,6 +353,8 @@ def live_medium_disks(system):
     # Only the medium the live system runs from: whole disks backing "/" (overlay ->
     # loop -> squashfs/erofs -> medium) or a mount under /run/initramfs. Other disks
     # with mounted filesystems are still scanned; the worker reads them in its own namespace.
+    # Returns (removable, internal). A USB stick carries no system of this computer and is
+    # left out. An internal disk (an ISO started from it, e.g. by Ventoy) may well do.
     try:
         topology = Topology(system); numbers = set()
         for mount in topology.mounts:
@@ -360,20 +362,37 @@ def live_medium_disks(system):
                 backing = topology.backing_mount(mount)
                 if mount.target == '/' and not backing:fail('AMBIGUOUS_TOPOLOGY', 'Root backing storage is unresolved.')
                 numbers.update(backing)
-        disks = {topology.nodes[number]['name'] for number in numbers if topology.nodes[number]['type'] == 'disk'}
+        removable = set(); internal = set()
+        for number in numbers:
+            node = topology.nodes[number]
+            if node['type'] != 'disk':continue
+            # USB disks often report RM=0, so the bus decides as well.
+            usb = re.search(r'/usb[0-9]+/', system.sysfs(number)['path'])
+            (removable if node['rm'] or usb else internal).add(node['name'])
     except FileNotFoundError:
         fail('AMBIGUOUS_TOPOLOGY', 'Required topology data disappeared.')
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         fail('AMBIGUOUS_TOPOLOGY', 'Live medium topology could not be validated.')
+    disks = removable | internal
     if len(disks) > 64 or any(not SYSTEM_DISK.fullmatch(disk) for disk in disks):
         fail('AMBIGUOUS_TOPOLOGY', 'Live medium topology is unsupported.')
-    return disks
+    return removable, internal
 
 
 def systems_scan(system):
-    live = live_medium_disks(system)
-    value = system.probe_systems(live)
-    try:return normalize_systems_scan(value, live)
+    removable, internal = live_medium_disks(system)
+    value = system.probe_systems(removable)
+    try:
+        scan = normalize_systems_scan(value, removable)
+        # The disk the live system runs from may hold systems no ESP scan can show (a
+        # legacy Ventoy layout): count it as not fully read, so the menu stays visible.
+        known = {row['disk'] for row in scan['unreadable']}
+        added = [{'disk':disk, 'partitionNumber':1} for disk in sorted(internal - known)]
+        if added:
+            scan['unreadable'] += added
+            if len(scan['unreadable']) > 16:raise ValueError('Too many unreadable places')
+            scan['systemsFingerprint'] = systems_module().fingerprint(scan['systems'], scan['unreadable'])
+        return scan
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
         fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected systems.')
 
