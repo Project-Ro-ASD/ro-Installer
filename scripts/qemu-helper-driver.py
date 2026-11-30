@@ -252,10 +252,10 @@ def decode_line(raw):
     return message
 
 
-def call(request, out, argv=HELPER_ARGV, popen=subprocess.Popen):
+def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
     """One helper process per request, as HelperClient._call."""
     installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual')
-    process = popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    process = spawn(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}, close_fds=True)
     process.stdin.write((json.dumps(request, separators=(',', ':')) + '\n').encode())
     process.stdin.close()

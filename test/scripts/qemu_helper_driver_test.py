@@ -164,7 +164,7 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(kwargs['env']['PATH'], '/usr/sbin:/usr/bin')
             return process
         sink = Sink()
-        result = driver.call(request, sink, popen=popen)
+        result = driver.call(request, sink, spawn=popen)
         sent = process.stdin.getvalue()
         self.assertTrue(sent.endswith(b'\n'))
         self.assertEqual(json.loads(sent), request)
