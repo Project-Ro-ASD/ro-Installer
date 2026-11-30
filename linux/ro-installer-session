@@ -375,8 +375,20 @@ class Supervisor:
                     raise RuntimeError('invalid session frame')
                 request = json.loads(raw)
                 verify_private(self.namespace)
+                op = request.get('op')
+                # The recorder has its own lock. Behind self.serial an event would
+                # wait for a running command (the copy takes minutes) and be lost.
+                if op in ('observe', 'outcome'):
+                    field = 'event' if op == 'observe' else 'outcome'
+                    if set(request) != {'op', field}:
+                        raise RuntimeError('invalid operation')
+                    recorded = False
+                    if self.recorder is not None:
+                        try:recorded = getattr(self.recorder, op)(request[field])
+                        except Exception:pass
+                    emit({'recorded':recorded})
+                    return
                 with self.serial:
-                    op = request.get('op')
                     if op == 'describe' and set(request) == {'op'}:
                         emit({'namespace':self.namespace,'parentNamespace':self.before,'lease':True,
                               'targetSafe':safe_target_path()})
@@ -400,18 +412,6 @@ class Supervisor:
                         emit({'idle':descendants(os.getpid()) == {self.engine.pid}})
                     elif op == 'ntfs-transaction' and set(request) == {'op','approvedPlan'}:
                         self.ntfs_transaction(request['approvedPlan'], emit)
-                    elif op == 'observe' and set(request) == {'op','event'}:
-                        recorded=False
-                        if self.recorder is not None:
-                            try:recorded=self.recorder.observe(request['event'])
-                            except Exception:pass
-                        emit({'recorded':recorded})
-                    elif op == 'outcome' and set(request) == {'op','outcome'}:
-                        recorded=False
-                        if self.recorder is not None:
-                            try:recorded=self.recorder.outcome(request['outcome'])
-                            except Exception:pass
-                        emit({'recorded':recorded})
                     elif op == 'command':
                         self.command(request, emit)
                     else:

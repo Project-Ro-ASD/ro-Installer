@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -102,6 +103,27 @@ with g.InstallerLock(directory+'/lease',os.geteuid()) as lease:
                     except ChildProcessError:pass
                 libc.prctl(36,previous.value,0,0,0)
 
+    def test_events_do_not_wait_for_a_running_command(self):
+        import socket
+        with tempfile.TemporaryDirectory(prefix='p0-04-serial-') as td:
+            recorder=mock.Mock();recorder.observe.return_value=True;recorder.outcome.return_value=True
+            with gate.InstallerLock(td+'/lease',os.geteuid()) as lease:
+                supervisor=session.Supervisor(gate,lease.fd,'synthetic-parent','synthetic-namespace',td,recorder=recorder)
+                supervisor.engine=mock.Mock(pid=os.getpid())
+                def ask(value):
+                    ours,theirs=socket.socketpair();ours.settimeout(3)
+                    with ours,mock.patch.object(session,'verify_private'):
+                        thread=threading.Thread(target=supervisor.client,args=(theirs,));thread.start()
+                        ours.sendall(json.dumps(value).encode()+b'\n');answer=ours.recv(4096);thread.join(5)
+                    return json.loads(answer)
+                try:
+                    with supervisor.serial:  # as held for the whole rsync
+                        self.assertEqual(ask({'op':'observe','event':{'a':1}}),{'recorded':True})
+                        self.assertEqual(ask({'op':'outcome','outcome':{'b':2}}),{'recorded':True})
+                        self.assertEqual(ask({'op':'observe','event':{},'extra':1}),{'error':'SESSION_ERROR'})
+                        self.assertEqual(ask({'op':'outcome','event':{}}),{'error':'SESSION_ERROR'})
+                    recorder.observe.assert_called_once_with({'a':1});recorder.outcome.assert_called_once_with({'b':2})
+                finally:supervisor.socket.close()
     def test_success_native_engine_all_stage_and_copy_timings(self):
         summary=self.run_engine('success')
         self.assertTrue(all(s['durationMs'] is not None for s in summary['stages']))
