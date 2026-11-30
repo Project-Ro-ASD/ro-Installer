@@ -19,7 +19,8 @@ final class DetectedSystem {
   final int partitionNumber;
 
   static final _loaderPattern = RegExp(
-    r'^/EFI/[A-Za-z0-9._/-]{1,200}\.(efi|EFI)$',
+    // FAT names keep their case, and some systems write /efi or .EFI.
+    r'^/[Ee][Ff][Ii]/[A-Za-z0-9._/-]{1,200}\.[Ee][Ff][Ii]$',
   );
   static final _espUuidPattern = RegExp(r'^[0-9A-F]{4}-[0-9A-F]{4}$');
   static final _guidPattern = RegExp(

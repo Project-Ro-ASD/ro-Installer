@@ -234,15 +234,15 @@ class MountingStage {
       )) {
         return false;
       }
-      // A new subvolume root also gets 0700, and rsync copies the live /mnt
-      // (this very root) into the target as /mnt, so fix it before the copy.
-      if (entry.value == '/' &&
-          !await ctx.runCmd(
-            'chmod',
-            ['0755', '/mnt'],
-            ctx.log,
-            isMock: ctx.isMock,
-          )) {
+      // A new subvolume root also gets 0700. The copy usually sets the final
+      // mode, but not where the live system has a tmpfs; and rsync copies the
+      // live /mnt (this very root) into the target as /mnt.
+      if (!await ctx.runCmd(
+        'chmod',
+        [mode ?? '0755', target],
+        ctx.log,
+        isMock: ctx.isMock,
+      )) {
         return false;
       }
     }

@@ -157,4 +157,17 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test('a loader path keeps the case of the FAT names', () {
+    for (final path in [
+      '/efi/Microsoft/Boot/bootmgfw.efi',
+      '/EFI/ubuntu/shimx64.EFI',
+      '/Efi/fedora/shimx64.Efi',
+    ]) {
+      expect(DetectedSystem.validLoaderPath(path), isTrue, reason: path);
+    }
+    for (final path in ['/boot/x.efi', '/efi/../x.efi', '/efi/x.exe']) {
+      expect(DetectedSystem.validLoaderPath(path), isFalse, reason: path);
+    }
+  });
 }

@@ -109,7 +109,8 @@ create-only path; root-auto profiles remain full-disk only.
 
 The helper's read-only `probe-systems` operation mounts every GPT EFI System
 Partition read-only in a private mount namespace and lists known Windows and Linux
-loaders. A removable live medium is left out. A live ISO started from an internal
+loaders. A removable live medium (USB, or a device the kernel calls removable) is
+left out; an SD card in a built-in reader usually does not count as one. A live ISO started from an internal
 disk (Ventoy, loop mount) is not: that disk is scanned and counts as not fully read.
 The result is bound to the user's confirmation by a fingerprint; a change before the
 installation refuses it.
