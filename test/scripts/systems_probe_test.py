@@ -153,6 +153,261 @@ class Classify(unittest.TestCase):
             self.assertEqual(systems.classify_esp_tree(Path(tmp)), [])
 
 
+UBUNTU_FS = '6c1f2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b'
+BOOT_FS = '0a1b2c3d-1111-4222-8333-944455566677'
+PART = 'ab12cd34-5678-4abc-9def-0123456789ab'
+UBUNTU_STUB = (f"search.fs_uuid {UBUNTU_FS} root\n"
+               "set prefix=($root)'/boot/grub'\n"
+               "configfile $prefix/grub.cfg\n")
+
+
+def write_stub(root, directory, text, name='grub.cfg'):
+    path = Path(root, 'EFI', directory, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode() if isinstance(text, str) else text)
+    return path
+
+
+class StubTarget(unittest.TestCase):
+    def target(self, text, directory='ubuntu', name='grub.cfg'):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_stub(tmp, directory, text, name)
+            return systems.stub_target(Path(tmp), directory)
+
+    def test_ubuntu_stub(self):
+        self.assertEqual(self.target(UBUNTU_STUB), ('fs', UBUNTU_FS))
+
+    def test_fedora_style_search_with_hints_and_case(self):
+        text = ('search --no-floppy --fs-uuid --set=dev --hint-efi=hd0,gpt2 %s\n'
+                'set prefix=($dev)/grub2\nexport $prefix\nconfigfile $prefix/grub.cfg\n' % UBUNTU_FS.upper())
+        self.assertEqual(self.target(text, name='GRUB.CFG'), ('fs', UBUNTU_FS))
+
+    def test_opensuse_style_source(self):
+        text = ('set btrfs_relative_path="yes"\nsearch --fs-uuid --set=root %s\n'
+                'set prefix=(${root})/boot/grub2\nsource "${prefix}/grub.cfg"\n' % UBUNTU_FS)
+        self.assertEqual(self.target(text), ('fs', UBUNTU_FS))
+
+    def test_part_uuid_forms(self):
+        self.assertEqual(self.target('search --part-uuid --set=root %s\nconfigfile ($root)/boot/grub/grub.cfg\n'
+                                     % PART.upper()), ('part', PART))
+        self.assertEqual(self.target('search.part_uuid %s root\nconfigfile $root/grub.cfg\n' % PART),
+                         ('part', PART))
+
+    def test_same_target_twice_is_one_target(self):
+        self.assertEqual(self.target(UBUNTU_STUB + 'search.fs_uuid %s root\n' % UBUNTU_FS), ('fs', UBUNTU_FS))
+
+    def test_two_targets_is_none(self):
+        self.assertIsNone(self.target(UBUNTU_STUB + 'search.fs_uuid %s root\n' % BOOT_FS))
+        self.assertIsNone(self.target(UBUNTU_STUB + 'search.part_uuid %s root\n' % PART))
+
+    def test_embedded_config_no_grub_cfg_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            touch(tmp, 'EFI/arch/grubx64.efi')
+            self.assertIsNone(systems.stub_target(Path(tmp), 'arch'))
+            self.assertIsNone(systems.stub_target(Path(tmp), 'missing'))
+            self.assertIsNone(systems.stub_target(Path(tmp, 'nothing'), 'arch'))
+
+    def test_no_search_is_none(self):
+        self.assertIsNone(self.target("set prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n"))
+
+    def test_configfile_of_another_file_is_none(self):
+        self.assertIsNone(self.target(UBUNTU_STUB + 'configfile (hd0,gpt5)/boot/grub/grub.cfg\n'))
+        self.assertIsNone(self.target(f'search.fs_uuid {UBUNTU_FS} root\nconfigfile /EFI/x/grub.cfg\n'))
+        self.assertIsNone(self.target(f'search.fs_uuid {UBUNTU_FS} root\nset root=(hd0,gpt5)\n'
+                                      'configfile $prefix/grub.cfg\n'))
+
+    def test_literal_device_through_variable_is_none(self):
+        for extra in ('set root=hd0,gpt5\n', 'set prefix=/boot/grub\n',
+                      'set dev=hd0\nconfigfile ($dev)/grub.cfg\n'):
+            with self.subTest(extra=extra):
+                self.assertIsNone(self.target(UBUNTU_STUB + extra))
+        self.assertEqual(self.target('set timeout=5\n' + UBUNTU_STUB), ('fs', UBUNTU_FS))
+
+    def test_unparseable_is_none(self):
+        for text in (UBUNTU_STUB + 'menuentry x {\n}\n',
+                     UBUNTU_STUB + 'if true; then echo; fi\n',
+                     'search --label --set=root ubuntu\nconfigfile $prefix/grub.cfg\n',
+                     'search --file --set=root /vmlinuz\n',
+                     'search.fs_uuid\n',
+                     'search.fs_uuid bad/uuid root\n',
+                     'search --fs-uuid --set=root a b\n',
+                     "search.fs_uuid 'unterminated\n",
+                     b'search.fs_uuid \xff\xfe root\n',
+                     UBUNTU_STUB + 'x\0\n'):
+            with self.subTest(text=text):
+                self.assertIsNone(self.target(text))
+
+    def test_comments_and_blank_lines_ok(self):
+        self.assertEqual(self.target('# stub\n\n' + UBUNTU_STUB), ('fs', UBUNTU_FS))
+
+    def test_size_limit(self):
+        padded = UBUNTU_STUB + '#' * (4096 - len(UBUNTU_STUB) - 1) + '\n'
+        self.assertEqual(len(padded), 4096)
+        self.assertEqual(self.target(padded), ('fs', UBUNTU_FS))
+        self.assertIsNone(self.target(padded + '\n'))
+
+    def test_symlink_grub_cfg_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = write_stub(tmp, 'other', UBUNTU_STUB)
+            Path(tmp, 'EFI/ubuntu').mkdir()
+            os.symlink(real, Path(tmp, 'EFI/ubuntu/grub.cfg'))
+            self.assertIsNone(systems.stub_target(Path(tmp), 'ubuntu'))
+
+    def test_symlink_dir_or_efi_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            write_stub(other, 'ubuntu', UBUNTU_STUB)
+            Path(tmp, 'EFI').mkdir()
+            os.symlink(Path(other, 'EFI/ubuntu'), Path(tmp, 'EFI/ubuntu'))
+            self.assertIsNone(systems.stub_target(Path(tmp), 'ubuntu'))
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            write_stub(other, 'ubuntu', UBUNTU_STUB)
+            os.symlink(Path(other, 'EFI'), Path(tmp, 'EFI'))
+            self.assertIsNone(systems.stub_target(Path(tmp), 'ubuntu'))
+
+    def test_non_regular_grub_cfg_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'EFI/ubuntu/grub.cfg').mkdir(parents=True)
+            self.assertIsNone(systems.stub_target(Path(tmp), 'ubuntu'))
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'EFI/ubuntu').mkdir(parents=True)
+            os.mkfifo(Path(tmp, 'EFI/ubuntu/grub.cfg'))
+            self.assertIsNone(systems.stub_target(Path(tmp), 'ubuntu'))
+
+    def test_case_insensitive_efi_and_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'efi', 'Ubuntu', 'grub.cfg')
+            path.parent.mkdir(parents=True)
+            path.write_text(UBUNTU_STUB)
+            self.assertEqual(systems.stub_target(Path(tmp), 'ubuntu'), ('fs', UBUNTU_FS))
+
+    def test_unsafe_directory_name_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_stub(tmp, 'ubuntu', UBUNTU_STUB)
+            for bad in ('../EFI/ubuntu', 'a/b', '', '.', '..'):
+                self.assertIsNone(systems.stub_target(Path(tmp), bad))
+
+    def test_read_error_is_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_stub(tmp, 'ubuntu', UBUNTU_STUB)
+            with mock.patch.object(systems.os, 'read', side_effect=OSError(5, 'EIO')):
+                self.assertIsNone(systems.stub_target(Path(tmp), 'ubuntu'))
+
+    def test_never_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_stub(tmp, 'ubuntu', UBUNTU_STUB)
+            before = {p: p.stat().st_mtime_ns for p in Path(tmp).rglob('*')}
+            real_open = os.open
+            flags_seen = []
+
+            def spy(path, flags, *args, **kwargs):
+                flags_seen.append(flags)
+                return real_open(path, flags, *args, **kwargs)
+            with mock.patch.object(systems.os, 'open', side_effect=spy):
+                systems.stub_target(Path(tmp), 'ubuntu')
+            self.assertEqual(before, {p: p.stat().st_mtime_ns for p in Path(tmp).rglob('*')})
+            self.assertGreaterEqual(len(flags_seen), 3)
+            for flags in flags_seen:
+                self.assertEqual(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC), 0)
+            for flags in flags_seen[1:]:
+                self.assertTrue(flags & os.O_NOFOLLOW)
+
+
+def system(directory, kind='linux'):
+    return {'kind': kind, 'label': directory, 'loaderPath': '/EFI/%s/shimx64.efi' % directory}
+
+
+class Leftovers(unittest.TestCase):
+    REPLACED = {'fsUuid': UBUNTU_FS, 'partitionGuid': PART}
+
+    def classify(self, found, stubs, linked_boot=None, replaced_is_windows=False, other_windows=False,
+                 replaced=None):
+        return systems.classify_leftovers(found, stubs, replaced or self.REPLACED, linked_boot,
+                                          replaced_is_windows, other_windows)
+
+    def test_ubuntu_stub_to_replaced_is_delete(self):
+        rows = self.classify([system('ubuntu'), system('Microsoft', 'windows')],
+                             {'ubuntu': ('fs', UBUNTU_FS), 'Microsoft': None})
+        self.assertEqual(rows, [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'},
+                                {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'}])
+
+    def test_part_uuid_match_and_case_is_delete(self):
+        rows = self.classify([system('ubuntu')], {'ubuntu': ('part', PART.upper())})
+        self.assertEqual(rows[0]['action'], 'delete')
+        rows = self.classify([system('ubuntu')], {'ubuntu': ('fs', UBUNTU_FS.upper())})
+        self.assertEqual(rows[0]['action'], 'delete')
+
+    def test_kind_must_match(self):
+        self.assertEqual(self.classify([system('ubuntu')], {'ubuntu': ('part', UBUNTU_FS)})[0]['action'], 'keep')
+        self.assertEqual(self.classify([system('ubuntu')], {'ubuntu': ('fs', PART)})[0]['action'], 'keep')
+
+    def test_stub_to_linked_boot_is_hide(self):
+        # Review Focus 4: the replaced partition is Ubuntu's root; its stub points at a /boot that stays.
+        rows = self.classify([system('ubuntu')], {'ubuntu': ('fs', BOOT_FS)}, linked_boot=BOOT_FS)
+        self.assertEqual(rows, [{'directory': 'ubuntu', 'kind': 'linux', 'action': 'hide'}])
+        rows = self.classify([system('ubuntu')], {'ubuntu': ('fs', BOOT_FS.upper())}, linked_boot=BOOT_FS)
+        self.assertEqual(rows[0]['action'], 'hide')
+
+    def test_stub_elsewhere_or_missing_is_keep(self):
+        self.assertEqual(self.classify([system('ubuntu')], {'ubuntu': ('fs', BOOT_FS)})[0]['action'], 'keep')
+        self.assertEqual(self.classify([system('arch')], {'arch': None})[0]['action'], 'keep')
+        self.assertEqual(self.classify([system('arch')], {})[0]['action'], 'keep')
+
+    def test_replaced_without_fs_uuid_never_matches_none(self):
+        replaced = {'fsUuid': None, 'partitionGuid': PART}
+        rows = self.classify([system('ubuntu')], {'ubuntu': None}, replaced=replaced)
+        self.assertEqual(rows[0]['action'], 'keep')
+        rows = self.classify([system('ubuntu')], {'ubuntu': ('part', PART)}, replaced=replaced)
+        self.assertEqual(rows[0]['action'], 'delete')
+
+    def test_microsoft_with_replaced_windows_is_hide_never_delete(self):
+        found = [system('Microsoft', 'windows')]
+        rows = self.classify(found, {'Microsoft': None}, replaced_is_windows=True)
+        self.assertEqual(rows, [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'hide'}])
+        rows = self.classify(found, {'Microsoft': ('fs', UBUNTU_FS)}, replaced_is_windows=True)
+        self.assertEqual(rows[0]['action'], 'hide')
+        rows = self.classify(found, {'Microsoft': None}, replaced_is_windows=True, other_windows=True)
+        self.assertEqual(rows[0]['action'], 'keep')
+        rows = self.classify(found, {'Microsoft': None}, replaced_is_windows=False)
+        self.assertEqual(rows[0]['action'], 'keep')
+
+    def test_protected_dirs_never_delete(self):
+        for directory in ('Microsoft', 'MICROSOFT', 'Boot', 'BOOT', 'fedora', 'Fedora'):
+            with self.subTest(directory=directory):
+                rows = self.classify([system(directory)], {directory: ('fs', UBUNTU_FS)})
+                self.assertNotEqual(rows[0]['action'], 'delete')
+
+    def test_sorted_deterministic_one_row_per_directory(self):
+        found = [system('zorin'), system('arch'), system('ubuntu'), system('ubuntu')]
+        stubs = {'ubuntu': ('fs', UBUNTU_FS), 'zorin': ('fs', BOOT_FS)}
+        rows = self.classify(found, stubs, linked_boot=BOOT_FS)
+        self.assertEqual(rows, [{'directory': 'arch', 'kind': 'linux', 'action': 'keep'},
+                                {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'},
+                                {'directory': 'zorin', 'kind': 'linux', 'action': 'hide'}])
+        self.assertEqual(rows, self.classify(list(reversed(found)), stubs, linked_boot=BOOT_FS))
+
+    def test_end_to_end_from_esp_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            touch(tmp, 'EFI/Microsoft/Boot/bootmgfw.efi')
+            touch(tmp, 'EFI/ubuntu/shimx64.efi')
+            write_stub(tmp, 'ubuntu', UBUNTU_STUB)
+            touch(tmp, 'EFI/arch/grubx64.efi')
+            found = systems.classify_esp_tree(Path(tmp))
+            stubs = {systems.system_directory(s): systems.stub_target(Path(tmp), systems.system_directory(s))
+                     for s in found}
+            rows = self.classify(found, stubs)
+        self.assertEqual(rows, [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'},
+                                {'directory': 'arch', 'kind': 'linux', 'action': 'keep'},
+                                {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'}])
+
+    def test_malformed_system_rejected(self):
+        for bad in ({'kind': 'linux', 'loaderPath': 'EFI/ubuntu/x.efi'},
+                    {'kind': 'linux', 'loaderPath': '/EFI/../x.efi'},
+                    {'kind': 'other', 'loaderPath': '/EFI/ubuntu/x.efi'},
+                    {'kind': 'linux'}, 'ubuntu'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.classify([bad], {})
+
+
 class Candidates(unittest.TestCase):
     def lsblk(self):
         return json.loads(FIXTURE.read_text())
