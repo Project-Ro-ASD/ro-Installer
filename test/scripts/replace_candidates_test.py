@@ -190,6 +190,12 @@ class ReplaceCandidateTests(unittest.TestCase):
                  3: {'signature': blkid('ext4'), 'mount_error': 'hibernated'}}
         self.assertEqual(reasons(s, specs), {1: 'hibernated', 2: 'unreadable', 3: 'unreadable'})
 
+    def test_dirty_ntfs_is_hibernated_other_file_systems_are_not(self):
+        s = disk((1, NTFS, BIG, ZERO), (2, LINUX, BIG, ZERO))
+        error = 'ntfs3: volume is dirty and "force" flag is not set!'
+        specs = {1: {'signature': blkid('ntfs'), 'mount_error': error}, 2: {'signature': blkid('ext4'), 'mount_error': 'Volume is DIRTY'}}
+        self.assertEqual(reasons(s, specs), {1: 'hibernated', 2: 'unreadable'})
+
     def test_too_small_and_no_slot_come_from_the_plan_and_after_content(self):
         s = disk((1, ESP, 512 * MIB, ZERO), (2, LINUX, 10 * GIB, ZERO), (3, LINUX, 10 * GIB, ZERO), (4, LINUX, BIG, ZERO))
         specs = {1: EXT4, 2: EXT4, 3: {'signature': blkid('crypto_LUKS', 'crypto')}, 4: EXT4}

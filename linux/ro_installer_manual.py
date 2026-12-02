@@ -466,7 +466,7 @@ def mount_and_read(snapshot, part, path, number, kind, row, deadline):
         code, error = run_tool((MOUNT, '-t', fstype, '-o', MOUNT_COMMON + extra, '--', path, target), min(MOUNT_TIMEOUT, remaining))
         mounted = code == 0 or (code is None and target_is_mounted(target))
         if code != 0:
-            return 'hibernated' if kind == 'ntfs' and re.search('hibernat', error, re.I) else 'unreadable'
+            return 'hibernated' if kind == 'ntfs' and re.search('hibernat|dirty', error, re.I) else 'unreadable'
         if not mount_matches(target, number):
             return 'unreadable'
         read_tree(target, kind, row)
