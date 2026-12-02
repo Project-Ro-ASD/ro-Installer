@@ -222,9 +222,12 @@ start_qemu() {
   [[ ${SCENARIO} != w1 ]] || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
     -device ide-hd,drive=d1,bus=ide.0)
   if [[ -d "${RUN_DIR}/tpm" ]]; then
-    swtpm socket --tpm2 --tpmstate "dir=${RUN_DIR}/tpm" --ctrl "type=unixio,path=${RUN_DIR}/tpm/s" --terminate &
+    # A Unix socket path must stay short; the state itself stays in the run directory.
+    local tpm_socket="${XDG_RUNTIME_DIR:-/tmp}/ro-tpm-$$.sock"
+    rm -f "${tpm_socket}"
+    swtpm socket --tpm2 --tpmstate "dir=${RUN_DIR}/tpm" --ctrl "type=unixio,path=${tpm_socket}" --terminate &
     sleep 1
-    drives+=(-chardev "socket,id=tpm,path=${RUN_DIR}/tpm/s" -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-crb,tpmdev=tpm0)
+    drives+=(-chardev "socket,id=tpm,path=${tpm_socket}" -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-crb,tpmdev=tpm0)
   fi
   [[ ! -f "${DISK2}" ]] || drives+=(-drive "file=${DISK2},format=raw,if=virtio,cache=unsafe")
   qemu-system-x86_64 -name "ro-bootmenu-${SCENARIO}" -enable-kvm -cpu host \
