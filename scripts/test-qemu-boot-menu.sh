@@ -121,6 +121,13 @@ done
 OVMF_CODE=""
 if (( SECURE_BOOT )); then CODE_NAME=OVMF_CODE.secboot.fd; VARS_NAME=OVMF_VARS.secboot.fd
 else CODE_NAME=OVMF_CODE.fd; VARS_NAME=OVMF_VARS.fd; fi
+FW_FORMAT=raw
+# Windows 11 needs the TPM support of the 4 MiB build (and keeps its variables).
+if [[ ${SCENARIO} == w1 ]]; then
+  FW_FORMAT=qcow2
+  if (( SECURE_BOOT )); then CODE_NAME=OVMF_CODE_4M.secboot.qcow2; VARS_NAME=OVMF_VARS_4M.secboot.qcow2
+  else CODE_NAME=OVMF_CODE_4M.qcow2; VARS_NAME=OVMF_VARS_4M.qcow2; fi
+fi
 for dir in /usr/share/edk2/ovmf /usr/share/OVMF /usr/share/edk2/ovmf/x64; do
   if [[ -f "${dir}/${CODE_NAME}" && -f "${dir}/${VARS_NAME}" ]]; then
     OVMF_CODE="${dir}/${CODE_NAME}"; OVMF_VARS="${dir}/${VARS_NAME}"; break
@@ -222,8 +229,8 @@ start_qemu() {
   [[ ! -f "${DISK2}" ]] || drives+=(-drive "file=${DISK2},format=raw,if=virtio,cache=unsafe")
   qemu-system-x86_64 -name "ro-bootmenu-${SCENARIO}" -enable-kvm -cpu host \
     -m "${MEMORY_MB}" -smp "${CPU_COUNT}" "${machine[@]}" \
-    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
-    -drive "if=pflash,format=raw,file=${VARS}" \
+    -drive "if=pflash,format=${FW_FORMAT},readonly=on,file=${OVMF_CODE}" \
+    -drive "if=pflash,format=${FW_FORMAT},file=${VARS}" \
     "${drives[@]}" \
     -fsdev "local,security_model=none,id=fsdev0,path=${REPO_ROOT}" \
     -device virtio-9p-pci,id=fs0,fsdev=fsdev0,mount_tag=hostshare \
