@@ -156,9 +156,19 @@ class Classify(unittest.TestCase):
 UBUNTU_FS = '6c1f2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b'
 BOOT_FS = '0a1b2c3d-1111-4222-8333-944455566677'
 PART = 'ab12cd34-5678-4abc-9def-0123456789ab'
-UBUNTU_STUB = (f"search.fs_uuid {UBUNTU_FS} root\n"
+# Exact stub texts written by the distros' grub-install (EFI/<dir>/grub.cfg).
+UBUNTU_STUB = (f"search.fs_uuid {UBUNTU_FS} root hd0,gpt2 \n"
                "set prefix=($root)'/boot/grub'\n"
-               "configfile $prefix/grub.cfg\n")
+               "configfile $prefix/grub.cfg\n")  # Ubuntu 24.04 / Debian 12
+FEDORA_STUB = (f"search --no-floppy --root-dev-only --fs-uuid --set=dev {UBUNTU_FS}\n"
+               "set prefix=($dev)/grub2\n"
+               "\n"
+               "export $prefix\n"
+               "configfile $prefix/grub.cfg\n")  # Fedora 41 / RHEL
+OPENSUSE_STUB = ('set btrfs_relative_path="yes"\n'
+                 f"search --fs-uuid --set=root {UBUNTU_FS}\n"
+                 "set prefix=(${root})/boot/grub2\n"
+                 'source "${prefix}/grub.cfg"\n')  # openSUSE Tumbleweed
 
 
 def write_stub(root, directory, text, name='grub.cfg'):
@@ -176,6 +186,38 @@ class StubTarget(unittest.TestCase):
 
     def test_ubuntu_stub(self):
         self.assertEqual(self.target(UBUNTU_STUB), ('fs', UBUNTU_FS))
+
+    def test_real_distro_stubs(self):
+        self.assertEqual(self.target(UBUNTU_STUB), ('fs', UBUNTU_FS))
+        self.assertEqual(self.target(FEDORA_STUB, directory='fedora'), ('fs', UBUNTU_FS))
+        self.assertEqual(self.target(OPENSUSE_STUB, directory='opensuse'), ('fs', UBUNTU_FS))
+        self.assertEqual(self.target(UBUNTU_STUB.replace('root hd0,gpt2', 'root hd0,gpt2 hd1,gpt3')),
+                         ('fs', UBUNTU_FS))
+        self.assertEqual(self.target(f'search.fs_uuid {UBUNTU_FS} -r\n'), None)
+        self.assertEqual(self.target(FEDORA_STUB.replace('--root-dev-only', '-r')), ('fs', UBUNTU_FS))
+
+    def test_bad_hint_is_none(self):
+        for hint in ('hd0,gpt2/x', '(hd0,gpt2)', '$x', '--set=y'):
+            with self.subTest(hint=hint):
+                self.assertIsNone(self.target(UBUNTU_STUB.replace('hd0,gpt2', hint)))
+
+    def test_device_must_come_from_search_variable(self):
+        # GRUB would load from the ESP's own root here, not the searched file system.
+        self.assertIsNone(self.target(f'search --fs-uuid --set=dev {UBUNTU_FS}\n'
+                                      'configfile ($root)/grub.cfg\n'))
+        self.assertIsNone(self.target(f'search --fs-uuid --set=dev {UBUNTU_FS}\n'
+                                      "set prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n"))
+        self.assertIsNone(self.target(f'search.fs_uuid {UBUNTU_FS} dev\nconfigfile $root/grub.cfg\n'))
+        self.assertIsNone(self.target(f'search --fs-uuid {UBUNTU_FS}\nconfigfile ($root)/grub.cfg\n'))
+        self.assertIsNone(self.target(f'configfile ($root)/grub.cfg\nsearch.fs_uuid {UBUNTU_FS} root\n'))
+        self.assertIsNone(self.target(f'search.fs_uuid {UBUNTU_FS} root\nset other=$x/y\n'
+                                      'configfile $other/grub.cfg\n'))
+        self.assertIsNone(self.target(FEDORA_STUB.replace('configfile $prefix', 'configfile $other')))
+        # Defaults: search.fs_uuid without a variable and search --set both set root.
+        self.assertEqual(self.target(f'search.fs_uuid {UBUNTU_FS}\nconfigfile ($root)/grub.cfg\n'),
+                         ('fs', UBUNTU_FS))
+        self.assertEqual(self.target(f'search --fs-uuid --set {UBUNTU_FS}\nconfigfile ($root)/grub.cfg\n'),
+                         ('fs', UBUNTU_FS))
 
     def test_fedora_style_search_with_hints_and_case(self):
         text = ('search --no-floppy --fs-uuid --set=dev --hint-efi=hd0,gpt2 %s\n'

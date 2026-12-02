@@ -50,6 +50,7 @@ RO_ASD_DIR = 'fedora'
 PROTECTED_DIRS = frozenset({'microsoft', 'boot', RO_ASD_DIR})
 MAX_STUB = 4096
 LITERAL_VALUE = re.compile(r'[A-Za-z0-9_.-]{0,64}')
+SEARCH_HINT = re.compile(r'[A-Za-z0-9_,]{1,64}')
 GRUB_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 VAR_REF = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*')
 VAR_DEVICE = re.compile(r'\((?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)\)')
@@ -202,33 +203,42 @@ def _read_stub(esp_root, directory):
             os.close(fd)
 
 
-def _var_relative(value, literal_vars):
-    """True when a path/device value only names devices through GRUB variables that
-    were not assigned a literal value in the stub."""
+def _var_relative(value, trusted):
+    """True when a path/device value starts with a GRUB variable and every variable it
+    uses holds the searched device (set by the search, or derived from it)."""
     if not value.startswith('$') and not VAR_DEVICE.match(value):
         return False
-    if any(ref.strip('${}') in literal_vars for ref in VAR_REF.findall(value)):
+    if any(ref.strip('${}') not in trusted for ref in VAR_REF.findall(value)):
         return False
     return '(' not in VAR_DEVICE.sub('', value) and ')' not in VAR_DEVICE.sub('', value)
 
 
 def _search_target(tokens):
-    """(kind, uuid) of one search command, or None if it is not a plain UUID search."""
+    """(kind, uuid, variable set or None) of one search command, or None if it is not a
+    plain UUID search. search.fs_uuid/part_uuid take `UUID [VAR [HINT...]]` and set
+    `root` without VAR; `search` sets nothing without --set and `root` with a bare --set.
+    Hints only order probing; the target is still the UUID."""
     command = tokens[0]
     if command in ('search.fs_uuid', 'search.part_uuid'):
-        if len(tokens) not in (2, 3) or (len(tokens) == 3 and not GRUB_VAR.fullmatch(tokens[2])):
+        if len(tokens) < 2 or (len(tokens) >= 3 and not GRUB_VAR.fullmatch(tokens[2])):
+            return None
+        if any(not SEARCH_HINT.fullmatch(hint) for hint in tokens[3:]):
             return None
         kind, args = SEARCH_KINDS[command], [tokens[1]]
+        variable = tokens[2] if len(tokens) >= 3 else 'root'
     else:
-        kinds, args = set(), []
+        kinds, args, variable = set(), [], None
         for token in tokens[1:]:
             if token in ('--fs-uuid', '-u', '--part-uuid'):
                 kinds.add(SEARCH_KINDS[token])
-            elif token in ('--no-floppy', '-n', '--set', '-s') or token.startswith('--hint'):
+            elif token in ('--no-floppy', '-n', '--root-dev-only', '-r') or token.startswith('--hint'):
                 continue
+            elif token in ('--set', '-s'):
+                variable = 'root'
             elif token.startswith('--set='):
                 if not GRUB_VAR.fullmatch(token[6:]):
                     return None
+                variable = token[6:]
             elif token.startswith('-'):
                 return None
             else:
@@ -238,14 +248,15 @@ def _search_target(tokens):
         kind = kinds.pop()
     if len(args) != 1 or not SAFE_UUID.fullmatch(args[0]):
         return None
-    return kind, args[0].lower()
+    return kind, args[0].lower(), variable
 
 
 def parse_stub(text):
     """The single (kind, uuid) a GRUB stub config searches for, or None when the text
     holds anything beyond search/set/export/insmod/configfile/source lines, names a
-    literal device, or searches for two different targets."""
-    targets, literal_vars = set(), set()
+    literal device, reaches a device not held by the search's variable, or searches for
+    two different targets."""
+    targets, trusted = set(), set()
     for line in text.splitlines():
         if any(ch in line for ch in ';|&<>`\0') or any(ch in VAR_REF.sub('', line) for ch in '{}'):
             return None
@@ -260,25 +271,27 @@ def parse_stub(text):
             target = _search_target(tokens)
             if target is None:
                 return None
-            targets.add(target)
+            targets.add(target[:2])
+            if target[2] is not None:
+                trusted.add(target[2])
         elif command == 'set':
             if len(tokens) != 2 or '=' not in tokens[1]:
                 return None
             name, value = tokens[1].split('=', 1)
             if not GRUB_VAR.fullmatch(name):
                 return None
-            if not _var_relative(value, literal_vars):
+            if _var_relative(value, trusted):
+                trusted.add(name)
+            elif '$' in value or name in ('root', 'prefix') or not LITERAL_VALUE.fullmatch(value):
                 # A literal may set an option, never a device or path.
-                if name in ('root', 'prefix') or not LITERAL_VALUE.fullmatch(value):
-                    return None
-                literal_vars.add(name)
+                return None
             else:
-                literal_vars.discard(name)
+                trusted.discard(name)
         elif command in ('export', 'insmod'):
             if len(tokens) < 2 or any(not GRUB_VAR.fullmatch(t.lstrip('$')) for t in tokens[1:]):
                 return None
         elif command in ('configfile', 'source'):
-            if len(tokens) != 2 or not _var_relative(tokens[1], literal_vars):
+            if len(tokens) != 2 or not _var_relative(tokens[1], trusted):
                 return None
         else:
             return None
