@@ -415,7 +415,7 @@ boot_live_and_install() {
   if [[ ${SCENARIO} == w1 ]]; then
     LIVE_TARGET=/dev/sda
     # The Windows variable store boots Windows first: the CD needs its own bootindex.
-    live=(-drive "file=${ISO_PATH},media=cdrom,if=none,id=cd,readonly=on" -device ide-cd,drive=cd,bus=ide.2,bootindex=0)
+    live=(-drive "file=${ISO_PATH},media=cdrom,if=none,id=cd,readonly=on" -device ide-cd,drive=cd,bus=ide.1,bootindex=0)
   fi
   [[ ${SCENARIO} != v1 ]] || live=(-drive "file=${ISO_PATH},format=raw,if=none,id=live,readonly=on"
     -device virtio-blk-pci,drive=live,bootindex=0)
