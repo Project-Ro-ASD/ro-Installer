@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD Hazır",
   "install_finished_failure_title": "Dağıtım durduruldu",
   "install_finished_success_body": "Kurulum tamamlandı. Logları inceleyebilir ve yeni sisteme geçmek için şimdi yeniden başlatabilirsiniz.",
+  "install_leftover_cleanup_failed": "Eski sistemin önyükleme klasörü veya firmware girdisi tamamen silinemedi. Ro-ASD normal açılır; kalan girdi firmware önyükleme menüsünde görünmeye devam edebilir.",
   "install_finished_failure_body": "Kurulum bir hata bildirdi. Hangi aşamada patladığını görmek için teknik log akışına bakın.",
   "install_rebooting": "Yeniden başlatılıyor...",
   "install_ready_reboot_button": "Artık Hazırsınız! Lütfen Yeniden Başlatın",

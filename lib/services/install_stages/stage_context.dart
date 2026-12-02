@@ -10,6 +10,7 @@ import 'dart:convert';
 import '../command_runner.dart';
 import '../mount_session.dart';
 import '../install_localizer.dart';
+import 'leftover_cleanup.dart';
 import 'selinux_relabel.dart';
 
 /// A started GPT worker can fail transiently while kernel partition nodes settle.
@@ -90,6 +91,11 @@ class StageContext {
 
   /// Set by stage 9; null while nothing was decided.
   SelinuxRelabel? selinuxRelabel;
+
+  /// Replace installs only: whether the proven leftovers of the old system
+  /// (ESP folders, then their firmware entries) were removed. Null when there
+  /// was nothing to remove.
+  LeftoverCleanup? leftoverCleanup;
 
   /// The full-disk table read back after partitioning; null until then.
   GptDiskSnapshot? verifiedFullDiskLayout;
@@ -208,29 +214,34 @@ class StageContext {
       approvedStateMatches &&
       (state['fileSystem'] ?? 'btrfs') == 'btrfs' &&
       ((state['partitionMethod'] ?? 'full') == 'full' ||
-          (state['partitionMethod'] == 'manual' &&
+          (usesManualLayout &&
               approvedManualPlan != null &&
               _createdManualLayout != null) ||
           (state['partitionMethod'] == 'free_space' &&
               approvedFreeSpacePlan != null &&
               _createdFreeSpaceLayout != null &&
               approvedStateMatches));
+
+  /// Manual and replace installs share the approved manual layout.
+  bool get usesManualLayout =>
+      state['partitionMethod'] == 'manual' ||
+      state['partitionMethod'] == 'replace';
   String _fullPartition(int number) {
     final disk = state['selectedDisk'] as String;
     return '$disk${disk.contains('nvme') || disk.contains('mmcblk') || disk.contains('loop') ? 'p' : ''}$number';
   }
 
-  String get rootPartition => state['partitionMethod'] == 'manual'
+  String get rootPartition => usesManualLayout
       ? _createdManualLayout!.rootPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.rootPath
       : _fullPartition(3);
-  String get bootPartition => state['partitionMethod'] == 'manual'
+  String get bootPartition => usesManualLayout
       ? _createdManualLayout!.bootPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.bootPath
       : _fullPartition(2);
-  String get espPartition => state['partitionMethod'] == 'manual'
+  String get espPartition => usesManualLayout
       ? _createdManualLayout!.espPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.espPath

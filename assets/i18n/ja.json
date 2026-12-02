@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD 準備完了",
   "install_finished_failure_title": "展開が停止されました",
   "install_finished_success_body": "インストールが完了しました。必要に応じてログを確認し、新しいシステムで再起動します。",
+  "install_leftover_cleanup_failed": "古いシステムのブートフォルダーまたはファームウェアエントリーを削除できませんでした。Ro-ASD は通常どおり起動しますが、残りがファームウェアのブートメニューに表示される場合があります。",
   "install_finished_failure_body": "インストーラーが失敗を報告しました。技術的なログ ストリームを確認して、失敗したステージを特定します。",
   "install_rebooting": "再起動中...",
   "install_ready_reboot_button": "準備ができました。今すぐ再起動してください",

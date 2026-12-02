@@ -4,6 +4,7 @@ import '../models/approved_full_disk_plan.dart';
 import 'dart:io';
 import '../models/approved_free_space_plan.dart';
 import '../models/approved_manual_plan.dart';
+import 'install_stages/leftover_cleanup.dart';
 import '../models/approved_ntfs_shrink_plan.dart';
 import '../models/standard_storage_layout.dart';
 import 'command_runner.dart';
@@ -151,6 +152,14 @@ abstract class MountSession {
   Future<bool> inspectEspReuse(ApprovedManualPlan plan);
   Future<bool> finishEspProbe();
   Future<bool> mountProtectedEsp();
+
+  /// Replace installs: what [mountProtectedEsp] did with the proven leftover
+  /// folders; null when there were none (or it did not get that far).
+  LeftoverCleanup? get leftoverCleanup;
+
+  /// True when [mountProtectedEsp] refused because the ESP lacks room for
+  /// Ro-ASD's boot files (measured after any leftover removal).
+  bool get espSpaceShort;
   Future<bool> verifyProtectedEsp();
   void bindCreatedFreeSpaceLayout(CreatedFreeSpaceLayout layout);
   Future<void> initialize();
@@ -195,6 +204,12 @@ class VerifiedMountSession implements MountSession {
   bool get _reusesEsp =>
       _manualLayout?.reusesEsp == true || _ntfsLayout != null;
   bool _espProtected = false, _preparingEsp = false;
+  LeftoverCleanup? _leftoverCleanup;
+  bool _espSpaceShort = false;
+  @override
+  LeftoverCleanup? get leftoverCleanup => _leftoverCleanup;
+  @override
+  bool get espSpaceShort => _espSpaceShort;
   static const espProbeTarget = '/mnt/.ro-installer-esp-probe';
   static const espStageTarget = '/mnt/.ro-installer-esp-stage';
   static const bootTarget = '/mnt/boot';
@@ -421,7 +436,9 @@ class VerifiedMountSession implements MountSession {
     return true;
   }
 
-  Future<bool> _hasEspSpace(String target, String device) async {
+  /// true: room for Ro-ASD's EFI files; false: a well-formed budget that is
+  /// short; null: no trustworthy measurement.
+  Future<bool?> _espBudget(String target, String device) async {
     final result = await runner.run('/usr/bin/python3', [
       '-I',
       '/usr/libexec/ro_installer_manual.py',
@@ -433,7 +450,8 @@ class VerifiedMountSession implements MountSession {
         result.exitCode == 0 &&
         utf8.encode(result.stdout).length <= 4096) {
       final value = decodeProtocolObject(result.stdout);
-      return exactFields(value, {
+      final wellFormed =
+          exactFields(value, {
             'requiredBytes',
             'availableBytes',
             'sourceBytes',
@@ -445,7 +463,7 @@ class VerifiedMountSession implements MountSession {
           value['requiredBytes'] >= 16 * 1024 * 1024 &&
           value['requiredBytes'] <= 9007199254740991 &&
           value['availableBytes'] is int &&
-          value['availableBytes'] >= value['requiredBytes'] &&
+          value['availableBytes'] >= 0 &&
           value['availableBytes'] <= 9007199254740991 &&
           value['sourceBytes'] is int &&
           value['sourceBytes'] > 0 &&
@@ -458,9 +476,14 @@ class VerifiedMountSession implements MountSession {
           value['clusterBytes'] >= 512 &&
           value['clusterBytes'] <= 1024 * 1024 &&
           (value['clusterBytes'] & (value['clusterBytes'] - 1)) == 0 &&
-          value['sufficient'] == true;
+          value['sufficient'] is bool;
+      if (!wellFormed) return null;
+      final fits = value['availableBytes'] >= value['requiredBytes'];
+      // The flag must agree with the numbers it was computed from.
+      if (fits != value['sufficient']) return null;
+      return fits;
     }
-    return false;
+    return null;
   }
 
   @override
@@ -505,7 +528,13 @@ class VerifiedMountSession implements MountSession {
             !await _exists('-L', '$espProbeTarget/EFI/fedora') &&
             (!await _exists('-e', '$espProbeTarget/EFI') ||
                 await _exists('-d', '$espProbeTarget/EFI'))) {
-          valid = await _hasEspSpace(espProbeTarget, mounted.device);
+          final budget = await _espBudget(espProbeTarget, mounted.device);
+          // A replace plan was admitted with the space its proven leftover
+          // folders free; mountProtectedEsp re-measures after removing them.
+          valid =
+              budget == true ||
+              (budget == false &&
+                  deletableLeftoverDirectories(plan.manual).isNotEmpty);
         }
       }
     } catch (_) {
@@ -593,7 +622,6 @@ class VerifiedMountSession implements MountSession {
       final rows = await _read();
       if (!_known(rows)) return false;
       final staged = rows.singleWhere((m) => m.target == espStageTarget);
-      if (!await _hasEspSpace(espStageTarget, staged.device)) return false;
       // FAT lookup is case insensitive. Never take over an existing namespace.
       if (await _exists('-e', '$espStageTarget/EFI/fedora') ||
           await _exists('-L', '$espStageTarget/EFI/fedora')) {
@@ -601,6 +629,18 @@ class VerifiedMountSession implements MountSession {
       }
       if (await _exists('-e', '$espStageTarget/EFI') &&
           !await _exists('-d', '$espStageTarget/EFI')) {
+        return false;
+      }
+      final leftovers = deletableLeftoverDirectories(_manualLayout?.approved);
+      if (leftovers.isNotEmpty) {
+        if (!_known(await _read())) return false;
+        _leftoverCleanup = await _removeLeftovers(leftovers)
+            ? LeftoverCleanup.done
+            : LeftoverCleanup.failed;
+      }
+      final budget = await _espBudget(espStageTarget, staged.device);
+      if (budget != true) {
+        _espSpaceShort = budget == false;
         return false;
       }
       if (!_known(await _read())) return false;
@@ -628,6 +668,33 @@ class VerifiedMountSession implements MountSession {
     } finally {
       _preparingEsp = false;
     }
+  }
+
+  /// Removes each proven leftover folder through the writable stage view.
+  /// One mount only (`--one-file-system`); a folder already gone counts as
+  /// removed. False when any folder is still there afterwards.
+  Future<bool> _removeLeftovers(List<String> directories) async {
+    var removed = true;
+    for (final directory in directories) {
+      final path = '$espStageTarget/EFI/$directory';
+      try {
+        if (!await _exists('-e', path)) continue;
+        final result = await runner.run('rm', [
+          '-r',
+          '--one-file-system',
+          '--',
+          path,
+        ], timeout: const Duration(seconds: 60));
+        if (!result.started ||
+            result.exitCode != 0 ||
+            await _exists('-e', path)) {
+          removed = false;
+        }
+      } catch (_) {
+        removed = false;
+      }
+    }
+    return removed;
   }
 
   @override
@@ -959,6 +1026,10 @@ class SimulatedMountSession implements MountSession {
   Future<bool> finishEspProbe() async => false;
   @override
   Future<bool> mountProtectedEsp() async => false;
+  @override
+  LeftoverCleanup? get leftoverCleanup => null;
+  @override
+  bool get espSpaceShort => false;
   @override
   Future<bool> verifyProtectedEsp() async => false;
   @override

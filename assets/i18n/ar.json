@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD جاهز",
   "install_finished_failure_title": "توقف النشر",
   "install_finished_success_body": "اكتمل التثبيت. قم بمراجعة السجلات إذا لزم الأمر، ثم أعد التشغيل الآن في النظام الجديد.",
+  "install_leftover_cleanup_failed": "تعذّر حذف مجلد إقلاع أو إدخال برنامج ثابت للنظام القديم. يبدأ Ro-ASD بشكل طبيعي؛ وقد يظل المتبقي ظاهرًا في قائمة الإقلاع الخاصة بالبرنامج الثابت.",
   "install_finished_failure_body": "أبلغ المثبت عن فشل. قم بمراجعة تدفق السجل الفني لعزل مرحلة الفشل.",
   "install_rebooting": "جارٍ إعادة التشغيل...",
   "install_ready_reboot_button": "أنت جاهز، يرجى إعادة التشغيل الآن",

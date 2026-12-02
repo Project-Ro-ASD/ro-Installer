@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD Pronto",
   "install_finished_failure_title": "Implantação interrompida",
   "install_finished_success_body": "A instalação está concluída. Revise os logs, se necessário, e reinicie agora no novo sistema.",
+  "install_leftover_cleanup_failed": "Não foi possível remover uma pasta de inicialização ou uma entrada de firmware do sistema antigo. O Ro-ASD inicia normalmente; o resto ainda pode aparecer no menu de inicialização do firmware.",
   "install_finished_failure_body": "O instalador relatou uma falha. Revise o fluxo de log técnico para isolar o estágio com falha.",
   "install_rebooting": "Reinicializando...",
   "install_ready_reboot_button": "Você está pronto, reinicie agora",

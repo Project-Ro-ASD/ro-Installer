@@ -1,4 +1,5 @@
 import '../../models/approved_full_disk_plan.dart';
+import '../../models/approved_manual_plan.dart';
 import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_installation_plan.dart';
 import '../../models/standard_storage_layout.dart';
@@ -17,10 +18,14 @@ Future<StageResult> partitionApprovedManual(StageContext ctx) async {
         before['preservationFingerprint'] != approved.preservationFingerprint) {
       return StageResult.fail('Manuel planın kaynak diski değişti.');
     }
+    final replaced = approved.replace?.replaced;
     if (approved.newSlots.isNotEmpty && !ctx.isMock) {
       final tool = await ctx.commandRunner.run('sh', [
         '-c',
-        'command -v sfdisk >/dev/null 2>&1',
+        replaced == null
+            ? 'command -v sfdisk >/dev/null 2>&1'
+            : 'command -v sfdisk >/dev/null 2>&1 && '
+                  'command -v wipefs >/dev/null 2>&1',
       ]);
       if (!tool.started || tool.exitCode != 0) {
         return StageResult.fail('sfdisk bulunamadı.');
@@ -29,6 +34,10 @@ Future<StageResult> partitionApprovedManual(StageContext ctx) async {
     await ctx.beforeFirstMutation?.call();
     if (!ctx.approvedStateMatches) {
       return StageResult.fail('Manuel onay değişti.');
+    }
+    if (replaced != null) {
+      final failure = await _removeReplacedPartition(ctx, approved, replaced);
+      if (failure != null) return failure;
     }
     if (approved.newSlots.isNotEmpty) {
       final lines = <String>[];
@@ -87,4 +96,48 @@ Future<StageResult> partitionApprovedManual(StageContext ctx) async {
   } catch (_) {
     return StageResult.fail('Manuel bölüm sahipliği doğrulanamadı.');
   }
+}
+
+/// Replace only, after the mutation gate: every signature on N goes first
+/// (old superblocks must not reappear inside the new file systems), then N's
+/// GPT entry. The kernel is told once, after the new slots are appended.
+Future<StageResult?> _removeReplacedPartition(
+  StageContext ctx,
+  ApprovedManualPlan approved,
+  GptPartitionSnapshot replaced,
+) async {
+  final disk = approved.plan.snapshot.device.path;
+  // N becomes the root slot; its device is the root's planned device.
+  if (approved.plan.root.number != replaced.number) {
+    return StageResult.fail('Değiştirilecek bölüm planla uyuşmuyor.');
+  }
+  final wipe = await ctx.commandRunner.run(
+    'wipefs',
+    ['-a', approved.plan.root.target],
+    isMock: ctx.isMock,
+    timeout: const Duration(seconds: 60),
+  );
+  if (!wipe.started || wipe.exitCode != 0) {
+    return StageResult.fail('Değiştirilecek bölümün imzaları silinemedi.');
+  }
+  final delete = await ctx.commandRunner.run(
+    'sfdisk',
+    [
+      '--delete',
+      '--no-reread',
+      '--no-tell-kernel',
+      '--wipe',
+      'never',
+      '--wipe-partitions',
+      'never',
+      disk,
+      '${replaced.number}',
+    ],
+    isMock: ctx.isMock,
+    timeout: const Duration(seconds: 60),
+  );
+  if (!delete.started || delete.exitCode != 0) {
+    return StageResult.fail('Değiştirilecek bölüm silinemedi.');
+  }
+  return null;
 }

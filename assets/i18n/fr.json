@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD Prêt",
   "install_finished_failure_title": "Déploiement interrompu",
   "install_finished_success_body": "L'installation est terminée. Consultez les journaux si nécessaire, puis redémarrez maintenant sur le nouveau système.",
+  "install_leftover_cleanup_failed": "Un dossier de démarrage ou une entrée du firmware de l'ancien système n'a pas pu être supprimé. Ro-ASD démarre normalement ; le reste peut encore apparaître dans le menu de démarrage du firmware.",
   "install_finished_failure_body": "Le programme d'installation a signalé un échec. Examinez le flux de journaux techniques pour isoler l’étape défaillante.",
   "install_rebooting": "Redémarrage...",
   "install_ready_reboot_button": "Vous êtes prêt, veuillez redémarrer maintenant",

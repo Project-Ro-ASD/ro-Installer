@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD 就绪",
   "install_finished_failure_title": "部署停止",
   "install_finished_success_body": "安装完成。如果需要，请查看日志，然后立即重新启动进入新系统。",
+  "install_leftover_cleanup_failed": "无法删除旧系统的启动文件夹或固件条目。Ro-ASD 可正常启动；残留项可能仍会显示在固件启动菜单中。",
   "install_finished_failure_body": "安装程序报告失败。查看技术日志流以隔离失败阶段。",
   "install_rebooting": "正在重启...",
   "install_ready_reboot_button": "您已准备好，请立即重新启动",

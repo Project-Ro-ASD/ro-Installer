@@ -2,6 +2,7 @@ import '../command_runner.dart';
 import 'kernel_install_config.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
+import 'leftover_cleanup.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -482,6 +483,7 @@ EOF
         : ctx.isMock
         ? '1'
         : efiDevice!.partition;
+    await _removeLeftoverBootEntries(ctx);
     failure = await _requireCommand(ctx, 'efibootmgr', [
       '-c',
       '-d',
@@ -500,6 +502,54 @@ EOF
     return StageResult.ok(
       ctx.t('stage_result_bootloader_done', 'Bootloader kurulumu tamamlandı.'),
     );
+  }
+
+  /// Replace installs: deletes only the firmware entries that start a proven
+  /// leftover folder from this very ESP (number and partition GUID). Any
+  /// failure is a warning; the Ro-ASD entry is created either way.
+  Future<void> _removeLeftoverBootEntries(StageContext ctx) async {
+    final approved = ctx.approvedManualPlan;
+    final directories = deletableLeftoverDirectories(approved);
+    final esp = approved?.plan.esp.existingPartition;
+    if (approved == null || directories.isEmpty || esp == null) return;
+    var removed = true;
+    try {
+      final list = await ctx.commandRunner.run(
+        'efibootmgr',
+        ['-v'],
+        isMock: ctx.isMock,
+        timeout: const Duration(seconds: 30),
+      );
+      if (!list.started || list.exitCode != 0) {
+        removed = false;
+      } else {
+        for (final number in leftoverBootEntries(
+          list.stdout,
+          espNumber: esp.number,
+          espPartitionGuid: esp.partitionGuid,
+          directories: directories,
+        )) {
+          if (!await ctx.runCmd(
+            'efibootmgr',
+            ['-b', number, '-B'],
+            ctx.log,
+            isMock: ctx.isMock,
+          )) {
+            removed = false;
+          }
+        }
+      }
+    } catch (_) {
+      removed = false;
+    }
+    if (removed) {
+      ctx.leftoverCleanup ??= LeftoverCleanup.done;
+    } else {
+      ctx.log(
+        'UYARI: Eski sistemin firmware girdisi silinemedi; kurulum devam ediyor.',
+      );
+      ctx.leftoverCleanup = LeftoverCleanup.failed;
+    }
   }
 
   Future<StageResult?> _writeOtherSystemsScript(

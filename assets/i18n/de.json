@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD Bereit",
   "install_finished_failure_title": "Die Bereitstellung wurde angehalten",
   "install_finished_success_body": "Die Installation ist abgeschlossen. Überprüfen Sie bei Bedarf die Protokolle und starten Sie dann das neue System neu.",
+  "install_leftover_cleanup_failed": "Ein Boot-Ordner oder Firmware-Eintrag des alten Systems konnte nicht entfernt werden. Ro-ASD startet normal; der Rest kann weiterhin im Firmware-Bootmenü erscheinen.",
   "install_finished_failure_body": "Das Installationsprogramm hat einen Fehler gemeldet. Überprüfen Sie den technischen Protokollstream, um die fehlerhafte Phase zu isolieren.",
   "install_rebooting": "Neustart...",
   "install_ready_reboot_button": "Sie sind bereit, bitte starten Sie jetzt neu",

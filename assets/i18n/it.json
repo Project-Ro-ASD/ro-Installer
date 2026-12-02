@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD Pronto",
   "install_finished_failure_title": "La distribuzione è stata interrotta",
   "install_finished_success_body": "L'installazione è completata. Rivedi i log se necessario, quindi riavvia ora nel nuovo sistema.",
+  "install_leftover_cleanup_failed": "Non è stato possibile rimuovere una cartella di avvio o una voce firmware del vecchio sistema. Ro-ASD si avvia normalmente; il residuo può ancora comparire nel menu di avvio del firmware.",
   "install_finished_failure_body": "Il programma di installazione ha segnalato un errore. Esaminare il flusso di log tecnico per isolare la fase non riuscita.",
   "install_rebooting": "Riavvio...",
   "install_ready_reboot_button": "Sei pronto, riavvia ora",

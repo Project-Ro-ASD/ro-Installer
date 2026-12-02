@@ -69,6 +69,10 @@ class HelperClient {
   final HelperProcessStarter _start;
   final int protocolVersion;
   final Duration readTimeout, preparationTimeout;
+
+  /// validate-replace-plan mounts and reads the replaced partition and the
+  /// ESP under its own bounds; it gets its own wait, not [readTimeout].
+  static const replaceValidationTimeout = Duration(seconds: 150);
   static const executable = '/usr/bin/pkexec';
   static const arguments = [
     '--disable-internal-agent',
@@ -313,7 +317,7 @@ class HelperClient {
         'partitionGuid': partition.partitionGuid,
         'fsUuid': candidate.fsUuid,
       },
-    });
+    }, readLimit: replaceValidationTimeout);
     try {
       if (!exactFields(result, {
         'protocolVersion',

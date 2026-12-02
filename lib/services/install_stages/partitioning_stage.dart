@@ -46,7 +46,7 @@ class PartitioningStage {
     }
     final selectedDisk = ctx.state['selectedDisk'] as String;
     final partitionMethod = ctx.state['partitionMethod'] as String;
-    if (partitionMethod == 'manual') return partitionApprovedManual(ctx);
+    if (ctx.usesManualLayout) return partitionApprovedManual(ctx);
 
     ctx.log('════════════════════════════════════════════');
     ctx.log(

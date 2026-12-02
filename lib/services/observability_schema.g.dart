@@ -886,6 +886,16 @@ const _schemaJson = r'''
             "firstBoot"
           ]
         ]
+      ],
+      "leftoverCleanup": [
+        "nullable",
+        [
+          "enum",
+          [
+            "done",
+            "failed"
+          ]
+        ]
       ]
     }
   }

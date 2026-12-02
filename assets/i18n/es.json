@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD Listo",
   "install_finished_failure_title": "Despliegue detenido",
   "install_finished_success_body": "La instalación terminó. Puede revisar los registros y reiniciar ahora para entrar al nuevo sistema.",
+  "install_leftover_cleanup_failed": "No se pudo eliminar una carpeta de arranque o una entrada de firmware del sistema anterior. Ro-ASD arranca con normalidad; el resto puede seguir apareciendo en el menú de arranque del firmware.",
   "install_finished_failure_body": "El instalador informó un error. Revise el flujo técnico para identificar la etapa fallida.",
   "install_rebooting": "Reiniciando...",
   "install_ready_reboot_button": "Ya Está Listo, Reinicie Ahora",

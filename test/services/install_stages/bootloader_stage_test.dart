@@ -5,6 +5,7 @@ import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
 import 'package:ro_installer/services/install_stages/kernel_install_config.dart';
+import 'package:ro_installer/services/install_stages/leftover_cleanup.dart';
 import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
@@ -1145,6 +1146,68 @@ void main() {
       mountResponses(fake);
       expect(await run(fake, systems: [windows()], hidden: true), false);
       expect(fake.wasCommandCalled('chroot'), false);
+    });
+  });
+
+  group('leftover firmware entries', () {
+    const guid = '22222222-2222-2222-2222-222222222222';
+    List<String> entries(String text, {List<String> dirs = const ['ubuntu']}) =>
+        leftoverBootEntries(
+          text,
+          espNumber: 1,
+          espPartitionGuid: guid,
+          directories: dirs,
+        );
+    String line(String number, String path) =>
+        'Boot$number* entry $number\t$path\n';
+    const hd = 'HD(1,GPT,$guid,0x800,0x100000)';
+
+    test('both efibootmgr path styles and any letter case match', () {
+      expect(
+        entries(
+          'BootOrder: 0003,0005\n'
+          '${line('0003', '$hd/File(\\EFI\\ubuntu\\shimx64.efi)')}'
+          '${line('0005', 'HD(1,GPT,${guid.toUpperCase()},0x800,0x100000)/\\EFI\\UBUNTU\\grubx64.efi')}'
+          '${line('000A', 'PciRoot(0x0)/Pci(0x1d,0x0)/NVMe(0x1,00-00)/$hd/File(\\EFI\\Ubuntu\\shimx64.efi)')}',
+        ),
+        ['0003', '0005', '000A'],
+      );
+    });
+
+    test('nothing else is ever selected', () {
+      final text = [
+        // Same folder on another ESP (GUID) or partition number.
+        line(
+          '0001',
+          'HD(1,GPT,99999999-2222-2222-2222-222222222222,0x800,0x100000)'
+              '/File(\\EFI\\ubuntu\\shimx64.efi)',
+        ),
+        line(
+          '0002',
+          'HD(2,GPT,$guid,0x800,0x100000)/File(\\EFI\\ubuntu\\x.efi)',
+        ),
+        // Other folders on this ESP, a prefix, a nested match, no EFI root.
+        line('0004', '$hd/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)'),
+        line('0006', '$hd/File(\\EFI\\ubuntu2\\shimx64.efi)'),
+        line('0007', '$hd/File(\\EFI\\debian\\ubuntu\\shimx64.efi)'),
+        line('0008', '$hd/File(\\ubuntu\\shimx64.efi)'),
+        // No file below the folder, no disk node, two disk nodes, no tab.
+        line('0009', '$hd/File(\\EFI\\ubuntu)'),
+        line('000B', 'PciRoot(0x0)/Pci(0x2,0x0)/MAC(525400123456,1)'),
+        line('000C', '$hd/$hd/File(\\EFI\\ubuntu\\shimx64.efi)'),
+        'Boot000D* ubuntu $hd/File(\\EFI\\ubuntu\\shimx64.efi)\n',
+        // A matching path in the entry name only; not a Boot line at all.
+        'Boot000E* $hd/File(\\EFI\\ubuntu\\x.efi)\tVenHw(1234)\n',
+        'BootCurrent: $hd/File(\\EFI\\ubuntu\\shimx64.efi)\n',
+      ].join();
+      expect(entries(text), isEmpty);
+      expect(
+        entries(
+          line('0003', '$hd/File(\\EFI\\ubuntu\\shimx64.efi)'),
+          dirs: const [],
+        ),
+        isEmpty,
+      );
     });
   });
 }

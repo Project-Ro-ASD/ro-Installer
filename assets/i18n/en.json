@@ -371,6 +371,7 @@
   "install_finished_success_title": "Ro-ASD Ready",
   "install_finished_failure_title": "Deployment halted",
   "install_finished_success_body": "Installation is complete. Review the logs if needed, then reboot now into the new system.",
+  "install_leftover_cleanup_failed": "A boot folder or firmware entry of the old system could not be removed. Ro-ASD starts normally; the leftover may still appear in the firmware boot menu.",
   "install_finished_failure_body": "The installer reported a failure. Review the technical log stream to isolate the failing stage.",
   "install_rebooting": "Rebooting...",
   "install_ready_reboot_button": "You Are Ready, Please Reboot Now",

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -8,6 +9,8 @@ import 'package:ro_installer/screens/installing_screen.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/copy_progress.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/models/replace_installation_plan.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
@@ -195,6 +198,7 @@ void main() {
     'install-failed',
     'transport-eof',
     'pending-export',
+    'leftover-failed',
   ]) {
     testWidgets('GUI safe report and independent terminal $mode', (
       tester,
@@ -223,6 +227,9 @@ void main() {
         'install-failed',
         'transport-eof',
       ].contains(mode);
+      if (mode == 'leftover-failed') {
+        report['boot']['leftoverCleanup'] = 'failed';
+      }
       if (mode == 'install-failed') {
         report['terminalStatus'] = 'failed';
         report['primaryError'] = 'STAGE_5_FAILED';
@@ -340,6 +347,10 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(
+        find.text(state.t('install_leftover_cleanup_failed')),
+        mode == 'leftover-failed' ? findsOneWidget : findsNothing,
+      );
       if (mode == 'pending-export') {
         final button = find.byWidgetPredicate(
           (w) =>
@@ -358,4 +369,81 @@ void main() {
       state.dispose();
     });
   }
+
+  testWidgets('a confirmed replace plan installs through install-replace', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final f0 =
+        jsonDecode(
+              File('test/fixtures/replace_plan_v1.json').readAsStringSync(),
+            )
+            as Map<String, dynamic>;
+    final plan = ReplaceInstallationPlan.fromHelper(
+      f0['plan'],
+      GptDiskSnapshot.fromJson(f0['snapshot']),
+    );
+    final state = InstallerState(translations: catalog)
+      ..selectedDisk = '/dev/vda';
+    state.updatePartitionMethod('replace');
+    expect(state.partitionMethod, 'replace');
+    expect(state.selectReplacePlan(plan), isTrue);
+    expect(state.confirmReplacePlan(plan, state.diskSelectionRevision), isTrue);
+    state.confirmedSystemsFingerprint = 'ab' * 32;
+    final process = f.FakeHelperProcess(
+      f.messages([
+        v2.report(v2.fixture()),
+        {
+          ...f.result('install-replace', {'installed': true}),
+          'protocolVersion': 2,
+        },
+      ]),
+    );
+    var exported = false;
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: state,
+        child: MaterialApp(
+          theme: AppTheme.darkTheme,
+          home: Scaffold(
+            body: InstallingScreen(
+              helperClient: HelperClient(
+                protocolVersion: 2,
+                start: (_, _) async => process,
+              ),
+              exportSession:
+                  ({
+                    required startedAt,
+                    required finishedAt,
+                    required success,
+                    required finalStatus,
+                    required statusHistory,
+                    required technicalLogs,
+                    required installContext,
+                  }) async {
+                    exported = true;
+                    expect(success, isTrue);
+                    return const InstallLogExportResult(success: false);
+                  },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    for (var i = 0; i < 30 && !exported; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(exported, isTrue);
+    final sent = jsonDecode(process.sent);
+    expect(sent['operation'], 'install-replace');
+    expect(sent['confirmedPlan'], plan.json);
+    expect(sent['confirmedSystemsFingerprint'], 'ab' * 32);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    state.dispose();
+  });
 }
