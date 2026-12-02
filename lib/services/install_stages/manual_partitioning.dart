@@ -28,7 +28,11 @@ Future<StageResult> partitionApprovedManual(StageContext ctx) async {
                   'command -v wipefs >/dev/null 2>&1',
       ]);
       if (!tool.started || tool.exitCode != 0) {
-        return StageResult.fail('sfdisk bulunamadı.');
+        return StageResult.fail(
+          replaced == null
+              ? 'sfdisk bulunamadı.'
+              : 'sfdisk veya wipefs bulunamadı.',
+        );
       }
     }
     await ctx.beforeFirstMutation?.call();

@@ -63,6 +63,7 @@ for sector, name, snapshot, number in variants():
         plan = gpt.replace_plan(snapshot, number, {'number': esps[0]['number']} if esps else None, True)
         plan['replacedContent'] = {'fileSystem': 'ntfs', 'fsUuid': '1a2b3c4d5e6f7a8b'}
         plan['leftovers'] = [{'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'}]
+        plan['leftoverBytes'] = 26214400
     except (ValueError, KeyError, TypeError):
         plan = None
     results.append({'name': f'{name}@{sector}', 'snapshot': snapshot, 'plan': plan})

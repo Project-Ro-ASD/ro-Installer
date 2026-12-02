@@ -10,6 +10,7 @@ import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_service.dart';
 import 'package:ro_installer/services/install_stages/leftover_cleanup.dart';
+import 'package:ro_installer/services/install_stages/manual_partitioning.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 import '../support/prepared_source.dart';
 import 'protected_esp_session_test.dart' as e;
@@ -43,10 +44,19 @@ Map<String, dynamic> fixture() =>
     jsonDecode(File('test/fixtures/replace_plan_v1.json').readAsStringSync())
         as Map<String, dynamic>;
 
-ApprovedManualPlan approval({List<Map<String, dynamic>>? leftovers}) {
+ApprovedManualPlan approval({
+  List<Map<String, dynamic>>? leftovers,
+  int? credit,
+}) {
   final f = fixture();
   final plan = f['plan'] as Map<String, dynamic>;
-  if (leftovers != null) plan['leftovers'] = leftovers;
+  if (leftovers != null) {
+    plan['leftovers'] = leftovers;
+    if (!leftovers.any((l) => l['action'] == 'delete')) {
+      plan['leftoverBytes'] = 0;
+    }
+  }
+  if (credit != null) plan['leftoverBytes'] = credit;
   return ApprovedManualPlan.fromJson({
     'snapshot': f['snapshot'],
     'approval': {
@@ -80,12 +90,17 @@ Map<String, dynamic> created(ApprovedManualPlan plan) {
 }
 
 class ReplaceGraph extends e.EspGraph {
-  ReplaceGraph({this.leftovers}) {
+  ReplaceGraph({this.leftovers, this.credit}) {
     configurePreparedSource(this, disk: '/dev/vda', diskBytes: 274877906944);
     addResponse('uname', ['-m'], stdout: 'x86_64');
   }
   final List<Map<String, dynamic>>? leftovers;
-  ApprovedManualPlan get approved => approval(leftovers: leftovers);
+  final int? credit;
+
+  /// An EFI/fedora folder already on the reused ESP.
+  bool fedoraExists = false;
+  ApprovedManualPlan get approved =>
+      approval(leftovers: leftovers, credit: credit);
   final faults = <String>{};
   bool isCreated = false, deleted = false, leftoverGone = false;
   final writes = <String, String>{};
@@ -158,6 +173,12 @@ class ReplaceGraph extends e.EspGraph {
       if (faults.contains('append')) return result('', 1);
       isCreated = true;
       return result();
+    }
+    if (command == 'test' &&
+        fedoraExists &&
+        (args.last == '${e.stage}/EFI/fedora' ||
+            args.last == '${e.probe}/EFI/fedora')) {
+      return result('', args.first == '-L' ? 1 : 0);
     }
     if (command == 'test' && args.last == leftoverPath) {
       return result('', leftoverGone ? 1 : 0);
@@ -587,4 +608,107 @@ void main() {
       expect(plan.replacedNumber, 2);
     },
   );
+
+  test(
+    'the preflight credits only the deleted bytes the helper measured',
+    () async {
+      // available 1 + credit 1000 < required 20000000: refused, nothing wiped.
+      final g = ReplaceGraph(credit: 1000)..faults.add('space');
+      final runner = service(g);
+      expect(
+        await runner.runInstall(state(g), (_, _) {}, (_) {}, isMock: true),
+        false,
+      );
+      expect(runner.lastOutcome!.primaryFailure, 'PREFLIGHT_FAILED');
+      expect(g.wasCommandCalled('wipefs'), false);
+      expect(g.wasCommandCalled('sfdisk'), false);
+    },
+  );
+
+  test('EFI/fedora of the replaced system is reused and rewritten', () async {
+    final g = ReplaceGraph(
+      leftovers: const [
+        {'directory': 'Fedora', 'kind': 'linux', 'action': 'hide'},
+        {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'},
+      ],
+    )..fedoraExists = true;
+    final logs = <String>[];
+    final runner = service(g);
+    expect(
+      await runner.runInstall(state(g), (_, _) {}, logs.add, isMock: true),
+      true,
+      reason: logs.join('\n'),
+    );
+    // The existing folder is the owned bind target; it is never recreated
+    // and never deleted, and only the deleted folder's entries go.
+    expect(g.wasCalledWith('mkdir', ['${e.stage}/EFI/fedora']), false);
+    expect(
+      g.wasCalledWith('mount', ['--bind', '${e.stage}/EFI/fedora', e.owned]),
+      true,
+    );
+    expect(
+      g.commandLog.where(
+        (c) => c.command == 'rm' && c.args.any((a) => a.contains('fedora')),
+      ),
+      isEmpty,
+    );
+    expect(
+      g.commandLog
+          .where((c) => c.command == 'efibootmgr' && c.args.contains('-B'))
+          .map((c) => c.args[1]),
+      ['0003', '0005'],
+    );
+    expect(runner.lastOutcome!.success, true);
+    empty(g);
+  });
+
+  test('EFI/fedora owned by another system is still refused', () async {
+    for (final action in ['keep', null]) {
+      final g = ReplaceGraph(
+        leftovers: [
+          if (action != null)
+            {'directory': 'fedora', 'kind': 'linux', 'action': action},
+          {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'},
+        ],
+      )..fedoraExists = true;
+      final runner = service(g);
+      expect(
+        await runner.runInstall(state(g), (_, _) {}, (_) {}, isMock: true),
+        false,
+      );
+      expect(runner.lastOutcome!.primaryFailure, 'PREFLIGHT_FAILED');
+      expect(g.wasCommandCalled('wipefs'), false);
+      expect(g.wasCommandCalled('sfdisk'), false);
+    }
+  });
+
+  test('a missing wipefs is named before any mutation', () async {
+    final g = ReplaceGraph();
+    g.addResponse('sh', [
+      '-c',
+      'command -v sfdisk >/dev/null 2>&1 && command -v wipefs >/dev/null 2>&1',
+    ], exitCode: 1);
+    var gate = 0;
+    final ctx = StageContext(
+      state: state(g),
+      log: (_) {},
+      onProgress: (_, _) {},
+      commandRunner: g,
+      approvedManualPlan: g.approved,
+      beforeFirstMutation: () async => gate++,
+      runCmd:
+          (
+            cmd,
+            args,
+            log, {
+            bool isMock = false,
+            List<int> allowedExitCodes = const [0],
+          }) async => false,
+    );
+    final result = await partitionApprovedManual(ctx);
+    expect(result.success, false);
+    expect(result.message, 'sfdisk veya wipefs bulunamadı.');
+    expect(gate, 0);
+    expect(g.wasCommandCalled('wipefs'), false);
+  });
 }

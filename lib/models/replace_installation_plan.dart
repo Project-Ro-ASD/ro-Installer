@@ -75,12 +75,21 @@ final class ReplacedContent {
 /// [ESP] -> boot -> root. Nothing here is built from caller input; it is the
 /// helper's answer, re-derived and compared before it is believed.
 final class ReplaceInstallationPlan {
-  ReplaceInstallationPlan._(this.manual, this.content, this.leftovers);
+  ReplaceInstallationPlan._(
+    this.manual,
+    this.content,
+    this.leftovers,
+    this.leftoverBytes,
+  );
 
   /// The layout, in the manual plan's terms. Its root takes slot N.
   final ManualInstallationPlan manual;
   final ReplacedContent content;
   final List<ReplaceLeftover> leftovers;
+
+  /// Allocated bytes of the `delete` folders the helper credited to the ESP
+  /// budget (0 without one). The install re-measures after deleting them.
+  final int leftoverBytes;
 
   GptPartitionSnapshot get replaced => manual.replaced!;
   int get replacedNumber => replaced.number;
@@ -110,6 +119,7 @@ final class ReplaceInstallationPlan {
           ..._expectedKeys,
           'replacedContent',
           'leftovers',
+          'leftoverBytes',
         }) ||
         value['mode'] != 'replace' ||
         value['replaced'] is! Map<String, dynamic> ||
@@ -153,10 +163,19 @@ final class ReplaceInstallationPlan {
         ).contains(false)) {
       throw const FormatException('Leftovers must be unique and sorted');
     }
+    final credit = value['leftoverBytes'];
+    if (credit is! int ||
+        credit < 0 ||
+        credit > 9007199254740991 ||
+        (credit != 0 &&
+            !leftovers.any((l) => l.action == ReplaceLeftoverAction.delete))) {
+      throw const FormatException('Invalid leftover credit');
+    }
     return ReplaceInstallationPlan._(
       manual,
       ReplacedContent.fromJson(value['replacedContent']),
       List.unmodifiable(leftovers),
+      credit,
     );
   }
 
@@ -199,5 +218,6 @@ final class ReplaceInstallationPlan {
     ...manual.intentJson,
     'replacedContent': content.json,
     'leftovers': [for (final l in leftovers) l.json],
+    'leftoverBytes': leftoverBytes,
   };
 }

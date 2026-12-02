@@ -135,7 +135,7 @@ def validate_request(system, number=2, **change):
     return data
 
 
-def expected_plan(s=None, leftovers=None, esp=True):
+def expected_plan(s=None, leftovers=None, esp=True, freed=None):
     s = s or snapshot(esp)
     plan = gpt.replace_plan(s, 2, {'number': 1} if esp else None, True)
     plan['replacedContent'] = {'fileSystem': 'ext4', 'fsUuid': UUID2}
@@ -143,6 +143,10 @@ def expected_plan(s=None, leftovers=None, esp=True):
         [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'},
          {'directory': 'arch', 'kind': 'linux', 'action': 'keep'},
          {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'}] if esp else [])
+    # Bytes of the deleted folders the ESP budget was credited with (ubuntu: 25 MiB).
+    if freed is None:
+        freed = 25 * MIB if any(row['action'] == 'delete' for row in plan['leftovers']) else 0
+    plan['leftoverBytes'] = freed
     return plan
 
 
@@ -236,6 +240,11 @@ class RequestTests(Base):
             lambda p: p['replacedContent'].update(fsUuid='ZZ'),
             lambda p: p['replacedContent'].update(extra=1),
             lambda p: p.update(replacedContent=None),
+            lambda p: p.pop('leftoverBytes'), lambda p: p.update(leftoverBytes=-1),
+            lambda p: p.update(leftoverBytes=True), lambda p: p.update(leftoverBytes=1.0),
+            lambda p: p.update(leftoverBytes=gpt.MAX_BYTES + 1),
+            # Credit without a deleted folder.
+            lambda p: p['leftovers'][-1].update(action='keep'),
         ]
         for mutate in mutations:
             data = install_request(system); mutate(data['confirmedPlan'])
@@ -336,7 +345,7 @@ class ValidateTests(Base):
         error = self.error('INVALID_REQUEST', self.handle, validate_request(system), system)
         self.assertEqual(error.message, 'Insufficient ESP space')
         system = System(); system.available = 30 * MIB; system.dir_bytes['ubuntu'] = 0
-        self.assertEqual(self.handle(validate_request(system), system)[0], {'plan': expected_plan()})
+        self.assertEqual(self.handle(validate_request(system), system)[0], {'plan': expected_plan(freed=0)})
 
     def test_uuid_seen_elsewhere_or_unknown_keeps_the_folder(self):
         keep = [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'}, {'directory': 'arch', 'kind': 'linux', 'action': 'keep'},
@@ -363,6 +372,20 @@ class ValidateTests(Base):
         system.stubs['arch'] = {'kind': 'fs', 'uuid': '9f8e7d6c-1111-4222-8333-444455556666'}
         plan = self.handle(validate_request(system), system)[0]['plan']
         self.assertEqual(plan['leftovers'][1], {'directory': 'arch', 'kind': 'linux', 'action': 'hide'})
+
+    def test_fedora_of_the_replaced_system_is_hidden_not_refused(self):
+        # A previous Ro-ASD/Fedora on N: its EFI/fedora is rewritten by the install.
+        fedora = system_row('fedora', 'shimx64.efi', label='Fedora Linux')
+        system = System(); system.systems = legacy.systems_output([fedora, WINDOWS])
+        system.stubs = {'fedora': {'kind': 'fs', 'uuid': UUID2}}; system.available = 64 * MIB
+        hide = [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'},
+                {'directory': 'fedora', 'kind': 'linux', 'action': 'hide'}]
+        plan = self.handle(validate_request(system), system)[0]['plan']
+        self.assertEqual(plan, expected_plan(leftovers=hide))
+        result, backend = self.handle(install_request(system, plan), system)
+        self.assertEqual(result, {'installed': True})
+        payload = json.loads(helper.backend_payload(*backend.call_args.args[:2]))
+        self.assertEqual(payload['retainedSystems'], [WINDOWS])
 
     def test_new_esp_when_disk_has_none(self):
         system = System(esp=False)

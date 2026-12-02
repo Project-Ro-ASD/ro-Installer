@@ -31,6 +31,7 @@
   },
   "fileSystem": "btrfs",
   "layoutVersion": 2,
+  "leftoverBytes": 26214400,
   "leftovers": [
    {
     "action": "delete",

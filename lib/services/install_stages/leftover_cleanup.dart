@@ -62,3 +62,26 @@ List<String> leftoverBootEntries(
   }
   return found;
 }
+
+/// Bytes the helper credited to the ESP budget for the deleted folders; 0
+/// unless every `delete` verdict is also deletable here.
+int leftoverCredit(ApprovedManualPlan? approved) {
+  final replace = approved?.replace;
+  if (replace == null) return 0;
+  final deleted = replace.leftovers
+      .where((l) => l.action == ReplaceLeftoverAction.delete)
+      .length;
+  return deleted > 0 && deletableLeftoverDirectories(approved).length == deleted
+      ? replace.leftoverBytes
+      : 0;
+}
+
+/// A replace plan may take over an existing `EFI/fedora` only when the helper
+/// proved it belongs to the replaced system ('hide'); the install rewrites it.
+bool replacesRoAsdDirectory(ApprovedManualPlan? approved) =>
+    approved?.replace?.leftovers.any(
+      (l) =>
+          l.directory.toLowerCase() == 'fedora' &&
+          l.action == ReplaceLeftoverAction.hide,
+    ) ??
+    false;

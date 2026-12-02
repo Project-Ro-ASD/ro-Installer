@@ -184,15 +184,21 @@ def leftover_rows(rows):
 
 def replace_confirmation(value, expected):
     """Strict parse of a validated replace plan; returns the identity it was validated for."""
-    if not isinstance(value, dict) or 'leftovers' not in value or 'replacedContent' not in value:
+    if (not isinstance(value, dict) or 'leftovers' not in value or 'replacedContent' not in value
+            or 'leftoverBytes' not in value):
         raise ValueError('Invalid replace plan')
-    layout = {key: item for key, item in value.items() if key not in ('leftovers','replacedContent')}
+    layout = {key: item for key, item in value.items() if key not in ('leftovers','replacedContent','leftoverBytes')}
     choices = gpt_module().replace_intent_choices(layout, expected)
     content = value['replacedContent']
     if (not isinstance(content, dict) or set(content) != {'fileSystem','fsUuid'} or content['fileSystem'] not in REPLACE_FILESYSTEMS
             or content['fsUuid'] is not None and (not isinstance(content['fsUuid'], str) or not FS_UUID.fullmatch(content['fsUuid']))):
         raise ValueError('Invalid replaced content')
     leftover_rows(value['leftovers'])
+    credit = value['leftoverBytes']
+    # The ESP credit of deleted folders; none without a deleted folder.
+    if (type(credit) is not int or not 0 <= credit <= gpt_module().MAX_BYTES
+            or credit and not any(row['action'] == 'delete' for row in value['leftovers'])):
+        raise ValueError('Invalid leftover credit')
     return replace_identity({'number':choices['number'],'partitionGuid':layout['replaced']['partitionGuid'],'fsUuid':content['fsUuid']})
 
 
@@ -758,7 +764,7 @@ def replace_plan_for(request, system, device, snapshot, scan):
     for item in leftovers:
         if item['action'] == 'delete' and unique[stubs[item['directory']][0]] is not True:
             item['action'] = 'keep'
-    space = True
+    space = True; freed = 0
     if esp is not None:
         freed = sum(folders[item['directory']]['bytes'] for item in leftovers if item['action'] == 'delete')
         space = evidence['esp']['availableBytes'] + freed >= evidence['esp']['requiredBytes']
@@ -769,6 +775,7 @@ def replace_plan_for(request, system, device, snapshot, scan):
         fail('INVALID_REQUEST', 'Invalid replace allocation.')
     plan['replacedContent'] = {'fileSystem':row['fileSystem'],'fsUuid':row['fsUuid']}
     plan['leftovers'] = leftovers
+    plan['leftoverBytes'] = freed
     return plan
 
 

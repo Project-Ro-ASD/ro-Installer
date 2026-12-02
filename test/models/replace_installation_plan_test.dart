@@ -144,6 +144,7 @@ void main() {
       expect(plan.leftovers.single.directory, 'ubuntu');
       expect(plan.leftovers.single.kind, ReplaceLeftoverKind.linux);
       expect(plan.leftovers.single.action, ReplaceLeftoverAction.delete);
+      expect(plan.leftoverBytes, 26214400);
       expect(plan.json, fixture()['plan']);
       // The reused ESP is selected (in use); N is replaced, never untouched.
       expect(plan.manual.untouchedPartitions.map((p) => p.number), [7]);
@@ -156,18 +157,28 @@ void main() {
             {'directory': 'Boot-1.x', 'kind': kind, 'action': action},
           ];
           v['plan']['replacedContent']['fsUuid'] = null;
+          v['plan']['leftoverBytes'] = action == 'delete' ? 4096 : 0;
           expect(parse(v).leftovers.single.action.name, action);
         }
       }
       final none = fixture();
       none['plan']['leftovers'] = [];
+      none['plan']['leftoverBytes'] = 0;
       expect(parse(none).leftovers, isEmpty);
+      expect(parse(none).leftoverBytes, 0);
     });
     test('rejects any change of keys, layout, identity or content', () {
       final mutations = <String, void Function(Map<String, dynamic>)>{
         'extra key': (p) => p['extra'] = 1,
         'missing leftovers': (p) => p.remove('leftovers'),
         'missing content': (p) => p.remove('replacedContent'),
+        'missing credit': (p) => p.remove('leftoverBytes'),
+        'negative credit': (p) => p['leftoverBytes'] = -1,
+        'credit not int': (p) => p['leftoverBytes'] = 1.5,
+        'credit text': (p) => p['leftoverBytes'] = '1',
+        'credit too big': (p) => p['leftoverBytes'] = 9007199254740992,
+        'credit without a deleted folder': (p) =>
+            p['leftovers'][0]['action'] = 'hide',
         'missing replaced': (p) => p.remove('replaced'),
         'manual mode': (p) => p['mode'] = 'manual',
         'layout version 1': (p) => p['layoutVersion'] = 1,

@@ -438,7 +438,12 @@ class VerifiedMountSession implements MountSession {
 
   /// true: room for Ro-ASD's EFI files; false: a well-formed budget that is
   /// short; null: no trustworthy measurement.
-  Future<bool?> _espBudget(String target, String device) async {
+  /// [credit]: bytes the approved plan frees before anything is written.
+  Future<bool?> _espBudget(
+    String target,
+    String device, {
+    int credit = 0,
+  }) async {
     final result = await runner.run('/usr/bin/python3', [
       '-I',
       '/usr/libexec/ro_installer_manual.py',
@@ -481,7 +486,8 @@ class VerifiedMountSession implements MountSession {
       final fits = value['availableBytes'] >= value['requiredBytes'];
       // The flag must agree with the numbers it was computed from.
       if (fits != value['sufficient']) return null;
-      return fits;
+      return (value['availableBytes'] as int) + credit >=
+          (value['requiredBytes'] as int);
     }
     return null;
   }
@@ -524,17 +530,19 @@ class VerifiedMountSession implements MountSession {
         final rows = await _read();
         if (!_known(rows)) throw StateError('ESP probe ownership changed');
         final mounted = rows.singleWhere((m) => m.target == espProbeTarget);
-        if (!await _exists('-e', '$espProbeTarget/EFI/fedora') &&
-            !await _exists('-L', '$espProbeTarget/EFI/fedora') &&
+        if (await _fedoraUsable(espProbeTarget, plan.manual) &&
             (!await _exists('-e', '$espProbeTarget/EFI') ||
                 await _exists('-d', '$espProbeTarget/EFI'))) {
-          final budget = await _espBudget(espProbeTarget, mounted.device);
-          // A replace plan was admitted with the space its proven leftover
-          // folders free; mountProtectedEsp re-measures after removing them.
+          // A replace plan was admitted counting the bytes of its proven
+          // leftover folders; mountProtectedEsp re-measures after removing
+          // them.
           valid =
-              budget == true ||
-              (budget == false &&
-                  deletableLeftoverDirectories(plan.manual).isNotEmpty);
+              await _espBudget(
+                espProbeTarget,
+                mounted.device,
+                credit: leftoverCredit(plan.manual),
+              ) ==
+              true;
         }
       }
     } catch (_) {
@@ -622,16 +630,16 @@ class VerifiedMountSession implements MountSession {
       final rows = await _read();
       if (!_known(rows)) return false;
       final staged = rows.singleWhere((m) => m.target == espStageTarget);
-      // FAT lookup is case insensitive. Never take over an existing namespace.
-      if (await _exists('-e', '$espStageTarget/EFI/fedora') ||
-          await _exists('-L', '$espStageTarget/EFI/fedora')) {
-        return false;
-      }
+      // FAT lookup is case insensitive. Never take over an existing namespace,
+      // except the replaced system's own EFI/fedora, which is rewritten.
+      final approved = _manualLayout?.approved;
+      if (!await _fedoraUsable(espStageTarget, approved)) return false;
+      final fedoraExists = await _exists('-e', '$espStageTarget/EFI/fedora');
       if (await _exists('-e', '$espStageTarget/EFI') &&
           !await _exists('-d', '$espStageTarget/EFI')) {
         return false;
       }
-      final leftovers = deletableLeftoverDirectories(_manualLayout?.approved);
+      final leftovers = deletableLeftoverDirectories(approved);
       if (leftovers.isNotEmpty) {
         if (!_known(await _read())) return false;
         _leftoverCleanup = await _removeLeftovers(leftovers)
@@ -645,7 +653,8 @@ class VerifiedMountSession implements MountSession {
       }
       if (!_known(await _read())) return false;
       if (!await _checked('mkdir', ['-p', '$espStageTarget/EFI']) ||
-          !await _checked('mkdir', ['$espStageTarget/EFI/fedora'])) {
+          (!fedoraExists &&
+              !await _checked('mkdir', ['$espStageTarget/EFI/fedora']))) {
         return false;
       }
       if (!await mount(['--bind', espStageTarget, espTarget]) ||
@@ -668,6 +677,15 @@ class VerifiedMountSession implements MountSession {
     } finally {
       _preparingEsp = false;
     }
+  }
+
+  /// No EFI/fedora at all, or (replace only) the replaced system's own one as
+  /// a plain directory.
+  Future<bool> _fedoraUsable(String root, ApprovedManualPlan? approved) async {
+    final path = '$root/EFI/fedora';
+    if (await _exists('-L', path)) return false;
+    if (!await _exists('-e', path)) return true;
+    return replacesRoAsdDirectory(approved) && await _exists('-d', path);
   }
 
   /// Removes each proven leftover folder through the writable stage view.

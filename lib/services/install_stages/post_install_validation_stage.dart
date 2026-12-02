@@ -549,12 +549,12 @@ class PostInstallValidationStage {
       (ctx.bootPartition, 'ext4'),
       (ctx.rootPartition, 'btrfs'),
     ]) {
-      final result = await ctx.commandRunner.run('wipefs', [
-        '--noheadings',
-        '--output',
-        'TYPE',
-        device,
-      ], timeout: const Duration(seconds: 30));
+      final result = await ctx.commandRunner.run(
+        'wipefs',
+        ['--noheadings', '--output', 'TYPE', device],
+        isMock: ctx.isMock,
+        timeout: const Duration(seconds: 30),
+      );
       final types = result.stdout
           .split('\n')
           .map((line) => line.trim())
