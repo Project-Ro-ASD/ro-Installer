@@ -387,6 +387,32 @@ class ValidateTests(Base):
         payload = json.loads(helper.backend_payload(*backend.call_args.args[:2]))
         self.assertEqual(payload['retainedSystems'], [WINDOWS])
 
+    def test_fedora_is_hidden_only_with_unique_evidence(self):
+        # Hide lets the install rewrite EFI/fedora: never without proof that the
+        # stub's UUID is N's alone. Seen elsewhere or not measurable (the worker
+        # reports False) -> keep.
+        fedora = system_row('fedora', 'shimx64.efi', label='Fedora Linux')
+        keep = [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'},
+                {'directory': 'fedora', 'kind': 'linux', 'action': 'keep'}]
+        cases = [
+            lambda s: setattr(s, 'fs_unique', False),
+            lambda s: s.stubs.update(fedora={'kind': 'part', 'uuid': PART2_GUID}) or setattr(s, 'part_unique', False),
+            # Stub on N's separate /boot (linkedBoot): no uniqueness evidence for that UUID.
+            lambda s: setattr(s, 'second', {'linkedBoot': '9f8e7d6c-1111-4222-8333-444455556666'})
+                      or s.stubs.update(fedora={'kind': 'fs', 'uuid': '9f8e7d6c-1111-4222-8333-444455556666'}),
+        ]
+        for index, setup in enumerate(cases):
+            system = System(); system.systems = legacy.systems_output([fedora, WINDOWS])
+            system.stubs = {'fedora': {'kind': 'fs', 'uuid': UUID2}}; system.available = 64 * MIB
+            setup(system)
+            with self.subTest(case=index):
+                plan = self.handle(validate_request(system), system)[0]['plan']
+                self.assertEqual(plan['leftovers'], keep)
+        system = System(); system.systems = legacy.systems_output([fedora, WINDOWS])
+        system.stubs = {'fedora': {'kind': 'part', 'uuid': PART2_GUID}}; system.available = 64 * MIB
+        plan = self.handle(validate_request(system), system)[0]['plan']
+        self.assertEqual(plan['leftovers'][1], {'directory': 'fedora', 'kind': 'linux', 'action': 'hide'})
+
     def test_new_esp_when_disk_has_none(self):
         system = System(esp=False)
         result, _ = self.handle(validate_request(system), system)

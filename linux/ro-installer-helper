@@ -761,8 +761,19 @@ def replace_plan_for(request, system, device, snapshot, scan):
         fail('AMBIGUOUS_TOPOLOGY', 'Leftover folders could not be classified.')
     # A stub proves its folder only when its UUID is nowhere else; unknown counts as elsewhere.
     unique = {'fs':evidence['replaced']['fsUnique'], 'part':evidence['replaced']['partUnique']}
+    replaced_ids = {'fs':row['fsUuid'], 'part':part['partitionGuid']}
+    def unique_stub(directory):
+        stub = stubs.get(directory)
+        return (stub is not None and isinstance(stub[1], str) and isinstance(replaced_ids[stub[0]], str)
+                and stub[1].lower() == replaced_ids[stub[0]].lower() and unique[stub[0]] is True)
     for item in leftovers:
         if item['action'] == 'delete' and unique[stubs[item['directory']][0]] is not True:
+            item['action'] = 'keep'
+        # 'hide' of Ro-ASD's own folder lets the install rewrite it: only when the
+        # stub points at N's own UUID and that UUID is nowhere else (a linked /boot
+        # or any doubt keeps it, so another living Fedora is never overwritten).
+        if (item['directory'].lower() == systems.RO_ASD_DIR and item['action'] == 'hide'
+                and not unique_stub(item['directory'])):
             item['action'] = 'keep'
     space = True; freed = 0
     if esp is not None:
