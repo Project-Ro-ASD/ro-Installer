@@ -13,6 +13,8 @@ set -Eeuo pipefail
 #   t4  t1 system: interrupted boot -> menu shown next boot; normal boot with a
 #       desktop session (>=150 s) -> menu hidden again
 #   v1  t1 with the live ISO on a built-in disk (as Ventoy does): menu shown
+#   w1  real Windows disk (RO_DISK1_FROM, SATA, TPM): free-space install beside it,
+#       menu shown, the Windows entry starts Windows (it writes RO_WINDOWS_UP to COM1)
 #   m1  manual install, new ESP + /boot + root beside an existing partition
 #   m2  manual install reusing the fake Windows ESP
 #   m3  manual install formatting an existing empty ESP
@@ -26,6 +28,7 @@ set -Eeuo pipefail
 #   RO_NTFS           NTFS image written into the fake Windows data partition
 #   RO_KILL_COPY      kill QEMU during the copy (regex: leading GB digits)
 #   RO_DISK1_FROM, RO_VARS_FROM  start from an existing disk and variable store
+#   RO_TPM_FROM       w1: swtpm state directory to copy (the Windows install's TPM)
 # Layout graded: ESP, 2 GiB ext4 /boot (RoASD_Boot), Btrfs root; the grubenv is
 # a plain 1024-byte file on /boot.
 # Every disk is a sparse raw image under outputs/vm/; nothing needs root.
@@ -74,6 +77,9 @@ DISK_SIZE="64G"
 INSTALL_TIMEOUT=2400
 SESSION_WAIT=150
 SECURE_BOOT=0
+# The target as the live system sees it. v1 puts the ISO on the first virtio slot.
+LIVE_TARGET=/dev/vda
+[[ ${SCENARIO} != w1 ]] || LIVE_TARGET=/dev/sda
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -93,7 +99,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|m1|m2|m3) ;;
+  t1|t2|t3|t4|v1|w1|m1|m2|m3) ;;
   *) fail "--scenario must be one of t1, t2, t3, t4. Got: ${SCENARIO:-<none>}" ;;
 esac
 for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
@@ -205,6 +211,14 @@ start_qemu() {
   (( ! SECURE_BOOT )) || machine=(-machine q35,smm=on
     -global driver=cfi.pflash01,property=secure,value=on -global ICH9-LPC.disable_s3=1)
   local drives=(-drive "file=${DISK1},format=raw,if=virtio,cache=unsafe")
+  # Windows has no virtio driver: its disk stays on SATA, as it was installed.
+  [[ ${SCENARIO} != w1 ]] || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
+    -device ide-hd,drive=d1,bus=ide.0)
+  if [[ -d "${RUN_DIR}/tpm" ]]; then
+    swtpm socket --tpm2 --tpmstate "dir=${RUN_DIR}/tpm" --ctrl "type=unixio,path=${RUN_DIR}/tpm/s" --terminate &
+    sleep 1
+    drives+=(-chardev "socket,id=tpm,path=${RUN_DIR}/tpm/s" -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-crb,tpmdev=tpm0)
+  fi
   [[ ! -f "${DISK2}" ]] || drives+=(-drive "file=${DISK2},format=raw,if=virtio,cache=unsafe")
   qemu-system-x86_64 -name "ro-bootmenu-${SCENARIO}" -enable-kvm -cpu host \
     -m "${MEMORY_MB}" -smp "${CPU_COUNT}" "${machine[@]}" \
@@ -261,6 +275,15 @@ PY
   if [[ "$(cut -d' ' -f1,2 "${out}")" == "$(cut -d' ' -f1,2 "${RUN_DIR}/foreign-before.txt")" ]]; then
     record PASS "foreign $1: pre-existing partitions/disk byte-identical"
   else record INFO "foreign $1: pre-existing content DIFFERS (see foreign-*.txt)"; fi
+  if [[ $1 == after-install ]]; then
+    # Only an ESP that is shared may change (EFI/fedora is added there).
+    if cmp -s <(grep -vi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' "${out}" | cut -d' ' -f1,2) \
+              <(grep -vi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' "${RUN_DIR}/foreign-before.txt" | cut -d' ' -f1,2); then
+      record PASS "foreign $1: every pre-existing partition except the ESP is byte-identical"
+    else
+      record FAIL "foreign $1: a pre-existing partition other than the ESP changed"
+    fi
+  fi
   cmp -s <(cut -d' ' -f3- "${out}") <(cut -d' ' -f3- "${RUN_DIR}/foreign-before.txt") &&
     record PASS "foreign $1: GPT rows of pre-existing partitions unchanged" ||
     record FAIL "foreign $1: GPT rows of pre-existing partitions changed"
@@ -324,8 +347,8 @@ live_grubenv() {
   local label="$1"
   local out="${RUN_DIR}/grubenv-file-${label}.txt"
   guest_to "${out}" 120 "t=/run/ro-env-probe; mkdir -p \$t
-    echo '### layout'; lsblk -nrpo NAME,PARTLABEL,PARTTYPE,FSTYPE,SIZE /dev/vda
-    boot=\$(lsblk -nrpo NAME,PARTLABEL /dev/vda | awk '\$2==\"RoASD_Boot\"{print \$1}')
+    echo '### layout'; lsblk -nrpo NAME,PARTLABEL,PARTTYPE,FSTYPE,SIZE ${LIVE_TARGET}
+    boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
     [ \$(printf '%s\n' \"\$boot\" | grep -c .) -eq 1 ] || exit 1
     echo '### ext4 features'; dumpe2fs -h \"\$boot\" 2>/dev/null | grep -E '^Filesystem (volume name|features):'
     mount -o ro \"\$boot\" \$t || exit 1
@@ -335,7 +358,7 @@ live_grubenv() {
     echo '### boot'; ls -la \$t \$t/loader/entries; df -k \$t
     echo '### bls'; grep -hE '^(version|linux|initrd) ' \$t/loader/entries/*.conf
     umount \$t
-    root=\$(lsblk -nrpo NAME,PARTLABEL /dev/vda | awk '\$2==\"RoASD_Root\"{print \$1}')
+    root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
     mount -o ro,subvol=root \"\$root\" \$t || exit 1
     if [ -e \$t/.autorelabel ]; then echo 'AUTORELABEL present'; else echo 'AUTORELABEL absent'; fi
     umount \$t" || { record FAIL "${label}: the installed /boot could not be read in the live guest (see ${out})"; return 1; }
@@ -379,6 +402,7 @@ boot_live_and_install() {
   local serial="${RUN_DIR}/serial-live.log"
   info "Booting live ISO (SELinux permissive for the confined guest agent)."
   local live=(-cdrom "${ISO_PATH}" -boot once=d)
+  [[ ${SCENARIO} != v1 ]] || LIVE_TARGET=/dev/vdb
   [[ ${SCENARIO} != v1 ]] || live=(-drive "file=${ISO_PATH},format=raw,if=none,id=live,readonly=on"
     -device virtio-blk-pci,drive=live,bootindex=0)
   start_qemu "${serial}" "${live[@]}"
@@ -395,10 +419,10 @@ boot_live_and_install() {
   mkdir -p "${RUN_DIR}/extra-rpms"
   local extra
   for extra in "${EXTRA_RPMS[@]}"; do cp -f "${extra}" "${RUN_DIR}/extra-rpms/"; done
-  local mode=full disk=/dev/vda expect=none
+  local mode=full disk=${LIVE_TARGET} expect=none
   case "${SCENARIO}" in
     t2) expect=windows ;;
-    t3) mode=free-space; expect=windows ;;
+    t3|w1) mode=free-space; expect=windows ;;
     v1) mode='full --allow-unreadable' ;;
     m1) mode=manual ;;
     m3) mode='manual --existing-esp 1 --format-esp' ;;
@@ -580,7 +604,7 @@ check_hidden_boot() {
     record FAIL "${label}: ${passes} firmware passes on serial (expected 1)"
   fi
   check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
-  if sed -n 2p "${RUN_DIR}/grubenv-guest-${label}.txt" | grep -qE '^/dev/vda[0-9]+ ext4 /boot$'; then
+  if sed -n 2p "${RUN_DIR}/grubenv-guest-${label}.txt" | grep -qE '^/dev/[sv]da[0-9]+ ext4 /boot$'; then
     record PASS "${label}: /boot is the ext4 partition"
   else
     record FAIL "${label}: /boot is not mounted from an ext4 partition"
@@ -612,7 +636,16 @@ check_windows_entry() {
   # 41_ro_other_systems is the last generator: End selects its entry.
   keys --combo end; sleep 1
   keys --combo ret
-  if (( SECURE_BOOT )); then
+  if [[ ${SCENARIO} == w1 ]]; then
+    # Signed by Microsoft: it must start with Secure Boot on as well.
+    if wait_serial "${BOOT_SERIAL}" 'RO_WINDOWS_UP' 420; then
+      record PASS "${label}: the \"Windows\" entry started the real Windows (RO_WINDOWS_UP on COM1)"
+    else
+      record FAIL "${label}: real Windows did not report RO_WINDOWS_UP after its menu entry"
+    fi
+    shot "windows-${label}"
+    grep -aq 'BitLocker\|recovery' "${BOOT_SERIAL}" && record INFO "${label}: BitLocker/recovery text on serial"
+  elif (( SECURE_BOOT )); then
     # The fake loader is the unsigned EFI Shell; shim must refuse it.
     if wait_serial "${BOOT_SERIAL}" 'bad shim signature' 60; then
       record PASS "${label}: the unsigned \"Windows\" loader was refused by shim"
@@ -689,6 +722,10 @@ info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
 record INFO "scenario=${SCENARIO} secure_boot=${SECURE_BOOT} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cp -f "${OVMF_VARS}" "${VARS}"
 case "${SCENARIO}" in
+  w1) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "w1 needs RO_DISK1_FROM (an installed Windows disk)."
+    cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"
+    [[ -z "${RO_VARS_FROM:-}" ]] || cp -f "${RO_VARS_FROM}" "${VARS}"
+    [[ -z "${RO_TPM_FROM:-}" ]] || cp -r "${RO_TPM_FROM}" "${RUN_DIR}/tpm" ;;
   t3|m2) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" --esp-mib "${RO_ESP_MIB:-260}"
     # MSR and a data partition with random content, like a Windows disk.
     printf 'size=32768, type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE, name="Microsoft reserved partition"\nsize=8388608, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Basic data partition"\n' |
@@ -736,7 +773,7 @@ if (( install_ok )); then
         record PASS "boot1: GRUB menu shown on serial" || record FAIL "boot1: menu not shown"
       wait_booted boot1 || true
       power_off ;;
-    t2|t3|m2)
+    t2|t3|m2|w1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"
