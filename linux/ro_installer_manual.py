@@ -13,6 +13,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 
@@ -26,6 +27,22 @@ LINUX_FILESYSTEMS = {'btrfs', 'ext4', 'xfs'}
 ROLE_SIGNATURES = {'esp': {'vfat'}, 'boot': LINUX_FILESYSTEMS, 'root': LINUX_FILESYSTEMS}
 EFI_SOURCE = '/boot/efi/EFI/fedora'
 ESP_MOUNT_TARGETS = {'/mnt/.ro-installer-esp-probe', '/mnt/.ro-installer-esp-stage'}
+REPLACE_MOUNT_BASE = '/run/ro-installer-replace'
+MOUNT = '/usr/bin/mount'
+UMOUNT = '/usr/bin/umount'
+MOUNT_TIMEOUT = 8
+MAX_SYSTEM_NAME = 64
+READ_LIMIT = 16384
+SCAN_LIMIT = 4096
+REPLACE_TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
+# Read-only on every file system; no journal replay, so reading never writes.
+MOUNT_COMMON = 'ro,nosuid,nodev,noexec,noatime'
+REPLACE_MOUNTS = {'ext4': ('ext4', ',noload'), 'xfs': ('xfs', ',norecovery'), 'btrfs': ('btrfs', ',rescue=nologreplay'),
+                  'ntfs': ('ntfs3', ''), 'vfat': ('vfat', ',umask=077')}
+REPLACE_READABLE = set(REPLACE_MOUNTS) | {'swap'}
+KIND_REASONS = {'crypto_LUKS': 'encrypted', 'BitLocker': 'encrypted', 'LVM2_member': 'lvm', 'linux_raid_member': 'raid'}
+LIVE_MOUNTS = {'/', '/run/initramfs/live', '/run/initramfs/medium', '/run/rootfsbase', '/cdrom', '/run/live/medium'}
+BTRFS_PREFIXES = ((), ('root',), ('@',))
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('ro_manual_gpt', Path(__file__).with_name('ro_installer_gpt.py'))
 gpt = importlib.util.module_from_spec(spec)
@@ -183,11 +200,15 @@ def clean_label(raw):
     if len(rows) != 1:
         return None
     data = re.sub(rb'\\x([0-9a-f]{2})', lambda m: bytes.fromhex(m[1].decode()), rows[0].encode())
-    text = unicodedata.normalize('NFC', data.decode('utf-8', errors='replace'))
+    return clean_text(data.decode('utf-8', errors='replace'), MAX_LABEL)
+
+
+def clean_text(text, limit):
+    text = unicodedata.normalize('NFC', text)
     # No controls, joiners or direction overrides; BMP only, as JSON escapes
     # count against a bounded answer.
     text = re.sub('[^' + LABEL_CHARACTERS + ']', '?', text)
-    return text.strip()[:MAX_LABEL].strip() or None
+    return text.strip()[:limit].strip() or None
 
 
 def describe_candidate(snapshot, part):
@@ -242,6 +263,284 @@ def probe_candidates(path, expected):
             late = time.monotonic() > deadline
             rows.append({'number': part['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
                         if late else describe_candidate(snapshot, part))
+    if probe_device(path, expected) != snapshot:
+        raise ValueError('GPT changed during candidate probe')
+    return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
+
+def run_tool(argv, timeout):
+    """Fixed argv, minimal env. Returns (returncode or None on timeout, stderr text)."""
+    try:
+        done = subprocess.run(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              close_fds=True, env=REPLACE_TOOL_ENV, timeout=max(0.01, timeout))
+    except subprocess.TimeoutExpired:
+        return None, ''
+    return done.returncode, done.stderr[:4096].decode('utf-8', errors='replace')
+
+
+def live_devices():
+    """Device numbers of the running system's root and live medium mounts."""
+    found = set()
+    with open('/proc/self/mountinfo') as info:
+        for line in info:
+            fields = line.split()
+            if len(fields) > 4 and fields[4] in LIVE_MOUNTS and re.fullmatch(r'[0-9]+:[0-9]+', fields[2]):
+                found.add(fields[2])
+    return found
+
+
+def swap_devices():
+    found = set()
+    with open('/proc/swaps') as info:
+        for line in list(info)[1:]:
+            fields = line.split()
+            try:
+                node = os.stat(fields[0])
+            except (IndexError, OSError):
+                continue
+            if stat.S_ISBLK(node.st_mode):
+                found.add(f'{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}')
+    return found
+
+
+def target_is_mounted(target):
+    with open('/proc/self/mountinfo') as info:
+        return any(len(line.split()) > 4 and line.split()[4] == target for line in info)
+
+
+def mount_matches(target, number):
+    info = os.stat(target)
+    return f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}' == number
+
+
+def replace_mount_base():
+    os.makedirs(REPLACE_MOUNT_BASE, mode=0o700, exist_ok=True)
+    os.chmod(REPLACE_MOUNT_BASE, 0o700)
+    info = os.lstat(REPLACE_MOUNT_BASE)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('Unsafe mount directory')
+    return REPLACE_MOUNT_BASE
+
+
+def open_directory(parent, name):
+    return os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
+def read_small(root, *names):
+    """A regular file below `root`, no symlink followed anywhere; None when absent or odd."""
+    handle = os.dup(root)
+    try:
+        for name in names[:-1]:
+            child = open_directory(handle, name)
+            os.close(handle); handle = child
+        file_fd = os.open(names[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=handle)
+        try:
+            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                return None
+            return os.read(file_fd, READ_LIMIT)
+        finally:
+            os.close(file_fd)
+    except OSError:
+        return None
+    finally:
+        os.close(handle)
+
+
+def child_named(directory, lower):
+    """Directory entry whose name equals `lower` ignoring case, directories only."""
+    with os.scandir(directory) as entries:
+        for count, entry in enumerate(entries):
+            if count >= SCAN_LIMIT:
+                return None
+            if entry.name.lower() == lower and entry.is_dir(follow_symlinks=False):
+                return entry.name
+    return None
+
+
+def has_windows(root):
+    try:
+        windows = child_named(root, 'windows')
+        if windows is None:
+            return False
+        inner = open_directory(root, windows)
+        try:
+            return child_named(inner, 'system32') is not None
+        finally:
+            os.close(inner)
+    except OSError:
+        return False
+
+
+def release_name(raw):
+    values = {}
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        key, separator, value = line.partition('=')
+        if separator and key in ('PRETTY_NAME', 'NAME') and key not in values:
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+                value = value[1:-1]
+            values[key] = value
+    return clean_text(values.get('PRETTY_NAME') or values.get('NAME') or '', MAX_SYSTEM_NAME) or 'Linux'
+
+
+def boot_uuid(raw):
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        fields = line.split('#')[0].split()
+        if len(fields) >= 2 and fields[1] == '/boot':
+            value = fields[0][5:] if fields[0].startswith('UUID=') else ''
+            if re.fullmatch(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}', value):
+                return value.lower()
+            return None
+    return None
+
+
+def read_tree(target, kind, row):
+    """Used space, system and /boot link of a mounted partition. Reads, never writes."""
+    root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fs = os.fstatvfs(root)
+        used = (fs.f_blocks - fs.f_bfree) * fs.f_frsize
+        row['usedBytes'] = used if used >= 0 else None
+        if has_windows(root):
+            row['system'] = {'kind': 'windows', 'name': 'Windows'}
+        for prefix in (BTRFS_PREFIXES if kind == 'btrfs' else ((),)):
+            found = None
+            for name in (('etc', 'os-release'), ('usr', 'lib', 'os-release')):
+                found = found or read_small(root, *prefix, *name)
+            fstab = read_small(root, *prefix, 'etc', 'fstab')
+            if row['system'] is None and found is not None:
+                row['system'] = {'kind': 'linux', 'name': release_name(found)}
+            if row['linkedBoot'] is None and fstab is not None:
+                row['linkedBoot'] = boot_uuid(fstab)
+            if found is not None or fstab is not None:
+                break
+    finally:
+        os.close(root)
+
+
+def btrfs_device_count(raw):
+    rows = re.findall(r'^num_devices[ \t]+([0-9]+)$', raw.decode('utf-8', errors='strict'), re.M)
+    if len(rows) != 1:
+        raise ValueError('Ambiguous Btrfs superblock field')
+    return int(rows[0])
+
+
+def read_signature(fd, inherited, row):
+    """Fill file system, label and UUID of an opened partition; returns (reason, kind)."""
+    try:
+        raw = run_probe('signature', fd, inherited)
+    except NoSignature:
+        return 'unreadable', None
+    fields = blkid_fields(raw)
+    kind = fields.get('TYPE', '')
+    if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind):
+        return 'unreadable', None
+    row['fileSystem'] = kind
+    uuid = fields.get('UUID', '')
+    row['fsUuid'] = uuid.lower() if re.fullmatch(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|[0-9A-Fa-f]{16}', uuid) else None
+    try:
+        row['label'] = clean_label(run_probe('label', fd, inherited))
+    except (ValueError, subprocess.TimeoutExpired):
+        pass
+    if kind in KIND_REASONS:
+        return KIND_REASONS[kind], kind
+    if kind not in REPLACE_READABLE:
+        return 'unreadable', kind
+    if kind == 'btrfs':
+        super_block = run_probe('btrfs-super', fd, inherited)
+        if btrfs_device_count(super_block) != 1:
+            return 'multi_device', kind
+        require_single_btrfs(super_block)
+    return None, kind
+
+
+def mount_and_read(snapshot, part, path, number, kind, row, deadline):
+    target = tempfile.mkdtemp(prefix='ro-replace-', dir=replace_mount_base())
+    mounted = False
+    try:
+        if partition_descriptor(snapshot, part) != (path, number):
+            return 'unreadable'
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 'unreadable'
+        fstype, extra = REPLACE_MOUNTS[kind]
+        code, error = run_tool((MOUNT, '-t', fstype, '-o', MOUNT_COMMON + extra, '--', path, target), min(MOUNT_TIMEOUT, remaining))
+        mounted = code == 0 or (code is None and target_is_mounted(target))
+        if code != 0:
+            return 'hibernated' if kind == 'ntfs' and re.search('hibernat', error, re.I) else 'unreadable'
+        if not mount_matches(target, number):
+            return 'unreadable'
+        read_tree(target, kind, row)
+        return None
+    finally:
+        if mounted:
+            code, _ = run_tool((UMOUNT, target), MOUNT_TIMEOUT)
+            if code != 0:
+                raise SystemExit(2)
+        try:
+            os.rmdir(target)
+        except OSError:
+            pass
+
+
+def read_replace_row(snapshot, part, row, deadline, live, swaps):
+    if time.monotonic() > deadline:
+        return 'unreadable'
+    try:
+        path, number = partition_descriptor(snapshot, part)
+        if number in live:
+            return 'live'
+        if number in swaps:
+            return 'swap_active'
+        with opened_partition(snapshot, part) as (_, fd, inherited):
+            reason, kind = read_signature(fd, inherited, row)
+        if reason is not None or kind == 'swap':
+            return reason
+        return mount_and_read(snapshot, part, path, number, kind, row, deadline)
+    except OSError as error:
+        return 'busy' if error.errno == errno.EBUSY else 'unreadable'
+    except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return 'unreadable'
+
+
+def replace_size_reason(snapshot, number):
+    esps = [p['number'] for p in snapshot['partitions'] if p['typeGuid'] == gpt.ESP_TYPE]
+    if len(esps) > 1:
+        return None  # Disk-level ESP problems are refused when the plan is made.
+    try:
+        gpt.replace_plan(snapshot, number, {'number': esps[0]} if esps else None, True)
+    except ValueError as error:
+        return {'Range too small': 'too_small', 'No unused GPT slot': 'no_slot',
+                'Manual inventory exceeds probe limit': 'no_slot'}.get(str(error), 'unreadable')
+    return None
+
+
+def probe_replace_candidates(path, expected):
+    """Every partition with whether it can be replaced and why not. Reads only."""
+    deadline = time.monotonic() + CANDIDATES_TIMEOUT
+    snapshot = probe_device(path, expected)
+    sector = snapshot['logicalSectorBytes']
+    live = swaps = None
+    rows = []
+    for part in sorted(snapshot['partitions'], key=lambda item: item['number']):
+        row = {'number': part['number'], 'sizeBytes': (part['endSector'] - part['startSector'] + 1) * sector,
+               'typeGuid': part['typeGuid'], 'label': None, 'fileSystem': None, 'fsUuid': None, 'usedBytes': None,
+               'system': None, 'replaceable': False, 'reason': None, 'linkedBoot': None}
+        if part['typeGuid'] == gpt.ESP_TYPE:
+            reason = 'esp'
+        elif part['typeGuid'] == gpt.MSR_TYPE:
+            reason = 'msr'
+        elif part['typeGuid'] == gpt.RECOVERY_TYPE:
+            reason = 'recovery'
+        elif int(part['attributesHex'], 16) & 1:
+            reason = 'required'
+        else:
+            if live is None:
+                live, swaps = live_devices(), swap_devices()
+            reason = read_replace_row(snapshot, part, row, deadline, live, swaps)
+            reason = reason or replace_size_reason(snapshot, part['number'])
+        row['reason'] = reason
+        row['replaceable'] = reason is None
+        rows.append(row)
     if probe_device(path, expected) != snapshot:
         raise ValueError('GPT changed during candidate probe')
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
@@ -378,6 +677,8 @@ def main():
             result=probe_manual(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),admission=True)
         elif len(sys.argv)==4 and sys.argv[1]=='--candidates':
             result=probe_candidates(sys.argv[2],json.loads(sys.argv[3]))
+        elif len(sys.argv)==4 and sys.argv[1]=='--replace-candidates':
+            result=probe_replace_candidates(sys.argv[2],json.loads(sys.argv[3]))
         elif len(sys.argv)==4 and sys.argv[1]=='--efi-budget':
             result=mounted_esp_budget(sys.argv[2],sys.argv[3])
         elif len(sys.argv)==5 and sys.argv[1]=='--layout':
