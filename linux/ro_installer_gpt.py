@@ -109,7 +109,8 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, ntfs_layout=None
     occupied=[r for r in records if any(r)]
     if (mbr[510:512]!=b'\x55\xaa' or any(mbr[512:]) or len(occupied)!=1
             or occupied[0][4]!=0xee or occupied[0][0] not in (0,0x80)
-            or struct.unpack_from('<II',occupied[0],8)!=(1,min(total-1,0xffffffff))):
+            # Windows writes 0xffffffff for any disk size; UEFI asks for the disk's.
+            or struct.unpack_from('<II',occupied[0],8) not in ((1,min(total-1,0xffffffff)),(1,0xffffffff))):
         raise ValueError('Protective MBR required; hybrid layouts unsupported')
     def header(lba,alternate):
         raw=exact(lba*sector,sector);h=HEADER.unpack_from(raw)

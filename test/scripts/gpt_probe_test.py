@@ -129,6 +129,16 @@ class GptBytesTests(unittest.TestCase):
             if mode=='type':raw[450]=7
             image.blocks[0]=bytes(raw)
             with self.assertRaises(ValueError):image.snapshot()
+    def test_protective_mbr_as_windows_writes_it_is_accepted(self):
+        # Windows 11 setup: 0xffffffff sectors on a 130 GiB disk, boot code, no MBR disk signature.
+        image=Image();raw=bytearray(image.blocks[0]);struct.pack_into('<I',raw,458,0xffffffff)
+        raw[0:3]=b'\xeb\x63\x90';raw[1:440]=bytes(range(1,256))+bytes(184)
+        image.blocks[0]=bytes(raw);got,plain=image.snapshot(),Image().snapshot()
+        # The MBR bytes stay part of the fingerprint: a later change is still noticed.
+        self.assertNotEqual(got.pop('tableFingerprint'),plain.pop('tableFingerprint'));self.assertEqual(got,plain)
+        for size in (0xfffffffe,2):
+            image=Image();raw=bytearray(image.blocks[0]);struct.pack_into('<I',raw,458,size);image.blocks[0]=bytes(raw)
+            with self.assertRaises(ValueError):image.snapshot()
     def test_header_geometry_revision_capacity_and_copy_disagreement_rejected(self):
         for index,value in [(1,0x20000),(2,513),(4,1),(5,2),(6,1),(7,1),(10,2048),(11,4097),(12,129)]:
             image=Image();image.header_change(index,value)
