@@ -453,7 +453,9 @@ boot_live_and_install() {
       echo RO_EXTRA_RPM_CHECK; if rpm -K \"\$pkg\"; then rpm -Uvh \"\$pkg\" || exit 1;
       else echo RO_EXTRA_RPM_UNVERIFIED; rpm -Uvh --nosignature \"\$pkg\" || exit 1; fi
     done &&
-    rpm -Uvh --force --nodeps ${GUEST_STAGE}/ro-installer.rpm &&
+    # The live session may still hold the RPM lock (PackageKit) for a while.
+    for try in 1 2 3 4 5 6 7 8 9 10; do rpm -Uvh --force --nodeps ${GUEST_STAGE}/ro-installer.rpm && break; sleep 6; done &&
+    rpm -q ro-installer >/dev/null &&
     rpm -q ro-installer && ls -l /usr/libexec/ro-installer-helper /usr/libexec/ro_installer_systems.py &&
     getenforce && lsblk -o NAME,SIZE,TYPE,PTTYPE,PARTTYPE" || fail "RPM install into the live overlay failed (see ${QGA_LOG})."
   # Evidence for cleanup problems: the installer works in a private mount
