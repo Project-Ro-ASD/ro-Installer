@@ -22,7 +22,12 @@ bool isValidInstallerHandoff(
   Object? metadata, {
   String expectedMode = 'full',
 }) {
-  if (!const ['full', 'free_space', 'manual'].contains(expectedMode)) {
+  if (!const [
+    'full',
+    'free_space',
+    'manual',
+    'replace',
+  ].contains(expectedMode)) {
     return false;
   }
   if (seed is! Map || metadata is! Map) return false;

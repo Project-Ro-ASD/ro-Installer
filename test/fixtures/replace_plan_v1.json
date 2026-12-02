@@ -1,0 +1,117 @@
+{
+ "plan": {
+  "boot": {
+   "endSector": 5244927,
+   "fileSystem": "ext4",
+   "formatOnInstall": true,
+   "mountPoint": "/boot",
+   "number": 3,
+   "source": "create",
+   "startSector": 1050624,
+   "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+  },
+  "device": {
+   "diskSequence": 11,
+   "majorMinor": "252:0",
+   "path": "/dev/vda",
+   "size": 274877906944
+  },
+  "diskSwap": false,
+  "esp": {
+   "attributesHex": "8000000000000000",
+   "endSector": 1050623,
+   "fileSystem": "fat32",
+   "formatOnInstall": false,
+   "mountPoint": "/boot/efi",
+   "number": 1,
+   "partitionGuid": "22222222-2222-2222-2222-222222222222",
+   "source": "existing",
+   "startSector": 2048,
+   "typeGuid": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+  },
+  "fileSystem": "btrfs",
+  "layoutVersion": 2,
+  "leftovers": [
+   {
+    "action": "delete",
+    "directory": "ubuntu",
+    "kind": "linux"
+   }
+  ],
+  "mode": "replace",
+  "replaced": {
+   "endSector": 167772159,
+   "number": 2,
+   "partitionGuid": "33333333-3333-3333-3333-333333333333",
+   "startSector": 1050624,
+   "typeGuid": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+  },
+  "replacedContent": {
+   "fileSystem": "ntfs",
+   "fsUuid": "1a2b3c4d5e6f7a8b"
+  },
+  "root": {
+   "endSector": 167772159,
+   "fileSystem": "btrfs",
+   "formatOnInstall": true,
+   "mountPoint": "/",
+   "number": 2,
+   "source": "create",
+   "startSector": 5244928,
+   "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+  },
+  "schemaVersion": 1,
+  "subvolumes": {
+   "home": "/home",
+   "root": "/",
+   "var_cache": "/var/cache",
+   "var_log": "/var/log",
+   "var_tmp": "/var/tmp"
+  },
+  "tableFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ },
+ "snapshot": {
+  "backupEntriesLba": 536870879,
+  "device": {
+   "diskSequence": 11,
+   "majorMinor": "252:0",
+   "path": "/dev/vda",
+   "size": 274877906944
+  },
+  "diskGuid": "11111111-1111-1111-1111-111111111111",
+  "entryBytes": 128,
+  "entryCount": 128,
+  "firstUsableSector": 2048,
+  "lastUsableSector": 536870878,
+  "logicalSectorBytes": 512,
+  "partitions": [
+   {
+    "attributesHex": "8000000000000000",
+    "endSector": 1050623,
+    "number": 1,
+    "partitionGuid": "22222222-2222-2222-2222-222222222222",
+    "startSector": 2048,
+    "typeGuid": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+   },
+   {
+    "attributesHex": "0000000000000000",
+    "endSector": 167772159,
+    "number": 2,
+    "partitionGuid": "33333333-3333-3333-3333-333333333333",
+    "startSector": 1050624,
+    "typeGuid": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+   },
+   {
+    "attributesHex": "0000000000000000",
+    "endSector": 356515839,
+    "number": 7,
+    "partitionGuid": "44444444-4444-4444-4444-444444444444",
+    "startSector": 335544320,
+    "typeGuid": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+   }
+  ],
+  "primaryEntriesLba": 2,
+  "schemaVersion": 1,
+  "tableFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ }
+}

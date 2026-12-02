@@ -14,9 +14,9 @@ final class ManualCandidate {
   final bool usable;
 
   /// Same text as LABEL_CHARACTERS in ro_installer_manual.py (a test compares).
-  static const _labelCharacters =
+  static const labelCharacters =
       r' -~\u00c0-\u024f\u0400-\u0481\u0621-\u063a\u0641-\u064a\u067e\u0686\u0698\u06a9\u06af\u06cc\u3041-\u3096\u30a1-\u30fa\u30fc\u4e00-\u9fff';
-  static final _label = RegExp('^[$_labelCharacters]{1,24}\$');
+  static final _label = RegExp('^[$labelCharacters]{1,24}\$');
   static final _fileSystem = RegExp(r'^[A-Za-z0-9_+.-]{1,20}$');
   static const _unknown = ManualCandidate._(
     ManualCandidateState.unknown,

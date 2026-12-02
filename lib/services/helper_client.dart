@@ -3,6 +3,8 @@ import '../models/prepared_ntfs_shrink.dart';
 import '../models/ntfs_shrink_installation_plan.dart';
 import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
+import '../models/replace_candidate.dart';
+import '../models/replace_installation_plan.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -247,6 +249,94 @@ class HelperClient {
     return ManualCandidate.listFromJson(result['candidates'], snapshot);
   }
 
+  /// Read-only, for display: which partitions could be replaced and why not.
+  Future<ReplaceCandidates> describeReplaceCandidates(
+    GptDiskSnapshot snapshot,
+  ) async {
+    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'describe-replace-candidates',
+      'disk': snapshot.device.path,
+      'expectedDevice': snapshot.device.expected,
+      'tableFingerprint': snapshot.tableFingerprint,
+    });
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'candidates',
+        'esp',
+        'espReason',
+      })) {
+        throw const FormatException();
+      }
+      return ReplaceCandidates.fromJson(
+        result['candidates'],
+        result['esp'],
+        result['espReason'],
+        snapshot,
+      );
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
+  /// The helper builds the plan for partition [number] from fresh evidence;
+  /// the answer is believed only if it is the canonical plan for that very
+  /// partition (GUID and file system as the user saw them).
+  Future<ReplaceInstallationPlan> validateReplacePlan(
+    GptDiskSnapshot snapshot,
+    ReplaceCandidate candidate, {
+    required String systemsFingerprint,
+  }) async {
+    final partition = snapshot.partitions
+        .where((p) => p.number == candidate.number)
+        .firstOrNull;
+    if (protocolVersion != 2 ||
+        partition == null ||
+        !candidate.selectable ||
+        !DetectedSystems.validFingerprint(systemsFingerprint)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'validate-replace-plan',
+      'disk': snapshot.device.path,
+      'expectedDevice': snapshot.device.expected,
+      'tableFingerprint': snapshot.tableFingerprint,
+      'systemsFingerprint': systemsFingerprint,
+      'replace': {
+        'number': candidate.number,
+        'partitionGuid': partition.partitionGuid,
+        'fsUuid': candidate.fsUuid,
+      },
+    });
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'plan',
+      })) {
+        throw const FormatException();
+      }
+      final plan = ReplaceInstallationPlan.fromHelper(result['plan'], snapshot);
+      if (plan.replacedNumber != candidate.number ||
+          plan.replaced.partitionGuid != partition.partitionGuid ||
+          plan.content.fsUuid != candidate.fsUuid ||
+          plan.content.fileSystem != candidate.fileSystem) {
+        throw const FormatException('Plan is for another partition');
+      }
+      return plan;
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
   Future<NtfsShrinkAssessment> assessNtfsShrink({
     required GptDiskSnapshot snapshot,
     required int sourceNumber,
@@ -378,6 +468,47 @@ class HelperClient {
     }
   }
 
+  Future<void> installReplace(
+    ReplaceInstallationPlan plan,
+    void Function(double, String) onProgress, {
+    String? uiLanguage,
+    void Function(CopyProgress)? onCopyProgress,
+    void Function(SessionReport?, String)? onReport,
+    required String systemsFingerprint,
+  }) async {
+    if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        uiLanguage != null && !installerUiLanguages.contains(uiLanguage)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call(
+      {
+        'protocolVersion': 2,
+        'operation': 'install-replace',
+        'disk': plan.snapshot.device.path,
+        'expectedDevice': plan.snapshot.device.expected,
+        'confirmDestructive': true,
+        'confirmedPlan': plan.json,
+        'confirmedSystemsFingerprint': systemsFingerprint,
+        'uiLanguage': ?uiLanguage,
+        if (onCopyProgress != null) 'includeCopyProgress': true,
+      },
+      onProgress: onProgress,
+      onCopyProgress: onCopyProgress,
+      onReport: onReport,
+    );
+    if (!exactFields(result, {
+          'protocolVersion',
+          'type',
+          'operation',
+          'ok',
+          'installed',
+        }) ||
+        result['installed'] != true) {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
   Future<void> installWithReport(
     DeviceIdentity identity,
     void Function(double, String) onProgress, {
@@ -481,6 +612,7 @@ class HelperClient {
       'install-full-disk',
       'install-free-space',
       'install-manual',
+      'install-replace',
     ].contains(request['operation']);
     var reportSeen = false;
     var currentStage = 0;

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:ro_installer/services/copy_progress.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
 import 'package:ro_installer/models/detected_systems.dart';
@@ -563,5 +564,116 @@ void main() {
     expect(runner.wasCommandCalled('wipefs'), false);
     expect(runner.wasCommandCalled('sgdisk'), false);
     expect(runner.commandLog.any((c) => c.command.startsWith('mkfs.')), false);
+  });
+
+  group('install-replace', () {
+    final fixture =
+        jsonDecode(
+              File('test/fixtures/replace_plan_v1.json').readAsStringSync(),
+            )
+            as Map<String, dynamic>;
+    final disk = DeviceIdentity.fromJson(fixture['snapshot']['device']);
+    Map<String, dynamic> approval() => {
+      'intent': jsonDecode(jsonEncode(fixture['plan'])),
+      'allocationGuids': {
+        'boot': '66666666-6666-6666-6666-666666666666',
+        'root': '77777777-7777-7777-7777-777777777777',
+      },
+      'preservationFingerprint': 'c' * 64,
+    };
+    Map<String, dynamic> replaceRequest(
+      Map<String, dynamic> approved, {
+      String operation = 'install-replace',
+    }) => {
+      ...request,
+      'operation': operation,
+      'disk': disk.path,
+      'expectedDevice': disk.expected,
+      'confirmedPlan': approved,
+      'sourceSnapshot': fixture['snapshot'],
+    };
+    Map<String, dynamic> replaceGate(Map<String, dynamic> approved) => {
+      ...gate,
+      'device': disk.json,
+      'confirmedPlan': approved,
+    };
+
+    test('binds the approval, the replace state and the gate', () async {
+      final events = <Map<String, dynamic>>[];
+      final engine = BridgeEngine();
+      expect(
+        await runPrivilegedBackend(
+          input([replaceRequest(approval()), replaceGate(approval())]),
+          events.add,
+          service: engine,
+          rootCheck: () async => true,
+        ),
+        0,
+      );
+      expect(
+        events.singleWhere((v) => v['type'] == 'ready')['confirmedPlan'],
+        approval(),
+      );
+      expect(engine.state!['partitionMethod'], 'replace');
+      final approved =
+          engine.state!['_approvedManualPlan'] as Map<String, dynamic>;
+      expect(approved['approval'], approval());
+      expect(engine.state!.containsKey('_approvedFullDiskPlan'), isFalse);
+    });
+    test('an altered approval or gate stops before any mutation', () async {
+      final altered = <Map<String, dynamic> Function()>[
+        () => approval()..['intent']['leftovers'][0]['action'] = 'wipe',
+        () =>
+            approval()
+              ..['intent']['replacedContent']['fileSystem'] = 'crypto_LUKS',
+        () => approval()
+          ..['allocationGuids']['esp'] = '88888888-8888-8888-8888-888888888888',
+        () => approval()..['preservationFingerprint'] = 'x',
+      ];
+      for (final make in altered) {
+        final engine = BridgeEngine();
+        expect(
+          await runPrivilegedBackend(
+            input([replaceRequest(make()), replaceGate(make())]),
+            (_) {},
+            service: engine,
+            rootCheck: () async => true,
+          ),
+          9,
+        );
+        expect(engine.state, isNull);
+      }
+      final engine = BridgeEngine();
+      expect(
+        await runPrivilegedBackend(
+          input([
+            replaceRequest(approval()),
+            replaceGate(
+              approval()..['intent']['leftovers'][0]['action'] = 'wipe',
+            ),
+          ]),
+          (_) {},
+          service: engine,
+          rootCheck: () async => true,
+        ),
+        9,
+      );
+    });
+    test('one operation never takes the other\'s approval', () async {
+      final engine = BridgeEngine();
+      expect(
+        await runPrivilegedBackend(
+          input([
+            replaceRequest(approval(), operation: 'install-manual'),
+            replaceGate(approval()),
+          ]),
+          (_) {},
+          service: engine,
+          rootCheck: () async => true,
+        ),
+        9,
+      );
+      expect(engine.state, isNull);
+    });
   });
 }

@@ -2,15 +2,21 @@ import '../services/helper_protocol.dart';
 import 'approved_full_disk_plan.dart';
 import 'gpt_disk_snapshot.dart';
 import 'manual_installation_plan.dart';
+import 'replace_installation_plan.dart';
 
 /// Private helper-to-backend facts, not a public approval or command API.
 final class ApprovedManualPlan {
   ApprovedManualPlan._(
     this.plan,
     Map<String, String> ids,
-    this.preservationFingerprint,
-  ) : allocationGuids = Map.unmodifiable(ids);
+    this.preservationFingerprint, [
+    this.replace,
+  ]) : allocationGuids = Map.unmodifiable(ids);
   final ManualInstallationPlan plan;
+
+  /// Set when the approval is a replace-one-partition plan: `plan` is then its
+  /// layout and the replaced entry, content and leftovers are carried here.
+  final ReplaceInstallationPlan? replace;
   final Map<String, String> allocationGuids;
   final String preservationFingerprint;
 
@@ -31,34 +37,25 @@ final class ApprovedManualPlan {
       throw const FormatException('Invalid manual ownership');
     }
     final intent = approval['intent'] as Map<String, dynamic>;
-    ManualPartitionChoice choice(String role) {
-      final binding = intent[role];
-      if (binding is! Map<String, dynamic>) {
-        throw const FormatException('Missing manual role');
+    final snapshot = GptDiskSnapshot.fromJson(value['snapshot']);
+    ReplaceInstallationPlan? replace;
+    final ManualInstallationPlan plan;
+    if (intent['mode'] == 'replace') {
+      replace = ReplaceInstallationPlan.fromHelper(intent, snapshot);
+      plan = replace.manual;
+      if (!samePlanValue(replace.json, intent)) {
+        throw const FormatException('Replace intent mismatch');
       }
-      return ManualPartitionChoice.fromJson(
-        binding['source'] == 'existing'
-            ? {
-                'source': 'existing',
-                'number': binding['number'],
-                'formatOnInstall': binding['formatOnInstall'],
-              }
-            : {
-                'source': binding['source'],
-                'startSector': binding['startSector'],
-                'endSector': binding['endSector'],
-              },
+    } else {
+      plan = ManualInstallationPlan.build(
+        snapshot: snapshot,
+        esp: ManualPartitionChoice.fromBinding(intent['esp']),
+        boot: ManualPartitionChoice.fromBinding(intent['boot']),
+        root: ManualPartitionChoice.fromBinding(intent['root']),
       );
-    }
-
-    final plan = ManualInstallationPlan.build(
-      snapshot: GptDiskSnapshot.fromJson(value['snapshot']),
-      esp: choice('esp'),
-      boot: choice('boot'),
-      root: choice('root'),
-    );
-    if (!samePlanValue(plan.intentJson, intent)) {
-      throw const FormatException('Manual intent mismatch');
+      if (!samePlanValue(plan.intentJson, intent)) {
+        throw const FormatException('Manual intent mismatch');
+      }
     }
     final rawIds = approval['allocationGuids'] as Map<String, dynamic>;
     final newRoles = {
@@ -84,19 +81,20 @@ final class ApprovedManualPlan {
     if (proof is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(proof)) {
       throw const FormatException('Invalid manual preservation proof');
     }
-    final result = ApprovedManualPlan._(plan, ids, proof);
+    final result = ApprovedManualPlan._(plan, ids, proof, replace);
     if (!samePlanValue(result.approval, approval)) {
       throw const FormatException('Noncanonical manual ownership');
     }
     return result;
   }
 
+  /// Slots this install may write: new entries, and N for a replace plan.
   List<int> get newSlots => List.unmodifiable([
     for (final part in plan.parts)
       if (part.isNew) part.number,
   ]);
   Map<String, dynamic> get approval => {
-    'intent': plan.intentJson,
+    'intent': replace?.json ?? plan.intentJson,
     'allocationGuids': Map<String, String>.of(allocationGuids),
     'preservationFingerprint': preservationFingerprint,
   };
@@ -106,7 +104,7 @@ final class ApprovedManualPlan {
   };
   bool matchesState(Map<String, dynamic> state) =>
       state['selectedDisk'] == plan.snapshot.device.path &&
-      state['partitionMethod'] == 'manual' &&
+      state['partitionMethod'] == (replace == null ? 'manual' : 'replace') &&
       state['fileSystem'] == 'btrfs' &&
       samePlanValue(state['_approvedManualPlan'], json);
 
@@ -122,10 +120,13 @@ final class ApprovedManualPlan {
       ..remove('tableFingerprint');
     if (!samePlanValue(before, after) ||
         current.partitions.length !=
-            plan.snapshot.partitions.length + newSlots.length) {
+            plan.snapshot.partitions.length +
+                newSlots.length -
+                (replace == null ? 0 : 1)) {
       throw const FormatException('Unexpected manual GPT changes');
     }
     for (final old in plan.snapshot.partitions) {
+      if (old.number == plan.replaced?.number) continue; // Now the root.
       final rows = current.partitions.where((p) => p.number == old.number);
       if (rows.length != 1 || !samePlanValue(rows.single.json, old.json)) {
         throw const FormatException('Existing GPT entry changed');
