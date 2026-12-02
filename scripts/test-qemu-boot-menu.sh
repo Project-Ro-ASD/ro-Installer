@@ -79,7 +79,6 @@ SESSION_WAIT=150
 SECURE_BOOT=0
 # The target as the live system sees it. v1 puts the ISO on the first virtio slot.
 LIVE_TARGET=/dev/vda
-[[ ${SCENARIO} != w1 ]] || LIVE_TARGET=/dev/sda
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -220,7 +219,7 @@ start_qemu() {
   local drives=(-drive "file=${DISK1},format=raw,if=virtio,cache=unsafe")
   # Windows has no virtio driver: its disk stays on SATA, as it was installed.
   [[ ${SCENARIO} != w1 ]] || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
-    -device ide-hd,drive=d1,bus=ide.0)
+    -device ide-hd,drive=d1,bus=ide.0,bootindex=1)
   if [[ -d "${RUN_DIR}/tpm" ]]; then
     # A Unix socket path must stay short; the state itself stays in the run directory.
     local tpm_socket="${XDG_RUNTIME_DIR:-/tmp}/ro-tpm-$$.sock"
@@ -413,6 +412,11 @@ boot_live_and_install() {
   info "Booting live ISO (SELinux permissive for the confined guest agent)."
   local live=(-cdrom "${ISO_PATH}" -boot once=d)
   [[ ${SCENARIO} != v1 ]] || LIVE_TARGET=/dev/vdb
+  if [[ ${SCENARIO} == w1 ]]; then
+    LIVE_TARGET=/dev/sda
+    # The Windows variable store boots Windows first: the CD needs its own bootindex.
+    live=(-drive "file=${ISO_PATH},media=cdrom,if=none,id=cd,readonly=on" -device ide-cd,drive=cd,bus=ide.2,bootindex=0)
+  fi
   [[ ${SCENARIO} != v1 ]] || live=(-drive "file=${ISO_PATH},format=raw,if=none,id=live,readonly=on"
     -device virtio-blk-pci,drive=live,bootindex=0)
   start_qemu "${serial}" "${live[@]}"
