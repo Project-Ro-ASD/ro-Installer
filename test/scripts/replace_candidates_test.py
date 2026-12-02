@@ -352,5 +352,109 @@ class ReplaceCandidateTests(unittest.TestCase):
             self.assertNotIn(word, source)
 
 
+class RealMountMatchesTests(unittest.TestCase):
+    TARGET = '/run/ro-installer-replace/ro-replace-ab12'
+
+    def check(self, text, number='252:2', source_rdev=(252, 2), mode=0o060660):
+        real = os.stat
+        def fake(path, *a, **k):
+            if path in ('/dev/vda2', '/dev/vda5'):
+                return SimpleNamespace(st_mode=mode, st_rdev=os.makedev(*(source_rdev if path == '/dev/vda2' else (252, 5))), st_dev=os.makedev(0, 45))
+            return real(path, *a, **k)
+        with mock.patch.object(worker, 'mountinfo_text', return_value=text), mock.patch.object(worker.os, 'stat', side_effect=fake):
+            return worker.mount_matches(self.TARGET, number)
+
+    def line(self, fstype, source='/dev/vda2', dev='0:45', target=None):
+        return f'61 29 {dev} / {target or self.TARGET} ro,nosuid,nodev,noexec,noatime shared:5 - {fstype} {source} ro\n'
+
+    def test_btrfs_with_anonymous_st_dev_matches_through_the_mount_source(self):
+        text = '22 1 0:20 / /proc rw - proc proc rw\n' + self.line('btrfs')
+        self.assertTrue(self.check(text))
+        self.assertTrue(self.check(self.line('ext4', dev='252:2')))
+
+    def test_other_device_non_block_or_unknown_target_does_not_match(self):
+        self.assertFalse(self.check(self.line('btrfs'), number='252:3'))
+        self.assertFalse(self.check(self.line('btrfs'), source_rdev=(252, 9)))
+        self.assertFalse(self.check(self.line('btrfs'), mode=0o100644))
+        self.assertFalse(self.check(self.line('btrfs', source='tmpfs')))
+        self.assertFalse(self.check(self.line('btrfs', target='/run/other')))
+        self.assertFalse(self.check(''))
+        # Stacked mounts on one target: the last one is what is read.
+        self.assertFalse(self.check(self.line('ext4', source='/dev/vda1') + self.line('ext4', source='/dev/vda5')))
+
+
+class MountSafetyTests(unittest.TestCase):
+    def one(self, spec=None, **overrides):
+        s = disk((1, LINUX, BIG, ZERO))
+        fake = Fake(s, {1: spec or {'signature': blkid('ext4'), 'tree': {'etc/os-release': OS_RELEASE}}})
+        return fake, fake.rows(**overrides)[1]
+
+    def test_hard_limit_is_documented_and_covers_budget_plus_unmounted_tail(self):
+        self.assertGreater(worker.REPLACE_CANDIDATES_HARD_LIMIT, worker.CANDIDATES_TIMEOUT)
+        self.assertLessEqual(worker.MOUNT_TIMEOUT + worker.READ_BUDGET + worker.UMOUNT_TIMEOUT, worker.CANDIDATES_TIMEOUT)
+
+    def test_no_mount_when_the_remaining_time_cannot_cover_mount_read_and_unmount(self):
+        need = worker.MOUNT_TIMEOUT + worker.READ_BUDGET + worker.UMOUNT_TIMEOUT
+        s = disk((1, LINUX, BIG, ZERO)); fake = Fake(s, {1: EXT4})
+        # deadline = 0 + 15; the clock reads (15 - need) + 1 when the mount is considered
+        times = iter([0, 1, (worker.CANDIDATES_TIMEOUT - need) + 1] + [(worker.CANDIDATES_TIMEOUT - need) + 1] * 20)
+        with mock.patch.object(worker.time, 'monotonic', side_effect=lambda: next(times)):
+            row = fake.run()['candidates'][0]
+        self.assertEqual(row['reason'], 'unreadable')
+        self.assertEqual([a for a in fake.log if a[0] == worker.MOUNT], [])
+        # With enough time the same partition is mounted.
+        fake, row = self.one({'signature': blkid('ext4')})
+        self.assertIsNone(row['reason'])
+
+    def test_reading_the_tree_has_a_time_limit_and_still_unmounts(self):
+        s = disk((1, LINUX, BIG, ZERO)); fake = Fake(s, {1: {'signature': blkid('ext4'), 'tree': {'etc/os-release': OS_RELEASE}}})
+        clock = {'now': 0.0}
+        def tick():
+            clock['now'] += 0.0  # frozen until the tree is read
+            return clock['now']
+        real = worker.read_small
+        def slow(*a, **k):
+            clock['now'] += worker.READ_BUDGET + 1
+            return real(*a, **k)
+        with mock.patch.object(worker.time, 'monotonic', side_effect=tick), mock.patch.object(worker, 'read_small', side_effect=slow):
+            row = fake.run()['candidates'][0]
+        self.assertEqual(row['reason'], 'unreadable')
+        self.assertEqual(fake.mounts, {}); self.assertEqual(fake.leftover, [])
+
+    def test_a_mount_that_failed_but_is_visible_in_mountinfo_is_unmounted(self):
+        s = disk((1, LINUX, BIG, ZERO)); fake = Fake(s, {1: EXT4})
+        original = fake.tool
+        def tool(argv, timeout):
+            if argv[0] == worker.MOUNT:
+                Path(argv[-1], 'x').write_bytes(b'x'); fake.mounts[argv[-1]] = 1
+                return 32, 'mount: something odd'
+            return original(argv, timeout)
+        with mock.patch.object(fake, 'tool', side_effect=tool):
+            row = fake.run()['candidates'][0]
+        self.assertEqual(row['reason'], 'unreadable')
+        self.assertEqual(fake.mounts, {}); self.assertEqual(fake.leftover, [])
+        self.assertEqual(sum(1 for a in fake.log if a[0] == worker.UMOUNT), 1)
+
+    def test_unknown_mount_state_is_treated_as_mounted(self):
+        for timed_out in (True, False):
+            s = disk((1, LINUX, BIG, ZERO)); fake = Fake(s, {1: EXT4})
+            original = fake.tool
+            def tool(argv, timeout, original=original, timed_out=timed_out):
+                if argv[0] == worker.MOUNT:
+                    fake.mounts[argv[-1]] = 1; Path(argv[-1], 'x').write_bytes(b'x')
+                    return (None, '') if timed_out else (32, 'boom')
+                return original(argv, timeout)
+            with mock.patch.object(fake, 'tool', side_effect=tool):
+                row = fake.run(target_is_mounted=mock.Mock(side_effect=OSError(errno.EIO, 'mountinfo')))['candidates'][0]
+            self.assertEqual(row['reason'], 'unreadable')
+            self.assertEqual(fake.mounts, {})
+            self.assertEqual(sum(1 for a in fake.log if a[0] == worker.UMOUNT), 1)
+        # ... and a umount that then fails is fatal as before.
+        s = disk((1, LINUX, BIG, ZERO)); fake = Fake(s, {1: EXT4, 'umount_fails': True})
+        with mock.patch.object(fake, 'tool', side_effect=lambda argv, timeout: (None, '') if argv[0] == worker.MOUNT else (1, 'x')):
+            with self.assertRaises(SystemExit):
+                fake.run(target_is_mounted=mock.Mock(side_effect=OSError(errno.EIO, 'mountinfo')))
+
+
 if __name__ == '__main__':
     unittest.main()

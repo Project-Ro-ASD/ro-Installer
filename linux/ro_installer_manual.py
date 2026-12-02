@@ -30,7 +30,15 @@ ESP_MOUNT_TARGETS = {'/mnt/.ro-installer-esp-probe', '/mnt/.ro-installer-esp-sta
 REPLACE_MOUNT_BASE = '/run/ro-installer-replace'
 MOUNT = '/usr/bin/mount'
 UMOUNT = '/usr/bin/umount'
-MOUNT_TIMEOUT = 8
+MOUNT_TIMEOUT = 4
+UMOUNT_TIMEOUT = 4
+READ_BUDGET = 2
+# A partition is only mounted when mount + read + unmount still end inside the
+# CANDIDATES_TIMEOUT budget, so a kill after the hard limit never finds a mount.
+# The hard limit: that budget plus the probes of the last row (blkid 2 s + 2 s,
+# btrfs 8 s), the plan check and the final table read. Killing earlier can leave
+# a mount behind; the helper uses this as its kill timeout.
+REPLACE_CANDIDATES_HARD_LIMIT = 30
 MAX_SYSTEM_NAME = 64
 READ_LIMIT = 16384
 SCAN_LIMIT = 4096
@@ -302,14 +310,30 @@ def swap_devices():
     return found
 
 
-def target_is_mounted(target):
+def mountinfo_text():
     with open('/proc/self/mountinfo') as info:
-        return any(len(line.split()) > 4 and line.split()[4] == target for line in info)
+        return info.read()
+
+
+def mount_rows(target):
+    return [line.split() for line in mountinfo_text().splitlines() if len(line.split()) > 4 and line.split()[4] == target]
+
+
+def target_is_mounted(target):
+    return bool(mount_rows(target))
 
 
 def mount_matches(target, number):
-    info = os.stat(target)
-    return f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}' == number
+    """The mounted source is the partition. st_dev of the target cannot tell:
+    Btrfs reports an anonymous per-subvolume device number."""
+    rows = mount_rows(target)
+    if not rows or '-' not in rows[-1] or rows[-1].index('-') + 2 >= len(rows[-1]):
+        return False
+    source = rows[-1][rows[-1].index('-') + 2]
+    if not source.startswith('/dev/'):
+        return False
+    info = os.stat(source)
+    return stat.S_ISBLK(info.st_mode) and f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}' == number
 
 
 def replace_mount_base():
@@ -393,20 +417,27 @@ def boot_uuid(raw):
     return None
 
 
-def read_tree(target, kind, row):
+def read_tree(target, kind, row, until=None):
     """Used space, system and /boot link of a mounted partition. Reads, never writes."""
+    def check():
+        if until is not None and time.monotonic() > until:
+            raise ValueError('Read deadline')
     root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fs = os.fstatvfs(root)
         used = (fs.f_blocks - fs.f_bfree) * fs.f_frsize
         row['usedBytes'] = used if used >= 0 else None
+        check()
         if has_windows(root):
             row['system'] = {'kind': 'windows', 'name': 'Windows'}
         for prefix in (BTRFS_PREFIXES if kind == 'btrfs' else ((),)):
+            check()
             found = None
             for name in (('etc', 'os-release'), ('usr', 'lib', 'os-release')):
                 found = found or read_small(root, *prefix, *name)
+                check()
             fstab = read_small(root, *prefix, 'etc', 'fstab')
+            check()
             if row['system'] is None and found is not None:
                 row['system'] = {'kind': 'linux', 'name': release_name(found)}
             if row['linkedBoot'] is None and fstab is not None:
@@ -454,26 +485,35 @@ def read_signature(fd, inherited, row):
 
 
 def mount_and_read(snapshot, part, path, number, kind, row, deadline):
+    if deadline - time.monotonic() < MOUNT_TIMEOUT + READ_BUDGET + UMOUNT_TIMEOUT:
+        return 'unreadable'
     target = tempfile.mkdtemp(prefix='ro-replace-', dir=replace_mount_base())
-    mounted = False
+    attempted = False; code = None
     try:
         if partition_descriptor(snapshot, part) != (path, number):
             return 'unreadable'
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return 'unreadable'
         fstype, extra = REPLACE_MOUNTS[kind]
-        code, error = run_tool((MOUNT, '-t', fstype, '-o', MOUNT_COMMON + extra, '--', path, target), min(MOUNT_TIMEOUT, remaining))
-        mounted = code == 0 or (code is None and target_is_mounted(target))
+        attempted = True
+        code, error = run_tool((MOUNT, '-t', fstype, '-o', MOUNT_COMMON + extra, '--', path, target), MOUNT_TIMEOUT)
         if code != 0:
             return 'hibernated' if kind == 'ntfs' and re.search('hibernat|dirty', error, re.I) else 'unreadable'
         if not mount_matches(target, number):
             return 'unreadable'
-        read_tree(target, kind, row)
+        read_tree(target, kind, row, time.monotonic() + READ_BUDGET)
         return None
     finally:
+        # Whatever happened, a mount that exists must go. Unknown state: assume mounted.
+        mounted = False
+        if attempted:
+            if code == 0:
+                mounted = True
+            else:
+                try:
+                    mounted = target_is_mounted(target)
+                except Exception:
+                    mounted = True
         if mounted:
-            code, _ = run_tool((UMOUNT, target), MOUNT_TIMEOUT)
+            code, _ = run_tool((UMOUNT, target), UMOUNT_TIMEOUT)
             if code != 0:
                 raise SystemExit(2)
         try:
