@@ -87,6 +87,30 @@ class ThrowingRunner extends FakeCommandRunner {
   }
 }
 
+/// Emits a smaller byte count on the second rsync run, after the parser's one
+/// second sampling interval has passed, as a real retry would.
+class _SlowSecondRun extends CommandRunner {
+  _SlowSecondRun(this.inner, this.retryLine);
+  final FakeCommandRunner inner;
+  final String retryLine;
+  var _runs = 0;
+  @override
+  Future<CommandResult> run(
+    String command,
+    List<String> args, {
+    bool isMock = false,
+    CommandLogCallback? onLog,
+    Duration? timeout,
+    String? stdinText,
+  }) async {
+    if (command == 'rsync' && ++_runs == 2) {
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      inner.addResponseForCommand('rsync', stdout: retryLine);
+    }
+    return inner.run(command, args, isMock: isMock, onLog: onLog);
+  }
+}
+
 void main() {
   test(
     'measurement callback failure cannot turn rsync23 into success or prevent success',
@@ -140,6 +164,8 @@ void main() {
         '--exclude=/home/liveuser',
         '--exclude=/boot/loader/entries/*',
         '--exclude=/boot/grub2/grubenv',
+        '--exclude=/boot/vmlinuz-0-rescue-*',
+        '--exclude=/boot/initramfs-0-rescue-*',
         '--exclude=/boot/efi',
         '--exclude=/boot/efi/*',
         '--exclude=/mnt/*',
@@ -159,7 +185,7 @@ void main() {
     },
   );
 
-  for (final code in [23, 1, 11, 12, 24, 30]) {
+  for (final code in [23, 1, 11, 12, 30]) {
     test('main rsync exit $code fails before secondary writes', () async {
       final fake = healthyRunner()
         ..addResponseForCommand(
@@ -178,6 +204,135 @@ void main() {
       );
     });
   }
+  List<RecordedCommand> rsyncs(FakeCommandRunner fake) =>
+      fake.commandLog.where((c) => c.command == 'rsync').toList();
+  FakeCommandRunner vanishing(int times, {int? then}) {
+    final fake = healthyRunner();
+    for (var i = 0; i < times; i++) {
+      fake.addResponseForCommand('rsync', exitCode: 24, stderr: 'vanished');
+    }
+    if (then != null) fake.addResponseForCommand('rsync', exitCode: then);
+    return fake;
+  }
+
+  for (final times in [1, 2]) {
+    test('main rsync exit 24 x$times is re-run until exit 0', () async {
+      final fake = vanishing(times);
+      expect((await stage.execute(context(fake))).success, isTrue);
+      final runs = rsyncs(fake);
+      expect(runs, hasLength(times + 2)); // main attempts + EFI copy
+      for (final run in runs.take(times + 1)) {
+        expect(run.args, runs.first.args);
+        expect(run.args.last, '/mnt/');
+      }
+      expect(runs.last.args.last, '/mnt/boot/efi/');
+      for (final path in requiredFiles) {
+        expect(fake.wasCalledWith('test', ['-s', '/mnt$path']), isTrue);
+      }
+    });
+  }
+  test('main rsync exit 24 after two retries fails', () async {
+    final fake = vanishing(3);
+    final logs = <String>[];
+    final result = await stage.execute(context(fake, logs: logs));
+    expect(result.success, isFalse);
+    expect(result.message, contains('Ana dosya aktarımı'));
+    expect(rsyncs(fake), hasLength(3));
+    expect(fake.wasCommandCalled('mkdir'), isFalse);
+    expect(logs.join('\n'), isNot(contains('vanished')));
+  });
+  for (final code in [23, 1, 12]) {
+    test('exit $code on a retry after 24 fails without another run', () async {
+      final fake = vanishing(1, then: code);
+      expect((await stage.execute(context(fake))).success, isFalse);
+      expect(rsyncs(fake), hasLength(2));
+    });
+  }
+  test('a retry that cannot start fails even with synthetic exit 24', () async {
+    final fake = vanishing(1)
+      ..addResponseForCommand('rsync', exitCode: 24, started: false);
+    expect((await stage.execute(context(fake))).success, isFalse);
+    expect(rsyncs(fake), hasLength(2));
+  });
+  test(
+    'the rsync exit code of every attempt is logged, nothing else',
+    () async {
+      final fake = healthyRunner();
+      for (final code in [24, 23]) {
+        fake.addResponseForCommand(
+          'rsync',
+          exitCode: code,
+          stdout: 'home/secret-name-$code',
+          stderr: 'rsync: fixture-secret-$code',
+        );
+      }
+      final logs = <String>[];
+      final result = await stage.execute(context(fake, logs: logs));
+      expect(result.success, isFalse);
+      final lines = logs.where((l) => l.contains('rsync çıkış kodu')).toList();
+      expect(lines, hasLength(3));
+      expect(lines[0], contains('copy.main (deneme 1): rsync çıkış kodu 24'));
+      expect(lines[1], contains('copy.main (deneme 2): rsync çıkış kodu 23'));
+      expect(lines[2], contains('copy.main başarısız'));
+      expect(lines[2], contains('rsync çıkış kodu 23'));
+      expect(
+        '${result.message}\n${logs.join('\n')}',
+        isNot(contains('secret')),
+      );
+    },
+  );
+  test('an rsync that cannot start is logged as such', () async {
+    final fake = healthyRunner()
+      ..addResponseForCommand('rsync', exitCode: 24, started: false);
+    final logs = <String>[];
+    final result = await stage.execute(context(fake, logs: logs));
+    expect(result.success, isFalse);
+    expect(
+      logs.join('\n'),
+      contains('copy.main (deneme 1): rsync başlatılamadı'),
+    );
+  });
+  test('the EFI rsync exit code is logged too', () async {
+    final logs = <String>[];
+    expect(
+      (await stage.execute(context(healthyRunner(), logs: logs))).success,
+      isTrue,
+    );
+    expect(
+      logs.join('\n'),
+      contains('copy.efi (deneme 1): rsync çıkış kodu 0'),
+    );
+  });
+  test('progress never goes backwards across an exit 24 retry', () async {
+    String line(int bytes) =>
+        '  $bytes 20% 1.00MB/s 0:00:12 (xfr#1, to-chk=3/10)\r';
+    final fake = healthyRunner()
+      ..addResponseForCommand('rsync', exitCode: 24, stdout: line(9000000));
+    final runner = _SlowSecondRun(fake, line(4096));
+    final samples = <CopyProgress>[];
+    final result = await stage.execute(
+      context(runner, onCopyProgress: samples.add),
+    );
+    expect(result.success, isTrue);
+    expect(rsyncs(fake).length, 3);
+    final main = samples.where((s) => s.phase == 'main').toList();
+    expect(main.map((s) => s.bytesProcessed), [9000000]);
+  });
+  test('EFI rsync exit 24 is still a failure', () async {
+    final fake = healthyRunner()
+      ..addResponse('rsync', [
+        '-aA',
+        '--numeric-ids',
+        '--no-xattrs',
+        '--info=progress2,stats2',
+        '--no-human-readable',
+        '/boot/efi/',
+        '/mnt/boot/efi/',
+      ], exitCode: 24);
+    final result = await stage.execute(context(fake));
+    expect(result.success, isFalse);
+    expect(result.message, contains('EFI dosya aktarımı'));
+  });
   test(
     'main rsync not started is failure even with synthetic exit 0',
     () async {
@@ -422,8 +577,7 @@ void main() {
         final fake = FakeCommandRunner();
         if (phase == 'main') fake.addResponseForCommand('rsync', exitCode: 23);
         if (phase == 'mkdir') {
-          // MountingStage creates the same EFI directory once before copying.
-          fake.addResponse('mkdir', ['-p', '/mnt/boot/efi']);
+          // MountingStage's own mkdir names a mode; this is the copy stage's.
           fake.addResponse('mkdir', ['-p', '/mnt/boot/efi'], exitCode: 1);
         }
         if (phase == 'efi') {

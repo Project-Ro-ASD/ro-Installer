@@ -19,7 +19,11 @@ const sourceBudgetStats =
 List<String> get sourceBudgetArguments => FileCopyStage.mainCopyArguments([
   '--exclude=/boot/efi/*',
   '--exclude=/boot/efi',
+  '--exclude=/boot/*',
 ], dryRun: true);
+const bootBudgetStats =
+    'Number of files: 40 (reg: 35, dir: 5)\n'
+    'Total file size: 314572800 bytes\nTotal transferred file size: 0 bytes\n';
 
 void configurePreparedSource(
   FakeCommandRunner f, {
@@ -28,6 +32,10 @@ void configurePreparedSource(
   String? budgetStats,
   int budgetExitCode = 0,
   bool budgetStarted = true,
+  String? bootStats,
+  int bootExitCode = 0,
+  bool bootStarted = true,
+  int kernels = 1,
 }) {
   f.addResponse('findmnt', [
     '--json',
@@ -42,7 +50,10 @@ void configurePreparedSource(
   f.addResponse(
     'sh',
     kernelQuery,
-    stdout: '6.1-fixture\t/boot/vmlinuz-6.1-fixture\n',
+    stdout: [
+      for (var n = 0; n < kernels; n++)
+        '6.1-fixture$n\t/boot/vmlinuz-6.1-fixture$n\n',
+    ].join(),
   );
   f.addResponse(
     'rsync',
@@ -50,6 +61,13 @@ void configurePreparedSource(
     stdout: budgetStats ?? sourceBudgetStats,
     exitCode: budgetExitCode,
     started: budgetStarted,
+  );
+  f.addResponse(
+    'rsync',
+    FileCopyStage.bootInventoryArguments,
+    stdout: bootStats ?? bootBudgetStats,
+    exitCode: bootExitCode,
+    started: bootStarted,
   );
 }
 

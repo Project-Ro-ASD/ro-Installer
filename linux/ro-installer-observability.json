@@ -55,6 +55,7 @@
     "preflight.gpt.parted",
     "preflight.source",
     "preflight.source-size",
+    "preflight.boot-size",
     "preflight.file.os-release",
     "preflight.file.systemd",
     "preflight.file.shim",
@@ -183,6 +184,7 @@
           "preflight.gpt.parted",
           "preflight.source",
           "preflight.source-size",
+          "preflight.boot-size",
           "preflight.file.os-release",
           "preflight.file.systemd",
           "preflight.file.shim",
@@ -333,6 +335,13 @@
           0,
           86400000
         ]
+      ],
+      "boot": [
+        "nullable",
+        [
+          "object",
+          "boot"
+        ]
       ]
     },
     "event": {
@@ -439,6 +448,7 @@
           "preflight.gpt.parted",
           "preflight.source",
           "preflight.source-size",
+          "preflight.boot-size",
           "preflight.file.os-release",
           "preflight.file.systemd",
           "preflight.file.shim",
@@ -838,6 +848,37 @@
           "int",
           -2147483648,
           2147483647
+        ]
+      ],
+      "boot": [
+        "nullable",
+        [
+          "object",
+          "boot"
+        ]
+      ]
+    },
+    "boot": {
+      "menu": [
+        "enum",
+        [
+          "hidden",
+          "visible"
+        ]
+      ],
+      "otherSystems": [
+        "int",
+        0,
+        64
+      ],
+      "selinuxRelabel": [
+        "nullable",
+        [
+          "enum",
+          [
+            "done",
+            "firstBoot"
+          ]
         ]
       ]
     }

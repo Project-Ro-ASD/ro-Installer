@@ -76,7 +76,7 @@ class FreeGraph extends p.PipelineGraph {
       if (freeFault == 'wrong-guid' && created) {
         (value['snapshot']['partitions'] as List).firstWhere(
           (row) => row['number'] == 4,
-        )['partitionGuid'] = '77777777-7777-7777-7777-777777777777';
+        )['partitionGuid'] = '99999999-9999-9999-9999-999999999999';
       }
       if (freeFault == 'late-drift' && probes >= 4) {
         value = {...value, 'preservationFingerprint': 'b' * 64};
@@ -111,12 +111,19 @@ void main() {
       f['created']['preservationFingerprint'],
     );
     expect(layout.espPath, '/dev/vda3');
-    expect(layout.rootPath, '/dev/vda4');
+    expect(layout.bootPath, '/dev/vda4');
+    expect(layout.rootPath, '/dev/vda5');
     for (final mutation in <void Function(Map<String, dynamic>)>[
       (v) => v['approval']['allocationGuids']['root'] =
           v['approval']['allocationGuids']['esp'],
       (v) => v['approval']['allocationGuids']['esp'] =
           v['snapshot']['partitions'][0]['partitionGuid'],
+      (v) => v['approval']['allocationGuids']['boot'] =
+          v['approval']['allocationGuids']['root'],
+      (v) => v['approval']['allocationGuids'].remove('boot'),
+      (v) => v['approval']['intent'].remove('boot'),
+      (v) => v['approval']['intent']['layoutVersion'] = 1,
+      (v) => v['approval']['intent']['boot']['endSector'] -= 2048,
       (v) => v['approval']['intent']['diskSwap'] = true,
       (v) => v['approval']['intent']['root']['number'] = 2,
     ]) {
@@ -135,7 +142,7 @@ void main() {
     expect(a.json['snapshot']['partitions'], hasLength(3));
   });
   test(
-    'nine-stage free-space install uses only new EFI3/root4 and writes matching handoff',
+    'nine-stage free-space install uses only new EFI3/boot4/root5 and writes matching handoff',
     () async {
       final graph = FreeGraph();
       final engine = p.engine(graph);
@@ -156,7 +163,17 @@ void main() {
       expect(graph.wasCommandCalled('wipefs'), false);
       expect(graph.wasCommandCalled('sgdisk'), false);
       expect(graph.wasCalledWith('mkfs.fat', ['-F32', '/dev/vda3']), true);
-      expect(graph.wasCalledWith('mkfs.btrfs', ['-f', '/dev/vda4']), true);
+      expect(
+        graph.commandLog
+            .where((c) => c.command.startsWith('mkfs.'))
+            .map((c) => c.commandLine),
+        [
+          'mkfs.fat -F32 /dev/vda3',
+          'mkfs.ext4 -F -L RoASD_Boot /dev/vda4',
+          'mkfs.btrfs -f /dev/vda5',
+        ],
+      );
+      expect(graph.wasCalledWith('mount', ['/dev/vda4', '/mnt/boot']), true);
       expect(
         graph.commandLog.where(
           (c) =>
@@ -164,7 +181,10 @@ void main() {
         ),
         isEmpty,
       );
-      expect(graph.partitionInput!.split('\n'), hasLength(3));
+      expect(graph.partitionInput!.split('\n'), hasLength(4));
+      expect(graph.partitionInput, contains('5 : start='));
+      expect(graph.partitionInput, contains(approved().bootGuid));
+      expect(graph.partitionInput, contains('name="RoASD_Boot"'));
       expect(graph.partitionInput, contains('3 : start='));
       expect(graph.partitionInput, contains('4 : start='));
       expect(graph.partitionInput, contains(approved().espGuid));
@@ -175,7 +195,8 @@ void main() {
         isEmpty,
       );
       final fstab = graph.writes['/mnt/etc/fstab']!;
-      expect(fstab, contains('MOCK-VDA4'));
+      expect(fstab, contains('MOCK-VDA5 / btrfs'));
+      expect(fstab, contains('UUID=MOCK-VDA4 /boot ext4 defaults 1 2\n'));
       expect(fstab, contains('MOCK-VDA3'));
       expect(fstab, isNot(contains('swap')));
       final metadata = jsonDecode(graph.writes['/mnt$installMetadataPath']!);
@@ -237,16 +258,18 @@ void main() {
         false,
       );
       expect(graph.wasCalledWith('mkfs.fat', ['-F32', '/dev/vda3']), true);
+      expect(graph.wasCommandCalled('mkfs.ext4'), false);
       expect(graph.wasCommandCalled('mkfs.btrfs'), false);
       p.empty(graph);
     },
   );
-  for (final fault in ['main-copy', 'efi-mount', 'efi-format']) {
+  for (final fault in ['main-copy', 'boot-mount', 'efi-mount', 'efi-format']) {
     test(
       '$fault fails with owned mounts cleaned and old partitions untouched',
       () async {
         final graph = FreeGraph();
         if (fault == 'main-copy') graph.fault = 'main';
+        if (fault == 'boot-mount') graph.failedMountTargets.add('/mnt/boot');
         if (fault == 'efi-mount') graph.failedMountTargets.add('/mnt/boot/efi');
         if (fault == 'efi-format') graph.freeFault = 'format';
         expect(
@@ -319,6 +342,8 @@ void main() {
         'operation': 'install-free-space',
         'disk': device.path,
         'expectedDevice': device.expected,
+        'retainedSystems': <Object?>[],
+        'bootMenu': 'hidden',
         'sourceSnapshot': a.plan.snapshot.json,
         'confirmedPlan': a.approval,
       };

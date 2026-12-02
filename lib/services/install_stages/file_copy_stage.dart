@@ -43,9 +43,28 @@ class FileCopyStage {
     '--exclude=/var/log/audit/*',
     '--exclude=/boot/loader/entries/*',
     '--exclude=/boot/grub2/grubenv',
+    // The live image's own rescue pair; stage 7 makes the target's.
+    '--exclude=/boot/vmlinuz-0-rescue-*',
+    '--exclude=/boot/initramfs-0-rescue-*',
     ...dynamicExcludes,
     '/', // Kaynak: Çalışan Live Kök
     '/mnt/', // Hedef
+  ];
+
+  /// Read-only inventory of what [mainCopyArguments] puts on /boot.
+  static const bootInventoryArguments = [
+    '-aAX',
+    '--numeric-ids',
+    '--dry-run',
+    '--stats',
+    '--no-human-readable',
+    '--exclude=/efi/*',
+    '--exclude=/loader/entries/*',
+    '--exclude=/grub2/grubenv',
+    '--exclude=/vmlinuz-0-rescue-*',
+    '--exclude=/initramfs-0-rescue-*',
+    '/boot/',
+    '/mnt/boot/',
   ];
 
   Future<StageResult> execute(StageContext ctx) async {
@@ -93,7 +112,10 @@ class FileCopyStage {
 
     final rsyncArgs = mainCopyArguments(dynamicExcludes);
 
-    if (!await _copy(ctx, 'copy.main', rsyncArgs)) {
+    // rsync exit 24 = "some source files vanished" (the live session deletes
+    // temp files while copying). Re-run the same rsync; only a final exit 0
+    // counts as a complete copy.
+    if (!await _copy(ctx, 'copy.main', rsyncArgs, vanishedRetries: 2)) {
       return StageResult.fail(
         'Ana dosya aktarımı başarısız; eksik veya kısmi kopya kabul edilmedi.',
       );
@@ -169,9 +191,12 @@ class FileCopyStage {
   Future<bool> _copy(
     StageContext ctx,
     String operation,
-    List<String> args,
-  ) async {
+    List<String> args, {
+    int vanishedRetries = 0,
+  }) async {
     final observer = ctx.observation;
+    // One parser for every attempt: it drops smaller byte counts, so a retry
+    // (which restarts at 0) can never report progress going backwards.
     final parser = RsyncProgressParser(
       operation == 'copy.main' ? 'main' : 'efi',
     );
@@ -185,32 +210,60 @@ class FileCopyStage {
       }
     }
 
-    if (observer == null) {
-      return _runChecked(ctx, 'rsync', args, onOutput: sample);
+    Future<bool> action() async {
+      for (var attempt = 0; ; attempt++) {
+        final code = await _rsyncExitCode(ctx, args, sample);
+        final outcome = code == null
+            ? 'rsync başlatılamadı'
+            : 'rsync çıkış kodu $code';
+        ctx.log('$operation (deneme ${attempt + 1}): $outcome');
+        if (code != 24 || attempt >= vanishedRetries) {
+          if (code != 0) {
+            ctx.log('HATA: $operation başarısız; son durum: $outcome');
+          }
+          return code == 0;
+        }
+        ctx.log(
+          'UYARI: Kopyalama sırasında kaynak dosyalar silindi; '
+          'aktarım tekrarlanıyor (${attempt + 1}/$vanishedRetries).',
+        );
+      }
     }
-    return observer.span(
-      operation,
-      () => _runChecked(ctx, 'rsync', args, onOutput: sample),
-      success: (ok) => ok,
-    );
+
+    if (observer == null) return action();
+    return observer.span(operation, action, success: (ok) => ok);
+  }
+
+  /// Exit code of one rsync run, or null when it could not be started.
+  /// Raw filenames/stderr can contain secrets, so output only reaches the
+  /// anchored progress parser; callers report a fixed operation failure.
+  Future<int?> _rsyncExitCode(
+    StageContext ctx,
+    List<String> args,
+    void Function(String) onOutput,
+  ) async {
+    try {
+      final result = await ctx.commandRunner.run(
+        'rsync',
+        args,
+        isMock: ctx.isMock,
+        onLog: (event) => onOutput(event.displayMessage),
+      );
+      return result.started ? result.exitCode : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<bool> _runChecked(
     StageContext ctx,
     String cmd,
-    List<String> args, {
-    void Function(String)? onOutput,
-  }) async {
+    List<String> args,
+  ) async {
     try {
       // Raw filenames/stderr can contain secrets. Report only the fixed
       // operation failure above; do not introduce another raw-output channel.
-      return await ctx.runCmd(
-        cmd,
-        args,
-        onOutput ?? (_) {},
-        isMock: ctx.isMock,
-        allowedExitCodes: const [0],
-      );
+      return await ctx.runCmd(cmd, args, (_) {}, isMock: ctx.isMock);
     } catch (_) {
       return false;
     }

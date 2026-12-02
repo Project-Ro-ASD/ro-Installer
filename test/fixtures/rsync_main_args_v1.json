@@ -25,6 +25,8 @@
   "--exclude=/var/log/audit/*",
   "--exclude=/boot/loader/entries/*",
   "--exclude=/boot/grub2/grubenv",
+  "--exclude=/boot/vmlinuz-0-rescue-*",
+  "--exclude=/boot/initramfs-0-rescue-*",
   "--exclude=/foreign/*",
   "/",
   "/mnt/"

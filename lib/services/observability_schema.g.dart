@@ -61,6 +61,7 @@ const _schemaJson = r'''
     "preflight.gpt.parted",
     "preflight.source",
     "preflight.source-size",
+    "preflight.boot-size",
     "preflight.file.os-release",
     "preflight.file.systemd",
     "preflight.file.shim",
@@ -189,6 +190,7 @@ const _schemaJson = r'''
           "preflight.gpt.parted",
           "preflight.source",
           "preflight.source-size",
+          "preflight.boot-size",
           "preflight.file.os-release",
           "preflight.file.systemd",
           "preflight.file.shim",
@@ -339,6 +341,13 @@ const _schemaJson = r'''
           0,
           86400000
         ]
+      ],
+      "boot": [
+        "nullable",
+        [
+          "object",
+          "boot"
+        ]
       ]
     },
     "event": {
@@ -445,6 +454,7 @@ const _schemaJson = r'''
           "preflight.gpt.parted",
           "preflight.source",
           "preflight.source-size",
+          "preflight.boot-size",
           "preflight.file.os-release",
           "preflight.file.systemd",
           "preflight.file.shim",
@@ -844,6 +854,37 @@ const _schemaJson = r'''
           "int",
           -2147483648,
           2147483647
+        ]
+      ],
+      "boot": [
+        "nullable",
+        [
+          "object",
+          "boot"
+        ]
+      ]
+    },
+    "boot": {
+      "menu": [
+        "enum",
+        [
+          "hidden",
+          "visible"
+        ]
+      ],
+      "otherSystems": [
+        "int",
+        0,
+        64
+      ],
+      "selinuxRelabel": [
+        "nullable",
+        [
+          "enum",
+          [
+            "done",
+            "firstBoot"
+          ]
         ]
       ]
     }

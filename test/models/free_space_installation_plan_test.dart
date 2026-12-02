@@ -46,7 +46,8 @@ void main() {
     });
     final p = FreeSpaceInstallationPlan.build(s, s.freeExtents.single);
     expect(p.espNumber, 1);
-    expect(p.rootNumber, 2);
+    expect(p.bootNumber, 2);
+    expect(p.rootNumber, 3);
     final fragmented = fixture();
     fragmented['partitions'][1]['startSector'] += 1;
     final other = GptDiskSnapshot.fromJson(fragmented);
@@ -65,7 +66,17 @@ void main() {
         final extent = middle(s);
         final plan = FreeSpaceInstallationPlan.build(s, extent);
         expect(plan.espNumber, 3);
-        expect(plan.rootNumber, 4);
+        expect(plan.bootNumber, 4);
+        expect(plan.rootNumber, 5);
+        expect(plan.intentJson['layoutVersion'], 2);
+        expect(plan.json['layoutVersion'], 2);
+        expect(
+          (plan.bootEnd - plan.bootStart + 1) * sector,
+          StandardStorageLayout.bootBytes,
+        );
+        expect(plan.bootStart, plan.espEnd + 1);
+        expect(plan.rootStart, plan.bootEnd + 1);
+        expect(plan.bootStart * sector % mib, 0);
         expect(
           (plan.espEnd - plan.espStart + 1) * sector,
           StandardStorageLayout.espBytes,
@@ -84,11 +95,17 @@ void main() {
         final ops = plan.json['operations'] as List;
         expect(ops.map((o) => o['type']).toList(), [
           'create_efi',
+          'create_boot',
           'create_btrfs_root',
           'format_efi',
+          'format_boot',
           'format_btrfs_root',
         ]);
-        expect(ops.map((o) => o['target']).toSet(), {'/dev/vda3', '/dev/vda4'});
+        expect(ops.map((o) => o['target']).toSet(), {
+          '/dev/vda3',
+          '/dev/vda4',
+          '/dev/vda5',
+        });
         expect(s.partitions.first.attributesHex, '8000000000000000');
         for (final p in s.partitions) {
           expect(
@@ -215,7 +232,7 @@ void main() {
   );
   test('alignment overhead is included in the root safety floor', () {
     final exact = fixture();
-    exact['partitions'][2]['startSector'] = (120 * gib + 512 * mib) ~/ 512;
+    exact['partitions'][2]['startSector'] = (122 * gib + 512 * mib) ~/ 512;
     final s = GptDiskSnapshot.fromJson(exact);
     final plan = FreeSpaceInstallationPlan.build(s, middle(s));
     expect(
@@ -225,13 +242,14 @@ void main() {
     final misaligned = fixture();
     misaligned['partitions'][1]['endSector'] = 80 * gib ~/ 512;
     misaligned['partitions'][2]['startSector'] =
-        (120 * gib + 512 * mib + mib) ~/ 512 - 1;
+        (122 * gib + 512 * mib + mib) ~/ 512 - 1;
     final other = GptDiskSnapshot.fromJson(misaligned);
     final gap = other.freeExtents.first;
     expect(
       (gap.endSector - gap.startSector + 1) * 512,
       greaterThanOrEqualTo(
         StandardStorageLayout.espBytes +
+            StandardStorageLayout.bootBytes +
             StandardStorageLayout.temporaryMinimumRootBytes,
       ),
     );
@@ -251,6 +269,17 @@ void main() {
         () => FreeSpaceInstallationPlan.build(s, s.freeExtents.first),
         throwsFormatException,
       );
+      for (final (entries, valid) in [(4, false), (5, true)]) {
+        v['entryCount'] = entries;
+        final table = GptDiskSnapshot.fromJson(v);
+        FreeSpaceInstallationPlan build() =>
+            FreeSpaceInstallationPlan.build(table, table.freeExtents.first);
+        if (valid) {
+          expect(build().rootNumber, 5);
+        } else {
+          expect(build, throwsFormatException);
+        }
+      }
     },
   );
   test('minimum GPT array reservation remains 16KiB even with few entries', () {

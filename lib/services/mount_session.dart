@@ -141,6 +141,9 @@ final class _EspReuseApproval {
 }
 
 abstract class MountSession {
+  /// Selects partitions 1/2/3 of the validated disk. Without this or a bound
+  /// layout no target partition can be mounted.
+  void useFullDiskLayout();
   void bindCreatedNtfsLayout(CreatedNtfsLayout layout);
   Future<bool> inspectNtfsEspReuse(ApprovedNtfsShrinkPlan plan);
   void bindCreatedManualLayout(CreatedManualLayout layout);
@@ -187,13 +190,14 @@ class VerifiedMountSession implements MountSession {
   CreatedFreeSpaceLayout? _freeLayout;
   CreatedManualLayout? _manualLayout;
   CreatedNtfsLayout? _ntfsLayout;
-  bool _ntfsInspectionStarted = false;
+  bool _fullDisk = false, _ntfsInspectionStarted = false;
   _EspReuseApproval? _espProbe, _espInspected;
   bool get _reusesEsp =>
       _manualLayout?.reusesEsp == true || _ntfsLayout != null;
   bool _espProtected = false, _preparingEsp = false;
   static const espProbeTarget = '/mnt/.ro-installer-esp-probe';
   static const espStageTarget = '/mnt/.ro-installer-esp-stage';
+  static const bootTarget = '/mnt/boot';
   static const espTarget = '/mnt/boot/efi';
   static const espOwnedTarget = '/mnt/boot/efi/EFI/fedora';
   bool _unsafe = false, _attempted = false, _verified = false;
@@ -254,13 +258,57 @@ class VerifiedMountSession implements MountSession {
     _disk = disk;
   }
 
-  String _part(int n) => _ntfsLayout != null
-      ? (n == 1 ? _ntfsLayout!.espPath : _ntfsLayout!.rootPath)
-      : _manualLayout != null
-      ? (n == 1 ? _manualLayout!.espPath : _manualLayout!.rootPath)
-      : _freeLayout != null
-      ? (n == 1 ? _freeLayout!.espPath : _freeLayout!.rootPath)
+  String? _fullPart(int n) => !_fullDisk
+      ? null
       : '${_disk!}${_disk!.contains('nvme') || _disk!.contains('mmcblk') || _disk!.contains('loop') ? 'p' : ''}$n';
+
+  /// All three are null until a layout is bound.
+  String? get _espPart =>
+      _ntfsLayout?.espPath ??
+      _manualLayout?.espPath ??
+      _freeLayout?.espPath ??
+      _fullPart(1);
+
+  /// Also null for the NTFS layout, which has no separate /boot (and no
+  /// install op).
+  String? get _bootPart => _ntfsLayout != null
+      ? null
+      : _manualLayout?.bootPath ?? _freeLayout?.bootPath ?? _fullPart(2);
+  String? get _rootPart =>
+      _ntfsLayout?.rootPath ??
+      _manualLayout?.rootPath ??
+      _freeLayout?.rootPath ??
+      _fullPart(3);
+
+  /// The final root subvolume, not the temporary top-level (subvolid=5) mount.
+  bool get _rootMounted => _owned.values.any(
+    (m) => m.target == '/mnt' && m.type == 'btrfs' && m.root == '/root',
+  );
+  bool get _bootMounted => _owned.values.any(
+    (m) => m.target == bootTarget && m.type == 'ext4' && m.root == '/',
+  );
+  bool get _espParentMounted =>
+      _rootMounted && (_ntfsLayout != null || _bootMounted);
+
+  @override
+  void useFullDiskLayout() {
+    if (!_verified ||
+        _attempted ||
+        _unsafe ||
+        _owned.isNotEmpty ||
+        _disk == null ||
+        _fullDisk ||
+        _freeLayout != null ||
+        _manualLayout != null ||
+        _ntfsLayout != null ||
+        _ntfsInspectionStarted ||
+        _espProbe != null ||
+        _espInspected != null) {
+      throw StateError('Cannot select the full-disk layout');
+    }
+    _fullDisk = true;
+  }
+
   @override
   void bindCreatedFreeSpaceLayout(CreatedFreeSpaceLayout layout) {
     if (!_verified ||
@@ -268,6 +316,7 @@ class VerifiedMountSession implements MountSession {
         _unsafe ||
         _owned.isNotEmpty ||
         _disk != layout.snapshot.device.path ||
+        _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
         _ntfsLayout != null ||
@@ -286,6 +335,7 @@ class VerifiedMountSession implements MountSession {
         _unsafe ||
         _owned.isNotEmpty ||
         _disk != layout.snapshot.device.path ||
+        _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
         _ntfsLayout != null ||
@@ -308,6 +358,7 @@ class VerifiedMountSession implements MountSession {
         _unsafe ||
         _owned.isNotEmpty ||
         _disk != layout.snapshot.device.path ||
+        _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
         _ntfsLayout != null ||
@@ -336,6 +387,7 @@ class VerifiedMountSession implements MountSession {
     if (!_verified ||
         _attempted ||
         _unsafe ||
+        _fullDisk ||
         _owned.isNotEmpty ||
         _espProbe != null ||
         _manualLayout != null ||
@@ -425,6 +477,7 @@ class VerifiedMountSession implements MountSession {
     if (!_verified ||
         _attempted ||
         _unsafe ||
+        _fullDisk ||
         _ntfsInspectionStarted ||
         _owned.isNotEmpty ||
         _disk != plan.plan.snapshot.device.path ||
@@ -511,7 +564,7 @@ class VerifiedMountSession implements MountSession {
         _espProtected ||
         _espProbe != null ||
         !_reusesEsp ||
-        !_owned.values.any((m) => m.target == '/mnt' && m.type == 'btrfs') ||
+        !_espParentMounted ||
         _owned.values.any(
           (m) => const [
             espTarget,
@@ -532,7 +585,7 @@ class VerifiedMountSession implements MountSession {
         'vfat',
         '-o',
         'rw,nosuid,nodev,noexec,umask=0077',
-        _part(1),
+        _espPart!,
         espStageTarget,
       ])) {
         return false;
@@ -612,10 +665,13 @@ class VerifiedMountSession implements MountSession {
     if (!_verified || _attempted || _unsafe || _disk == null) return false;
     final target = args.isEmpty ? '' : args.last;
     final private = args.length == 2 && args.first == '--make-rprivate';
+    // /run is bound non-recursively: importing live per-user submounts
+    // (fuse portal) would create mounts this session cannot unmount.
     final bind =
         args.length == 3 &&
-        args.first == '--rbind' &&
-        const ['/dev', '/proc', '/sys', '/run'].contains(args[1]) &&
+        ((args.first == '--rbind' &&
+                const ['/dev', '/proc', '/sys'].contains(args[1])) ||
+            (args.first == '--bind' && args[1] == '/run')) &&
         target == '/mnt${args[1]}';
     final tmp = args.join(' ') == '-t tmpfs tmpfs /mnt/tmp';
     final rootOptions = [
@@ -628,7 +684,7 @@ class VerifiedMountSession implements MountSession {
         args.length == 4 &&
         args[0] == '-o' &&
         rootOptions.contains(args[1]) &&
-        args[2] == _part(2) &&
+        args[2] == _rootPart &&
         const [
           '/mnt',
           '/mnt/home',
@@ -639,8 +695,13 @@ class VerifiedMountSession implements MountSession {
     final efi =
         !_reusesEsp &&
         args.length == 2 &&
-        args[0] == _part(1) &&
-        target == '/mnt/boot/efi';
+        args[0] == _espPart &&
+        target == espTarget;
+    final boot =
+        args.length == 2 && args[0] == _bootPart && target == bootTarget;
+    // Root, then /boot, then the ESP: mounted in any other order, files would
+    // land in a directory that a later mount hides.
+    if ((boot && !_rootMounted) || (efi && !_espParentMounted)) return false;
     final probe =
         _espProbe != null &&
         _owned.isEmpty &&
@@ -652,7 +713,7 @@ class VerifiedMountSession implements MountSession {
         _reusesEsp &&
         args.length == 6 &&
         args.join(' ') ==
-            '-t vfat -o rw,nosuid,nodev,noexec,umask=0077 ${_part(1)} $espStageTarget';
+            '-t vfat -o rw,nosuid,nodev,noexec,umask=0077 $_espPart $espStageTarget';
     final espBind =
         _preparingEsp &&
         _reusesEsp &&
@@ -677,6 +738,7 @@ class VerifiedMountSession implements MountSession {
         !tmp &&
         !root &&
         !efi &&
+        !boot &&
         !private &&
         !probe &&
         !stage &&
@@ -698,15 +760,17 @@ class VerifiedMountSession implements MountSession {
       return false;
     }
     String? device;
-    if (root || efi || probe || stage || espBind) {
+    if (root || boot || efi || probe || stage || espBind) {
       final read = await runner.run('lsblk', [
         '-dnro',
         'MAJ:MIN',
         root
-            ? _part(2)
+            ? _rootPart!
+            : boot
+            ? _bootPart!
             : probe
             ? _espProbe!.target
-            : _part(1),
+            : _espPart!,
       ]);
       device = read.stdout.trim();
       if (!read.started ||
@@ -762,13 +826,23 @@ class VerifiedMountSession implements MountSession {
                     'noexec',
                   }) &&
                   !m.options.contains(probe ? 'rw' : 'ro')
-            : m.device == device &&
+            : (root
+                      // btrfs reports an anonymous 0:NN device, never the
+                      // partition MAJ:MIN; bind to the exact source instead.
+                      ? RegExp(r'^0:\d+$').hasMatch(m.device) &&
+                            m.source == args[2]
+                      : m.device == device) &&
                   m.target == target &&
                   m.root ==
                       (root && args[1] != 'subvolid=5'
                           ? '/${args[1].split('subvol=').last}'
                           : '/') &&
-                  m.type == (root ? 'btrfs' : 'vfat');
+                  m.type ==
+                      (root
+                          ? 'btrfs'
+                          : boot
+                          ? 'ext4'
+                          : 'vfat');
         if (!below(m.target, target) || !sourceMatches || private) {
           _unsafe = true;
           return false;
@@ -868,6 +942,8 @@ class VerifiedMountSession implements MountSession {
 /// Only explicit isMock/injected unit contexts use this implementation.
 /// It provides no Linux namespace/ownership evidence and is never GUI-selectable.
 class SimulatedMountSession implements MountSession {
+  @override
+  void useFullDiskLayout() {}
   @override
   void bindCreatedNtfsLayout(CreatedNtfsLayout layout) =>
       throw StateError('NTFS targets require verified storage ownership');

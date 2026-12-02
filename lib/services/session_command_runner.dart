@@ -6,6 +6,12 @@ import 'helper_protocol.dart';
 import '../models/approved_ntfs_shrink_plan.dart';
 import '../models/ntfs_transaction_result.dart';
 
+/// The target topology could not be read, or not read consistently, just now.
+/// Never permission: callers may only ask again.
+final class TargetUnreadable implements Exception {
+  const TargetUnreadable();
+}
+
 /// Internal root-to-root transport, never part of the GUI/helper protocol.
 /// The root supervisor verifies SO_PEERCRED against its exact engine child.
 class SessionCommandRunner extends CommandRunner {
@@ -64,6 +70,12 @@ class SessionCommandRunner extends CommandRunner {
             ? jsonDecode(line)
             : decodeProtocolObject(line, limit: frameLimit);
         if (value is! Map<String, dynamic> || value.containsKey('error')) {
+          if (value is Map<String, dynamic> &&
+              request['op'] == 'validate-target' &&
+              exactFields(value, {'error'}) &&
+              value['error'] == 'TARGET_UNREADABLE') {
+            throw const TargetUnreadable();
+          }
           throw const FormatException('Session rejected request');
         }
         yield value;

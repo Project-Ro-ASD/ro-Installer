@@ -2,12 +2,19 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/models/installer_handoff.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
+import 'package:ro_installer/services/install_stages/bootloader_stage.dart'
+    show grubenvFileCheck;
+import 'package:ro_installer/services/install_stages/kernel_install_config.dart';
+import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 
 const rootUuid = '11111111-2222-3333-4444-555555555555';
+const bootUuid = '99999999-2222-3333-4444-555555555555';
+const bootSource = '/dev/vda2';
 const efiUuid = 'ABCD-1234';
 const fedoraBlsVersion = '7.2.8-200.fc44.x86_64';
 const fedoraBlsEntry = 'boot/loader/entries/arbitrary-$fedoraBlsVersion.conf';
@@ -36,9 +43,13 @@ StageContext context(
   FakeCommandRunner runner, {
   Map<String, dynamic>? state,
   List<String>? logs,
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
 }) {
   return StageContext(
-    state: state ?? {},
+    retainedSystems: retained,
+    bootMenuHidden: hidden,
+    state: {'selectedDisk': '/dev/vda', ...?state},
     commandRunner: runner,
     log: (message) => logs?.add(message),
     onProgress: (_, _) {},
@@ -56,8 +67,103 @@ StageContext context(
   );
 }
 
-FakeCommandRunner healthyRunner({FakeCommandRunner? runner}) {
+const blsEntriesCheck =
+    'for f in /mnt/boot/loader/entries/*.conf; do '
+    '[ -f "\$f" ] && [ ! -L "\$f" ] && exit 0; done; exit 1';
+const grubenvList = ['/mnt', 'grub2-editenv', '-', 'list'];
+const otherScript = '/mnt/etc/grub.d/41_ro_other_systems';
+const winGuid = '11111111-2222-3333-4444-555555555555';
+const otherGuid = '66666666-7777-8888-9999-aaaaaaaaaaaa';
+
+DetectedSystem system({
+  String label = 'Windows',
+  String guid = winGuid,
+  String esp = 'ABCD-1234',
+}) => DetectedSystem.fromJson({
+  'kind': 'windows',
+  'label': label,
+  'disk': '/dev/nvme0n1',
+  'partitionNumber': 1,
+  'partitionGuid': guid,
+  'espUuid': esp,
+  'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
+});
+
+/// `grub2-editenv - list` output of a grubenv on an ext4 /boot.
+String grubenvText({bool hidden = false, String extra = ''}) =>
+    'boot_success=1\n'
+    '${hidden ? 'menu_auto_hide=1\n' : ''}$extra';
+
+/// Registers the final boot-menu state of a healthy target. Each override
+/// breaks exactly one aspect so every failure kind can be exercised alone.
+void bootMenuResponses(
+  FakeCommandRunner fake, {
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
+  bool envIsRegularFile = true,
+  bool blsEntryExists = true,
+  String? env,
+  bool? scriptExists,
+  String mode = '755',
+  String? script,
+  String defaults = 'GRUB_TIMEOUT=5\nGRUB_DISABLE_OS_PROBER=true\n',
+  String? cfg,
+  bool envReadable = true,
+}) {
+  fake.addResponse('sh', [
+    '-c',
+    grubenvFileCheck,
+  ], exitCode: envIsRegularFile ? 0 : 1);
+  fake.addResponse('sh', [
+    '-c',
+    blsEntriesCheck,
+  ], exitCode: blsEntryExists ? 0 : 1);
+  if (retained.isEmpty) {
+    fake.addResponse('sh', [
+      '-c',
+      '[ ! -e $otherScript ] && [ ! -L $otherScript ]',
+    ], exitCode: (scriptExists ?? false) ? 1 : 0);
+  } else {
+    fake.addResponse('test', [
+      '-f',
+      otherScript,
+    ], exitCode: (scriptExists ?? true) ? 0 : 1);
+  }
+  fake.addResponse(
+    'chroot',
+    grubenvList,
+    stdout: env ?? grubenvText(hidden: hidden),
+    exitCode: envReadable ? 0 : 1,
+  );
+  if (retained.isNotEmpty) {
+    fake.addResponse('stat', ['-c', '%a', otherScript], stdout: '$mode\n');
+    fake.addResponse('cat', [
+      otherScript,
+    ], stdout: script ?? renderOtherSystemsScript(retained));
+  }
+  fake.addResponse('cat', ['/mnt/etc/default/grub'], stdout: defaults);
+  fake.addResponse(
+    'cat',
+    ['/mnt/boot/grub2/grub.cfg'],
+    stdout:
+        cfg ??
+        'insmod blscfg\nblscfg\n'
+            '### BEGIN /etc/grub.d/30_os-prober ###\n'
+            '### END /etc/grub.d/30_os-prober ###\n'
+            '${retained.isEmpty ? '' : renderOtherSystemsScript(retained)}',
+  );
+}
+
+FakeCommandRunner healthyRunner({
+  FakeCommandRunner? runner,
+  bool bootMenu = true,
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
+}) {
   final fake = runner ?? FakeCommandRunner(defaultSuccess: false);
+  if (bootMenu) {
+    bootMenuResponses(fake, retained: retained, hidden: hidden);
+  }
   fake.addResponse('test', ['-f', '/mnt/etc/fstab']);
   fake.addResponse('cat', [
     '/mnt$installerSeedPath',
@@ -97,6 +203,13 @@ FakeCommandRunner healthyRunner({FakeCommandRunner? runner}) {
     '-o',
     'UUID',
     '--mountpoint',
+    '/mnt/boot',
+  ], stdout: bootUuid);
+  fake.addResponse('findmnt', [
+    '-rn',
+    '-o',
+    'UUID',
+    '--mountpoint',
     '/mnt/boot/efi',
   ], stdout: efiUuid);
   fake.addResponse('sh', [
@@ -104,7 +217,9 @@ FakeCommandRunner healthyRunner({FakeCommandRunner? runner}) {
     postInstallStandardStorageValidationScript,
     'storage-validation',
     rootUuid,
+    bootUuid,
     efiUuid,
+    bootSource,
   ]);
   fake.addResponse('chroot', [
     '/mnt',
@@ -120,6 +235,12 @@ FakeCommandRunner healthyRunner({FakeCommandRunner? runner}) {
     'bls-validation',
     rootUuid,
   ]);
+  fake.addResponse('chroot', [
+    '/mnt',
+    'sh',
+    '-c',
+    postInstallKernelInstallConfigValidationScript,
+  ]);
   fake.addResponse('sh', ['-c', postInstallNoGpuDebugArgsValidationScript]);
   for (final binary in ['shimx64.efi', 'grubx64.efi']) {
     fake.addResponse('test', ['-s', '/mnt/boot/efi/EFI/fedora/$binary']);
@@ -128,7 +249,7 @@ FakeCommandRunner healthyRunner({FakeCommandRunner? runner}) {
     '-c',
     postInstallGrubStubValidationScript,
     'grub-validation',
-    rootUuid,
+    bootUuid,
   ]);
   return fake;
 }
@@ -162,6 +283,7 @@ class TechnicalTarget {
       [
         for (final entry in layout.entries)
           'UUID=$rootUuid ${entry.value} btrfs defaults,subvol=${entry.key} 0 0',
+        'UUID=$bootUuid /boot ext4 defaults 1 2',
         'UUID=$efiUuid /boot/efi vfat defaults 0 2',
         '',
       ].join('\n'),
@@ -171,6 +293,7 @@ class TechnicalTarget {
       [
         for (final entry in layout.entries)
           '${root.path}${entry.value == '/' ? '' : entry.value}\tbtrfs\t$rootUuid\t/${entry.key}',
+        '${root.path}/boot\text4\t$bootUuid\t/\t$bootSource',
         '${root.path}/boot/efi\tvfat\t$efiUuid\t/',
         '',
       ].join('\n'),
@@ -178,8 +301,10 @@ class TechnicalTarget {
     write('boot/grub2/grub.cfg', 'generated grub config\n');
     write(
       'boot/efi/EFI/fedora/grub.cfg',
-      'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
-          r'set prefix=($dev)/root/boot/grub2'
+      'search --no-floppy --root-dev-only --fs-uuid --set=dev $bootUuid\n'
+          r'set prefix=($dev)/grub2'
+          '\n\n'
+          r'export $prefix'
           '\n'
           r'configfile $prefix/grub.cfg'
           '\n',
@@ -197,6 +322,7 @@ awk -F '\t' -v point="$last" -v output="$output" '
   $1 == point {
     found=1
     if (output == "FSTYPE,UUID") print $2, $3
+    else if (output == "SOURCE,FSTYPE,UUID,FSROOT") print $5, $2, $3, $4
     else print $2, $3, $4
   }
   END { exit !found }
@@ -254,8 +380,8 @@ esac
       fedoraBlsEntry,
       'title Fedora Linux\n'
       'version $fedoraBlsVersion\n'
-      'linux /root/boot/vmlinuz-$fedoraBlsVersion\n'
-      'initrd /root/boot/initramfs-$fedoraBlsVersion.img '
+      'linux /vmlinuz-$fedoraBlsVersion\n'
+      'initrd /initramfs-$fedoraBlsVersion.img '
       r'$tuned_initrd'
       '\noptions root=UUID=$rootUuid ro rootflags=subvol=root rhgb quiet\n',
     );
@@ -280,7 +406,9 @@ esac
     // These two awk literals are logical fstab mountpoints, not host paths.
     script = script
         .replaceAll('== "/boot/efi"', '== "__ESP_POINT__"')
-        .replaceAll('== "/boot"', '== "__BOOT_POINT__"');
+        .replaceAll('== "/boot"', '== "__BOOT_POINT__"')
+        .replaceAll(' /boot ext4', ' __BOOT_POINT__ ext4')
+        .replaceAll('/boot|/boot/*', '__BOOT_POINT__|__BOOT_POINT__/*');
     final redirected = script.replaceAllMapped(
       RegExp(
         r'/mnt(?:/[A-Za-z0-9_./-]+)?|/usr/lib/modules|/lib/modules|(?<![A-Za-z0-9_./-])/boot|/etc/kernel/cmdline',
@@ -310,7 +438,258 @@ esac
   void dispose() => root.deleteSync(recursive: true);
 }
 
+Future<String?> bootRun({
+  List<DetectedSystem> retained = const [],
+  bool hidden = false,
+  bool bootMenu = true,
+  void Function(FakeCommandRunner)? extra,
+  bool mock = false,
+}) async {
+  final fake = healthyRunner(
+    bootMenu: false,
+    retained: retained,
+    hidden: hidden,
+  );
+  if (bootMenu) extra?.call(fake);
+  final logs = <String>[];
+  final ctx = context(fake, logs: logs, retained: retained, hidden: hidden);
+  final result = await const PostInstallValidationStage().execute(ctx);
+  return result.success ? null : result.message;
+}
+
 void main() {
+  group('Stage 8 boot menu policy', () {
+    final one = [system()];
+    final two = [system(), system(label: 'Windows 2', guid: otherGuid)];
+    Future<String?> run({
+      List<DetectedSystem> retained = const [],
+      bool hidden = false,
+      bool envIsRegularFile = true,
+      bool blsEntryExists = true,
+      String? env,
+      bool? scriptExists,
+      String mode = '755',
+      String? script,
+      String defaults = 'GRUB_DISABLE_OS_PROBER=true\n',
+      String? cfg,
+      bool envReadable = true,
+    }) => bootRun(
+      retained: retained,
+      hidden: hidden,
+      extra: (fake) => bootMenuResponses(
+        fake,
+        retained: retained,
+        hidden: hidden,
+        envIsRegularFile: envIsRegularFile,
+        blsEntryExists: blsEntryExists,
+        env: env,
+        scriptExists: scriptExists,
+        mode: mode,
+        script: script,
+        defaults: defaults,
+        cfg: cfg,
+        envReadable: envReadable,
+      ),
+    );
+
+    test('visible menu without other systems passes', () async {
+      expect(await run(), isNull);
+    });
+    test('hidden menu passes', () async {
+      expect(await run(hidden: true), isNull);
+    });
+    test('two retained systems pass', () async {
+      expect(await run(retained: two, hidden: false), isNull);
+    });
+    test('grubenv that is not a valid regular file fails', () async {
+      expect(
+        await run(envIsRegularFile: false),
+        contains('GRUB ortam dosyası'),
+      );
+    });
+    for (final value in [
+      '512+1',
+      '(hd0,gpt2)512+1',
+      '/EFI/fedora/grubenv',
+      '',
+    ]) {
+      test('any env_block key fails: "$value"', () async {
+        expect(
+          await run(env: grubenvText(extra: 'env_block=$value\n')),
+          contains('env_block'),
+        );
+      });
+    }
+    for (final value in ['/loader/entries', '/root/boot/loader/entries', '']) {
+      test('any blsdir key fails: "$value"', () async {
+        expect(
+          await run(env: grubenvText(extra: 'blsdir=$value\n')),
+          contains('blsdir'),
+        );
+      });
+    }
+    test('missing BLS entry fails', () async {
+      expect(await run(blsEntryExists: false), contains('BLS'));
+    });
+    test('grub.cfg without blscfg fails', () async {
+      expect(
+        await run(
+          cfg:
+              '### BEGIN /etc/grub.d/30_os-prober ###\n'
+              '### END /etc/grub.d/30_os-prober ###\n',
+        ),
+        contains('blscfg'),
+      );
+    });
+    test('hidden mode without menu_auto_hide=1 fails', () async {
+      expect(
+        await run(hidden: true, env: grubenvText(hidden: false)),
+        contains('menu_auto_hide=1 eksik'),
+      );
+    });
+    test('visible mode with menu_auto_hide=1 fails', () async {
+      expect(
+        await run(env: grubenvText(hidden: true)),
+        contains('menu_auto_hide içermemeli'),
+      );
+    });
+    test('menu_auto_hide=0 does not satisfy hidden mode', () async {
+      expect(
+        await run(
+          hidden: true,
+          env:
+              ''
+              'boot_success=1\nmenu_auto_hide=0\n',
+        ),
+        contains('menu_auto_hide=1 eksik'),
+      );
+    });
+    test('missing boot_success fails', () async {
+      expect(await run(env: 'saved_entry=x\n'), contains('boot_success'));
+    });
+    test('extra grubenv key fails', () async {
+      expect(
+        await run(env: grubenvText(extra: 'foo=x\n')),
+        contains('beklenmeyen anahtar'),
+      );
+    });
+    test('control disk key set passes (visible and hidden)', () async {
+      const control =
+          ''
+          'saved_entry=0123abcd-6.19.4-300.fc44.x86_64\n'
+          'boot_indeterminate=1\nboot_success=1\n';
+      expect(await run(env: control), isNull);
+      expect(
+        await run(hidden: true, env: '${control}menu_auto_hide=1\n'),
+        isNull,
+      );
+      expect(await run(env: '${control}kernelopts=root=UUID=x ro\n'), isNull);
+    });
+    test('unsafe saved_entry fails', () async {
+      expect(
+        await run(env: grubenvText(extra: 'saved_entry=a b;rm\n')),
+        contains('saved_entry'),
+      );
+    });
+    test('boot_indeterminate=3 fails', () async {
+      expect(
+        await run(env: grubenvText(extra: 'boot_indeterminate=3\n')),
+        contains('boot_indeterminate'),
+      );
+    });
+    test('script present without retained systems fails', () async {
+      expect(await run(scriptExists: true), contains('mevcut'));
+    });
+    test('script missing with retained systems fails', () async {
+      expect(await run(retained: one, scriptExists: false), contains('eksik'));
+    });
+    test('script mode other than 0755 fails', () async {
+      expect(await run(retained: one, mode: '644'), contains('0755'));
+    });
+    test('script with fewer entries than systems fails', () async {
+      expect(
+        await run(retained: two, script: renderOtherSystemsScript(one)),
+        contains('tutarsız'),
+      );
+    });
+    test('script with extra entry fails', () async {
+      expect(
+        await run(retained: one, script: renderOtherSystemsScript(two)),
+        contains('tutarsız'),
+      );
+    });
+    test('script with duplicated entry fails', () async {
+      final body = renderOtherSystemsScript(one);
+      expect(
+        await run(
+          retained: one,
+          script: body + body.split('\n').skip(2).join('\n'),
+        ),
+        contains('tutarsız'),
+      );
+    });
+    test('OS prober not disabled fails', () async {
+      expect(
+        await run(defaults: 'GRUB_DISABLE_OS_PROBER=false\n'),
+        contains('OS prober'),
+      );
+      expect(await run(defaults: '#GRUB_DISABLE_OS_PROBER=true\n'), isNotNull);
+    });
+    test('grub.cfg missing a retained entry fails', () async {
+      expect(
+        await run(retained: one, cfg: 'set timeout=5\n'),
+        contains('grub.cfg'),
+      );
+    });
+    test('grub.cfg with an unexpected ro-os entry fails', () async {
+      expect(
+        await run(cfg: renderOtherSystemsScript(one)),
+        contains('grub.cfg'),
+      );
+    });
+    test('grub.cfg with os-prober menuentry fails', () async {
+      expect(
+        await run(
+          cfg:
+              '### BEGIN /etc/grub.d/30_os-prober ###\n'
+              "menuentry 'x' {\n}\n"
+              '### END /etc/grub.d/30_os-prober ###\n',
+        ),
+        contains('grub.cfg'),
+      );
+    });
+    test('unreadable grubenv fails closed', () async {
+      expect(await run(env: ''), contains('boot_success'));
+      expect(await run(envReadable: false), contains('okunamadı'));
+    });
+    test('mock mode skips only stdout-dependent checks', () async {
+      final fake = FakeCommandRunner(defaultSuccess: true);
+      final ctx = StageContext(
+        state: {'selectedDisk': '/dev/vda'},
+        log: (_) {},
+        onProgress: (_, _) {},
+        commandRunner: fake,
+        isMock: true,
+        retainedSystems: one,
+        runCmd:
+            (
+              cmd,
+              args,
+              log, {
+              bool isMock = false,
+              List<int> allowedExitCodes = const [0],
+            }) async {
+              final r = await fake.run(cmd, args);
+              return r.started && allowedExitCodes.contains(r.exitCode);
+            },
+      );
+      expect(
+        (await const PostInstallValidationStage().execute(ctx)).success,
+        true,
+      );
+      expect(fake.wasCalledWith('test', ['-f', otherScript]), true);
+    });
+  });
   group('Stage 8 technical orchestration', () {
     test('healthy target needs no Compose product policy', () async {
       final fake = healthyRunner();
@@ -339,7 +718,15 @@ void main() {
       }
       expect(
         fake.commandNames.every(
-          (name) => ['test', 'cat', 'sh', 'chroot', 'findmnt'].contains(name),
+          (name) => [
+            'test',
+            'cat',
+            'sh',
+            'chroot',
+            'findmnt',
+            'readlink',
+            'stat',
+          ].contains(name),
         ),
         true,
       );
@@ -509,7 +896,11 @@ void main() {
         );
       });
     }
-    for (final point in ['/mnt', '/mnt/boot/efi']) {
+    for (final (point, name) in [
+      ('/mnt', 'Root UUID'),
+      ('/mnt/boot', '/boot UUID'),
+      ('/mnt/boot/efi', 'EFI UUID'),
+    ]) {
       test('UUID query failure $point fails closed', () async {
         final fake = FakeCommandRunner(defaultSuccess: false);
         fake.addResponse(
@@ -523,10 +914,7 @@ void main() {
           context(fake),
         );
         expect(result.success, false);
-        expect(
-          result.message,
-          contains(point == '/mnt' ? 'Root UUID' : 'EFI UUID'),
-        );
+        expect(result.message, contains(name));
       });
     }
     for (final entry in [
@@ -545,7 +933,9 @@ void main() {
         postInstallStandardStorageValidationScript,
         'storage-validation',
         rootUuid,
+        bootUuid,
         efiUuid,
+        bootSource,
       ],
       ['chroot', '/mnt', 'sh', '-c', postInstallKernelImageValidationScript],
       [
@@ -557,6 +947,13 @@ void main() {
         'bls-validation',
         rootUuid,
       ],
+      [
+        'chroot',
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallKernelInstallConfigValidationScript,
+      ],
       ['sh', '-c', postInstallNoGpuDebugArgsValidationScript],
       ['test', '-s', '/mnt/boot/efi/EFI/fedora/shimx64.efi'],
       ['test', '-s', '/mnt/boot/efi/EFI/fedora/grubx64.efi'],
@@ -565,7 +962,7 @@ void main() {
         '-c',
         postInstallGrubStubValidationScript,
         'grub-validation',
-        rootUuid,
+        bootUuid,
       ],
       ['test', '!', '-L', '/mnt/usr/bin/ro-installer'],
     ].asMap().entries) {
@@ -708,11 +1105,11 @@ void main() {
         );
       });
     }
-    test('five mounts and ESP validate', () async {
+    test('five mounts, /boot and ESP validate', () async {
       expect(
         (await target.run(
           postInstallStandardStorageValidationScript,
-          args: [rootUuid, efiUuid],
+          args: [rootUuid, bootUuid, efiUuid, bootSource],
         )).exitCode,
         0,
       );
@@ -720,7 +1117,7 @@ void main() {
     final storageCases = <String, void Function(TechnicalTarget)>{
       'wrong subvolume': (t) => t.replace('mounts', '/var_log', '/wrong'),
       'wrong root UUID': (t) => t.replace('mounts', rootUuid, 'wrong-uuid'),
-      'wrong root filesystem': (t) => t.replace('mounts', 'btrfs', 'ext4'),
+      'wrong root filesystem': (t) => t.replace('mounts', 'btrfs', 'xfs'),
       'wrong root FSROOT': (t) => t.replace('mounts', '/root', '/wrong'),
       'wrong fstab UUID': (t) => t.replace('etc/fstab', rootUuid, 'wrong-uuid'),
       'wrong fstab subvolume': (t) =>
@@ -729,14 +1126,41 @@ void main() {
         'etc/fstab',
         '${t.file('etc/fstab').readAsStringSync()}UUID=swap none swap defaults 0 0\n',
       ),
-      'separate boot mount': (t) => t.write(
+      'no /boot mount': (t) => t.write(
         'mounts',
-        '${t.file('mounts').readAsStringSync()}${t.root.path}/boot\text4\tboot-uuid\t/\n',
+        t
+            .file('mounts')
+            .readAsLinesSync()
+            .where((l) => !l.contains('/boot\t'))
+            .join('\n'),
       ),
-      'separate boot fstab': (t) => t.write(
+      'wrong /boot UUID': (t) => t.replace('mounts', bootUuid, 'wrong-boot'),
+      'wrong /boot filesystem': (t) => t.replace('mounts', 'ext4', 'btrfs'),
+      'wrong /boot source': (t) => t.replace('mounts', bootSource, '/dev/vda3'),
+      'bind-mounted /boot': (t) =>
+          t.replace('mounts', '$bootUuid\t/\t', '$bootUuid\t/sub\t'),
+      'no /boot fstab row': (t) => t.replace(
         'etc/fstab',
-        '${t.file('etc/fstab').readAsStringSync()}UUID=boot /boot ext4 defaults 0 0\n',
+        'UUID=$bootUuid /boot ext4 defaults 1 2\n',
+        '',
       ),
+      'wrong /boot fstab UUID': (t) =>
+          t.replace('etc/fstab', bootUuid, 'wrong-boot'),
+      'wrong /boot fstab type': (t) =>
+          t.replace('etc/fstab', '/boot ext4', '/boot btrfs'),
+      'wrong /boot fstab options': (t) =>
+          t.replace('etc/fstab', 'ext4 defaults', 'ext4 defaults,noauto'),
+      'wrong /boot fsck order': (t) =>
+          t.replace('etc/fstab', 'defaults 1 2', 'defaults 0 0'),
+      'duplicate /boot fstab row': (t) => t.write(
+        'etc/fstab',
+        '${t.file('etc/fstab').readAsStringSync()}UUID=$bootUuid /boot ext4 defaults 1 2\n',
+      ),
+      '/boot after /boot/efi in fstab': (t) {
+        const row = 'UUID=$bootUuid /boot ext4 defaults 1 2\n';
+        t.replace('etc/fstab', row, '');
+        t.write('etc/fstab', '${t.file('etc/fstab').readAsStringSync()}$row');
+      },
       'missing ESP': (t) => t.write(
         'mounts',
         t
@@ -756,25 +1180,22 @@ void main() {
         expect(
           (await target.run(
             postInstallStandardStorageValidationScript,
-            args: [rootUuid, efiUuid],
+            args: [rootUuid, bootUuid, efiUuid, bootSource],
           )).exitCode,
           isNot(0),
         );
       });
     }
-    test(
-      'mount tool error is not mistaken for absence of separate boot',
-      () async {
-        expect(
-          (await target.run(
-            postInstallStandardStorageValidationScript,
-            args: [rootUuid, efiUuid],
-            env: {'FINDMNT_ERROR': '1'},
-          )).exitCode,
-          isNot(0),
-        );
-      },
-    );
+    test('mount tool error fails closed', () async {
+      expect(
+        (await target.run(
+          postInstallStandardStorageValidationScript,
+          args: [rootUuid, bootUuid, efiUuid, bootSource],
+          env: {'FINDMNT_ERROR': '1'},
+        )).exitCode,
+        isNot(0),
+      );
+    });
     for (final version in [
       '6.x.y-custom',
       '6.17.1-300.fc43.x86_64',
@@ -796,7 +1217,7 @@ void main() {
       });
     }
     test(
-      'real Fedora 44 Btrfs BLS with optional tuned initrd passes',
+      'Fedora 44 ext4 /boot BLS with optional tuned initrd passes',
       () async {
         target.fedoraBls();
         final result = await target.run(
@@ -806,32 +1227,9 @@ void main() {
         expect(result.exitCode, 0, reason: result.stderr.toString());
       },
     );
-    test(
-      'Fedora Btrfs BLS concrete initramfs without tuned token passes',
-      () async {
-        target.fedoraBls();
-        target.replace(fedoraBlsEntry, r' $tuned_initrd', '');
-        expect(
-          (await target.run(
-            postInstallBlsValidationScript,
-            args: [rootUuid],
-          )).exitCode,
-          0,
-        );
-      },
-    );
-    test('BLS accepts directly existing installed-root artifacts', () async {
+    test('Fedora BLS concrete initramfs without tuned token passes', () async {
       target.fedoraBls();
-      for (final name in [
-        'vmlinuz-$fedoraBlsVersion',
-        'initramfs-$fedoraBlsVersion.img',
-      ]) {
-        target.replace(
-          fedoraBlsEntry,
-          '/root/boot/$name',
-          target.file('boot/$name').path,
-        );
-      }
+      target.replace(fedoraBlsEntry, r' $tuned_initrd', '');
       expect(
         (await target.run(
           postInstallBlsValidationScript,
@@ -840,27 +1238,70 @@ void main() {
         0,
       );
     });
+    for (final prefix in ['/boot', '/root/boot', '/root']) {
+      for (final (key, name) in [
+        ('linux', 'vmlinuz-$fedoraBlsVersion'),
+        ('initrd', 'initramfs-$fedoraBlsVersion.img'),
+      ]) {
+        test('BLS rejects the $prefix prefix on $key', () async {
+          target.fedoraBls();
+          // Even if such a path happens to exist below /boot.
+          final copy = File('${target.root.path}/boot$prefix/$name');
+          copy.createSync(recursive: true);
+          target.file('boot/$name').copySync(copy.path);
+          target.replace(fedoraBlsEntry, '$key /$name', '$key $prefix/$name');
+          expect(
+            (await target.run(
+              postInstallBlsValidationScript,
+              args: [rootUuid],
+            )).exitCode,
+            isNot(0),
+          );
+        });
+      }
+    }
+    for (final (missing, valid) in [
+      (null, true),
+      ('vmlinuz-0-rescue', false),
+      ('initramfs-0-rescue.img', false),
+    ]) {
+      test('rescue entry files are required too: missing=$missing', () async {
+        target.fedoraBls();
+        for (final name in ['vmlinuz-0-rescue', 'initramfs-0-rescue.img']) {
+          target.write('boot/$name', 'rescue');
+        }
+        target.write(
+          'boot/loader/entries/rescue.conf',
+          'title Rescue\nversion 0-rescue\nlinux /vmlinuz-0-rescue\n'
+              'initrd /initramfs-0-rescue.img\n'
+              'options root=UUID=$rootUuid ro rootflags=subvol=root\n',
+        );
+        if (missing != null) target.file('boot/$missing').deleteSync();
+        final result = await target.run(
+          postInstallBlsValidationScript,
+          args: [rootUuid],
+        );
+        expect(result.exitCode == 0, valid, reason: '${result.stderr}');
+      });
+    }
     for (final change in {
       'wrong version': ['version $fedoraBlsVersion', 'version wrong-version'],
-      'kernel file mismatch': [
-        '/root/boot/vmlinuz-$fedoraBlsVersion',
-        '/root/boot/wrong-kernel',
-      ],
+      'kernel file mismatch': ['/vmlinuz-$fedoraBlsVersion', '/wrong-kernel'],
       'wrong concrete initramfs': [
-        '/root/boot/initramfs-$fedoraBlsVersion.img',
-        '/root/boot/initramfs-wrong.img',
+        '/initramfs-$fedoraBlsVersion.img',
+        '/initramfs-wrong.img',
       ],
       'missing BLS initrd': [
-        'initrd /root/boot/initramfs-$fedoraBlsVersion.img '
+        'initrd /initramfs-$fedoraBlsVersion.img '
             r'$tuned_initrd',
         '',
       ],
-      'only tuned token': ['/root/boot/initramfs-$fedoraBlsVersion.img ', ''],
+      'only tuned token': ['/initramfs-$fedoraBlsVersion.img ', ''],
       'unknown symbolic token': [r'$tuned_initrd', r'$anything'],
       'unknown braced symbolic token': [r'$tuned_initrd', r'${tuned_initrd}'],
       'unresolved additional concrete initrd': [
         r'$tuned_initrd',
-        '/root/boot/missing-initrd',
+        '/missing-initrd',
       ],
       'wrong root UUID': ['root=UUID=$rootUuid', 'root=UUID=wrong'],
       'missing rootflags': ['rootflags=subvol=root', ''],
@@ -897,14 +1338,10 @@ void main() {
       'vmlinuz-$fedoraBlsVersion',
       'initramfs-$fedoraBlsVersion.img',
     ]) {
-      for (final prefix in [
-        '/root/boot/./',
-        '/root/boot/../boot/',
-        '/root/boot//',
-      ]) {
+      for (final prefix in ['/./', '/../boot/', '//']) {
         test('real Fedora BLS rejects unsafe path $prefix$name', () async {
           target.fedoraBls();
-          target.replace(fedoraBlsEntry, '/root/boot/$name', '$prefix$name');
+          target.replace(fedoraBlsEntry, '/$name', '$prefix$name');
           expect(
             (await target.run(
               postInstallBlsValidationScript,
@@ -922,11 +1359,7 @@ void main() {
           target
               .file('boot/$name')
               .copySync('${target.root.path}/boot/token/$name');
-          target.replace(
-            fedoraBlsEntry,
-            '/root/boot/$name',
-            '/root/token/$name',
-          );
+          target.replace(fedoraBlsEntry, '/$name', '/root/token/$name');
           expect(
             (await target.run(
               postInstallBlsValidationScript,
@@ -990,7 +1423,7 @@ void main() {
       expect(
         (await target.run(
           postInstallGrubStubValidationScript,
-          args: [rootUuid],
+          args: [bootUuid],
         )).exitCode,
         isNot(0),
       );
@@ -1090,20 +1523,78 @@ void main() {
         );
       });
     }
-    test('GRUB exact root prefix and redirect pass', () async {
+    test('BLS entry presence needs a regular .conf file', () async {
+      target.write('boot/loader/entries/presence-check.conf', 'title x\n');
+      expect((await target.run(postInstallBlsEntryPresenceCheck)).exitCode, 0);
+      final entries = Directory('${target.root.path}/boot/loader/entries');
+      final saved = Directory('${target.root.path}/saved-entries')
+        ..createSync();
+      for (final f in entries.listSync()) {
+        f.renameSync('${saved.path}/${f.uri.pathSegments.last}');
+      }
       expect(
-        (await target.run(
-          postInstallGrubStubValidationScript,
-          args: [rootUuid],
-        )).exitCode,
-        0,
+        (await target.run(postInstallBlsEntryPresenceCheck)).exitCode,
+        isNot(0),
+      );
+      Link('${entries.path}/link.conf').createSync(
+        '${saved.path}/${saved.listSync().first.uri.pathSegments.last}',
+      );
+      Directory('${entries.path}/dir.conf').createSync();
+      expect(
+        (await target.run(postInstallBlsEntryPresenceCheck)).exitCode,
+        isNot(0),
       );
     });
+    Future<int> stub() async => (await target.run(
+      postInstallGrubStubValidationScript,
+      args: [bootUuid],
+    )).exitCode;
+    test('the stock four-line stub passes, blank lines ignored', () async {
+      expect(await stub(), 0);
+      target.replace('boot/efi/EFI/fedora/grub.cfg', 'export ', '\nexport ');
+      expect(await stub(), 0);
+      target.file('boot/grub2/grub.cfg').deleteSync();
+      expect(await stub(), isNot(0));
+    });
+    for (final (name, text) in [
+      (
+        'R21 Btrfs prefix',
+        'search --no-floppy --fs-uuid --set=dev $rootUuid\n'
+            'set prefix=(\$dev)/root/boot/grub2\nexport prefix\n'
+            'configfile \$prefix/grub.cfg\n',
+      ),
+      (
+        'R24 ESP env_block',
+        'search --no-floppy --fs-uuid --set=ro_root $rootUuid\n'
+            'set prefix=(\$ro_root)/root/boot/grub2\nexport prefix\n'
+            'set env_block=/EFI/fedora/grubenv\nexport env_block\n'
+            'configfile \$prefix/grub.cfg\n',
+      ),
+    ]) {
+      test('the superseded stub is rejected: $name', () async {
+        target.write('boot/efi/EFI/fedora/grub.cfg', text);
+        expect(await stub(), isNot(0));
+      });
+    }
     for (final change in {
-      'wrong UUID': [rootUuid, 'wrong-uuid'],
-      'old prefix': ['/root/boot/grub2', '/@/boot/grub2'],
-      'wrong prefix': ['/root/boot/grub2', '/boot/grub2'],
+      'root UUID instead of /boot UUID': [bootUuid, rootUuid],
+      'wrong UUID': [bootUuid, 'wrong-uuid'],
+      'missing root-dev-only': ['--root-dev-only ', ''],
+      'ESP prefix': [r'($dev)/grub2', r'($root)/EFI/fedora'],
+      'boot directory prefix': [r'($dev)/grub2', r'($dev)/boot/grub2'],
+      'absolute redirect': [
+        r'configfile $prefix/grub.cfg',
+        r'configfile ($dev)/grub2/grub.cfg',
+      ],
       'missing redirect': [r'configfile $prefix/grub.cfg', ''],
+      'missing export': ['export \$prefix\n', ''],
+      'missing search': ['search --no-floppy', '#search --no-floppy'],
+      'duplicated export': ['export \$prefix\n', 'export \$prefix\n' * 2],
+      'set=root search': ['--set=dev', '--set=root'],
+      'added env_block': ['export ', 'set env_block=512+1\nexport '],
+      'added blsdir': ['export ', 'set blsdir=/loader/entries\nexport '],
+      'trailing space': ['export \$prefix\n', 'export \$prefix \n'],
+      'extra command': ['export \$prefix\n', 'export \$prefix\nload_env\n'],
     }.entries) {
       test('GRUB rejects ${change.key}', () async {
         target.replace(
@@ -1111,13 +1602,7 @@ void main() {
           change.value[0],
           change.value[1],
         );
-        expect(
-          (await target.run(
-            postInstallGrubStubValidationScript,
-            args: [rootUuid],
-          )).exitCode,
-          isNot(0),
-        );
+        expect(await stub(), isNot(0));
       });
     }
     test(

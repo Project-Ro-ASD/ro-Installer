@@ -4,10 +4,13 @@ import '../copy_progress.dart';
 import '../helper_protocol.dart';
 import '../../models/approved_full_disk_plan.dart';
 import '../../models/approved_free_space_plan.dart';
+import '../../models/detected_systems.dart';
+import '../../models/gpt_disk_snapshot.dart';
 import 'dart:convert';
 import '../command_runner.dart';
 import '../mount_session.dart';
 import '../install_localizer.dart';
+import 'selinux_relabel.dart';
 
 /// A started GPT worker can fail transiently while kernel partition nodes settle.
 final class FreeSpaceProbeNotReady implements Exception {
@@ -38,6 +41,8 @@ class StageContext {
     this.approvedPlan,
     this.approvedFreeSpacePlan,
     this.approvedManualPlan,
+    this.retainedSystems = const [],
+    this.bootMenuHidden = false,
   });
 
   /// Kurulum yapılandırma verisi (disk, storage layout, Installer UI language hint)
@@ -74,6 +79,20 @@ class StageContext {
   final ApprovedFullDiskPlan? approvedPlan;
   final ApprovedFreeSpacePlan? approvedFreeSpacePlan;
   final ApprovedManualPlan? approvedManualPlan;
+
+  /// Operating systems that survive this installation (helper-validated).
+  /// The backend always supplies this; the default only serves tests and the
+  /// helper-less automatic profile path, which retain nothing.
+  final List<DetectedSystem> retainedSystems;
+
+  /// Whether the boot menu may stay hidden (no retained or unknown systems).
+  final bool bootMenuHidden;
+
+  /// Set by stage 9; null while nothing was decided.
+  SelinuxRelabel? selinuxRelabel;
+
+  /// The full-disk table read back after partitioning; null until then.
+  GptDiskSnapshot? verifiedFullDiskLayout;
   CreatedManualLayout? _createdManualLayout;
   CreatedManualLayout? get createdManualLayout => _createdManualLayout;
   bool get reusesEsp => approvedManualPlan?.plan.esp.formatOnInstall == false;
@@ -205,6 +224,11 @@ class StageContext {
       ? _createdManualLayout!.rootPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.rootPath
+      : _fullPartition(3);
+  String get bootPartition => state['partitionMethod'] == 'manual'
+      ? _createdManualLayout!.bootPath
+      : state['partitionMethod'] == 'free_space'
+      ? _createdFreeSpaceLayout!.bootPath
       : _fullPartition(2);
   String get espPartition => state['partitionMethod'] == 'manual'
       ? _createdManualLayout!.espPath
@@ -222,7 +246,11 @@ class StageContext {
       approved.plan.snapshot.device.path,
       jsonEncode(approved.plan.snapshot.device.json),
       '--preserve-slots',
-      jsonEncode([approved.plan.espNumber, approved.plan.rootNumber]),
+      jsonEncode([
+        approved.plan.espNumber,
+        approved.plan.bootNumber,
+        approved.plan.rootNumber,
+      ]),
     ], timeout: timeout);
     if (!result.started || utf8.encode(result.stdout).length > 8192) {
       throw const FormatException('GPT verification failed');

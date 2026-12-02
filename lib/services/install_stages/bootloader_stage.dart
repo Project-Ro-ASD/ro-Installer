@@ -1,3 +1,6 @@
+import '../command_runner.dart';
+import 'kernel_install_config.dart';
+import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
@@ -10,8 +13,12 @@ while IFS="$(printf '\t')" read -r kver image; do
   echo "Preparing BLS entry for kernel: $kver"
   initrd="/boot/initramfs-$kver.img"
   [ -f "$initrd" ] && [ -s "$initrd" ] && [ -r "$initrd" ] && [ ! -L "$initrd" ] || exit 1
+  # BOOT_ROOT, not --boot-path: the option also demands the XBOOTLDR partition
+  # type, which /boot deliberately does not have. install.conf already says the
+  # same for later updates; the environment also outranks every drop-in, such as
+  # one in the live system's /run, before stage 8 has checked the result.
   # Fedora's dracut plugin skips regeneration when an initrd is supplied.
-  kernel-install add "$kver" "$image" "$initrd"
+  BOOT_ROOT=/boot kernel-install add "$kver" "$image" "$initrd"
   # Plugins may run depmod again with the inherited restrictive mask.
   # Only depmod gets 0022; kernel-install and all its other plugins keep 0077.
   (umask 022; exec depmod -a "$kver")
@@ -20,8 +27,119 @@ $candidates
 CANDIDATES
 ''';
 
-final bootloaderManualKernelInstallScript = bootloaderKernelInstallScript
-    .replaceAll('kernel-install add', 'kernel-install --boot-path=/boot add');
+const otherSystemsScriptPath = '/mnt/etc/grub.d/41_ro_other_systems';
+
+/// A regular file on the ext4 /boot, as on stock Fedora: GRUB, grub2-editenv and
+/// grub2-set-bootflag all read and write this one file. On Btrfs, Fedora's tools
+/// split it between the file and a raw block.
+const grubenvPath = '/boot/grub2/grubenv';
+
+/// rsync never copies the live environment; only a missing file is created, so
+/// an existing one keeps its keys. Runs in the target.
+const grubenvCreateScript = r'''
+set -e
+env=/boot/grub2/grubenv
+if [ -L "$env" ]; then rm -f -- "$env"; fi
+[ -e "$env" ] || grub2-editenv "$env" create
+[ -f "$env" ] && [ ! -L "$env" ]
+''';
+
+/// Regular file, exactly 1024 bytes, GRUB's signature line. Runs on the live
+/// system against the mounted target.
+const grubenvFileCheck =
+    'set -e; env=/mnt$grubenvPath; '
+    r'[ -f "$env" ] && [ ! -L "$env" ]; '
+    r'[ "$(stat -c %s "$env")" = 1024 ]; '
+    r'[ "$(head -n 1 "$env")" = "# GRUB Environment Block" ]';
+
+/// [boot] is the approved /boot partition: it must be mounted as ext4, whole.
+bool isApprovedBootMount(CommandResult result, String boot) {
+  final fields = result.stdout.trim().split(RegExp(r'\s+'));
+  return result.started &&
+      result.exitCode == 0 &&
+      fields.length == 3 &&
+      fields[0] == boot &&
+      fields[1] == 'ext4' &&
+      fields[2] == '/';
+}
+
+const bootMountQuery = [
+  '-rn',
+  '-o',
+  'SOURCE,FSTYPE,FSROOT',
+  '--mountpoint',
+  '/mnt/boot',
+];
+
+final _savedEntryPattern = RegExp(r'^[A-Za-z0-9._:+-]{1,200}$');
+final _controlChars = RegExp(r'[\x00-\x1f\x7f]');
+
+/// Checks `grub2-editenv - list` output. Required: `boot_success=1` and, iff
+/// [hidden], `menu_auto_hide=1`. Optional Fedora keys: `saved_entry`,
+/// `boot_indeterminate`, `kernelopts`. `env_block` and `blsdir` belong to a
+/// Btrfs /boot; they and every other key fail.
+/// Returns the failure message, or null when it passes.
+String? grubenvListProblem(String output, {required bool hidden}) {
+  final lines = output
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+  for (final key in ['env_block', 'blsdir']) {
+    if (lines.any((l) => l.startsWith('$key='))) {
+      return 'grubenv $key içeriyor; /boot ayrı ext4 bölümü gibi görünmüyor.';
+    }
+  }
+  final values = <String, String>{};
+  for (final line in lines) {
+    final eq = line.indexOf('=');
+    if (eq <= 0 || values.containsKey(line.substring(0, eq))) {
+      return 'grubenv içinde geçersiz satır var.';
+    }
+    values[line.substring(0, eq)] = line.substring(eq + 1);
+  }
+  if (values['boot_success'] != '1') {
+    return 'grubenv içinde boot_success=1 eksik.';
+  }
+  if (hidden && values['menu_auto_hide'] != '1') {
+    return 'Gizli menü için grubenv menu_auto_hide=1 eksik.';
+  }
+  if (!hidden && values.containsKey('menu_auto_hide')) {
+    return 'Görünür menüde grubenv menu_auto_hide içermemeli.';
+  }
+  final saved = values['saved_entry'];
+  if (saved != null && !_savedEntryPattern.hasMatch(saved)) {
+    return 'grubenv saved_entry değeri güvenli değil.';
+  }
+  final indeterminate = values['boot_indeterminate'];
+  if (indeterminate != null && !{'0', '1', '2'}.contains(indeterminate)) {
+    return 'grubenv boot_indeterminate değeri geçersiz.';
+  }
+  final kernelopts = values['kernelopts'];
+  if (kernelopts != null &&
+      (kernelopts.isEmpty || _controlChars.hasMatch(kernelopts))) {
+    return 'grubenv kernelopts değeri geçersiz.';
+  }
+  const allowed = {
+    'boot_success',
+    'menu_auto_hide',
+    'saved_entry',
+    'boot_indeterminate',
+    'kernelopts',
+  };
+  if (values.keys.any((k) => !allowed.contains(k))) {
+    return 'grubenv içinde beklenmeyen anahtar var.';
+  }
+  return null;
+}
+
+/// Fedora menu auto-hide and boot-success pieces the hidden/visible menu needs.
+const bootMenuPrerequisites = [
+  '/mnt/etc/grub.d/12_menu_auto_hide',
+  '/mnt/etc/grub.d/10_reset_boot_success',
+  '/mnt/usr/bin/grub2-editenv',
+  '/mnt/usr/lib/systemd/user/grub-boot-success.timer',
+];
 
 const bootloaderDracutScript =
     'set -e\n$preparedKernelDiscoveryScript'
@@ -44,7 +162,9 @@ CANDIDATES
 /// - /etc/default/grub dosyasını temiz bir şekilde yazar
 /// - dracut ile initramfs imajlarını yeniden oluşturur (grub'dan ÖNCE)
 /// - kernel-install ile BLS girdilerini üretir
-/// - ESP üzerindeki grub.cfg stub dosyasını /boot/grub2/grub.cfg'ye yönlendirir
+/// - korunan diğer sistemler için sabit chainload girdileri yazar (41_ro_other_systems)
+/// - ESP üzerindeki grub.cfg stub dosyasını ext4 /boot'taki grub2/grub.cfg'ye yönlendirir
+/// - /boot/grub2/grubenv dosyasına menü anahtarlarını yazar (menü gizli/görünür)
 /// - UEFI firmware kaydını shimx64.efi'ye yazar
 /// - grub2-mkconfig ile grub.cfg üretir
 ///
@@ -57,6 +177,17 @@ class BootloaderStage {
   Future<StageResult> execute(StageContext ctx) async {
     if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
       return StageResult.fail('EFI yazı koruması geçersiz.');
+    }
+    if (ctx.bootMenuHidden && ctx.retainedSystems.isNotEmpty) {
+      return StageResult.fail(
+        'Boot menu cannot be hidden while other systems are retained.',
+      );
+    }
+    final String otherSystemsScript;
+    try {
+      otherSystemsScript = renderOtherSystemsScript(ctx.retainedSystems);
+    } on ArgumentError {
+      return StageResult.fail('Retained system entries are invalid.');
     }
     if (!ctx.usesStandardStorage) {
       return StageResult.fail(
@@ -71,21 +202,16 @@ class BootloaderStage {
         '--mountpoint',
         '/mnt',
       ]);
-      final separateBoot = await ctx.commandRunner.run('findmnt', [
-        '-rn',
-        '--mountpoint',
-        '/mnt/boot',
-      ]);
+      final bootMount = await ctx.commandRunner.run('findmnt', bootMountQuery);
       final rootFields = rootMount.stdout.trim().split(RegExp(r'\s+'));
       if (!rootMount.started ||
           rootMount.exitCode != 0 ||
           (rootFields.length != 2 ||
               rootFields[0] != 'btrfs' ||
               rootFields[1] != '/root') ||
-          !separateBoot.started ||
-          separateBoot.exitCode != 1) {
+          !isApprovedBootMount(bootMount, ctx.bootPartition)) {
         return StageResult.fail(
-          'Bootloader requires root subvolume root and no separate /boot mount.',
+          'Bootloader requires root subvolume root and the approved ext4 /boot.',
         );
       }
     }
@@ -114,10 +240,8 @@ class BootloaderStage {
         return StageResult.fail('EFI bölümü /mnt/boot/efi\'ye bağlı değil.');
       }
     }
-    if (const ['free_space', 'manual'].contains(ctx.state['partitionMethod']) &&
-        !ctx.isMock &&
-        efiCheckResult.stdout.trim() != ctx.espPartition) {
-      return StageResult.fail('EFI kaynağı onaylanan yeni bölümle eşleşmiyor.');
+    if (!ctx.isMock && efiCheckResult.stdout.trim() != ctx.espPartition) {
+      return StageResult.fail('EFI kaynağı onaylanan bölümle eşleşmiyor.');
     }
     ctx.log('EFI doğrulandı: ${efiCheckResult.stdout.trim()} → /mnt/boot/efi');
 
@@ -137,6 +261,22 @@ class BootloaderStage {
     if ((!uuidResult.started || uuidResult.exitCode != 0 || rootUuid.isEmpty) &&
         !ctx.isMock) {
       return StageResult.fail('Root bölümü UUID tespiti başarısız.');
+    }
+    final bootUuidResult = await ctx.commandRunner.run('findmnt', [
+      '-rn',
+      '-o',
+      'UUID',
+      '--mountpoint',
+      '/mnt/boot',
+    ]);
+    final bootUuid = ctx.isMock ? '5678-ef01' : bootUuidResult.stdout.trim();
+    if (!ctx.isMock &&
+        (!bootUuidResult.started ||
+            bootUuidResult.exitCode != 0 ||
+            !RegExp(
+              r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+            ).hasMatch(bootUuid))) {
+      return StageResult.fail('/boot bölümü UUID tespiti başarısız.');
     }
     final cmdlineUuid = ctx.isMock ? '1234-abcd' : rootUuid;
     final cmdlineWrite = await _requireCommand(ctx, 'sh', [
@@ -165,11 +305,25 @@ GRUB_TERMINAL_OUTPUT="console"
 GRUB_CMDLINE_LINUX="rhgb quiet"
 GRUB_DISABLE_RECOVERY="true"
 GRUB_ENABLE_BLSCFG=true
-GRUB_DISABLE_OS_PROBER=${ctx.state['partitionMethod'] != 'full' ? 'true' : 'false'}
+GRUB_DISABLE_OS_PROBER=true
 EOF
       ''',
     ], '/etc/default/grub yazılamadı.');
     if (grubDefaultsWrite != null) return grubDefaultsWrite;
+
+    for (final path in bootMenuPrerequisites) {
+      final missing = await _requireCommand(ctx, 'test', [
+        '-f',
+        path,
+      ], 'Önyükleme menüsü bileşeni eksik: $path');
+      if (missing != null) return missing;
+    }
+
+    // Static chainload entries for retained systems; os-prober stays disabled.
+    final otherSystemsWrite = ctx.retainedSystems.isEmpty
+        ? await _removeOtherSystemsScript(ctx)
+        : await _writeOtherSystemsScript(ctx, otherSystemsScript);
+    if (otherSystemsWrite != null) return otherSystemsWrite;
 
     // ── 7.3: Initramfs Yeniden Oluşturma (Dracut) — GRUB'DAN ÖNCE ──
     ctx.progress(
@@ -194,14 +348,29 @@ EOF
       'Bootloader girişleri oluşturuluyor (BLS)...',
     );
 
+    // kernel-install writes saved_entry into it.
+    final grubenvSetup = await _requireCommand(ctx, 'chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      grubenvCreateScript,
+    ], '$grubenvPath oluşturulamadı.');
+    if (grubenvSetup != null) return grubenvSetup;
+
+    final kernelInstallConfig = await _requireCommand(ctx, 'chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      kernelInstallConfigScript,
+    ], '/etc/kernel/install.conf yazılamadı.');
+    if (kernelInstallConfig != null) return kernelInstallConfig;
+
     // Prepare every complete kernel supplied by Compose without selecting a channel.
     final kernelInstallResult = await _requireCommand(ctx, 'chroot', [
       '/mnt',
       'sh',
       '-c',
-      ctx.approvedManualPlan != null
-          ? bootloaderManualKernelInstallScript
-          : bootloaderKernelInstallScript,
+      bootloaderKernelInstallScript,
     ], 'kernel-install başarısız oldu.');
     if (kernelInstallResult != null) return kernelInstallResult;
 
@@ -224,16 +393,17 @@ EOF
     ], 'grubx64.efi ESP üzerinde bulunamadı.');
     if (failure != null) return failure;
 
-    final prefixUuid = cmdlineUuid;
-
+    if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
+      return StageResult.fail('EFI yazı koruması geçersiz.');
+    }
+    // Fedora's stock stub (grub2 gen_grub_cfgstub / Anaconda), unchanged.
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       '''
 cat > /mnt/boot/efi/EFI/fedora/grub.cfg << 'EOF'
-search --no-floppy --fs-uuid --set=dev $prefixUuid
-set prefix=(\$dev)/root/boot/grub2
-
-export prefix
+search --no-floppy --root-dev-only --fs-uuid --set=dev $bootUuid
+set prefix=(\$dev)/grub2
+export \$prefix
 configfile \$prefix/grub.cfg
 EOF
       ''',
@@ -256,6 +426,32 @@ EOF
     ], 'grub2-mkconfig başarısız oldu.');
     if (grubMkconfigResult != null) return grubMkconfigResult;
     ctx.log('✓ GRUB konfigürasyonu üretildi.');
+
+    if (!ctx.isMock) {
+      final cfg = await ctx.commandRunner.run('cat', [
+        '/mnt/boot/grub2/grub.cfg',
+      ]);
+      if (!cfg.started || cfg.exitCode != 0) {
+        return StageResult.fail('Üretilen grub.cfg okunamadı.');
+      }
+      final errors = verifyOtherSystemsInGrubCfg(
+        cfg.stdout,
+        ctx.retainedSystems,
+      );
+      if (errors.isNotEmpty) {
+        for (final error in errors) {
+          ctx.log('HATA: $error');
+        }
+        return StageResult.fail(
+          'grub.cfg diğer sistem girdileri doğrulanamadı.',
+        );
+      }
+    }
+
+    // Written after grub2-mkconfig (which exports GRUB_GRUBENV_UPDATE=yes) so
+    // the strict key check below reflects the final environment block.
+    final grubenvResult = await _writeGrubenv(ctx);
+    if (grubenvResult != null) return grubenvResult;
 
     // ── 7.7: EFI firmware boot kaydı ──
     ctx.progress(
@@ -304,6 +500,78 @@ EOF
     return StageResult.ok(
       ctx.t('stage_result_bootloader_done', 'Bootloader kurulumu tamamlandı.'),
     );
+  }
+
+  Future<StageResult?> _writeOtherSystemsScript(
+    StageContext ctx,
+    String script,
+  ) async {
+    final write = await _requireCommand(ctx, 'sh', [
+      '-c',
+      "cat > $otherSystemsScriptPath << 'RO_OTHER_SYSTEMS_EOF'\n"
+          '${script}RO_OTHER_SYSTEMS_EOF\n',
+    ], 'Diğer sistemler menü betiği yazılamadı.');
+    if (write != null) return write;
+    return _requireCommand(ctx, 'chmod', [
+      '0755',
+      otherSystemsScriptPath,
+    ], 'Diğer sistemler menü betiği çalıştırılabilir yapılamadı.');
+  }
+
+  Future<StageResult?> _removeOtherSystemsScript(StageContext ctx) async {
+    final remove = await _requireCommand(ctx, 'rm', [
+      '-f',
+      otherSystemsScriptPath,
+    ], 'Eski diğer sistemler menü betiği silinemedi.');
+    if (remove != null) return remove;
+    return _requireCommand(ctx, 'sh', [
+      '-c',
+      '[ ! -e $otherSystemsScriptPath ] && [ ! -L $otherSystemsScriptPath ]',
+    ], 'Eski diğer sistemler menü betiği hâlâ mevcut.');
+  }
+
+  Future<StageResult?> _writeGrubenv(StageContext ctx) async {
+    for (final args in [
+      ['set', 'boot_success=1'],
+      if (ctx.bootMenuHidden)
+        ['set', 'menu_auto_hide=1']
+      else
+        ['unset', 'menu_auto_hide'],
+    ]) {
+      final failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'grub2-editenv',
+        '-',
+        ...args,
+      ], 'grubenv yazılamadı.');
+      if (failure != null) return failure;
+    }
+    final file = await _requireCommand(ctx, 'sh', [
+      '-c',
+      grubenvFileCheck,
+    ], '$grubenvPath geçerli bir GRUB ortam dosyası değil.');
+    if (file != null) return file;
+    if (ctx.isMock) return null;
+
+    final list = await ctx.commandRunner.run('chroot', [
+      '/mnt',
+      'grub2-editenv',
+      '-',
+      'list',
+    ]);
+    if (!list.started || list.exitCode != 0) {
+      return StageResult.fail('grubenv okunamadı.');
+    }
+    final problem = grubenvListProblem(list.stdout, hidden: ctx.bootMenuHidden);
+    if (problem != null) {
+      ctx.log('HATA: $problem');
+      return StageResult.fail(problem);
+    }
+    ctx.log(
+      '✓ grubenv hazır (menü: '
+      '${ctx.bootMenuHidden ? 'gizli' : 'görünür'}).',
+    );
+    return null;
   }
 
   Future<StageResult?> _requireCommand(

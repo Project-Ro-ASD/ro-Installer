@@ -168,11 +168,19 @@ void main() {
       expect(graph.commandNames, isNot(contains('swapoff')));
     },
   );
-  for (final fault in ['efi-mount', 'main', 'efi', 'bootloader', 'exception']) {
+  for (final fault in [
+    'boot-mount',
+    'efi-mount',
+    'main',
+    'efi',
+    'bootloader',
+    'exception',
+  ]) {
     test(
       '$fault failure preserves original error and cleans owned resources',
       () async {
         final graph = PipelineGraph()..fault = fault;
+        if (fault == 'boot-mount') graph.failedMountTargets.add('/mnt/boot');
         if (fault == 'efi-mount') graph.failedMountTargets.add('/mnt/boot/efi');
         if (fault == 'bootloader') {
           graph.addResponse('chroot', [
@@ -200,7 +208,7 @@ void main() {
           service.lastOutcome!.primaryFailure,
           fault == 'exception'
               ? 'INSTALL_EXCEPTION'
-              : 'STAGE_${fault == 'efi-mount'
+              : 'STAGE_${fault.endsWith('-mount')
                     ? 4
                     : fault == 'bootloader'
                     ? 7

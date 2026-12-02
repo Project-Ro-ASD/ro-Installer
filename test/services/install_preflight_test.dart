@@ -199,6 +199,9 @@ void main() {
       noMutations(f);
     },
   );
+  test('missing mkfs.ext4 is a missing required tool', () {
+    expect(InstallPreflight.tools, contains('mkfs.ext4'));
+  });
   test('missing both GPT tools fails read-only', () async {
     final f = healthy()
       ..addResponse('sh', [

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "layoutVersion": 1,
+  "layoutVersion": 2,
   "device": {
     "path": "/dev/vda",
     "majorMinor": "252:0",
@@ -10,6 +10,8 @@
   "partitionTable": "gpt",
   "espBytes": 536870912,
   "espFileSystem": "fat32",
+  "bootBytes": 2147483648,
+  "bootFileSystem": "ext4",
   "diskSwap": false,
   "subvolumes": {
     "root": "/",
@@ -35,6 +37,11 @@
         "destructive": true
       },
       {
+        "type": "create_boot",
+        "target": "/dev/vda",
+        "destructive": true
+      },
+      {
         "type": "create_btrfs_root",
         "target": "/dev/vda",
         "destructive": true
@@ -45,8 +52,13 @@
         "destructive": true
       },
       {
-        "type": "format_btrfs_root",
+        "type": "format_boot",
         "target": "/dev/vda2",
+        "destructive": true
+      },
+      {
+        "type": "format_btrfs_root",
+        "target": "/dev/vda3",
         "destructive": true
       }
     ],
@@ -62,6 +74,11 @@
         "destructive": true
       },
       {
+        "type": "create_boot",
+        "target": "/dev/vda",
+        "destructive": true
+      },
+      {
         "type": "create_btrfs_root",
         "target": "/dev/vda",
         "destructive": true
@@ -72,8 +89,13 @@
         "destructive": true
       },
       {
-        "type": "format_btrfs_root",
+        "type": "format_boot",
         "target": "/dev/vda2",
+        "destructive": true
+      },
+      {
+        "type": "format_btrfs_root",
+        "target": "/dev/vda3",
         "destructive": true
       }
     ]

@@ -3,6 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
@@ -41,6 +43,64 @@ class BudgetTests(unittest.TestCase):
                 if fault=='missing':(path/'grubx64.efi').unlink()
                 if fault=='empty':(path/'grubx64.efi').write_bytes(b'')
                 with self.assertRaises(ValueError):worker.source_budget(str(path),4096)
+
+    def namespaced(self, body):
+        # Own user + mount namespace: real mounts, nothing outside is touched.
+        script='''
+import sys
+sys.path.insert(0, sys.argv[1])
+import os, subprocess
+from pathlib import Path
+from manual_probe_test import worker
+base=Path(sys.argv[2])
+def mount(*argv): subprocess.run(['mount',*map(str,argv)],check=True)
+def fill(path):
+    path.mkdir(parents=True)
+    (path/'shimx64.efi').write_bytes(b's'*4097); (path/'grubx64.efi').write_bytes(b'g'*1024)
+    return path
+'''+body
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as td:
+            probe=subprocess.run(['unshare','-Urm','mount','-t','tmpfs','tmpfs',td],capture_output=True)
+            if probe.returncode:self.skipTest('no unprivileged mount namespace')
+            done=subprocess.run(['unshare','-Urm',sys.executable,'-B','-c',script,str(Path(__file__).parent),td],
+                                capture_output=True,text=True)
+            self.assertEqual(done.returncode,0,done.stderr)
+            return done.stdout.split()
+
+    def test_overlay_files_on_another_device_number_are_not_a_mount_boundary(self):
+        # The live root: lower and upper layer on different filesystems.
+        words=self.namespaced('''
+lower=fill(base/'lower'/'fedora').parent
+(lower/'fedora'/'fonts').mkdir(); (lower/'fedora'/'fonts'/'font.pf2').write_bytes(b'f')
+for name in ('rw','merged'): (base/name).mkdir()
+mount('-t','tmpfs','tmpfs',base/'rw')
+for name in ('upper','work'): (base/'rw'/name).mkdir()
+mount('-t','overlay','overlay','-o',f'lowerdir={lower},upperdir={base}/rw/upper,workdir={base}/rw/work',base/'merged')
+tree=base/'merged'/'fedora'
+print(os.stat(tree).st_dev==os.stat(tree/'shimx64.efi').st_dev, worker.source_budget(str(tree),4096)['fileCount'])
+''')
+        self.assertEqual(words[1],'3')
+        if words[0]=='True':self.skipTest('this kernel reports one device number')
+
+    def test_mounted_file_or_directory_inside_the_source_is_refused(self):
+        # Same filesystem and device number: only the mount differs.
+        words=self.namespaced('''
+tree=fill(base/'source'); (tree/'fonts').mkdir(); outside=base/'outside'; outside.mkdir()
+(outside/'other.efi').write_bytes(b'o')
+for target,origin in ((tree/'fonts',outside),(tree/'grubx64.efi',outside/'other.efi')):
+    worker.source_budget(str(tree),4096)
+    mount('--bind',origin,target)
+    try: worker.source_budget(str(tree),4096); print('accepted')
+    except ValueError as error: print('refused' if 'mount boundary' in str(error) else error)
+    subprocess.run(['umount',str(target)],check=True)
+''')
+        self.assertEqual(words,['refused','refused'])
+
+    def test_unreadable_mount_identity_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=source(Path(td)/'source')
+            with mock.patch.object(worker,'mount_id',side_effect=ValueError('x')),self.assertRaises(ValueError):
+                worker.source_budget(str(path),4096)
 
     def test_depth_byte_and_allocation_bounds_fail_closed(self):
         for cluster in [True,0,511,513,2097152]:

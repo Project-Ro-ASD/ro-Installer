@@ -18,6 +18,19 @@ import zlib
 MAX_BYTES = 9007199254740991
 MAX_PARTITIONS = 32
 MAX_JSON = 7168
+LAYOUT_VERSION = 2  # 1 was the layout without a separate /boot.
+ESP_BYTES = 512 * 1048576
+BOOT_BYTES = 2 * 1024**3
+MIN_ROOT_BYTES = 40 * 1024**3
+ESP_TYPE = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+LINUX_TYPE = '0fc63daf-8483-4772-8e79-3d69d8477de4'
+# Slots are always allocated in this order. Roles are told apart by number and
+# range, never by type: /boot and / share the plain Linux filesystem type.
+ROLES = ('esp', 'boot', 'root')
+ROLE_TYPES = {'esp': ESP_TYPE, 'boot': LINUX_TYPE, 'root': LINUX_TYPE}
+ROLE_FILESYSTEMS = {'esp': 'fat32', 'boot': 'ext4', 'root': 'btrfs'}
+ROLE_MOUNTS = {'esp': '/boot/efi', 'boot': '/boot', 'root': '/'}
+ROLE_MINIMUMS = {'esp': ESP_BYTES, 'boot': BOOT_BYTES, 'root': MIN_ROOT_BYTES}
 HEADER = struct.Struct('<8sIIIIQQQQ16sQIII')
 SNAPSHOT_KEYS = {'schemaVersion','device','logicalSectorBytes','firstUsableSector','lastUsableSector',
                  'entryCount','entryBytes','primaryEntriesLba','backupEntriesLba','diskGuid','tableFingerprint','partitions'}
@@ -96,7 +109,8 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, ntfs_layout=None
     occupied=[r for r in records if any(r)]
     if (mbr[510:512]!=b'\x55\xaa' or any(mbr[512:]) or len(occupied)!=1
             or occupied[0][4]!=0xee or occupied[0][0] not in (0,0x80)
-            or struct.unpack_from('<II',occupied[0],8)!=(1,min(total-1,0xffffffff))):
+            # Windows writes 0xffffffff for any disk size; UEFI asks for the disk's.
+            or struct.unpack_from('<II',occupied[0],8) not in ((1,min(total-1,0xffffffff)),(1,0xffffffff))):
         raise ValueError('Protective MBR required; hybrid layouts unsupported')
     def header(lba,alternate):
         raw=exact(lba*sector,sector);h=HEADER.unpack_from(raw)
@@ -136,17 +150,28 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, ntfs_layout=None
             raise ValueError('Conflicting GPT preservation policies')
         return _ntfs_preservation(snapshot, (mbr, ph, p_array, b_array, bh), ntfs_layout)
     if preserve_slots is None:return snapshot
-    if (not isinstance(preserve_slots,list) or len(preserve_slots)>2
+    if (not isinstance(preserve_slots,list) or len(preserve_slots)>len(ROLES)
             or any(type(n) is not int or not 1<=n<=count for n in preserve_slots) or len(set(preserve_slots))!=len(preserve_slots)):
         raise ValueError('Invalid preservation slots')
     masked=[]
     for raw in (mbr,ph,p_array,b_array,bh):masked.append(bytearray(raw))
+    _canonical_pmbr(masked[0],sector,device['size'])
     for raw in (masked[1],masked[4]):raw[16:20]=bytes(4);raw[88:92]=bytes(4)
     for raw in (masked[2],masked[3]):
         for n in preserve_slots:raw[(n-1)*entry:n*entry]=bytes(entry)
     proof=hashlib.sha256(b'ro-gpt-preservation-v1\0'+struct.pack('<QQQQ',device['size'],sector,p_lba,b_lba))
     for raw in masked:proof.update(struct.pack('<Q',len(raw)));proof.update(raw)
     return {'snapshot':snapshot,'preservationFingerprint':proof.hexdigest()}
+
+
+def _canonical_pmbr(raw, sector, size):
+    """Windows writes 0xffffffff as the protective size and its own CHS values;
+    sfdisk rewrites both when it adds partitions. They describe the same
+    table (GPT ignores CHS), so the proofs see one canonical form."""
+    raw[447:450] = bytes(3)  # Start CHS.
+    raw[451:454] = bytes(3)  # End CHS.
+    if struct.unpack_from('<I', raw, 458)[0] == 0xffffffff:
+        struct.pack_into('<I', raw, 458, min(size // sector - 1, 0xffffffff))
 
 
 def _unique_ntfs_fields(pairs):
@@ -181,6 +206,7 @@ def _ntfs_preservation(snapshot, metadata, layout):
                                   or rows[root]['attributesHex'] != '0000000000000000')):
         raise ValueError('Unsupported NTFS preservation binding')
     masked = [bytearray(raw) for raw in metadata]
+    _canonical_pmbr(masked[0], snapshot['logicalSectorBytes'], snapshot['device']['size'])
     for raw in (masked[1], masked[4]):
         raw[16:20] = bytes(4)  # Header CRC.
         raw[88:92] = bytes(4)  # Entry-array CRC.
@@ -223,15 +249,17 @@ def compact_plan(snapshot, selected):
         cursor=part['endSector']+1
     if cursor<=s['lastUsableSector']:gaps.append((cursor,s['lastUsableSector']))
     if (start,end) not in gaps:raise ValueError('Selected extent is not a current maximal gap')
-    used={p['number'] for p in s['partitions']};slots=[n for n in range(1,s['entryCount']+1) if n not in used][:2]
-    if len(slots)!=2:raise ValueError('Two GPT slots required')
+    used={p['number'] for p in s['partitions']};slots=[n for n in range(1,s['entryCount']+1) if n not in used][:len(ROLES)]
+    if len(slots)!=len(ROLES):raise ValueError('Three GPT slots required')
     sector=s['logicalSectorBytes'];align=1048576//sector;esp_start=(start+align-1)//align*align
-    esp_end=esp_start+512*1048576//sector-1;root_start=esp_end+1;root_end=(end+1)//align*align-1
-    if root_start>root_end or (root_end-root_start+1)*sector<40*1024**3:raise ValueError('Aligned extent below safety floor')
-    return {'schemaVersion':1,'mode':'free_space','device':dict(s['device']),'tableFingerprint':s['tableFingerprint'],
+    esp_end=esp_start+ESP_BYTES//sector-1;boot_start=esp_end+1;boot_end=boot_start+BOOT_BYTES//sector-1
+    root_start=boot_end+1;root_end=(end+1)//align*align-1
+    if root_start>root_end or (root_end-root_start+1)*sector<MIN_ROOT_BYTES:raise ValueError('Aligned extent below safety floor')
+    return {'schemaVersion':1,'layoutVersion':LAYOUT_VERSION,'mode':'free_space','device':dict(s['device']),'tableFingerprint':s['tableFingerprint'],
             'selectedExtent':dict(selected),'fileSystem':'btrfs','diskSwap':False,
             'esp':{'number':slots[0],'startSector':esp_start,'endSector':esp_end},
-            'root':{'number':slots[1],'startSector':root_start,'endSector':root_end}}
+            'boot':{'number':slots[1],'startSector':boot_start,'endSector':boot_end},
+            'root':{'number':slots[2],'startSector':root_start,'endSector':root_end}}
 
 
 def ntfs_shrink_plan(proposal):
@@ -461,25 +489,24 @@ def manual_choice(value):
 
 
 def manual_intent_choices(value, expected):
-    if (not isinstance(value,dict) or set(value)!={'schemaVersion','layoutVersion','mode','device','tableFingerprint','fileSystem','diskSwap','subvolumes','esp','root'}
+    if (not isinstance(value,dict) or set(value)!={'schemaVersion','layoutVersion','mode','device','tableFingerprint','fileSystem','diskSwap','subvolumes',*ROLES}
             or type(value['schemaVersion']) is not int or value['schemaVersion']!=1
-            or type(value['layoutVersion']) is not int or value['layoutVersion']!=1
+            or type(value['layoutVersion']) is not int or value['layoutVersion']!=LAYOUT_VERSION
             or value['mode']!='manual' or value['fileSystem']!='btrfs' or value['diskSwap'] is not False
             or identity(value['device'])!=identity(expected)
             or not isinstance(value['tableFingerprint'],str) or not re.fullmatch('[0-9a-f]{64}',value['tableFingerprint'])
             or value['subvolumes']!={'root':'/','home':'/home','var_log':'/var/log','var_cache':'/var/cache','var_tmp':'/var/tmp'}):
         raise ValueError('Invalid manual intent')
     choices={}
-    for role in ('esp','root'):
+    for role in ROLES:
         row=value[role]
         fields={'source','number','startSector','endSector','typeGuid','fileSystem','mountPoint','formatOnInstall'}
         if not isinstance(row,dict):raise ValueError('Invalid manual binding')
         if row.get('source')=='existing':fields|={'partitionGuid','attributesHex'}
         if set(row)!=fields or type(row['formatOnInstall']) is not bool:raise ValueError('Invalid manual binding')
         integer(row['number'],1,4096);start=integer(row['startSector'],0,MAX_BYTES);integer(row['endSector'],start,MAX_BYTES)
-        if (row['typeGuid']!=('c12a7328-f81f-11d2-ba4b-00a0c93ec93b' if role=='esp' else '0fc63daf-8483-4772-8e79-3d69d8477de4')
-                or row['fileSystem']!=('fat32' if role=='esp' else 'btrfs') or row['mountPoint']!=('/boot/efi' if role=='esp' else '/')
-                or (role=='root' or row['source']=='create') and row['formatOnInstall'] is not True):
+        if (row['typeGuid']!=ROLE_TYPES[role] or row['fileSystem']!=ROLE_FILESYSTEMS[role] or row['mountPoint']!=ROLE_MOUNTS[role]
+                or (role!='esp' or row['source']=='create') and row['formatOnInstall'] is not True):
             raise ValueError('Unsupported manual binding')
         if row['source']=='existing':
             guid(row['partitionGuid'])
@@ -492,11 +519,11 @@ def manual_intent_choices(value, expected):
 
 def manual_plan(snapshot, choices):
     s = normalize_snapshot(snapshot)
-    if not isinstance(choices, dict) or set(choices) != {'esp', 'root'}:
-        raise ValueError('Exactly two manual roles required')
-    choices = {role: manual_choice(choices[role]) for role in ('esp', 'root')}
-    if choices['root'].get('formatOnInstall', True) is not True:
-        raise ValueError('Root must be formatted')
+    if not isinstance(choices, dict) or set(choices) != set(ROLES):
+        raise ValueError('Exactly three manual roles required')
+    choices = {role: manual_choice(choices[role]) for role in ROLES}
+    if any(choices[role].get('formatOnInstall', True) is not True for role in ('boot', 'root')):
+        raise ValueError('Boot and root must be formatted')
     additions = sum(c['source'] == 'create' for c in choices.values())
     if len(s['partitions']) + additions > MAX_PARTITIONS:
         raise ValueError('Manual inventory exceeds probe limit')
@@ -508,15 +535,14 @@ def manual_plan(snapshot, choices):
         cursor = p['endSector'] + 1
     if cursor <= s['lastUsableSector']:
         gaps.append((cursor, s['lastUsableSector']))
-    result = {'schemaVersion': 1, 'layoutVersion': 1, 'mode': 'manual',
+    result = {'schemaVersion': 1, 'layoutVersion': LAYOUT_VERSION, 'mode': 'manual',
               'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
               'fileSystem': 'btrfs', 'diskSwap': False,
               'subvolumes': {'root': '/', 'home': '/home', 'var_log': '/var/log',
                             'var_cache': '/var/cache', 'var_tmp': '/var/tmp'}}
-    for role in ('esp', 'root'):
+    for role in ROLES:
         choice = choices[role]
-        type_guid = ('c12a7328-f81f-11d2-ba4b-00a0c93ec93b' if role == 'esp'
-                     else '0fc63daf-8483-4772-8e79-3d69d8477de4')
+        type_guid = ROLE_TYPES[role]
         part = None
         if choice['source'] == 'existing':
             rows = [p for p in s['partitions'] if p['number'] == choice['number']]
@@ -536,19 +562,20 @@ def manual_plan(snapshot, choices):
             if number is None:
                 raise ValueError('No unused GPT slot')
             used.add(number)
-        minimum = 512 * 1048576 if role == 'esp' else 40 * 1024**3
-        if (end - start + 1) * s['logicalSectorBytes'] < minimum:
+        if (end - start + 1) * s['logicalSectorBytes'] < ROLE_MINIMUMS[role]:
             raise ValueError('Manual role below safety floor')
         binding = {'source': choice['source'], 'number': number, 'startSector': start,
                    'endSector': end, 'typeGuid': type_guid,
-                   'fileSystem': 'fat32' if role == 'esp' else 'btrfs',
-                   'mountPoint': '/boot/efi' if role == 'esp' else '/',
+                   'fileSystem': ROLE_FILESYSTEMS[role],
+                   'mountPoint': ROLE_MOUNTS[role],
                    'formatOnInstall': choice.get('formatOnInstall', True)}
         if part is not None:
             binding.update(partitionGuid=part['partitionGuid'], attributesHex=part['attributesHex'])
         result[role] = binding
-    a, b = result['esp'], result['root']
-    if a['number'] == b['number'] or a['startSector'] <= b['endSector'] and b['startSector'] <= a['endSector']:
+    if len({result[role]['number'] for role in ROLES}) != len(ROLES):
+        raise ValueError('One partition cannot serve two roles')
+    ranges = sorted((result[role]['startSector'], result[role]['endSector']) for role in ROLES)
+    if any(b[0] <= a[1] for a, b in zip(ranges, ranges[1:])):
         raise ValueError('Manual roles overlap')
     return result
 
@@ -571,6 +598,7 @@ def verify_kernel_layout(snapshot):
         raise ValueError('Kernel device changed')
     actual={}
     for child in directory.iterdir():
+        if child.is_symlink() or not child.is_dir():continue  # sysfs disk dirs also hold files (uevent, size) and links (bdi, device)
         try:number=int((child/'partition').read_text())
         except FileNotFoundError:continue
         start=int((child/'start').read_text());size=int((child/'size').read_text())
@@ -606,7 +634,7 @@ def main():
         if len(sys.argv)==6:
             if sys.argv[4]=='--preserve-slots':
                 slots=json.loads(sys.argv[5])
-                if not isinstance(slots,list) or len(slots)!=2 or any(type(n) is not int or not 1<=n<=4096 for n in slots):return 2
+                if not isinstance(slots,list) or len(slots)!=len(ROLES) or any(type(n) is not int or not 1<=n<=4096 for n in slots):return 2
             elif sys.argv[4]=='--ntfs-layout':ntfs_layout=normalize_ntfs_layout(json.loads(sys.argv[5],object_pairs_hook=_unique_ntfs_fields))
             else:return 2
         if ntfs_layout is None:snapshot=probe_device(sys.argv[2],json.loads(sys.argv[3]),slots)

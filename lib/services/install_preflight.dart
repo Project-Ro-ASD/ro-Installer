@@ -1,3 +1,4 @@
+import '../models/prepared_boot_capacity.dart';
 import '../models/prepared_root_capacity.dart';
 import 'dart:convert';
 import 'command_runner.dart';
@@ -21,6 +22,7 @@ class InstallPreflight {
     'partprobe',
     'udevadm',
     'mkfs.fat',
+    'mkfs.ext4',
     'mkfs.btrfs',
     'btrfs',
     'chroot',
@@ -135,7 +137,8 @@ class InstallPreflight {
         return false;
       }
       final rootBytes = _rootCapacity(ctx, diskBytes);
-      if (rootBytes == null) return false;
+      final bootBytes = _bootCapacity(ctx, diskBytes);
+      if (rootBytes == null || bootBytes == null) return false;
       final btrfs = await _read(ctx, 'preflight.btrfs', 'sh', [
         '-c',
         'grep -qw btrfs /proc/filesystems || modprobe -n -q btrfs',
@@ -154,15 +157,33 @@ class InstallPreflight {
         ctx,
         'preflight.source-size',
         'rsync',
-        FileCopyStage.mainCopyArguments(sourceExcludes, dryRun: true),
+        // /boot is its own partition and has its own budget below.
+        FileCopyStage.mainCopyArguments([
+          ...sourceExcludes,
+          '--exclude=/boot/*',
+        ], dryRun: true),
         timeout: const Duration(seconds: 60),
       );
       if (!inventory.started || inventory.exitCode != 0) return false;
       final budget = PreparedRootCapacity.fromRsyncStats(inventory.stdout);
+      final bootInventory = await _read(
+        ctx,
+        'preflight.boot-size',
+        'rsync',
+        FileCopyStage.bootInventoryArguments,
+        timeout: const Duration(seconds: 60),
+      );
+      if (!bootInventory.started || bootInventory.exitCode != 0) return false;
+      final bootBudget = PreparedBootCapacity(
+        PreparedRootCapacity.fromRsyncStats(bootInventory.stdout),
+        const LineSplitter().convert(kernels.stdout.trim()).length,
+      );
+      if (!bootBudget.fits(bootBytes)) return false;
       if (budget.requiredRootBytes > rootBytes ||
           ctx.state['selectedDisk'] != disk ||
           ctx.state['partitionMethod'] != method ||
-          _rootCapacity(ctx, diskBytes) != rootBytes) {
+          _rootCapacity(ctx, diskBytes) != rootBytes ||
+          _bootCapacity(ctx, diskBytes) != bootBytes) {
         return false;
       }
       return true;
@@ -178,7 +199,10 @@ class InstallPreflight {
     }
     switch (ctx.state['partitionMethod']) {
       case 'full':
-        return diskBytes - StandardStorageLayout.espBytes - 2 * 1048576;
+        return diskBytes -
+            StandardStorageLayout.espBytes -
+            StandardStorageLayout.bootBytes -
+            2 * 1048576;
       case 'free_space':
         final plan = ctx.approvedFreeSpacePlan?.plan;
         if (plan == null) return null;
@@ -191,6 +215,28 @@ class InstallPreflight {
         if (plan == null) return null;
         final bytes =
             (plan.root.endSector - plan.root.startSector + 1) *
+            plan.snapshot.logicalSectorBytes;
+        return bytes <= diskBytes ? bytes : null;
+      default:
+        return null;
+    }
+  }
+
+  int? _bootCapacity(StageContext ctx, int diskBytes) {
+    if (!ctx.approvedStateMatches) return null;
+    switch (ctx.state['partitionMethod']) {
+      case 'full':
+        return StandardStorageLayout.bootBytes;
+      case 'free_space':
+        final plan = ctx.approvedFreeSpacePlan?.plan;
+        if (plan == null) return null;
+        return (plan.bootEnd - plan.bootStart + 1) *
+            plan.snapshot.logicalSectorBytes;
+      case 'manual':
+        final plan = ctx.approvedManualPlan?.plan;
+        if (plan == null) return null;
+        final bytes =
+            (plan.boot.endSector - plan.boot.startSector + 1) *
             plan.snapshot.logicalSectorBytes;
         return bytes <= diskBytes ? bytes : null;
       default:

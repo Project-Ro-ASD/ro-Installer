@@ -6,6 +6,7 @@ import 'package:ro_installer/screens/disk_selection_screen.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
@@ -13,6 +14,12 @@ import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
 
 class ProbeClient extends HelperClient {
+  @override
+  Future<DetectedSystems> probeSystems() async => DetectedSystems.fromJson({
+    'systems': [],
+    'unreadable': [],
+    'systemsFingerprint': 'ab' * 32,
+  });
   final identity = DeviceIdentity(
     path: '/dev/vda',
     majorMinor: '252:0',

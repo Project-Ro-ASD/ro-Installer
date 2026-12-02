@@ -44,6 +44,7 @@ void main() {
             ApprovedFullDiskPlan(f.identity),
             state.diskSelectionRevision,
           );
+          state.confirmedSystemsFingerprint = 'ab' * 32;
           final process = f.FakeHelperProcess(
             f.messages([v2.terminal(ok: success)]),
             status: success ? 0 : 8,

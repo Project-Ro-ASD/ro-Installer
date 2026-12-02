@@ -1,6 +1,7 @@
 import '../models/ntfs_shrink_assessment.dart';
 import '../models/prepared_ntfs_shrink.dart';
 import '../models/ntfs_shrink_installation_plan.dart';
+import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -9,6 +10,7 @@ import 'helper_protocol.dart';
 import 'copy_progress.dart';
 import '../models/approved_full_disk_plan.dart';
 import '../models/gpt_disk_snapshot.dart';
+import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
 import 'session_report.dart';
 
@@ -44,8 +46,12 @@ class _NativeHelperProcess implements HelperProcess {
 }
 
 class HelperException implements Exception {
-  const HelperException(this.code);
+  const HelperException(this.code, [this.message]);
   final String code;
+
+  /// Helper-supplied message (already length-validated), if any. Only used to
+  /// tell apart refusals that share one code; never shown verbatim.
+  final String? message;
   @override
   String toString() => 'Installer helper: $code';
 }
@@ -106,6 +112,35 @@ class HelperClient {
     DeviceIdentity identity,
     void Function(double, String) onProgress,
   ) => installWithReport(identity, onProgress);
+
+  /// Read-only scan of EFI System Partitions for installed operating systems.
+  Future<DetectedSystems> probeSystems() async {
+    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'probe-systems',
+    });
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'systems',
+        'unreadable',
+        'systemsFingerprint',
+      })) {
+        throw const FormatException();
+      }
+      return DetectedSystems.fromJson({
+        'systems': result['systems'],
+        'unreadable': result['unreadable'],
+        'systemsFingerprint': result['systemsFingerprint'],
+      });
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
 
   Future<GptDiskSnapshot> probeFreeSpace(String disk) async {
     if (protocolVersion != 2 || !DeviceIdentity.pathPattern.hasMatch(disk)) {
@@ -172,6 +207,7 @@ class HelperClient {
       'expectedDevice': proposed.snapshot.device.expected,
       'tableFingerprint': proposed.snapshot.tableFingerprint,
       'esp': proposed.esp.choice.json,
+      'boot': proposed.boot.choice.json,
       'root': proposed.root.choice.json,
     });
     if (!exactFields(result, {
@@ -185,6 +221,30 @@ class HelperClient {
       throw const HelperException('PROTOCOL_ERROR');
     }
     return proposed;
+  }
+
+  /// Read-only, for display: what is on the partitions a role could use.
+  Future<Map<int, ManualCandidate>> describeManualCandidates(
+    GptDiskSnapshot snapshot,
+  ) async {
+    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'describe-manual-candidates',
+      'disk': snapshot.device.path,
+      'expectedDevice': snapshot.device.expected,
+      'tableFingerprint': snapshot.tableFingerprint,
+    });
+    if (!exactFields(result, {
+      'protocolVersion',
+      'type',
+      'operation',
+      'ok',
+      'candidates',
+    })) {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+    return ManualCandidate.listFromJson(result['candidates'], snapshot);
   }
 
   Future<NtfsShrinkAssessment> assessNtfsShrink({
@@ -283,8 +343,10 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
         uiLanguage != null && !installerUiLanguages.contains(uiLanguage)) {
       throw const HelperException('INVALID_REQUEST');
     }
@@ -296,6 +358,7 @@ class HelperClient {
         'expectedDevice': plan.snapshot.device.expected,
         'confirmDestructive': true,
         'confirmedPlan': plan.intentJson,
+        'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
       },
@@ -322,8 +385,13 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     ApprovedFullDiskPlan? confirmedPlan,
+    String? systemsFingerprint,
   }) async {
-    if ((confirmedPlan != null &&
+    // Protocol 2 binds the install to the confirmed detected systems; v1 has no such field.
+    if ((protocolVersion == 2) != (systemsFingerprint != null) ||
+        (systemsFingerprint != null &&
+            !DetectedSystems.validFingerprint(systemsFingerprint)) ||
+        (confirmedPlan != null &&
             (protocolVersion != 2 ||
                 !samePlanValue(confirmedPlan.device.json, identity.json))) ||
         (onCopyProgress != null && protocolVersion != 2) ||
@@ -336,6 +404,7 @@ class HelperClient {
       {
         ...identity.installRequest,
         'protocolVersion': protocolVersion,
+        'confirmedSystemsFingerprint': ?systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
         if (confirmedPlan != null) 'confirmedPlan': confirmedPlan.json,
@@ -362,8 +431,10 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
         plan.snapshot.partitions.length > 30 ||
         (uiLanguage != null && !installerUiLanguages.contains(uiLanguage))) {
       throw const HelperException('INVALID_REQUEST');
@@ -376,6 +447,7 @@ class HelperClient {
         'expectedDevice': plan.snapshot.device.expected,
         'confirmDestructive': true,
         'confirmedPlan': plan.intentJson,
+        'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
       },
@@ -583,7 +655,10 @@ class HelperClient {
         result['ok'] == false || status == 0 ? reportStatus : 'unavailable',
       );
       if (result['ok'] == false) {
-        throw HelperException(result['error']['code']);
+        throw HelperException(
+          result['error']['code'],
+          result['error']['message'],
+        );
       }
       if (status != 0) throw const HelperException('HELPER_FAILED');
       return result;

@@ -134,6 +134,108 @@ class NamespaceTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(),'True')
 
 
+class SubreaperCommandTests(unittest.TestCase):
+    DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, sys, time
+from types import SimpleNamespace
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+fake = SimpleNamespace(lease=os.open('/dev/null', os.O_RDONLY), engine=SimpleNamespace(pid=-1), recorder=None)
+emitted = []
+script = sys.argv[2]
+module.Supervisor.command(fake, {'op': 'command', 'command': 'sh', 'args': ['-c', script], 'stdin': None, 'timeoutMs': None}, emitted.append)
+time.sleep(.3)
+leftover = []
+for pid in module.descendants(os.getpid()):
+    status = open(f'/proc/{pid}/status').read()
+    leftover.append(status.split('State:')[1].split()[0])
+print(json.dumps({'emitted': emitted, 'leftover': leftover}))
+"""
+
+    def run_driver(self,script):
+        result=subprocess.run([sys.executable,'-I','-c',self.DRIVER,str(ROOT/'linux/ro-installer-session'),script],
+            capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_exited_orphan_zombie_is_reaped_not_a_leak(self):
+        # The orphaned sleep exits while the command still runs, so it is a
+        # zombie child of the subreaper when the command returns (dracut's cat).
+        report=self.run_driver('(sleep 0.1 >/dev/null 2>&1 & exit 0); sleep 0.6; exit 0')
+        self.assertIn({'started':True,'exitCode':0},report['emitted'])
+        self.assertEqual(report['leftover'],[])
+
+    def test_running_orphan_is_killed_and_reported_as_leak(self):
+        report=self.run_driver('sleep 30 >/dev/null 2>&1 & exit 0')
+        self.assertIn({'started':True,'exitCode':-125},report['emitted'])
+        # Killed, so at most an unreaped zombie remains; nothing is running.
+        self.assertEqual(set(report['leftover'])-{'Z'},set())
+
+    HELPER_DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, subprocess, sys, threading, time
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+def state(pid):
+    try:return open(f'/proc/{pid}/stat').read().rpartition(')')[2].split()[0]
+    except OSError:return None
+def orphan_zombie():
+    # The middle shell exits at once, leaving a short-lived orphan of ours.
+    middle = subprocess.Popen(['sh', '-c', 'sleep 0.1 & echo $!'], stdout=subprocess.PIPE, text=True)
+    pid = int(middle.stdout.readline()); middle.wait(); middle.stdout.close()
+    deadline = time.monotonic() + 5
+    while state(pid) != 'Z' and time.monotonic() < deadline:time.sleep(.02)
+    return pid
+out = {}
+if sys.argv[2] == 'tracked':
+    child = module.track(subprocess.Popen(['true']))
+    deadline = time.monotonic() + 5
+    while state(child.pid) != 'Z' and time.monotonic() < deadline:time.sleep(.02)
+    module.reap_exited_orphans()
+    out['tracked_state'] = state(child.pid)
+    out['wait'] = child.wait()
+    module.untrack(child)
+else:
+    engine = module.track(subprocess.Popen(['sleep', '30']))
+    pid = orphan_zombie()
+    out['before'] = state(pid)
+    # idle op check: with the exited orphan reaped only the engine remains.
+    module.reap_exited_orphans((engine.pid,))
+    out['idle'] = module.descendants(os.getpid()) == {engine.pid}
+    pid = orphan_zombie()
+    # end-of-session check: no live descendants besides the engine.
+    out['live'] = sorted(module.live_descendants(threading.Lock(), (engine.pid,)))
+    out['orphan_gone'] = state(pid) is None
+    engine.kill(); engine.wait()
+print(json.dumps(out))
+"""
+
+    def run_helper(self,mode):
+        result=subprocess.run([sys.executable,'-I','-c',self.HELPER_DRIVER,str(ROOT/'linux/ro-installer-session'),mode],
+            capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_zombie_under_live_foreign_parent_is_still_a_leak(self):
+        report=self.run_driver('(sleep 0.1 & exec sleep 30) >/dev/null 2>&1 & sleep 0.6; exit 0')
+        self.assertIn({'started':True,'exitCode':-125},report['emitted'])
+        self.assertEqual(set(report['leftover'])-{'Z'},set())
+
+    def test_tracked_popen_zombie_is_never_reaped(self):
+        report=self.run_helper('tracked')
+        self.assertEqual(report['tracked_state'],'Z')
+        self.assertEqual(report['wait'],0)
+
+    def test_idle_and_final_leak_checks_ignore_exited_orphans(self):
+        report=self.run_helper('idle')
+        self.assertEqual(report['before'],'Z')
+        self.assertTrue(report['idle'])
+        self.assertEqual(report['live'],[])
+        self.assertTrue(report['orphan_gone'])
+
 class TransportLeaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -148,6 +250,30 @@ class TransportLeaseTests(unittest.TestCase):
         helper_loader.exec_module(cls.gate)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
+
+    def test_validate_target_tells_unreadable_from_changed(self):
+        device=SimpleNamespace(public=lambda:{'path':'/dev/vda'});other=SimpleNamespace(public=lambda:{'path':'/dev/vda'})
+        error=lambda code:self.gate.HelperError(code,'private detail')
+        def ask(outcome,expected=device,request=None):
+            def validate(system,disk):
+                if isinstance(outcome,Exception):raise outcome
+                return outcome
+            supervisor=session.Supervisor.__new__(session.Supervisor)
+            supervisor.gate=SimpleNamespace(validate_device=validate);supervisor.system=None;supervisor.expected=expected
+            supervisor.namespace='x';supervisor.serial=threading.Lock();supervisor.engine=SimpleNamespace(pid=os.getpid())
+            ours,theirs=socket.socketpair(socket.AF_UNIX)
+            with ours,mock.patch.object(session,'verify_private'):
+                ours.sendall(json.dumps(request or {'op':'validate-target','disk':'/dev/vda','commit':True}).encode()+b'\n')
+                supervisor.client(theirs)
+                return json.loads(ours.makefile('rb').readline())
+        self.assertEqual(ask(device),{'device':{'path':'/dev/vda'}})
+        for code in ('SYSTEM_ERROR','AMBIGUOUS_TOPOLOGY','DEVICE_NOT_FOUND'):
+            self.assertEqual(ask(error(code)),{'error':'TARGET_UNREADABLE'})
+        for outcome in (error('UNSAFE_DEVICE'),error('DEVICE_CHANGED'),error('NOT_BLOCK_DEVICE'),RuntimeError('x'),ValueError('x'),other):
+            self.assertEqual(ask(outcome),{'error':'SESSION_ERROR'})
+        # Only this operation may be retried, and never its first, uncommitted form.
+        for request in ({'op':'validate-target','disk':'/dev/vda','commit':False},{'op':'validate-target','disk':'/dev/vda'},{'op':'nonsense'}):
+            self.assertEqual(ask(error('SYSTEM_ERROR'),request=request),{'error':'SESSION_ERROR'})
 
     def run_fixture(self,crash=False):
         with tempfile.TemporaryDirectory(prefix='session-ipc-') as td:

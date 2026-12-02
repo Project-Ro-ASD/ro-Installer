@@ -9,6 +9,7 @@ import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/free_space_installation_plan.dart';
 import 'package:ro_installer/screens/disk_selection_screen.dart';
 import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/command_runner.dart';
@@ -26,6 +27,12 @@ Map<String, dynamic> snapshotJson() =>
 
 class Probe extends HelperClient {
   Probe() : super(protocolVersion: 2);
+  @override
+  Future<DetectedSystems> probeSystems() async => DetectedSystems.fromJson({
+    'systems': [],
+    'unreadable': [],
+    'systemsFingerprint': 'ab' * 32,
+  });
   Future<GptDiskSnapshot>? pending;
   GptDiskSnapshot value = GptDiskSnapshot.fromJson(snapshotJson());
   final calls = <String>[];
@@ -171,6 +178,7 @@ void main() {
       state.updateDiskParams('/dev/vda', 'btrfs', 'free_space');
       state.selectFreeSpacePlan(plan);
       state.confirmFreeSpacePlan(plan, state.diskSelectionRevision);
+      state.confirmedSystemsFingerprint = 'ab' * 32;
       final process = f.FakeHelperProcess(
         f.messages([
           {
@@ -222,6 +230,7 @@ void main() {
       expect(request['operation'], 'install-free-space');
       expect(request['confirmedPlan'], plan.intentJson);
       expect(request['confirmDestructive'], true);
+      expect(request['confirmedSystemsFingerprint'], 'ab' * 32);
       expect(request.containsKey('sourceSnapshot'), false);
       expect(request.containsKey('allocationGuids'), false);
       expect(tester.takeException(), isNull);

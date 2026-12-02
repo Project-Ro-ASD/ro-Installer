@@ -30,6 +30,7 @@ BuildRequires:  rsync
 BuildRequires:  acl
 BuildRequires:  util-linux
 BuildRequires:  dosfstools
+BuildRequires:  e2fsprogs
 BuildRequires:  btrfs-progs
 BuildRequires:  parted
 BuildRequires:  ntfsprogs
@@ -44,6 +45,7 @@ Requires:       systemd
 Requires:       util-linux
 Requires:       btrfs-progs
 Requires:       dosfstools
+Requires:       e2fsprogs
 Requires:       gdisk
 Requires:       %{_sbindir}/sgdisk
 Requires:       parted
@@ -110,6 +112,8 @@ install -Dm644 linux/ro_installer_gpt.py \
     %{buildroot}%{_libexecdir}/ro_installer_gpt.py
 install -Dm644 linux/ro_installer_manual.py \
     %{buildroot}%{_libexecdir}/ro_installer_manual.py
+install -Dm644 linux/ro_installer_systems.py \
+    %{buildroot}%{_libexecdir}/ro_installer_systems.py
 install -Dm644 ro-installer-ntfs-bound-io.so \
     %{buildroot}%{_libexecdir}/ro-installer-ntfs-bound-io.so
 install -Dm644 linux/ro_installer_ntfs_transaction.py \
@@ -137,6 +141,7 @@ install -Dm755 linux/ro-installer-export \
 %attr(0644,root,root) %{_libexecdir}/ro_installer_records.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_gpt.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_manual.py
+%attr(0644,root,root) %{_libexecdir}/ro_installer_systems.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_ntfs.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_ntfs_transaction.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_ntfs_commit.py

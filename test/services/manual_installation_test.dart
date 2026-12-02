@@ -6,6 +6,7 @@ import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_service.dart';
+import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
 import 'package:ro_installer/services/privileged_backend.dart';
 import '../support/prepared_source.dart';
 import 'protected_esp_session_test.dart' as e;
@@ -55,7 +56,11 @@ class ManualGraph extends e.EspGraph {
     if (stdinText != null && args.isNotEmpty) writes[args.last] = stdinText;
     if (command == 'lsblk' && args.first == '-dnro') {
       commandLog.add(RecordedCommand(command: command, args: args));
-      return result(args.last == approved.plan.esp.target ? '8:1' : '8:2');
+      return result(
+        args.last == approved.plan.esp.target
+            ? '8:1'
+            : '8:${args.last[args.last.length - 1]}',
+      );
     }
     if (command == '/usr/bin/python3' && args.contains('--new-efi-budget')) {
       commandLog.add(RecordedCommand(command: command, args: args));
@@ -122,7 +127,7 @@ void empty(ManualGraph graph) => expect(
 );
 
 void main() {
-  for (var index = 0; index < 4; index++) {
+  for (var index = 0; index < 6; index++) {
     test(
       'manual case $index completes all nine stages with only approved targets',
       () async {
@@ -151,6 +156,34 @@ void main() {
         expect(
           g.wasCommandCalled('mkfs.fat'),
           g.approved.plan.esp.formatOnInstall,
+        );
+        final boot = g.approved.plan.boot.target;
+        expect(
+          g.commandLog
+              .where((c) => c.command.startsWith('mkfs.'))
+              .map((c) => c.args.last),
+          [
+            if (g.approved.plan.esp.formatOnInstall) g.approved.plan.esp.target,
+            boot,
+            g.approved.plan.root.target,
+          ],
+        );
+        expect(
+          g.wasCalledWith('mkfs.ext4', ['-F', '-L', 'RoASD_Boot', boot]),
+          true,
+        );
+        expect(g.wasCalledWith('mount', [boot, '/mnt/boot']), true);
+        expect(
+          g.appendInput?.contains('name="RoASD_Boot"') ?? false,
+          g.approved.plan.boot.isNew,
+        );
+        expect(
+          const LineSplitter()
+              .convert(g.writes['/mnt/etc/fstab']!)
+              .where((l) => l.contains(' /boot ')),
+          [
+            'UUID=MOCK-${boot.split('/').last.toUpperCase()} /boot ext4 defaults 1 2',
+          ],
         );
         if (g.appendInput != null) {
           expect(
@@ -195,9 +228,7 @@ void main() {
         );
         expect(
           g.commandLog.any(
-            (c) => c.args.any(
-              (v) => v.contains('kernel-install --boot-path=/boot add'),
-            ),
+            (c) => c.args.any((v) => v == bootloaderKernelInstallScript),
           ),
           true,
         );
@@ -300,9 +331,7 @@ void main() {
     );
     expect(
       g.commandLog.where(
-        (c) => c.args.any(
-          (a) => a.contains('kernel-install --boot-path=/boot add'),
-        ),
+        (c) => c.args.any((a) => a.contains('kernel-install')),
       ),
       isEmpty,
     );
@@ -418,6 +447,8 @@ void main() {
       'operation': 'install-manual',
       'disk': '/dev/vda',
       'expectedDevice': plan.plan.snapshot.device.expected,
+      'retainedSystems': <Object?>[],
+      'bootMenu': 'hidden',
       'sourceSnapshot': plan.plan.snapshot.json,
       'confirmedPlan': plan.approval,
     };
@@ -470,14 +501,15 @@ void main() {
       await HelperClient(
         protocolVersion: 2,
         start: (_, _) async => process,
-      ).installManualPlan(plan, (_, _) {});
+      ).installManualPlan(plan, (_, _) {}, systemsFingerprint: 'cd' * 32);
       final value = jsonDecode(process.sent);
       expect(value['confirmedPlan'], plan.intentJson);
+      expect(value['confirmedSystemsFingerprint'], 'cd' * 32);
       expect(value.containsKey('sourceSnapshot'), false);
       await expectLater(
         HelperClient(
           start: (_, _) async => throw StateError('must not start'),
-        ).installManualPlan(plan, (_, _) {}),
+        ).installManualPlan(plan, (_, _) {}, systemsFingerprint: 'cd' * 32),
         throwsA(h.helperError('INVALID_REQUEST')),
       );
     },

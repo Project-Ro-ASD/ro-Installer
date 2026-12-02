@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:test/test.dart';
+import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import '../models/manual_installation_plan_test.dart' as m;
@@ -27,11 +28,30 @@ void main() {
               value['root'] = m.create(100 * m.gib, 150 * m.gib, sector);
             }
             cases.add(value);
+            cases.add({
+              ...jsonDecode(jsonEncode(value)) as Map<String, dynamic>,
+              'boot': m.create(90 * m.gib, 92 * m.gib, sector),
+            });
           }
         }
         for (final mutation in <void Function(Map<String, dynamic>)>[
           (v) => v['root']['formatOnInstall'] = false,
           (v) => v['root']['formatOnInstall'] = 1,
+          (v) => v.remove('boot'),
+          (v) => v['boot']['formatOnInstall'] = false,
+          (v) => v['boot']['number'] = 2,
+          (v) => v['boot']['number'] = 1,
+          (v) => v['boot']['number'] = 7,
+          (v) => v['root']['number'] = 8,
+          (v) => v['boot'] = m.create(90 * m.gib, 92 * m.gib - 1048576, sector),
+          (v) {
+            v['boot'] = m.create(90 * m.gib, 92 * m.gib, sector);
+            v['root'] = m.create(80 * m.gib, 150 * m.gib, sector);
+          },
+          (v) {
+            v['boot'] = m.create(90 * m.gib, 92 * m.gib, sector);
+            v['esp'] = m.create(91 * m.gib, 93 * m.gib, sector);
+          },
           (v) => v['root']['number'] = true,
           (v) => v['esp']['number'] = 2,
           (v) => v['root']['number'] = 7,
@@ -97,10 +117,173 @@ void main() {
         'expectedDevice': plan.snapshot.device.expected,
         'tableFingerprint': plan.snapshot.tableFingerprint,
         'esp': plan.esp.choice.json,
+        'boot': plan.boot.choice.json,
         'root': plan.root.choice.json,
       });
     },
   );
+  group('candidate descriptions', () {
+    final snapshot = proposal().snapshot;
+    List<Map<String, dynamic>> rows() => [
+      for (final p in [
+        ...snapshot.partitions,
+      ]..sort((a, b) => a.number.compareTo(b.number)))
+        if (ManualCandidate.possible(p))
+          {
+            'number': p.number,
+            'state': 'known',
+            'fileSystem': p.typeGuid == ManualInstallationPlan.espTypeGuid
+                ? 'vfat'
+                : 'ext4',
+            'label': 'home é',
+            'usable': true,
+          },
+    ];
+    Future<Map<int, ManualCandidate>> call(
+      Object? candidates, {
+      void Function(f.FakeHelperProcess)? sent,
+    }) async {
+      final process = f.FakeHelperProcess(
+        f.messages([
+          {
+            ...f.result('describe-manual-candidates', {
+              'candidates': candidates,
+            }),
+            'protocolVersion': 2,
+          },
+        ]),
+      );
+      final value = await HelperClient(
+        protocolVersion: 2,
+        start: (_, _) async => process,
+      ).describeManualCandidates(snapshot);
+      sent?.call(process);
+      return value;
+    }
+
+    test('the request carries identity only, the answer is typed', () async {
+      final value = await call(
+        rows(),
+        sent: (process) => expect(jsonDecode(process.sent), {
+          'protocolVersion': 2,
+          'operation': 'describe-manual-candidates',
+          'disk': '/dev/vda',
+          'expectedDevice': snapshot.device.expected,
+          'tableFingerprint': snapshot.tableFingerprint,
+        }),
+      );
+      expect(value.keys, rows().map((r) => r['number']));
+      expect(value.length, greaterThan(1));
+      expect(value[2]!.fileSystem, 'ext4');
+      expect(value[2]!.label, 'home é');
+      expect(value[2]!.usable, true);
+    });
+    test('what is not understood is unknown and blocks nothing', () async {
+      List<Map<String, dynamic>> first(Map<String, dynamic> patch) =>
+          rows()..first.addAll(patch);
+      void isUnknown(ManualCandidate c) {
+        expect(c.state, ManualCandidateState.unknown);
+        expect([c.fileSystem, c.label, c.usable], [null, null, false]);
+      }
+
+      for (final bad in <List<Map<String, dynamic>>>[
+        first({'number': 999}),
+        first({'number': true}),
+        first({'state': 'mounted'}),
+        first({'state': 'unrecognized'}),
+        first({'state': 'busy'}),
+        first({'state': 'unknown'}),
+        first({'fileSystem': null}),
+        first({'fileSystem': 'ext4'}),
+        first({'fileSystem': 'x' * 21}),
+        first({'fileSystem': 'a b'}),
+        first({'usable': 1}),
+        first({'extra': 1}),
+        rows()..first.remove('label'),
+      ]) {
+        final value = await call(bad);
+        isUnknown(value.values.first);
+        expect(value.values.skip(1).every((c) => c.usable), true);
+      }
+      for (final bad in <Object?>[
+        null,
+        {},
+        <Object?>[],
+        rows()..removeLast(),
+        [...rows(), rows().first],
+      ]) {
+        final value = await call(bad);
+        expect(value.keys, rows().map((r) => r['number']));
+        value.values.forEach(isUnknown);
+      }
+    });
+    test('an odd label costs only the label', () async {
+      for (final label in <Object?>[
+        '',
+        'x' * 25,
+        'a\nb',
+        'a\u202eb',
+        'a\u200bb',
+        'a\u2028b',
+        'a\u088fb', // Newer than Dart's Unicode tables.
+        'a\u{1f600}',
+        1,
+      ]) {
+        final value = await call(rows()..first['label'] = label);
+        expect(value.values.first.label, isNull, reason: '$label');
+        expect(value.values.first.usable, true);
+      }
+      final kept = await call(rows()..first['label'] = 'Ev ğüşİ Дом 家 بيت');
+      expect(kept.values.first.label, 'Ev ğüşİ Дом 家 بيت');
+    });
+    for (final state in ['unrecognized', 'busy']) {
+      test('$state is passed through', () async {
+        final value = await call(
+          rows()
+            ..first.addAll({
+              'state': state,
+              'fileSystem': null,
+              'label': null,
+              'usable': false,
+            }),
+        );
+        expect(value.values.first.state.name, state);
+      });
+    }
+    test('an envelope with other fields is still refused', () async {
+      final process = f.FakeHelperProcess(
+        f.messages([
+          {
+            ...f.result('describe-manual-candidates', {
+              'candidates': rows(),
+              'snapshot': {},
+            }),
+            'protocolVersion': 2,
+          },
+        ]),
+      );
+      await expectLater(
+        HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async => process,
+        ).describeManualCandidates(snapshot),
+        throwsA(isA<HelperException>()),
+      );
+    });
+    test('v1 is refused before any process starts', () async {
+      var starts = 0;
+      await expectLater(
+        HelperClient(
+          start: (_, _) async {
+            starts++;
+            return f.FakeHelperProcess(f.messages([]));
+          },
+        ).describeManualCandidates(snapshot),
+        throwsA(isA<HelperException>()),
+      );
+      expect(starts, 0);
+    });
+  });
   test('v1 manual validation is rejected before launching pkexec', () async {
     var starts = 0;
     final client = HelperClient(

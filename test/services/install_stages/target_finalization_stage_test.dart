@@ -107,8 +107,15 @@ StageContext context(
     'UUID',
     '-o',
     'value',
-    '$disk${disk.contains('nvme') || disk.contains('mmcblk') ? 'p' : ''}2',
+    '$disk${disk.contains('nvme') || disk.contains('mmcblk') ? 'p' : ''}3',
   ], stdout: 'root-uuid');
+  runner.addResponse('blkid', [
+    '-s',
+    'UUID',
+    '-o',
+    'value',
+    '$disk${disk.contains('nvme') || disk.contains('mmcblk') ? 'p' : ''}2',
+  ], stdout: 'boot-uuid');
   runner.addResponse('blkid', [
     '-s',
     'UUID',
@@ -355,14 +362,12 @@ Session=keep-nested-group
           ),
         );
       }
-      expect(
-        fstab,
-        contains('UUID=esp-uuid /boot/efi vfat umask=0077,shortname=winnt 0 2'),
-      );
-      expect(
-        fstab.split('\n').where((s) => s.startsWith('UUID=')),
-        hasLength(6),
-      );
+      final rows = fstab.split('\n').where((s) => s.startsWith('UUID='));
+      expect(rows, hasLength(7));
+      expect(rows.skip(5), [
+        'UUID=boot-uuid /boot ext4 defaults 1 2',
+        'UUID=esp-uuid /boot/efi vfat umask=0077,shortname=winnt 0 2',
+      ]);
       expect(fstab, isNot(contains('swap')));
       expect(
         runner.wasCalledWith('findmnt', [
@@ -374,6 +379,22 @@ Session=keep-nested-group
       );
     });
   }
+
+  test('a missing /boot UUID stops before fstab is written', () async {
+    final runner = RecordingWriter()
+      ..addResponse('blkid', [
+        '-s',
+        'UUID',
+        '-o',
+        'value',
+        '/dev/vda2',
+      ], exitCode: 2);
+    expect(
+      (await const TargetFinalizationStage().execute(context(runner))).success,
+      isFalse,
+    );
+    expect(runner.writes.containsKey('/mnt/etc/fstab'), isFalse);
+  });
 
   test(
     'offline finalization performs no removed identity/package policy',
@@ -409,7 +430,11 @@ Session=keep-nested-group
       }
       for (final mount in ['dev', 'proc', 'sys', 'run']) {
         expect(
-          runner.wasCalledWith('mount', ['--rbind', '/$mount', '/mnt/$mount']),
+          runner.wasCalledWith('mount', [
+            mount == 'run' ? '--bind' : '--rbind',
+            '/$mount',
+            '/mnt/$mount',
+          ]),
           isTrue,
         );
         expect(
@@ -437,7 +462,9 @@ Session=keep-nested-group
         ]),
         isTrue,
       );
-      expect(runner.wasCalledWith('touch', ['/mnt/.autorelabel']), isTrue);
+      // Labels are written by stage 9, after the last write of every stage.
+      expect(commands, isNot(contains('autorelabel')));
+      expect(commands, isNot(contains('setfiles')));
       expect(
         runner.wasCalledWith('chroot', [
           '/mnt',

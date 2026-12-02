@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:test/test.dart';
+import 'package:ro_installer/models/prepared_boot_capacity.dart';
 import 'package:ro_installer/models/prepared_root_capacity.dart';
+import 'package:ro_installer/models/standard_storage_layout.dart';
 import 'package:ro_installer/models/approved_manual_plan.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/command_runner.dart';
@@ -154,7 +156,7 @@ void main() {
         configurePreparedSource(
           runner,
           disk: '/dev/vda',
-          diskBytes: 63 * gib + 512 * 1048576 + 2 * 1048576 + delta,
+          diskBytes: 63 * gib + 2 * gib + 512 * 1048576 + 2 * 1048576 + delta,
           budgetStats: stats(50 * gib, 65536),
         );
         expect(
@@ -250,6 +252,108 @@ void main() {
       );
       expect(await const InstallPreflight().check(context(runner)), false);
       checks.noMutations(runner);
+    }
+  });
+  test('/boot must fit the payload, rescue image and a later kernel', () async {
+    const mib = 1048576;
+    // 1843.2 MiB usable - 192 (prepared) - 192 (next) - 448 (rescue) - 64.
+    final limit =
+        PreparedBootCapacity.usableBytes(StandardStorageLayout.bootBytes) -
+        (192 + 192 + 448 + 64) * mib -
+        10 * 4096;
+    for (final (bytes, kernels, fits) in [
+      (limit, 1, true),
+      (limit + 1, 1, false),
+      (limit, 2, false),
+      (limit - 192 * mib, 2, true),
+      (3 * gib, 1, false),
+    ]) {
+      final runner = FakeCommandRunner();
+      configurePreparedSource(
+        runner,
+        disk: '/dev/vda',
+        bootStats: stats(bytes, 10),
+        kernels: kernels,
+      );
+      expect(await const InstallPreflight().check(context(runner)), fits);
+      checks.noMutations(runner);
+    }
+  });
+  test('an unusable /boot inventory prevents mutations', () async {
+    for (final mode in ['missing', 'failed', 'malformed']) {
+      final runner = FakeCommandRunner();
+      configurePreparedSource(
+        runner,
+        disk: '/dev/vda',
+        bootStats: mode == 'malformed' ? 'SECRET' : null,
+        bootStarted: mode != 'missing',
+        bootExitCode: mode == 'failed' ? 1 : 0,
+      );
+      expect(await const InstallPreflight().check(context(runner)), false);
+      checks.noMutations(runner);
+    }
+  });
+  test('free-space and manual budget the selected /boot partition', () async {
+    for (final mode in ['free_space', 'manual']) {
+      for (final (bytes, fits) in [(300 * 1048576, true), (2 * gib, false)]) {
+        final runner = FakeCommandRunner();
+        configurePreparedSource(
+          runner,
+          disk: '/dev/vda',
+          diskBytes: 256 * gib,
+          bootStats: stats(bytes, 10),
+        );
+        expect(
+          await const InstallPreflight().check(
+            context(runner, mode: mode, manual: mode == 'manual'),
+          ),
+          fits,
+        );
+      }
+    }
+  });
+  test('the minimum disk grew by exactly the /boot size', () {
+    expect(
+      StandardStorageLayout.minimumDiskBytes,
+      (512 + 2048 + 40 * 1024 + 2) * 1048576,
+    );
+  });
+  test('real rsync counts /boot without ESP, entries and grubenv', () async {
+    final directory = Directory.systemTemp.createTempSync('ro-boot-budget-');
+    try {
+      final source = Directory('${directory.path}/boot');
+      for (final (path, size) in [
+        ('vmlinuz-1', 100),
+        ('grub2/grub.cfg', 10),
+        ('grub2/grubenv', 1024),
+        ('loader/entries/a.conf', 5000),
+        ('efi/EFI/fedora/shimx64.efi', 7000),
+      ]) {
+        File('${source.path}/$path')
+          ..createSync(recursive: true)
+          ..writeAsBytesSync(List.filled(size, 1));
+      }
+      final args = List.of(FileCopyStage.bootInventoryArguments);
+      expect(args.contains('--dry-run'), true);
+      expect(args.sublist(args.length - 2), ['/boot/', '/mnt/boot/']);
+      args[args.length - 2] = '${source.path}/';
+      args[args.length - 1] = '${directory.path}/mnt/boot/';
+      Directory('${directory.path}/mnt').createSync();
+      final result = await Process.run(
+        'rsync',
+        args,
+        environment: {'LC_ALL': 'C'},
+      );
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      expect(
+        PreparedRootCapacity.fromRsyncStats(
+          result.stdout as String,
+        ).sourceBytes,
+        110,
+      );
+      expect(Directory('${directory.path}/mnt').listSync(), isEmpty);
+    } finally {
+      directory.deleteSync(recursive: true);
     }
   });
   test(

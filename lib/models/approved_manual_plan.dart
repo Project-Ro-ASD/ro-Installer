@@ -54,6 +54,7 @@ final class ApprovedManualPlan {
     final plan = ManualInstallationPlan.build(
       snapshot: GptDiskSnapshot.fromJson(value['snapshot']),
       esp: choice('esp'),
+      boot: choice('boot'),
       root: choice('root'),
     );
     if (!samePlanValue(plan.intentJson, intent)) {
@@ -61,7 +62,7 @@ final class ApprovedManualPlan {
     }
     final rawIds = approval['allocationGuids'] as Map<String, dynamic>;
     final newRoles = {
-      for (final part in [plan.esp, plan.root])
+      for (final part in plan.parts)
         if (part.isNew) part.role.name,
     };
     if (!exactFields(rawIds, newRoles)) {
@@ -72,7 +73,7 @@ final class ApprovedManualPlan {
       ...plan.snapshot.partitions.map((p) => p.partitionGuid),
     };
     final ids = <String, String>{};
-    for (final role in ['esp', 'root']) {
+    for (final role in ['esp', 'boot', 'root']) {
       if (newRoles.contains(role)) {
         final id = snapshotGuid(rawIds[role]);
         if (!used.add(id)) throw const FormatException('Reused partition GUID');
@@ -91,7 +92,7 @@ final class ApprovedManualPlan {
   }
 
   List<int> get newSlots => List.unmodifiable([
-    for (final part in [plan.esp, plan.root])
+    for (final part in plan.parts)
       if (part.isNew) part.number,
   ]);
   Map<String, dynamic> get approval => {
@@ -130,7 +131,7 @@ final class ApprovedManualPlan {
         throw const FormatException('Existing GPT entry changed');
       }
     }
-    for (final binding in [plan.esp, plan.root].where((p) => p.isNew)) {
+    for (final binding in plan.parts.where((p) => p.isNew)) {
       final rows = current.partitions.where((p) => p.number == binding.number);
       if (rows.length != 1) {
         throw const FormatException('New manual partition missing');
@@ -154,6 +155,7 @@ final class CreatedManualLayout {
   final ApprovedManualPlan approved;
   final GptDiskSnapshot snapshot;
   String get rootPath => approved.plan.root.target;
+  String get bootPath => approved.plan.boot.target;
   String get espPath => approved.plan.esp.target;
   bool get reusesEsp => !approved.plan.esp.formatOnInstall;
 }

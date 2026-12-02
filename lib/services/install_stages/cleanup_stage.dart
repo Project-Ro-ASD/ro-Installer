@@ -1,9 +1,11 @@
+import 'selinux_relabel.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
 /// AŞAMA 9: Temizlik (Cleanup)
 ///
-/// Kurulum sonrası tüm bağlama noktalarını kaldırır
+/// Önce SELinux etiketlerini yazar (hedefe yapılan son yazma), ardından
+/// tüm bağlama noktalarını kaldırır
 /// ve sistemi yeniden başlatmaya hazır hale getirir.
 class CleanupStage {
   const CleanupStage();
@@ -15,6 +17,14 @@ class CleanupStage {
 
     ctx.progress(
       0.98,
+      'stage_progress_cleanup_relabel',
+      'SELinux etiketleri yazılıyor; bu birkaç dakika sürebilir...',
+    );
+    // Stage 8 only reads; nothing writes into the target after this.
+    final relabel = await relabelTarget(ctx);
+
+    ctx.progress(
+      0.98,
       'stage_progress_cleanup_unmount',
       'Sistem dosyaları korunuyor ve unmount işlemi başlatılıyor...',
     );
@@ -23,6 +33,12 @@ class CleanupStage {
     if (report == null || !report.success) {
       return StageResult.fail(
         'Kurulum oturumu bağlantıları güvenli biçimde kapatılamadı.',
+      );
+    }
+
+    if (relabel == null) {
+      return StageResult.fail(
+        'SELinux etiketleri yazılamadı ve autorelabel işareti oluşturulamadı.',
       );
     }
 

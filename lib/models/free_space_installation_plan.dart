@@ -7,15 +7,19 @@ final class FreeSpaceInstallationPlan {
     this.snapshot,
     this.selectedExtent,
     this.espNumber,
+    this.bootNumber,
     this.rootNumber,
     this.espStart,
     this.espEnd,
+    this.bootStart,
+    this.bootEnd,
     this.rootStart,
     this.rootEnd,
   );
   final GptDiskSnapshot snapshot;
   final FreeSectorExtent selectedExtent;
-  final int espNumber, rootNumber, espStart, espEnd, rootStart, rootEnd;
+  final int espNumber, bootNumber, rootNumber;
+  final int espStart, espEnd, bootStart, bootEnd, rootStart, rootEnd;
   static const espTypeGuid = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b';
   static const linuxTypeGuid = '0fc63daf-8483-4772-8e79-3d69d8477de4';
   factory FreeSpaceInstallationPlan.build(
@@ -32,18 +36,23 @@ final class FreeSpaceInstallationPlan {
     }
     final used = snapshot.partitions.map((p) => p.number).toSet();
     final slots = <int>[];
-    for (var n = 1; n <= snapshot.entryCount && slots.length < 2; n++) {
+    for (var n = 1; n <= snapshot.entryCount && slots.length < 3; n++) {
       if (!used.contains(n)) slots.add(n);
     }
-    if (slots.length != 2) {
-      throw const FormatException('Two GPT slots required');
+    if (slots.length != 3) {
+      throw const FormatException('Three GPT slots required');
     }
     final align = 1048576 ~/ snapshot.logicalSectorBytes;
     final start = ((extent.startSector + align - 1) ~/ align) * align;
     final espSectors =
         StandardStorageLayout.espBytes ~/ snapshot.logicalSectorBytes;
     final espEnd = start + espSectors - 1;
-    final rootStart = espEnd + 1;
+    final bootStart = espEnd + 1;
+    final bootEnd =
+        bootStart +
+        StandardStorageLayout.bootBytes ~/ snapshot.logicalSectorBytes -
+        1;
+    final rootStart = bootEnd + 1;
     final end = ((extent.endSector + 1) ~/ align) * align - 1;
     if (rootStart > end ||
         (end - rootStart + 1) * snapshot.logicalSectorBytes <
@@ -57,8 +66,11 @@ final class FreeSpaceInstallationPlan {
       FreeSectorExtent(extent.startSector, extent.endSector),
       slots[0],
       slots[1],
+      slots[2],
       start,
       espEnd,
+      bootStart,
+      bootEnd,
       rootStart,
       end,
     );
@@ -80,6 +92,7 @@ final class FreeSpaceInstallationPlan {
   /// executable instructions. The helper independently rebuilds this layout.
   Map<String, dynamic> get intentJson => {
     'schemaVersion': 1,
+    'layoutVersion': StandardStorageLayout.layoutVersion,
     'mode': 'free_space',
     'device': snapshot.device.json,
     'tableFingerprint': snapshot.tableFingerprint,
@@ -87,6 +100,11 @@ final class FreeSpaceInstallationPlan {
     'fileSystem': 'btrfs',
     'diskSwap': false,
     'esp': {'number': espNumber, 'startSector': espStart, 'endSector': espEnd},
+    'boot': {
+      'number': bootNumber,
+      'startSector': bootStart,
+      'endSector': bootEnd,
+    },
     'root': {
       'number': rootNumber,
       'startSector': rootStart,
@@ -95,6 +113,7 @@ final class FreeSpaceInstallationPlan {
   };
   Map<String, dynamic> get json => {
     'schemaVersion': 1,
+    'layoutVersion': StandardStorageLayout.layoutVersion,
     'mode': 'free_space',
     'fileSystem': 'btrfs',
     'diskSwap': false,
@@ -112,6 +131,14 @@ final class FreeSpaceInstallationPlan {
         'typeGuid': espTypeGuid,
       },
       {
+        'type': 'create_boot',
+        'number': bootNumber,
+        'target': _partitionPath(bootNumber),
+        'startSector': bootStart,
+        'endSector': bootEnd,
+        'typeGuid': linuxTypeGuid,
+      },
+      {
         'type': 'create_btrfs_root',
         'number': rootNumber,
         'target': _partitionPath(rootNumber),
@@ -123,6 +150,11 @@ final class FreeSpaceInstallationPlan {
         'type': 'format_efi',
         'target': _partitionPath(espNumber),
         'fileSystem': 'fat32',
+      },
+      {
+        'type': 'format_boot',
+        'target': _partitionPath(bootNumber),
+        'fileSystem': 'ext4',
       },
       {
         'type': 'format_btrfs_root',

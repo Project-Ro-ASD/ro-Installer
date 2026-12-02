@@ -15,11 +15,13 @@ final class ApprovedFullDiskPlan {
   };
   Map<String, dynamic> get json => {
     'schemaVersion': 1,
-    'layoutVersion': 1,
+    'layoutVersion': StandardStorageLayout.layoutVersion,
     'device': device.json,
     'partitionTable': 'gpt',
     'espBytes': StandardStorageLayout.espBytes,
     'espFileSystem': 'fat32',
+    'bootBytes': StandardStorageLayout.bootBytes,
+    'bootFileSystem': 'ext4',
     'diskSwap': false,
     'subvolumes': Map<String, String>.of(StandardStorageLayout.subvolumes),
     'storagePlan': StoragePlanBuilder.fromState(state).toJson(),

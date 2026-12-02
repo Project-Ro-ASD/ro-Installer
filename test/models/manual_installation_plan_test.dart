@@ -70,6 +70,7 @@ void main() {
                   .map((o) => o.partition.target),
               [
                 if (newEsp) '/dev/vda3',
+                '/dev/vda8',
                 '/dev/vda${newRoot ? (newEsp ? 4 : 3) : 2}',
               ],
             );
@@ -78,6 +79,11 @@ void main() {
               if (newRoot) 2,
               7,
             ]);
+            expect(plan.boot.number, 8);
+            expect(plan.intentJson['layoutVersion'], 2);
+            expect(plan.intentJson['boot']['fileSystem'], 'ext4');
+            expect(plan.intentJson['boot']['mountPoint'], '/boot');
+            expect(plan.intentJson['boot']['formatOnInstall'], true);
             expect(
               plan.intentJson['subvolumes'],
               StandardStorageLayout.subvolumes,
@@ -114,6 +120,7 @@ void main() {
     formatted['esp']['formatOnInstall'] = true;
     final other = ManualInstallationPlan.fromJson(formatted);
     expect(other.operations.map((o) => o.kind), [
+      ManualOperationKind.formatPartition,
       ManualOperationKind.formatPartition,
       ManualOperationKind.formatPartition,
     ]);
@@ -156,7 +163,7 @@ void main() {
             '55555555-5555-5555-5555-555555555555',
         (v) => v['partitions'][2]['startSector'] += 2048,
         (v) => v['partitions'][2]['attributesHex'] = '0000000000000001',
-        (v) => v['partitions'][0]['number'] = 8,
+        (v) => v['partitions'][0]['number'] = 9,
       ]) {
         final current = fixture()['snapshot'] as Map<String, dynamic>;
         mutate(current);
@@ -172,6 +179,18 @@ void main() {
         (v) => v['schemaVersion'] = 1.0,
         (v) => v['mode'] = 'full',
         (v) => v.remove('root'),
+        (v) => v.remove('boot'),
+        (v) => v['boot']['formatOnInstall'] = false,
+        (v) => v['boot']['number'] = 2, // root's partition
+        (v) => v['root']['number'] = 8, // boot's partition, also too small
+        (v) => v['boot']['number'] = 1,
+        (v) => v['boot']['number'] = 7,
+        (v) => v['boot'] = create(80 * gib, 82 * gib - 1048576, 512),
+        (v) => v['snapshot']['partitions'][3]['typeGuid'] =
+            'bc13c2ff-59e6-4262-a352-b275fd6f7172', // XBOOTLDR
+        (v) => v['snapshot']['partitions'][3]['attributesHex'] =
+            '1000000000000000',
+        (v) => v['snapshot']['partitions'][3]['endSector'] -= 2048,
         (v) => v['diskSwap'] = true,
         (v) => v['operations'] = [],
         (v) => v['manualPartitions'] = [],
@@ -262,6 +281,14 @@ void main() {
             v['esp'] = create(90 * gib, 91 * gib, sector);
             v['root'] = create(80 * gib, 150 * gib, sector);
           },
+          (v) {
+            v['boot'] = create(90 * gib, 92 * gib, sector);
+            v['root'] = create(80 * gib, 150 * gib, sector);
+          },
+          (v) {
+            v['boot'] = create(80 * gib, 82 * gib, sector);
+            v['esp'] = create(81 * gib, 83 * gib, sector);
+          },
         ]) {
           final v = fixture(sector: sector);
           mutate(v);
@@ -278,15 +305,15 @@ void main() {
         final v = fixture(sector: sector);
         v['snapshot']['partitions'] = <dynamic>[];
         v['esp'] = create(1024 * 1024, 513 * 1024 * 1024, sector);
-        v['root'] = create(
-          513 * 1024 * 1024,
-          513 * 1024 * 1024 + 40 * gib,
-          sector,
-        );
+        const bootEnd = 513 * 1024 * 1024 + 2 * gib;
+        v['boot'] = create(513 * 1024 * 1024, bootEnd, sector);
+        v['root'] = create(bootEnd, bootEnd + 40 * gib, sector);
         final plan = ManualInstallationPlan.fromJson(v);
         expect(plan.esp.number, 1);
-        expect(plan.root.number, 2);
-        expect(plan.esp.endSector + 1, plan.root.startSector);
+        expect(plan.boot.number, 2);
+        expect(plan.root.number, 3);
+        expect(plan.esp.endSector + 1, plan.boot.startSector);
+        expect(plan.boot.endSector + 1, plan.root.startSector);
         expect(plan.untouchedPartitions, isEmpty);
       },
     );
@@ -302,20 +329,35 @@ void main() {
       expect(plan.root.number, 4);
       expect(plan.esp.startSector, greaterThan(plan.root.endSector));
       expect(plan.untouchedPartitions, hasLength(3));
+      expect(plan.boot.number, 8);
     },
   );
   test('GPT slot exhaustion rejects before creating a partial plan', () {
     final v = fixture();
-    v['snapshot']['entryCount'] = 3;
+    v['snapshot']['entryCount'] = 4;
     v['snapshot']['partitions'][2]['number'] = 3;
+    v['snapshot']['partitions'][3]['number'] = 4;
+    v['boot']['number'] = 4;
+    expect(ManualInstallationPlan.fromJson(v).boot.number, 4);
     v['root'] = create(100 * gib, 150 * gib, 512);
     expect(() => ManualInstallationPlan.fromJson(v), throwsFormatException);
+    v['esp'] = create(80 * gib, 81 * gib, 512);
+    v['boot'] = create(82 * gib, 84 * gib, 512);
+    for (final (slots, valid) in [(6, false), (7, true)]) {
+      v['snapshot']['entryCount'] = slots;
+      if (valid) {
+        final plan = ManualInstallationPlan.fromJson(v);
+        expect(plan.parts.map((p) => p.number), [5, 6, 7]);
+      } else {
+        expect(() => ManualInstallationPlan.fromJson(v), throwsFormatException);
+      }
+    }
   });
   test('probe inventory limit covers the post-create inventory', () {
     final v = fixture();
     final parts = v['snapshot']['partitions'] as List;
-    for (var n = 8; n <= 36; n++) {
-      final start = (180 + n - 8) * gib ~/ 512;
+    for (var n = 9; n <= 36; n++) {
+      final start = (180 + n - 9) * gib ~/ 512;
       parts.add({
         'number': n,
         'startSector': start,
@@ -329,7 +371,7 @@ void main() {
     expect(parts, hasLength(32));
     expect(
       ManualInstallationPlan.fromJson(v).untouchedPartitions,
-      hasLength(30),
+      hasLength(29),
     );
     v['root'] = create(100 * gib, 150 * gib, 512);
     expect(() => ManualInstallationPlan.fromJson(v), throwsFormatException);

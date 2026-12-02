@@ -2,11 +2,21 @@ import '../../models/standard_storage_layout.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
+/// Anything written here would stay hidden under the /boot mount, so the
+/// directory on Btrfs must be new or empty before /boot is mounted on it.
+const emptyBootMountpointScript = r'''
+set -e
+[ ! -L /mnt/boot ]
+mkdir -p /mnt/boot
+entries="$(ls -A /mnt/boot)"
+[ -z "$entries" ]
+''';
+
 /// AŞAMA 4: Bağlama (Mounting)
 ///
 /// Biçimlendirilmiş bölümleri /mnt hedefine bağlar:
 /// - BTRFS ise: @ ve @home subvolume'ları oluşturur ve bağlar
-/// - EFI bölümünü /mnt/boot/efi'ye bağlar
+/// - /boot (ext4) bölümünü /mnt/boot'a, EFI bölümünü /mnt/boot/efi'ye bağlar
 /// - SWAP varsa aktif eder
 class MountingStage {
   const MountingStage();
@@ -51,6 +61,9 @@ class MountingStage {
         if (!await _mountStandardRoot(ctx, ctx.rootPartition)) {
           return StageResult.fail('Yeni root bağlanamadı.');
         }
+        if (!await _mountBoot(ctx, ctx.bootPartition)) {
+          return StageResult.fail('Yeni /boot bağlanamadı.');
+        }
         if (!await _mountEfi(ctx, ctx.espPartition)) {
           return StageResult.fail('Yeni EFI bağlanamadı.');
         }
@@ -61,6 +74,9 @@ class MountingStage {
         }
         if (!await _mountStandardRoot(ctx, ctx.rootPartition)) {
           return StageResult.fail('Manuel root bağlanamadı.');
+        }
+        if (!await _mountBoot(ctx, ctx.bootPartition)) {
+          return StageResult.fail('Manuel /boot bağlanamadı.');
         }
         final esp = ctx.reusesEsp
             ? await ctx.mountSession!.mountProtectedEsp()
@@ -81,11 +97,16 @@ class MountingStage {
     String rootFs,
   ) async {
     final efiPart = _partitionPath(selectedDisk, 1);
-    final rootPart = _partitionPath(selectedDisk, 2);
+    final bootPart = _partitionPath(selectedDisk, 2);
+    final rootPart = _partitionPath(selectedDisk, 3);
 
     // Root bölümünü bağla
     if (!await _mountStandardRoot(ctx, rootPart)) {
       return StageResult.fail('Root bölümü bağlanamadı: $rootPart');
+    }
+
+    if (!await _mountBoot(ctx, bootPart)) {
+      return StageResult.fail('/boot bölümü bağlanamadı: $bootPart');
     }
 
     // EFI bölümünü bağla
@@ -152,6 +173,15 @@ class MountingStage {
     );
   }
 
+  /// Stock Fedora modes (rpm filesystem) of the mount-point directories that
+  /// the installer creates; the root directory itself is fixed after its mount.
+  static const _mountPointModes = {
+    '/home': '0755',
+    '/var/log': '0755',
+    '/var/cache': '0755',
+    '/var/tmp': '1777',
+  };
+
   Future<bool> _mountStandardRoot(StageContext ctx, String rootPart) async {
     if (!await ctx.runCmd(
       'mkdir',
@@ -185,17 +215,31 @@ class MountingStage {
     }
     for (final entry in StandardStorageLayout.subvolumes.entries) {
       final target = entry.value == '/' ? '/mnt' : '/mnt${entry.value}';
-      if (!await ctx.runCmd(
-        'mkdir',
-        ['-p', target],
-        ctx.log,
-        isMock: ctx.isMock,
-      )) {
+      final mode = _mountPointModes[entry.value];
+      // The session runs with umask 077: a bare mkdir would leave 0700.
+      if (mode != null &&
+          !await ctx.runCmd(
+            'mkdir',
+            ['-p', '-m', mode, target],
+            ctx.log,
+            isMock: ctx.isMock,
+          )) {
         return false;
       }
       if (!await _mount(
         ctx,
         ['-o', StandardStorageLayout.mountOptions(entry.key), rootPart, target],
+        ctx.log,
+        isMock: ctx.isMock,
+      )) {
+        return false;
+      }
+      // A new subvolume root also gets 0700. The copy usually sets the final
+      // mode, but not where the live system has a tmpfs; and rsync copies the
+      // live /mnt (this very root) into the target as /mnt.
+      if (!await ctx.runCmd(
+        'chmod',
+        [mode ?? '0755', target],
         ctx.log,
         isMock: ctx.isMock,
       )) {
@@ -272,11 +316,32 @@ class MountingStage {
     return true;
   }
 
+  /// /boot bölümünü boş /mnt/boot dizinine bağlar (root bağlandıktan sonra).
+  Future<bool> _mountBoot(StageContext ctx, String bootPart) async {
+    if (!await ctx.runCmd(
+      'sh',
+      ['-c', emptyBootMountpointScript],
+      ctx.log,
+      isMock: ctx.isMock,
+    )) {
+      return false;
+    }
+    if (!await ctx.runCmd(
+      'chmod',
+      ['0555', '/mnt/boot'],
+      ctx.log,
+      isMock: ctx.isMock,
+    )) {
+      return false;
+    }
+    return _mount(ctx, [bootPart, '/mnt/boot'], ctx.log, isMock: ctx.isMock);
+  }
+
   /// EFI bölümünü /mnt/boot/efi'ye bağlar
   Future<bool> _mountEfi(StageContext ctx, String efiPart) async {
     if (!await ctx.runCmd(
       'mkdir',
-      ['-p', '/mnt/boot/efi'],
+      ['-p', '-m', '0700', '/mnt/boot/efi'],
       ctx.log,
       isMock: ctx.isMock,
     )) {

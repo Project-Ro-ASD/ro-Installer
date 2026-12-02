@@ -21,6 +21,12 @@ class MountGraph extends FakeCommandRunner {
       partialBind = false,
       throwAfterMount = false,
       failInventory = false;
+  // Real kernels report an anonymous device (0:NN) for btrfs mounts, never the
+  // partition MAJ:MIN. Tests may override these to model hostile shapes.
+  String btrfsDevice = '0:38';
+  String? btrfsSourceOverride;
+  String? espDeviceOverride, bootDeviceOverride;
+  String bootType = 'ext4';
   final busy = <String>{};
   int unmounts = 0;
   String text() => rows
@@ -98,7 +104,7 @@ class MountGraph extends FakeCommandRunner {
     commandLog.add(RecordedCommand(command: command, args: args));
     var status = 0, output = '';
     if (command == 'lsblk') {
-      output = args.last.endsWith('1') ? '8:1' : '8:2';
+      output = '8:${args.last[args.last.length - 1]}';
     } else if (command == 'mount') {
       if (failedMountTargets.contains(args.last)) {
         return CommandResult(
@@ -110,10 +116,13 @@ class MountGraph extends FakeCommandRunner {
           started: true,
         );
       }
-      if (args.first == '--rbind') {
+      if (args.first == '--rbind' || args.first == '--bind') {
+        final recursive = args.first == '--rbind';
         final original = rows
             .where(
-              (r) => r.target == args[1] || r.target.startsWith('${args[1]}/'),
+              (r) =>
+                  r.target == args[1] ||
+                  (recursive && r.target.startsWith('${args[1]}/')),
             )
             .toList();
         for (final row in original) {
@@ -132,23 +141,29 @@ class MountGraph extends FakeCommandRunner {
           device: args.first == '-t'
               ? '0:77'
               : args.last == '/mnt/boot/efi'
-              ? '8:1'
-              : '8:2',
+              ? espDeviceOverride ?? '8:1'
+              : args.last == '/mnt/boot'
+              ? bootDeviceOverride ?? '8:${args[0][args[0].length - 1]}'
+              : btrfsDevice,
           root: args.contains('subvolid=5')
               ? '/'
-              : args.last == '/mnt/boot/efi' || args.first == '-t'
+              : args.last == '/mnt/boot/efi' ||
+                    args.last == '/mnt/boot' ||
+                    args.first == '-t'
               ? '/'
               : '/${args[1].split('subvol=').last}',
           type: args.first == '-t'
               ? 'tmpfs'
               : args.last == '/mnt/boot/efi'
               ? 'vfat'
+              : args.last == '/mnt/boot'
+              ? bootType
               : 'btrfs',
           source: args.first == '-t'
               ? 'tmpfs'
-              : args.last == '/mnt/boot/efi'
+              : args.last == '/mnt/boot/efi' || args.last == '/mnt/boot'
               ? args.first
-              : args[2],
+              : btrfsSourceOverride ?? args[2],
         );
       }
       if (throwAfterMount) {

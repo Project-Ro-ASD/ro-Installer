@@ -40,9 +40,21 @@ Suites:
   --suite install   Run profile-based full installer VM test.
   --suite all       Run smoke + full installer VM test.
 
+Boot-menu acceptance (Faz 1, real helper path via the packaged RPM):
+  --scenario t1     Empty disk, full install: GRUB menu hidden, system boots.
+  --scenario t2     Full install + fake Windows ESP on disk 2: menu shows
+                    "Windows" and it chainloads (EFI Shell prompt).
+  --scenario t3     Fake Windows ESP + free space on one disk: free-space
+                    install, same checks as t2.
+  --scenario t4     t1 system: interrupted boot shows the menu next boot;
+                    a normal boot with a desktop session hides it again.
+                    Runs scripts/test-qemu-boot-menu.sh; --suite is ignored.
+
 Options:
   --iso PATH              External Compose test ISO; or set RO_ASD_TEST_ISO.
   --profile PATH          Installer profile for --suite install.
+  --rpm PATH              ro-installer RPM for --scenario.
+                          Default: rpm-outputs/latest-rpm-path.txt.
                           Default: test/fixtures/profile_full_btrfs.json.
   --gui                   Open a QEMU window. Also applies to full install.
   --headless              Run QEMU without a display. Default.
@@ -122,6 +134,17 @@ run_boot_smoke() {
   "${cmd[@]}"
 }
 
+run_boot_menu_scenario() {
+  [[ ${NO_KVM} -eq 0 ]] || fail "--scenario needs KVM; rerun without --no-kvm."
+  local cmd=("${SCRIPT_DIR}/test-qemu-boot-menu.sh" --scenario "${SCENARIO}" --iso "${RESOLVED_ISO}"
+    --cpus "${CPU_COUNT}" --install-timeout "${INSTALL_TIMEOUT_SECONDS}")
+  [[ -z "${RPM_PATH}" ]] || cmd+=(--rpm "$(normalize_path "${RPM_PATH}")")
+  [[ -z "${MEMORY_SET}" ]] || cmd+=(--memory "${MEMORY_MB}")
+  [[ -z "${DISK_SIZE_SET}" ]] || cmd+=(--disk-size "${DISK_SIZE}")
+  info "QEMU boot-menu acceptance: $(shell_join "${cmd[@]}")"
+  "${cmd[@]}"
+}
+
 run_full_install() {
   [[ ${NO_KVM} -eq 0 ]] || fail "--suite install currently needs KVM; rerun without --no-kvm."
 
@@ -156,6 +179,10 @@ VIDEO_BACKEND="virtio"
 BOOT_ENTRY="text"
 SSH_PORT=0
 NO_KVM=0
+SCENARIO=""
+RPM_PATH=""
+MEMORY_SET=""
+DISK_SIZE_SET=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -167,6 +194,16 @@ while [[ $# -gt 0 ]]; do
     --iso)
       [[ $# -ge 2 ]] || fail "--iso needs a value."
       ISO_PATH="$2"
+      shift 2
+      ;;
+    --scenario)
+      [[ $# -ge 2 ]] || fail "--scenario needs a value."
+      SCENARIO="$2"
+      shift 2
+      ;;
+    --rpm)
+      [[ $# -ge 2 ]] || fail "--rpm needs a value."
+      RPM_PATH="$2"
       shift 2
       ;;
     --profile)
@@ -195,11 +232,13 @@ while [[ $# -gt 0 ]]; do
     --disk-size)
       [[ $# -ge 2 ]] || fail "--disk-size needs a value."
       DISK_SIZE="$2"
+      DISK_SIZE_SET=1
       shift 2
       ;;
     --memory)
       [[ $# -ge 2 ]] || fail "--memory needs a value."
       MEMORY_MB="$2"
+      MEMORY_SET=1
       shift 2
       ;;
     --cpus)
@@ -236,6 +275,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "${SCENARIO}" in
+  ''|t1|t2|t3|t4) ;;
+  *) fail "--scenario must be one of: t1, t2, t3, t4. Got: ${SCENARIO}" ;;
+esac
+
 case "${SUITE}" in
   check|boot|smoke|install|all) ;;
   *) fail "--suite must be one of: check, boot, smoke, install, all. Got: ${SUITE}" ;;
@@ -254,6 +298,13 @@ info "Repo: ${REPO_ROOT}"
 info "ISO: ${RESOLVED_ISO}"
 info "Suite: ${SUITE}"
 info "Wrapper log: ${LOG_FILE}"
+
+if [[ -n "${SCENARIO}" ]]; then
+  info "Scenario: ${SCENARIO}"
+  run_boot_menu_scenario
+  info "Ro-ASD QEMU test finished."
+  exit 0
+fi
 
 case "${SUITE}" in
   check)

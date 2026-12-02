@@ -91,6 +91,7 @@ void main() {
         ApprovedFullDiskPlan(f.identity),
         state.diskSelectionRevision,
       );
+      state.confirmedSystemsFingerprint = 'ab' * 32;
       final stream = StreamController<List<int>>();
       final process = f.FakeHelperProcess(stream.stream);
       await tester.pumpWidget(
@@ -210,6 +211,7 @@ void main() {
         ApprovedFullDiskPlan(f.identity),
         state.diskSelectionRevision,
       );
+      state.confirmedSystemsFingerprint = 'ab' * 32;
       final report = v2.fixture();
       if (const ['failed', 'unavailable', 'truncated'].contains(mode)) {
         report['logStatus'] = mode;

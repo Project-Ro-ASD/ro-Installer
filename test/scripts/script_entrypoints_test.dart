@@ -30,6 +30,8 @@ void main() {
         'scripts/test-qemu.sh',
         'scripts/01-build-rpm.sh',
         'scripts/qemu-boot-iso.sh',
+        'scripts/test-qemu-boot-menu.sh',
+        'scripts/qemu-fake-windows-esp.sh',
       ]) {
         final result = await Process.run('bash', [script, '--help']);
         expect(result.exitCode, 0, reason: result.stderr.toString());
@@ -97,6 +99,59 @@ void main() {
         'iso-realese',
       ]) {
         expect(source, isNot(contains(forbidden)));
+      }
+    });
+    test('boot-menu acceptance scenarios are wired through the wrapper', () async {
+      final help = await Process.run('bash', ['scripts/test-qemu.sh', '--help']);
+      expect(help.exitCode, 0);
+      for (final scenario in ['t1', 't2', 't3', 't4']) {
+        expect(help.stdout.toString(), contains('--scenario $scenario'));
+      }
+      final wrapper = File('scripts/test-qemu.sh').readAsStringSync();
+      expect(wrapper, contains('test-qemu-boot-menu.sh'));
+      final harness = File('scripts/test-qemu-boot-menu.sh').readAsStringSync();
+      for (final retained in [
+        'qemu-helper-driver.py',
+        'qemu-fake-windows-esp.sh',
+        'rpm -Uvh --force --nodeps',
+        'hostshare',
+        'RoASD_Boot',
+        'debugfs',
+        '--secure-boot',
+        'OVMF_VARS.secboot.fd',
+        'smm=on',
+        'bad shim signature',
+        'system_reset',
+        'Shell>',
+        'RO_ASD_TEST_ISO',
+      ]) {
+        expect(harness, contains(retained));
+      }
+      for (final removed in ['512+1', 'skip=512', 'EFI/fedora/grubenv']) {
+        expect(harness, isNot(contains(removed)));
+      }
+      expect(
+        (await Process.run('bash', [
+          '-n',
+          'scripts/test-qemu-boot-menu.sh',
+        ])).exitCode,
+        0,
+      );
+      // The driver must speak the packaged helper, never the auto-profile path.
+      final driver = File('scripts/qemu-helper-driver.py').readAsStringSync();
+      expect(driver, contains("'/usr/libexec/ro-installer-helper', '--protocol=2'"));
+      expect(driver, isNot(contains('RO_INSTALLER_AUTO_PROFILE')));
+      for (final args in [
+        <String>[],
+        ['--scenario', 't9', '--iso', '/missing.iso'],
+        ['--scenario', 't1', '--iso', '/missing/cli-input.iso'],
+      ]) {
+        final result = await Process.run(
+          'bash',
+          ['scripts/test-qemu-boot-menu.sh', ...args],
+          environment: {'RO_ASD_TEST_ISO': ''},
+        );
+        expect(result.exitCode, isNot(0), reason: args.join(' '));
       }
     });
     test('consumers contain no local ISO discovery', () {

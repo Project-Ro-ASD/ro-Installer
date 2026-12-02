@@ -2,6 +2,7 @@ import '../models/approved_manual_plan.dart';
 import 'install_observation.dart';
 import 'copy_progress.dart';
 import '../models/approved_full_disk_plan.dart';
+import '../models/detected_systems.dart';
 import '../models/approved_free_space_plan.dart';
 import 'session_command_runner.dart';
 import 'dart:async';
@@ -32,6 +33,7 @@ import 'install_localizer.dart';
 class InstallService {
   final CommandRunner _commandRunner;
   final Future<MountSession> Function(CommandRunner)? _sessionFactory;
+  final void Function(StageContext)? _contextObserver;
   InstallOutcome? lastOutcome;
   final InstallObservation Function()? _observationFactory;
   late final InstallArtifactCollector _artifactCollector;
@@ -40,7 +42,10 @@ class InstallService {
     CommandRunner? commandRunner,
     InstallObservation Function()? observationFactory,
     Future<MountSession> Function(CommandRunner)? sessionFactory,
-  }) : _observationFactory = observationFactory,
+    // Test seam: observes the context handed to the stages.
+    void Function(StageContext)? contextObserver,
+  }) : _contextObserver = contextObserver,
+       _observationFactory = observationFactory,
        _sessionFactory = sessionFactory,
        _commandRunner = commandRunner ?? CommandRunner.instance {
     _artifactCollector = InstallArtifactCollector(
@@ -206,7 +211,28 @@ class InstallService {
     ApprovedFullDiskPlan? approvedPlan;
     ApprovedFreeSpacePlan? approvedFreeSpacePlan;
     ApprovedManualPlan? approvedManualPlan;
+    var retainedSystems = const <DetectedSystem>[];
+    var bootMenuHidden = false;
     try {
+      // Either both keys (helper path) or neither (helper-less auto profile,
+      // which defaults to a visible menu with nothing retained).
+      final hasRetained = state.containsKey('_retainedSystems');
+      final hasMenu = state.containsKey('_bootMenuHidden');
+      if (hasRetained != hasMenu) {
+        throw const FormatException('Incomplete boot menu state');
+      }
+      if (hasRetained) {
+        final retained = state['_retainedSystems'];
+        final hidden = state['_bootMenuHidden'];
+        if (retained is! List<DetectedSystem> ||
+            hidden is! bool ||
+            retained.length > DetectedSystems.maxEntries ||
+            (hidden && retained.isNotEmpty)) {
+          throw const FormatException('Invalid boot menu state');
+        }
+        retainedSystems = List.unmodifiable(retained);
+        bootMenuHidden = hidden;
+      }
       if (state['partitionMethod'] == 'manual') {
         approvedManualPlan = ApprovedManualPlan.fromJson(
           state['_approvedManualPlan'],
@@ -347,6 +373,8 @@ class InstallService {
     var stagesSucceeded = false;
     var cleanupStageEntered = false;
     String? primaryFailure;
+    StageContext? stageContext;
+    var stage8Passed = false;
     Future<void> diagnostics() async {
       try {
         await observation.span(
@@ -372,8 +400,13 @@ class InstallService {
       await mountSession.initialize();
       final disk = state['selectedDisk'] as String;
       await mountSession.validateTarget(disk);
+      if ((state['partitionMethod'] ?? 'full') == 'full') {
+        mountSession.useFullDiskLayout();
+      }
       // ── Ortak bağlam (context) nesnesi oluştur ──
       final ctx = StageContext(
+        retainedSystems: retainedSystems,
+        bootMenuHidden: bootMenuHidden,
         state: state,
         log: log,
         onProgress: onProgress,
@@ -388,8 +421,7 @@ class InstallService {
             }) {
               final String? operation = args.contains(bootloaderDracutScript)
                   ? 'bootloader.dracut'
-                  : (args.contains(bootloaderKernelInstallScript) ||
-                        args.contains(bootloaderManualKernelInstallScript))
+                  : args.contains(bootloaderKernelInstallScript)
                   ? 'bootloader.kernel-install'
                   : args.contains('grub2-mkconfig')
                   ? 'bootloader.grub-config'
@@ -425,6 +457,8 @@ class InstallService {
           await beforeFirstMutation?.call();
         },
       );
+      stageContext = ctx;
+      _contextObserver?.call(ctx);
 
       if (!await observation.span(
         'preflight',
@@ -485,6 +519,7 @@ class InstallService {
           return false;
         }
         stageDone(index, result);
+        if (index == 8) stage8Passed = true;
         return true;
       }
 
@@ -584,11 +619,19 @@ class InstallService {
         primaryFailure:
             primaryFailure ?? (stagesSucceeded ? null : 'SESSION_REJECTED'),
         cleanup: cleanup,
+        selinuxRelabel: stageContext?.selinuxRelabel,
       );
       await observation.finish(
         success: stagesSucceeded && lastOutcome!.success,
         primary: lastOutcome!.primaryFailure,
         cleanup: cleanup.success,
+        boot: stage8Passed
+            ? BootReport(
+                hidden: bootMenuHidden,
+                otherSystems: retainedSystems.length,
+                selinuxRelabel: stageContext?.selinuxRelabel,
+              )
+            : null,
         remaining: cleanup.success
             ? 0
             : cleanup.remaining.isEmpty

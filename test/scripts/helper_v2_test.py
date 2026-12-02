@@ -10,6 +10,7 @@ import installer_helper_test as legacy
 import observability_test as observed
 
 helper=legacy.helper
+V2={**legacy.install_request(),'protocolVersion':2,'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT}
 class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
     def error(self,code,action,*args,**kwargs):
         with self.assertRaises(helper.HelperError) as raised:action(*args,**kwargs)
@@ -23,6 +24,7 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
     def frame(self,report):return 'print('+repr(json.dumps({'protocolVersion':1,'type':'session-report','report':report}))+',flush=True)\n'
     def run_stub(self,body,version=2,events=None,language=None,copy_progress=False,confirmed_plan=None):
         data=legacy.install_request();data['protocolVersion']=version
+        if version==2:data['confirmedSystemsFingerprint']=legacy.EMPTY_SYSTEMS_FINGERPRINT
         if language is not None:data['uiLanguage']=language
         if copy_progress:data['includeCopyProgress']=True
         if confirmed_plan is not None:data['confirmedPlan']=confirmed_plan
@@ -35,11 +37,11 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
     def test_confirmed_plan_cross_language_fixture_and_strict_request_scope(self):
         plan=json.loads((legacy.ROOT/'test/fixtures/approved_full_disk_plan_v1.json').read_text())
         self.assertEqual(plan,helper.full_disk_plan({'path':'/dev/vda',**legacy.install_request()['expectedDevice']}))
-        data={**legacy.install_request(),'protocolVersion':2,'confirmedPlan':plan}
+        data={**V2,'confirmedPlan':plan}
         self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).confirmed_plan,plan)
         for version in [1]:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,'protocolVersion':version}).encode(),version=version)
-        for wrong in [None,{},True,{**plan,'schemaVersion':1.0},{**plan,'diskSwap':0},{**plan,'espBytes':1},{**plan,'extra':'sh'},
+        for wrong in [None,{},True,{**plan,'schemaVersion':1.0},{**plan,'diskSwap':0},{**plan,'espBytes':1},{**plan,'layoutVersion':1},{**plan,'bootBytes':1},{**plan,'bootFileSystem':'btrfs'},{k:v for k,v in plan.items() if k!='bootBytes'},{**plan,'extra':'sh'},
                       {**plan,'device':{**plan['device'],'diskSequence':99}},
                       {**plan,'storagePlan':{**plan['storagePlan'],'operations':plan['storagePlan']['operations'][:-1]}}]:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,'confirmedPlan':wrong}).encode(),version=2)
@@ -60,11 +62,11 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
         self.error('BACKEND_ERROR',self.run_stub,legacy.BackendBridgeTests.ready+legacy.BackendBridgeTests.success,confirmed_plan=plan)
         self.error('BACKEND_ERROR',helper.backend_message,json.dumps({'protocolVersion':1,'type':'ready','confirmedPlan':plan}).encode())
     def test_copy_progress_opt_in_is_v2_install_only_and_strict_boolean(self):
-        data={**legacy.install_request(),'protocolVersion':2,'includeCopyProgress':True}
+        data={**V2,'includeCopyProgress':True}
         self.assertTrue(helper.parse_request(json.dumps(data).encode(),2).include_copy_progress)
         for value in [False,None,1,'true',{},[]]:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,'includeCopyProgress':value}).encode(),version=2)
-        self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,'protocolVersion':1}).encode(),version=1)
+        self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**legacy.install_request(),'includeCopyProgress':True}).encode(),version=1)
         for op in ['audit-live','probe-disk']:
             data={'protocolVersion':2,'operation':op,'includeCopyProgress':True}
             if op=='probe-disk':data['disk']='/dev/vda'
@@ -93,12 +95,12 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
         catalog=json.loads((legacy.ROOT/'assets/i18n/locales.json').read_text())
         self.assertEqual(helper.INSTALLER_UI_LANGUAGES,{row['code'] for row in catalog})
         for language in helper.INSTALLER_UI_LANGUAGES:
-            data={**legacy.install_request(), 'protocolVersion':2, 'uiLanguage':language}
+            data={**V2, 'uiLanguage':language}
             self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).ui_language,language)
-            data['protocolVersion']=1
+            data={**legacy.install_request(),'uiLanguage':language}
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps(data).encode(),version=1)
         for language in [None,True,1,[],{},'', 'TR','tr_TR.UTF-8','tr\n','en;id','x'*9000]:
-            data={**legacy.install_request(),'protocolVersion':2,'uiLanguage':language}
+            data={**V2,'uiLanguage':language}
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps(data).encode(),version=2)
         for operation in ['audit-live','probe-disk']:
             data={'protocolVersion':2,'operation':operation,'uiLanguage':'tr'}
@@ -117,7 +119,7 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
             body=legacy.BackendBridgeTests.ready+progress+legacy.BackendBridgeTests.success+self.frame(self.report())
             # A closed GUI is represented by the actual EPIPE syscall, handled
             # by the same bounded public emitter used in helper.main.
-            data=legacy.install_request();data['protocolVersion']=2
+            data=dict(V2)
             request=helper.parse_request(json.dumps(data).encode(),version=2)
             system=legacy.FakeSystem();device=helper.validate_device(system,request.disk)
             with tempfile.TemporaryDirectory() as td:
@@ -136,9 +138,8 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
         finally:os.close(read_fd);os.close(write_fd)
 
     def test_explicit_version_strictness_and_no_new_operations(self):
-        data=legacy.install_request()
         for version in [1,2]:
-            data['protocolVersion']=version
+            data=V2 if version==2 else legacy.install_request()
             self.assertEqual(helper.parse_request(json.dumps(data).encode(),version=version).protocol_version,version)
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps(data).encode(),version=3-version)
         for mutation in [{'protocolVersion':True},{'operation':'report-get'},{'operation':'session-list'},{'path':'/root/secret'}]:
@@ -176,5 +177,233 @@ class V2Tests(legacy.ErrorAssertions,unittest.TestCase):
         frame=json.dumps({'protocolVersion':1,'type':'session-report','report':self.report()})+'\n'
         body=legacy.BackendBridgeTests.ready+legacy.BackendBridgeTests.success+f'raw={frame!r}\nfor part in raw:sys.stdout.write(part);sys.stdout.flush()\n'
         events=[];self.run_stub(body,events=events);self.assertEqual(events[-1]['status'],'available')
+
+
+WINDOWS={'kind':'windows','label':'Windows','disk':'/dev/sdb','partitionNumber':1,'partitionGuid':'aaaaaaaa-0000-4000-8000-000000000001',
+         'espUuid':'1234-ABCD','loaderPath':'/EFI/Microsoft/Boot/bootmgfw.efi'}
+def long_system(index,disk='/dev/nvme15n15'):
+    name=('d%02d'%index)+'x'*29
+    return {'kind':'linux','label':'Linux (EFI/%s)'%name,'disk':disk,'partitionNumber':4096-index,
+            'partitionGuid':'%08x-0000-4000-8000-%012x'%(index,index),'espUuid':'F'*36,'loaderPath':'/EFI/%s/grubx64.efi'%name}
+
+
+class SystemsBindingTests(unittest.TestCase):
+    def error(self,code,action,*args,**kwargs):
+        with self.assertRaises(helper.HelperError) as raised:action(*args,**kwargs)
+        self.assertEqual(raised.exception.code,code);return raised.exception
+    def probe(self,system,version=2,**extra):
+        request=helper.parse_request(json.dumps({'protocolVersion':version,'operation':'probe-systems',**extra}).encode(),version)
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock,mock.patch.object(helper,'run_backend') as backend:
+            lock.return_value.__enter__.return_value.fd=123
+            try:return helper.handle(request,system)
+            finally:backend.assert_not_called();self.assertFalse(hasattr(system,'lease_fd'))
+    def full(self,system,fingerprint=None,version=2):
+        data=dict(V2) if version==2 else legacy.install_request()
+        if version==2:data['confirmedSystemsFingerprint']=fingerprint or system.systems['systemsFingerprint']
+        request=helper.parse_request(json.dumps(data).encode(),version)
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock,mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend:
+            lock.return_value.__enter__.return_value.fd=123
+            result=helper.handle(request,system)
+        self.assertEqual(result,{'installed':True});backend.assert_called_once()
+        effective,device=backend.call_args.args[:2]
+        return json.loads(helper.backend_payload(effective,device))
+    def test_probe_systems_schema(self):
+        system=legacy.FakeSystem();system.systems=legacy.systems_output([WINDOWS])
+        result=self.probe(system)
+        self.assertEqual(result,{'systems':[WINDOWS],'unreadable':[],'systemsFingerprint':system.systems['systemsFingerprint']})
+        self.assertEqual(system.system_probes,[({'/dev/sda'},123)])
+        self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':1,'operation':'probe-systems'}).encode(),1)
+        with mock.patch.object(helper.os,'geteuid',return_value=0):
+            self.error('INVALID_REQUEST',helper.handle,helper.Request('probe-systems'),system)
+        system.supported=False
+        with mock.patch.object(helper.os,'geteuid',return_value=0):self.error('UNSUPPORTED_PLATFORM',helper.handle,helper.Request('probe-systems',protocol_version=2),system)
+    def test_probe_systems_rejects_extra_fields(self):
+        for extra in [{'disk':'/dev/vda'},{'expectedDevice':V2['expectedDevice']},{'confirmedSystemsFingerprint':'a'*64},{'liveDisks':[]},{'argv':['sh']}]:
+            self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':2,'operation':'probe-systems',**extra}).encode(),2)
+        self.assertEqual(helper.parse_request(b'{"protocolVersion":2,"operation":"probe-systems"}',2),helper.Request('probe-systems',protocol_version=2))
+    def test_probe_systems_never_trusts_worker_output(self):
+        good=legacy.systems_output([WINDOWS],[{'disk':'/dev/sdc','partitionNumber':2}])
+        bad=[dict(good,systemsFingerprint='0'*64),dict(good,extra=1),{k:v for k,v in good.items() if k!='unreadable'},dict(good,schemaVersion=True),
+             legacy.systems_output([{**WINDOWS,'partitionNumber':True}]),legacy.systems_output([{**WINDOWS,'kind':'macos'}]),
+             legacy.systems_output([{**WINDOWS,'loaderPath':'/EFI/../x.efi'}]),legacy.systems_output([{**WINDOWS,'label':'Win\ndows'}]),
+             legacy.systems_output([{**WINDOWS,'extra':1}]),legacy.systems_output([{**WINDOWS,'disk':'/dev/sda'}]),
+             legacy.systems_output([WINDOWS,WINDOWS]),legacy.systems_output([WINDOWS],[{'disk':'/dev/sdb','partitionNumber':1}]),
+             legacy.systems_output([WINDOWS,{**WINDOWS,'loaderPath':'/EFI/ubuntu/shimx64.efi','espUuid':'9999-9999'}]),
+             legacy.systems_output([long_system(i) for i in range(17)]),legacy.systems_output([],[{'disk':'/dev/sdc','partitionNumber':i+1} for i in range(17)]),
+             legacy.systems_output([],[{'disk':'/dev/sdc','partitionNumber':1,'x':1}]),[],None]
+        for value in bad:
+            with self.subTest(value=value):
+                system=legacy.FakeSystem();system.systems=value
+                self.error('AMBIGUOUS_TOPOLOGY',self.probe,system)
+        system=legacy.FakeSystem();system.systems=good;self.assertEqual(self.probe(system)['unreadable'],good['unreadable'])
+    def test_real_worker_transport_limits_and_exit_codes(self):
+        with tempfile.TemporaryDirectory() as td:
+            script=Path(td)/'worker.py'
+            def run(body,timeout=None,tool_timeout=None):
+                lease=os.open(td,os.O_RDONLY)
+                try:
+                    script.write_text('import json,os,sys\nLEASE=%d\n'%lease+body)
+                    with mock.patch.object(helper,'SYSTEMS_ARGV',(sys.executable,'-I',str(script))),mock.patch.object(helper,'SYSTEMS_TIMEOUT',timeout or helper.SYSTEMS_TIMEOUT), \
+                         mock.patch.object(helper,'TOOL_TIMEOUT',tool_timeout or helper.TOOL_TIMEOUT):
+                        system=helper.System();system.lease_fd=lease
+                        return system.probe_systems({'/dev/sdb','/dev/sda'})
+                finally:os.close(lease)
+            good=legacy.systems_output([WINDOWS])
+            value=run('assert sys.argv[1:]==[\'["/dev/sda","/dev/sdb"]\'],sys.argv\nos.fstat(LEASE)\nassert dict(os.environ)=={"PATH":"/usr/sbin:/usr/bin","LC_ALL":"C","HOME":"/root"},dict(os.environ)\nprint('+repr(json.dumps(good))+')\n')
+            self.assertEqual(value,good)
+            self.assertEqual(helper.SYSTEMS_ARGV,('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_systems.py','--probe'))
+            self.error('AMBIGUOUS_TOPOLOGY',run,'sys.exit(3)\n')
+            self.error('SYSTEM_ERROR',run,'sys.exit(2)\n')
+            self.error('SYSTEM_ERROR',run,'import time;time.sleep(5)\n',timeout=0.3)
+            # The worker has its own deadline; the short tool deadline never applies to it.
+            self.assertEqual((helper.SYSTEMS_TIMEOUT,helper.TOOL_TIMEOUT),(30,5))
+            self.assertEqual(run('import time;time.sleep(0.4)\nprint('+repr(json.dumps(good))+')\n',tool_timeout=0.05),good)
+            self.error('AMBIGUOUS_TOPOLOGY',run,'sys.stdout.write("x"*(1024*1024+10))\n')
+            self.error('AMBIGUOUS_TOPOLOGY',run,'print("{")\n')
+            self.error('AMBIGUOUS_TOPOLOGY',run,'print(\'{"a":1,"a":2}\')\n')
+    def test_install_requires_systems_fingerprint(self):
+        import free_space_install_test as free,manual_install_test as manual
+        for data in [dict(V2),free.public_request(),manual.request()]:
+            self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).systems_fingerprint,legacy.EMPTY_SYSTEMS_FINGERPRINT)
+            missing={k:v for k,v in data.items() if k!='confirmedSystemsFingerprint'}
+            self.error('INVALID_REQUEST',helper.parse_request,json.dumps(missing).encode(),2)
+            for wrong in ['A'*64,'a'*63,'a'*65,None,1,True,[],{}]:
+                self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,'confirmedSystemsFingerprint':wrong}).encode(),2)
+        self.assertIsNone(helper.parse_request(json.dumps(legacy.install_request()).encode(),1).systems_fingerprint)
+        self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**legacy.install_request(),'confirmedSystemsFingerprint':'a'*64}).encode(),1)
+        for op in ['probe-disk','probe-free-space']:
+            self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':2,'operation':op,'disk':'/dev/vda','confirmedSystemsFingerprint':'a'*64}).encode(),2)
+    def test_install_rejects_changed_systems_fingerprint(self):
+        import free_space_install_test as free,manual_install_test as manual
+        for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),(manual.request(),manual.System())]:
+            with self.subTest(operation=data['operation']):
+                system.systems=legacy.systems_output([WINDOWS])
+                system.gpt_snapshot=mock.Mock(side_effect=AssertionError('GPT admission before systems binding'))
+                request=helper.parse_request(json.dumps(data).encode(),2)
+                with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock, \
+                     mock.patch.object(helper,'run_backend') as backend,mock.patch.object(helper,'validate_device',side_effect=AssertionError('device admission first')):
+                    lock.return_value.__enter__.return_value.fd=123
+                    self.error('DEVICE_CHANGED',helper.handle,request,system)
+                    backend.assert_not_called();system.gpt_snapshot.assert_not_called()
+                self.assertEqual(len(system.system_probes),1);self.assertFalse(hasattr(system,'lease_fd'))
+    def test_full_disk_drops_target_disk_systems(self):
+        system=legacy.FakeSystem();on_target={**WINDOWS,'disk':'/dev/vda','partitionGuid':'bbbbbbbb-0000-4000-8000-000000000002'}
+        system.systems=legacy.systems_output([on_target,WINDOWS])
+        payload=self.full(system)
+        self.assertEqual(payload['retainedSystems'],[WINDOWS]);self.assertEqual(payload['bootMenu'],'visible')
+        self.assertEqual(system.system_probes,[({'/dev/sda'},123)])
+        # v1 carries no confirmation but still scans; only menu visibility/retention follows the scan.
+        system=legacy.FakeSystem();system.systems=legacy.systems_output([on_target,WINDOWS])
+        payload=self.full(system,version=1)
+        self.assertEqual((payload['retainedSystems'],payload['bootMenu']),([WINDOWS],'visible'));self.assertEqual(len(system.system_probes),1)
+        self.assertEqual(helper.retained_systems(system.systems,'full','/dev/vda'),[WINDOWS])
+        self.assertEqual(helper.retained_systems(system.systems,'free_space','/dev/vda'),[on_target,WINDOWS])
+        self.assertEqual(helper.retained_systems(system.systems,'manual','/dev/vda'),[on_target,WINDOWS])
+        self.assertRaises(ValueError,helper.retained_systems,system.systems,'other','/dev/vda')
+    def test_boot_menu_hidden_only_when_nothing_retained_or_unreadable(self):
+        cases=[(legacy.systems_output(),[],'hidden'),
+               (legacy.systems_output([{**WINDOWS,'disk':'/dev/vda'}]),[],'hidden'),
+               (legacy.systems_output([WINDOWS]),[WINDOWS],'visible'),
+               (legacy.systems_output([],[{'disk':'/dev/sdc','partitionNumber':1}]),[],'visible'),
+               (legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':1}]),[],'hidden'),
+               (legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':1},{'disk':'/dev/sdc','partitionNumber':1}]),[],'visible')]
+        for scan,retained,menu in cases:
+            with self.subTest(menu=menu,scan=scan):
+                system=legacy.FakeSystem();system.systems=scan
+                payload=self.full(system)
+                self.assertEqual((payload['retainedSystems'],payload['bootMenu']),(retained,menu))
+    def test_boot_menu_keeps_target_disk_unreadable_outside_full_mode(self):
+        scan=legacy.systems_output([],[{'disk':'/dev/vda','partitionNumber':1}])
+        request=helper.Request('install-free-space','/dev/vda',protocol_version=2)
+        self.assertEqual(helper.bind_retained(request,scan,'free_space').boot_menu,'visible')
+        self.assertEqual(helper.bind_retained(request,scan,'manual').boot_menu,'visible')
+        self.assertEqual(helper.bind_retained(request,scan,'full').boot_menu,'hidden')
+    def test_only_live_medium_disks_are_excluded_from_scan(self):
+        system=legacy.FakeSystem()
+        system.add_child(system.data['blockdevices'][0],'/dev/vda1','252:1',mount='/mnt/data')
+        self.probe(system)
+        self.assertEqual(system.system_probes[0][0],{'/dev/sda'})
+        self.assertIn('252:0',helper.Topology(system).protected_devices())
+        kiwi=legacy.KiwiLiveSystem();self.probe(kiwi)
+        self.assertEqual(kiwi.system_probes[0][0],set())  # ISO on sr0; zram swap is not the medium.
+        kiwi=legacy.KiwiLiveSystem();kiwi.loop_devices['7:0']='253:0'
+        kiwi.mountinfo+='36 31 253:0 / /media/source ro - ext4 /dev/vda ro\n'
+        scan=self.probe(kiwi);self.assertEqual(kiwi.system_probes[0][0],set())  # internal: scanned, never trusted as complete
+        self.assertEqual(scan['unreadable'],[{'disk':'/dev/vda','partitionNumber':1}])
+        kiwi=legacy.KiwiLiveSystem();kiwi.mountinfo+='36 31 253:0 / /mnt/data rw - ext4 /dev/vda rw\n'
+        self.probe(kiwi);self.assertEqual(kiwi.system_probes[0][0],set())
+    def internal(self,system):
+        system.infos['8:0']['path']='/sys/devices/pci0000:00/ata1/block/sda';return system
+    def test_live_iso_on_an_internal_disk_keeps_the_menu_visible(self):
+        # Ventoy or a loop-mounted ISO on a built-in disk: its own systems are scanned,
+        # and the menu stays visible even if nothing is found.
+        system=self.internal(legacy.FakeSystem());scan=self.probe(system)
+        self.assertEqual(system.system_probes[0][0],set())
+        self.assertEqual(scan['unreadable'],[{'disk':'/dev/sda','partitionNumber':1}])
+        self.assertEqual(scan['systemsFingerprint'],legacy.systems_worker.fingerprint([],scan['unreadable']))
+        for mode in ('full','free_space','manual'):
+            request=helper.Request('install-full-disk','/dev/vda',protocol_version=2)
+            self.assertEqual(helper.bind_retained(request,scan,mode).boot_menu,'visible')
+        payload=self.full(self.internal(legacy.FakeSystem()),fingerprint=scan['systemsFingerprint'])
+        self.assertEqual((payload['retainedSystems'],payload['bootMenu']),([],'visible'))
+        windows={**WINDOWS,'disk':'/dev/sda'}
+        system=self.internal(legacy.FakeSystem());system.systems=legacy.systems_output([windows])
+        payload=self.full(system,fingerprint=self.probe(system)['systemsFingerprint'])
+        self.assertEqual((payload['retainedSystems'],payload['bootMenu']),([windows],'visible'))
+        # Already reported as unreadable: no second row. The confirmation is bound to the row.
+        system=self.internal(legacy.FakeSystem());system.systems=legacy.systems_output([],[{'disk':'/dev/sda','partitionNumber':3}])
+        self.assertEqual(self.probe(system)['unreadable'],[{'disk':'/dev/sda','partitionNumber':3}])
+        system=self.internal(legacy.FakeSystem())
+        with self.assertRaises(helper.HelperError) as caught:self.full(system,fingerprint=legacy.systems_output()['systemsFingerprint'])
+        self.assertEqual(caught.exception.code,'DEVICE_CHANGED')
+        system=self.internal(legacy.FakeSystem())
+        system.systems=legacy.systems_output([],[{'disk':'/dev/sdc','partitionNumber':i+1} for i in range(16)])
+        self.error('AMBIGUOUS_TOPOLOGY',self.probe,system)
+    def test_removable_live_medium_is_neither_scanned_nor_forces_the_menu(self):
+        for usb,rm in ((True,False),(False,True),(True,True)):
+            system=legacy.FakeSystem()
+            system.infos['8:0']['path']='/sys/devices/pci/'+('usb2/2-1/' if usb else 'ata1/')+'block/sda'
+            next(d for d in system.data['blockdevices'] if d['name']=='/dev/sda')['rm']=rm
+            scan=self.probe(system)
+            self.assertEqual((system.system_probes[0][0],scan['unreadable']),({'/dev/sda'},[]))
+    def test_oversized_inventory_and_systems_fail_before_backend_start(self):
+        import copy,free_space_install_test as free
+        f=free.fixture();snapshot=copy.deepcopy(f['snapshot']);row=snapshot['partitions'][0]
+        snapshot['partitions']=[dict(row,number=i+1) for i in range(30)]
+        request=helper.parse_request(json.dumps(free.public_request()).encode(),2)
+        request=helper.dataclasses.replace(request,confirmed_plan=f['approval'],source_snapshot=snapshot)
+        system=free.System();device=helper.validate_device(system,'/dev/vda')
+        self.assertLessEqual(len(helper.backend_payload(helper.bind_retained(request,legacy.systems_output(),'free_space'),device)),helper.MAX_MESSAGE_BYTES)
+        effective=helper.bind_retained(request,legacy.systems_output([long_system(i) for i in range(4)]),'free_space')
+        with mock.patch.object(helper.subprocess,'Popen') as spawn:
+            error=self.error('INVALID_REQUEST',helper.run_backend,effective,device,system,lambda _:None)
+            spawn.assert_not_called()
+        self.assertEqual(error.message,'Too many partitions and detected systems for one installation.')
+    def test_payload_with_16_systems_fits_message_limit(self):
+        import free_space_install_test as free,manual_install_test as manual
+        systems=[long_system(i) for i in range(16)]
+        unreadable=[{'disk':'/dev/nvme14n14','partitionNumber':4096-i} for i in range(16)]
+        scan=legacy.systems_output(systems,unreadable)
+        sizes={}
+        system=legacy.FakeSystem();system.systems=scan
+        data={**V2,'confirmedSystemsFingerprint':scan['systemsFingerprint'],'uiLanguage':'pt_BR','includeCopyProgress':True}
+        request=helper.parse_request(json.dumps(data).encode(),2)
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend:
+            helper.handle(request,system);sizes['full']=helper.backend_payload(*backend.call_args.args[:2])
+        for module,data,system in [(free,free.public_request(),free.System()),(manual,manual.request(0),manual.System(0)),(manual,manual.request(5),manual.System(5))]:
+            system.systems=scan
+            data={**data,'confirmedSystemsFingerprint':scan['systemsFingerprint'],'uiLanguage':'pt_BR','includeCopyProgress':True}
+            with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend, \
+                 mock.patch.object(helper.uuid,'uuid4',side_effect=[helper.uuid.UUID(int=n) for n in (1,2,3)]):
+                helper.handle(helper.parse_request(json.dumps(data).encode(),2),system)
+                sizes[data['operation'],data['confirmedPlan']['boot'].get('source')]=helper.backend_payload(*backend.call_args.args[:2])
+        for operation,encoded in sizes.items():
+            with self.subTest(operation=operation,size=len(encoded)):
+                self.assertLessEqual(len(encoded),helper.MAX_MESSAGE_BYTES)
+                value=json.loads(encoded);self.assertEqual(value['retainedSystems'],systems);self.assertEqual(value['bootMenu'],'visible')
+        # The public probe response also fits one bounded result frame.
+        system=legacy.FakeSystem();system.systems=scan
+        response={'protocolVersion':2,'operation':'probe-systems','ok':True,**self.probe(system),'type':'result'}
+        self.assertLessEqual(len(json.dumps(response,separators=(',',':')))+1,helper.MAX_MESSAGE_BYTES)
 
 if __name__=='__main__':unittest.main(verbosity=2)

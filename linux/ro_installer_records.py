@@ -154,7 +154,7 @@ class Recorder:
             'logStatus': 'recording', 'logError': None,
             'stages': [{'stageId': i, 'status': 'notStarted', 'durationMs': None} for i in range(1, 10)],
             'spans': [{'operationId': i, 'status': 'notStarted', 'durationMs': None} for i in SPAN_IDS],
-            'bytesTransferred': None, 'throughput': None,
+            'bytesTransferred': None, 'throughput': None, 'boot': None,
         }
         store = reserve = None
         try:

@@ -218,14 +218,60 @@ def descendants(pid):
     return result
 
 
-def kill_owned_children(exclude=()):
+# Pids of Popen children whose exit status another thread will still collect.
+POPEN_PIDS=set()
+POPEN_LOCK=threading.Lock()
+
+
+def track(process):
+    with POPEN_LOCK:POPEN_PIDS.add(process.pid)
+    return process
+
+
+def untrack(process):
+    with POPEN_LOCK:POPEN_PIDS.discard(process.pid)
+
+
+def zombie_child(pid):
+    # (is a zombie, is a direct child of this supervisor); racy, so callers fail closed.
+    try:
+        fields=Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+        return fields[0]=='Z' and int(fields[1])==os.getpid()
+    except (OSError,ValueError,IndexError):
+        return False
+
+
+def reap_exited_orphans(exclude=()):
+    # As subreaper, exited orphans (dracut leaves a finished cat) stay zombies
+    # until waited. They are not leaks: reap them. Zombies whose parent is a
+    # live descendant are left alone; that parent is killed and counts.
+    # Untracked Popens (gate helpers such as lsblk) are only safe because every
+    # caller holds Supervisor.serial, which also serializes those Popens.
+    with POPEN_LOCK:
+        for pid in descendants(os.getpid())-set(exclude)-POPEN_PIDS:
+            if zombie_child(pid):
+                try:os.waitpid(pid,os.WNOHANG)
+                except OSError:pass
+
+
+def kill_owned_children(exclude=(),reap=True):
     # pidfds avoid signalling a reused PID. Only this supervisor's descendants.
+    # reap=False is for the final sweep, which runs while client threads may
+    # still hold untracked Popens: it only kills, the later waitpid loop reaps.
     killed=False
+    if reap:reap_exited_orphans(exclude)
     for pid in descendants(os.getpid()) - set(exclude):
         try:
             fd = os.pidfd_open(pid)
             try:
                 if pid in descendants(os.getpid()):
+                    # An orphan that exited since the reap pass is no leak.
+                    if reap and zombie_child(pid):
+                        with POPEN_LOCK:
+                            if pid not in POPEN_PIDS:
+                                try:os.waitpid(pid,os.WNOHANG)
+                                except OSError:pass
+                                continue
                     signal.pidfd_send_signal(fd, signal.SIGKILL)
                     killed=True
             finally:
@@ -233,6 +279,15 @@ def kill_owned_children(exclude=()):
         except ProcessLookupError:
             pass
     return killed
+
+
+def live_descendants(lock,exclude=()):
+    # Descendants other than exited orphans. Without the serial lock a command
+    # is running, so descendants exist anyway: skip reaping and fail closed.
+    if lock.acquire(blocking=False):
+        try:reap_exited_orphans(exclude)
+        finally:lock.release()
+    return descendants(os.getpid())-set(exclude)
 
 
 def safe_target_path():
@@ -255,6 +310,11 @@ def verify_mount_target(target):
         if not stat.S_ISDIR(info.st_mode):
             raise RuntimeError('mount target contains symlink/non-directory')
 
+
+
+# The topology could not be read, or not consistently (lsblk and sysfs disagree,
+# conflicting or stacked entries). It may settle; nothing is accepted meanwhile.
+TARGET_UNREADABLE_CODES = frozenset({'SYSTEM_ERROR', 'AMBIGUOUS_TOPOLOGY', 'DEVICE_NOT_FOUND'})
 
 
 class Supervisor:
@@ -315,34 +375,43 @@ class Supervisor:
                     raise RuntimeError('invalid session frame')
                 request = json.loads(raw)
                 verify_private(self.namespace)
+                op = request.get('op')
+                # The recorder has its own lock. Behind self.serial an event would
+                # wait for a running command (the copy takes minutes) and be lost.
+                if op in ('observe', 'outcome'):
+                    field = 'event' if op == 'observe' else 'outcome'
+                    if set(request) != {'op', field}:
+                        raise RuntimeError('invalid operation')
+                    recorded = False
+                    if self.recorder is not None:
+                        try:recorded = getattr(self.recorder, op)(request[field])
+                        except Exception:pass
+                    emit({'recorded':recorded})
+                    return
                 with self.serial:
-                    op = request.get('op')
                     if op == 'describe' and set(request) == {'op'}:
                         emit({'namespace':self.namespace,'parentNamespace':self.before,'lease':True,
                               'targetSafe':safe_target_path()})
                     elif op == 'validate-target' and set(request) == {'op','disk','commit'}:
-                        identity = self.gate.validate_device(self.system, request['disk'])
+                        try:
+                            identity = self.gate.validate_device(self.system, request['disk'])
+                        except Exception as error:
+                            # Not settled, as opposed to a target that differs.
+                            if (request['commit'] is not True
+                                    or getattr(error, 'code', None) not in TARGET_UNREADABLE_CODES):
+                                raise
+                            emit({'error':'TARGET_UNREADABLE'})
+                            return
                         if request['commit'] is False and self.expected is None:
                             self.expected = identity
                         elif request['commit'] is not True or identity != self.expected:
                             raise RuntimeError('target identity changed')
                         emit({'device':identity.public()})
                     elif op == 'idle' and set(request) == {'op'}:
+                        reap_exited_orphans((self.engine.pid,))
                         emit({'idle':descendants(os.getpid()) == {self.engine.pid}})
                     elif op == 'ntfs-transaction' and set(request) == {'op','approvedPlan'}:
                         self.ntfs_transaction(request['approvedPlan'], emit)
-                    elif op == 'observe' and set(request) == {'op','event'}:
-                        recorded=False
-                        if self.recorder is not None:
-                            try:recorded=self.recorder.observe(request['event'])
-                            except Exception:pass
-                        emit({'recorded':recorded})
-                    elif op == 'outcome' and set(request) == {'op','outcome'}:
-                        recorded=False
-                        if self.recorder is not None:
-                            try:recorded=self.recorder.outcome(request['outcome'])
-                            except Exception:pass
-                        emit({'recorded':recorded})
                     elif op == 'command':
                         self.command(request, emit)
                     else:
@@ -380,9 +449,9 @@ class Supervisor:
             encoded = json.dumps({'namespace':self.namespace,'parentNamespace':self.before,
                 'approvedPlan':approved}, separators=(',',':')).encode()
             if len(encoded) > 16384: raise RuntimeError('storage frame limit')
-            process = subprocess.Popen(NTFS_WORKER, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            process = track(subprocess.Popen(NTFS_WORKER, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, close_fds=True, pass_fds=(self.lease,), env=ROOT_ENV,
-                start_new_session=True)
+                start_new_session=True))
             def read(pipe, capture):
                 try:
                     while chunk := os.read(pipe.fileno(), 4096):
@@ -432,6 +501,7 @@ class Supervisor:
                                 try: process.kill()
                                 except OSError: pass
                             time.sleep(.01)
+                    untrack(process)
                     leaked = kill_owned_children(exclude=(self.engine.pid,))
                     if leaked: errors.set()
                     for thread in threads:
@@ -473,9 +543,9 @@ class Supervisor:
             verify_mount_target(args[-1])
         measured=time.monotonic_ns()
         try:
-            process = subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None else subprocess.DEVNULL,
+            process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ROOT_ENV, close_fds=True, pass_fds=(self.lease,),
-                text=True,encoding='utf-8',errors='replace')
+                text=True,encoding='utf-8',errors='replace'))
         except OSError:
             record_event(self.recorder,'command.end',operation='unclassified',status='failed',duration=0,code=-1,error='COMMAND_FAILED')
             emit({'started':False,'exitCode':-1})
@@ -517,13 +587,14 @@ class Supervisor:
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            untrack(process)
             kill_owned_children(exclude=(self.engine.pid,))
             for thread in pumps:thread.join()
 
     def run(self, argv, env):
         # Starts after namespace/private propagation; no engine-controlled env/argv from GUI.
-        self.engine = subprocess.Popen(argv, stdin=sys.stdin.buffer,stdout=sys.stdout.buffer,
-            stderr=sys.stderr.buffer,env=env,close_fds=True,pass_fds=(self.lease,))
+        self.engine = track(subprocess.Popen(argv, stdin=sys.stdin.buffer,stdout=sys.stdout.buffer,
+            stderr=sys.stderr.buffer,env=env,close_fds=True,pass_fds=(self.lease,)))
         record_event(self.recorder,'span.start',operation='engine',duration=0)
         server=threading.Thread(target=self.serve)
         server.start()
@@ -546,7 +617,7 @@ class Supervisor:
                     self.engine.kill();self.engine.wait();status=9
             with self.storage_condition:
                 leaked=self.storage_active
-            leaked=leaked or bool(descendants(os.getpid()))
+            leaked=leaked or bool(live_descendants(self.serial))
         finally:
             with self.storage_condition:
                 self.storage_accepting=False
@@ -555,7 +626,10 @@ class Supervisor:
             server.join()
             with self.storage_condition:
                 while self.storage_active: self.storage_condition.wait()
-            kill_owned_children()
+            # No reaping here: client threads may still own untracked Popens.
+            # Not taking self.serial avoids waiting on a running command, which
+            # this sweep must kill; the waitpid loop below reaps after the join.
+            kill_owned_children(reap=False)
             for thread in self.threads:thread.join()
             while True:
                 try:os.waitpid(-1,0)

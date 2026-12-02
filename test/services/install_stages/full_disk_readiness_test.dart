@@ -6,9 +6,12 @@ import 'package:ro_installer/models/approved_full_disk_plan.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/mount_session.dart';
+import 'package:ro_installer/services/session_command_runner.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/install_stages/stage_context.dart';
 import 'package:ro_installer/services/install_stages/full_disk_readiness.dart';
+import 'package:ro_installer/services/install_stages/layout_readiness_bounds.dart';
+import 'package:ro_installer/services/install_stages/formatting_stage.dart';
 import 'package:ro_installer/services/install_stages/partitioning_stage.dart';
 
 Map<String, dynamic> snapshot([int index = 0]) =>
@@ -23,6 +26,7 @@ class IdentitySession extends SimulatedMountSession {
   IdentitySession(super.runner);
   int calls = 0;
   int? failAt;
+  final unreadableAt = <int>{};
   void Function(int)? onValidate;
   @override
   Future<void> validateTarget(String disk, {bool commit = false}) async {
@@ -30,6 +34,7 @@ class IdentitySession extends SimulatedMountSession {
     expect(commit, true);
     calls++;
     onValidate?.call(calls);
+    if (unreadableAt.contains(calls)) throw const TargetUnreadable();
     if (calls == failAt) throw StateError('Device changed');
   }
 }
@@ -109,6 +114,96 @@ void main() {
       '/dev/vda',
     ]);
   });
+  test('a hung last probe cannot outlive the readiness window', () async {
+    // Each probe uses up exactly the timeout it was given, like a hung one.
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    for (var n = 0; n < 20; n++) {
+      response(runner, code: -124, raw: '');
+    }
+    Duration spent() => runner.commandLog.fold(
+      Duration.zero,
+      (sum, command) => sum + command.timeout!,
+    );
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, IdentitySession(runner)),
+        monotonicElapsed: spent,
+      ),
+      false,
+    );
+    expect(runner.commandLog.length, greaterThan(1));
+    expect(spent(), layoutReadinessWindow);
+  });
+  test('no probe starts with less than a millisecond left', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    var elapsed = Duration.zero;
+    final session = IdentitySession(runner)
+      ..onValidate = (_) =>
+          elapsed = layoutReadinessWindow - const Duration(microseconds: 1);
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, session),
+        monotonicElapsed: () => elapsed,
+      ),
+      false,
+    );
+    expect(runner.commandLog, isEmpty);
+  });
+  test('time spent in an identity check shortens the probe', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    response(runner, code: -124, raw: '');
+    var elapsed = Duration.zero;
+    final session = IdentitySession(runner)
+      ..onValidate = (_) =>
+          elapsed += layoutReadinessWindow - const Duration(seconds: 2);
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, session),
+        monotonicElapsed: () => elapsed,
+      ),
+      false,
+    );
+    expect(runner.commandLog.single.timeout, const Duration(seconds: 2));
+  });
+  test(
+    'the GPT probe tolerates a slow loaded disk but stays bounded',
+    () async {
+      final runner = FakeCommandRunner(defaultSuccess: false);
+      response(runner);
+      expect(
+        await waitForFullDiskLayout(context(runner, IdentitySession(runner))),
+        true,
+      );
+      expect(runner.commandLog.single.timeout, const Duration(seconds: 30));
+    },
+  );
+  test('a probe that hangs once is retried and can still succeed', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    response(runner, code: -124, raw: '');
+    response(runner);
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, IdentitySession(runner)),
+        monotonicElapsed: () => layoutProbeTimeout * runner.commandLog.length,
+      ),
+      true,
+    );
+    expect(runner.commandLog, hasLength(2));
+  });
+  test('a probe that always hangs ends without readiness', () async {
+    final runner = FakeCommandRunner(defaultSuccess: false);
+    for (var n = 0; n < 20; n++) {
+      response(runner, code: -124, raw: '');
+    }
+    expect(
+      await waitForFullDiskLayout(
+        context(runner, IdentitySession(runner)),
+        monotonicElapsed: () => layoutProbeTimeout * runner.commandLog.length,
+      ),
+      false,
+    );
+    expect(runner.commandLog, hasLength(3));
+  });
   test(
     'a transient kernel/GPT probe failure is retried before formatting',
     () async {
@@ -146,6 +241,22 @@ void main() {
             'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7',
         (s) => s['partitions'][0]['attributesHex'] = '8000000000000000',
         (s) => s['partitions'].removeLast(),
+        (s) => s['partitions'].removeAt(1), // the old two-partition layout
+        (s) => s['partitions'][2]['startSector'] += 2048,
+        (s) => s['partitions'][2]['endSector'] -= 2048,
+        (s) => s['partitions'][2]['typeGuid'] =
+            'bc13c2ff-59e6-4262-a352-b275fd6f7172',
+        (s) => s['partitions'][1]['attributesHex'] = '0000000000000001',
+        (s) {
+          // /boot one MiB larger than 2 GiB, root moved accordingly.
+          s['partitions'][1]['endSector'] += 2048;
+          s['partitions'][2]['startSector'] += 2048;
+        },
+        (s) {
+          // Same ranges, boot and root numbers swapped.
+          s['partitions'][1]['number'] = 3;
+          s['partitions'][2]['number'] = 2;
+        },
       ]) {
         final s = snapshot();
         mutate(s);
@@ -236,9 +347,18 @@ void main() {
         expect(file.statSync().type, FileSystemEntityType.file);
         for (final args in [
           ['-s', file.path, 'mklabel', 'gpt'],
-          ['-s', file.path, 'mkpart', 'ESP', 'fat32', '1MiB', '513MiB'],
+          ['-s', file.path, 'mkpart', 'RoASD_EFI', 'fat32', '1MiB', '513MiB'],
           ['-s', file.path, 'set', '1', 'esp', 'on'],
-          ['-s', file.path, 'mkpart', 'ROOT', '513MiB', '100%'],
+          [
+            '-s',
+            file.path,
+            'mkpart',
+            'RoASD_Boot',
+            'ext4',
+            '513MiB',
+            '2561MiB',
+          ],
+          ['-s', file.path, 'mkpart', 'RoASD_Root', 'btrfs', '2561MiB', '100%'],
         ]) {
           final process = await Process.run('parted', args);
           expect(process.exitCode, 0, reason: '${process.stderr}');
@@ -290,7 +410,7 @@ with open(sys.argv[2],'rb') as image:
     () {
       final s = snapshot(), sector = s['logicalSectorBytes'] as int;
       final align = 1048576 ~/ sector;
-      s['partitions'][1]['endSector'] =
+      s['partitions'][2]['endSector'] =
           (s['lastUsableSector'] + 1) ~/ align * align - 1;
       final value = GptDiskSnapshot.fromJson(s);
       expect(matchesFullDiskLayout(approval(), value), false);
@@ -302,7 +422,7 @@ with open(sys.argv[2],'rb') as image:
         ),
         true,
       );
-      s['partitions'][1]['endSector'] -= align;
+      s['partitions'][2]['endSector'] -= align;
       expect(
         matchesFullDiskLayout(
           approval(),
@@ -325,7 +445,7 @@ with open(sys.argv[2],'rb') as image:
         session.onValidate = (call) {
           if (call == 2) {
             if (late) {
-              elapsed = const Duration(seconds: 5);
+              elapsed = layoutReadinessWindow;
             } else {
               ctx.state.remove('_approvedFullDiskPlan');
             }
@@ -394,4 +514,148 @@ with open(sys.argv[2],'rb') as image:
       );
     },
   );
+
+  group('full-disk formatting rechecks the created layout', () {
+    final formats = [
+      'mkfs.fat -F32 /dev/vda1',
+      'mkfs.ext4 -F -L RoASD_Boot /dev/vda2',
+      'mkfs.btrfs -f /dev/vda3',
+    ];
+    Future<(FakeCommandRunner, IdentitySession, StageContext)> created() async {
+      final runner = FakeCommandRunner();
+      final session = IdentitySession(runner);
+      final ctx = context(runner, session);
+      response(runner);
+      expect(await waitForFullDiskLayout(ctx), true);
+      return (runner, session, ctx);
+    }
+
+    List<String> made(FakeCommandRunner runner) => [
+      for (final c in runner.commandLog)
+        if (c.command.startsWith('mkfs.')) c.commandLine,
+    ];
+    test('identity and GPT are read before each of the three', () async {
+      final (runner, session, ctx) = await created();
+      for (var n = 0; n < 3; n++) {
+        response(runner);
+      }
+      final calls = session.calls;
+      expect((await const FormattingStage().execute(ctx)).success, true);
+      expect(made(runner), formats);
+      expect(session.calls, calls + 6);
+      final order = [
+        for (final c in runner.commandLog)
+          if (c.command == '/usr/bin/python3')
+            'probe'
+          else if (c.command.startsWith('mkfs.'))
+            c.command,
+      ];
+      expect(order, [
+        'probe', // readiness
+        for (final tool in ['mkfs.fat', 'mkfs.ext4', 'mkfs.btrfs']) ...[
+          'probe',
+          tool,
+        ],
+      ]);
+    });
+    for (var step = 0; step < 3; step++) {
+      test('a changed table or device before format $step stops it', () async {
+        for (final mutate in <void Function(Map<String, dynamic>)>[
+          // Same geometry, other partition: only the identity differs.
+          (v) => v['partitions'][step]['partitionGuid'] =
+              '99999999-8888-7777-6666-555555555555',
+          (v) => v['diskGuid'] = '99999999-8888-7777-6666-555555555555',
+          (v) => v['device']['diskSequence'] += 1,
+          (v) => (v['partitions'] as List).removeLast(),
+        ]) {
+          final (runner, _, ctx) = await created();
+          for (var n = 0; n < step; n++) {
+            response(runner);
+          }
+          final value = snapshot();
+          mutate(value);
+          response(runner, value: value);
+          expect((await const FormattingStage().execute(ctx)).success, false);
+          expect(made(runner), formats.take(step));
+        }
+        final (runner, session, ctx) = await created();
+        session.failAt = session.calls + 2 * step + 1;
+        for (var n = 0; n < 3; n++) {
+          response(runner);
+        }
+        expect((await const FormattingStage().execute(ctx)).success, false);
+        expect(made(runner), formats.take(step));
+      });
+    }
+    test('an unreadable probe never becomes permission', () async {
+      final (runner, _, ctx) = await created();
+      response(runner, raw: 'x');
+      expect((await const FormattingStage().execute(ctx)).success, false);
+      response(runner, started: false);
+      expect((await const FormattingStage().execute(ctx)).success, false);
+      expect(made(runner), isEmpty);
+    });
+    test('an unreadable target is retried', () async {
+      final (runner, session, ctx) = await created();
+      // Before and after the probe of the first format.
+      session.unreadableAt.addAll([session.calls + 1, session.calls + 3]);
+      response(runner);
+      for (var n = 0; n < 3; n++) {
+        response(runner);
+      }
+      expect((await const FormattingStage().execute(ctx)).success, true);
+      expect(made(runner), formats);
+    });
+    test('a target that stays unreadable formats nothing', () async {
+      final (runner, session, ctx) = await created();
+      session.unreadableAt.addAll([for (var n = 1; n < 100; n++) 2 + n]);
+      for (var n = 0; n < 40; n++) {
+        response(runner);
+      }
+      expect((await const FormattingStage().execute(ctx)).success, false);
+      expect(made(runner), isEmpty);
+      expect(session.calls, lessThanOrEqualTo(22));
+    });
+    test('a mismatch after an unreadable moment is final', () async {
+      for (final identity in [true, false]) {
+        final (runner, session, ctx) = await created();
+        session.unreadableAt.add(session.calls + 1);
+        final value = snapshot();
+        if (identity) {
+          session.failAt = session.calls + 2;
+        } else {
+          value['diskGuid'] = '99999999-8888-7777-6666-555555555555';
+        }
+        response(runner, value: value);
+        for (var n = 0; n < 5; n++) {
+          response(runner);
+        }
+        final calls = session.calls;
+        expect((await const FormattingStage().execute(ctx)).success, false);
+        expect(made(runner), isEmpty);
+        expect(session.calls, calls + 2);
+      }
+    });
+    test('a transient probe failure is retried', () async {
+      final (runner, _, ctx) = await created();
+      response(runner, code: 2, raw: '');
+      for (var n = 0; n < 3; n++) {
+        response(runner);
+      }
+      expect((await const FormattingStage().execute(ctx)).success, true);
+      expect(made(runner), formats);
+    });
+    test(
+      'an approved plan without a verified layout formats nothing',
+      () async {
+        final runner = FakeCommandRunner();
+        for (var n = 0; n < 3; n++) {
+          response(runner);
+        }
+        final ctx = context(runner, IdentitySession(runner));
+        expect((await const FormattingStage().execute(ctx)).success, false);
+        expect(made(runner), isEmpty);
+      },
+    );
+  });
 }

@@ -65,8 +65,9 @@ class RsyncProgressParser {
     return () => watch.elapsedMilliseconds;
   }
 
+  // rsync 3.5 writes the byte count with a "B", also without human-readable.
   static final _line = RegExp(
-    r'^\s*([0-9]+(?:,[0-9]{3})*)\s+([0-9]{1,3})%\s+[0-9]+(?:\.[0-9]+)?[kMGT]?B/s\s+([0-9]{1,3}):([0-5][0-9]):([0-5][0-9])\s+\(xfr#[0-9]+,\s+(to-chk|ir-chk)=[0-9]+/[0-9]+\)\s*$',
+    r'^\s*([0-9]+(?:,[0-9]{3})*)B?\s+([0-9]{1,3})%\s+[0-9]+(?:\.[0-9]+)?[kMGT]?B/s\s+([0-9]{1,3}):([0-5][0-9]):([0-5][0-9])\s+\(xfr#[0-9]+,\s+(to-chk|ir-chk)=[0-9]+/[0-9]+\)\s*$',
   );
   int? _lastTime, _lastBytes, _started;
   CopyProgress? add(String line) {

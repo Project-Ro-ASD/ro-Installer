@@ -109,6 +109,49 @@ void main() {
       expect(fake.commandLog, isEmpty);
     },
   );
+  Future<Object?> control(String answer, Map<String, dynamic> request) async {
+    final directory = await Directory.systemTemp.createTemp('session-control-');
+    final path = '${directory.path}/private.sock';
+    final server = await ServerSocket.bind(
+      InternetAddress(path, type: InternetAddressType.unix),
+      0,
+    );
+    server.listen((socket) async {
+      await socket.first;
+      socket.write(answer);
+      await socket.flush();
+      await socket.close();
+    });
+    try {
+      return await SessionCommandRunner(path).control(request);
+    } catch (error) {
+      return error;
+    } finally {
+      await server.close();
+      await directory.delete(recursive: true);
+    }
+  }
+
+  test('only an unreadable target is told apart from a refusal', () async {
+    const validate = {
+      'op': 'validate-target',
+      'disk': '/dev/vda',
+      'commit': true,
+    };
+    expect(
+      await control('{"error":"TARGET_UNREADABLE"}\n', validate),
+      isA<TargetUnreadable>(),
+    );
+    for (final (answer, request) in [
+      ('{"error":"SESSION_ERROR"}\n', validate),
+      ('{"error":"TARGET_UNREADABLE","device":{}}\n', validate),
+      ('{"error":["TARGET_UNREADABLE"]}\n', validate),
+      ('{"error":"TARGET_UNREADABLE"}\n', {'op': 'idle'}),
+      ('[]\n', validate),
+    ]) {
+      expect(await control(answer, request), isA<FormatException>());
+    }
+  });
   final good = jsonEncode({'result': success});
   final malformed = <String, List<String>>{
     'empty': [],

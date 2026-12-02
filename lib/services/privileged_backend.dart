@@ -6,6 +6,7 @@ import 'helper_protocol.dart';
 import 'install_service.dart';
 import '../models/approved_full_disk_plan.dart';
 import '../models/approved_free_space_plan.dart';
+import '../models/detected_systems.dart';
 
 /// A strict, non-GUI adapter around the existing nine-stage Dart engine.
 /// Only helper-generated values enter the engine state; no profile/path/env API.
@@ -52,6 +53,8 @@ Future<int> runPrivilegedBackend(
           'operation',
           'disk',
           'expectedDevice',
+          'retainedSystems',
+          'bootMenu',
           if (request.containsKey('uiLanguage')) 'uiLanguage',
           if (request.containsKey('includeCopyProgress')) 'includeCopyProgress',
           if (request.containsKey('confirmedPlan')) 'confirmedPlan',
@@ -75,6 +78,20 @@ Future<int> runPrivilegedBackend(
           'diskSequence',
         })) {
       throw const FormatException('Request');
+    }
+    // The helper always supplies both; a missing or inconsistent pair fails closed.
+    final rawRetained = request['retainedSystems'];
+    final bootMenu = request['bootMenu'];
+    if (rawRetained is! List ||
+        rawRetained.length > DetectedSystems.maxEntries ||
+        (bootMenu != 'hidden' && bootMenu != 'visible')) {
+      throw const FormatException('Boot menu data');
+    }
+    final retainedSystems = List<DetectedSystem>.unmodifiable([
+      for (final item in rawRetained) DetectedSystem.fromJson(item),
+    ]);
+    if (bootMenu == 'hidden' && retainedSystems.isNotEmpty) {
+      throw const FormatException('Hidden boot menu with retained systems');
     }
     final identity = DeviceIdentity.fromJson({
       'path': request['disk'],
@@ -117,6 +134,8 @@ Future<int> runPrivilegedBackend(
           : 'full',
       'fileSystem': 'btrfs',
       'selectedLanguage': request['uiLanguage'] ?? 'en',
+      '_retainedSystems': retainedSystems,
+      '_bootMenuHidden': bootMenu == 'hidden',
       if (plan != null) '_approvedFullDiskPlan': plan.json,
       if (freePlan != null) '_approvedFreeSpacePlan': freePlan.json,
       if (manualPlan != null) '_approvedManualPlan': manualPlan.json,

@@ -127,6 +127,7 @@ class FakeCommandRunner extends CommandRunner {
         command: command,
         args: List.unmodifiable(args),
         stdinTextProvided: stdinText != null,
+        timeout: timeout,
       ),
     );
 
@@ -243,11 +244,13 @@ class RecordedCommand {
   final String command;
   final List<String> args;
   final bool stdinTextProvided;
+  final Duration? timeout;
 
   const RecordedCommand({
     required this.command,
     required this.args,
     this.stdinTextProvided = false,
+    this.timeout,
   });
 
   String get commandLine => [command, ...args].join(' ').trim();

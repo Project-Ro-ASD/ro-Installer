@@ -10,7 +10,7 @@ spec.loader.exec_module(gpt)
 results = []
 for value in json.loads(sys.argv[1]):
     try:
-        results.append({'ok': True, 'plan': gpt.manual_plan(value['snapshot'], {role: value[role] for role in ('esp', 'root')})})
+        results.append({'ok': True, 'plan': gpt.manual_plan(value['snapshot'], {role: value[role] for role in ('esp', 'boot', 'root') if role in value})})
     except (ValueError, KeyError, TypeError):
         results.append({'ok': False})
 print(json.dumps(results, separators=(',', ':')))

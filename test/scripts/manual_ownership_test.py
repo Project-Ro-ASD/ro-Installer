@@ -22,10 +22,12 @@ def fixtures():
 
 
 class OwnershipTests(unittest.TestCase):
-    def test_shared_byte_images_produce_zero_one_and_two_slot_proofs(self):
+    def test_shared_byte_images_produce_zero_to_three_slot_proofs(self):
+        counts=set()
         for value in fixtures():
             source = value['snapshot']; intent = value['approval']['intent']
-            slots = [intent[role]['number'] for role in ('esp','root') if intent[role]['source']=='create']
+            slots = [intent[role]['number'] for role in gpt.ROLES if intent[role]['source']=='create']
+            counts.add(len(slots))
             before = Image(data=source)
             after = Image(data=value['created']['snapshot'])
             source_result = gpt.verified_snapshot(before.read,source['device'],512,slots)
@@ -36,11 +38,12 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(created_result['preservationFingerprint'],source_result['preservationFingerprint'])
             if slots:
                 self.assertNotEqual(created_result['snapshot']['tableFingerprint'],source['tableFingerprint'])
+        self.assertEqual(counts,{0,1,2,3})
 
     def test_old_names_and_unselected_entry_bytes_remain_inside_the_proof(self):
         for value in fixtures():
             source=value['snapshot']; intent=value['approval']['intent']
-            slots=[intent[role]['number'] for role in ('esp','root') if intent[role]['source']=='create']
+            slots=[intent[role]['number'] for role in gpt.ROLES if intent[role]['source']=='create']
             changed=Image(name='DIFFERENT_PRIVATE_NAME',data=value['created']['snapshot'])
             proof=gpt.verified_snapshot(changed.read,source['device'],512,slots)['preservationFingerprint']
             self.assertNotEqual(proof,value['approval']['preservationFingerprint'])
@@ -48,22 +51,22 @@ class OwnershipTests(unittest.TestCase):
 
     def test_internal_proof_bounds_and_legacy_public_worker_flag_are_distinct(self):
         image=Image(data=fixtures()[0]['snapshot'])
-        for slots in ([],[3],[3,4]):
+        for slots in ([],[3],[3,4],[3,4,5]):
             self.assertIn('preservationFingerprint',gpt.verified_snapshot(image.read,image.data['device'],512,slots))
-        for slots in (True,{},[True],[3,3],[1,2,3],[0],[129],[[]]):
+        for slots in (True,{},[True],[3,3],[3,4,5,6],[0],[129],[[]]):
             with self.assertRaises(ValueError):gpt.verified_snapshot(image.read,image.data['device'],512,slots)
-        for slots in ([],[3]):
+        for slots in ([],[3],[3,4]):
             with mock.patch.object(gpt.os,'geteuid',return_value=0),mock.patch.object(sys,'argv',
                 ['worker','--probe','/dev/vda',json.dumps(image.data['device']),'--preserve-slots',json.dumps(slots)]),mock.patch.object(gpt,'probe_device') as probe:
                 self.assertEqual(gpt.main(),2);probe.assert_not_called()
 
     def test_layout_worker_accepts_only_bounded_slots_and_emits_no_filesystem_metadata(self):
         value=fixtures()[1]; expected=value['created']
-        for slots in ([],[3],[3,4]):
+        for slots in ([],[3],[3,4],[3,4,5]):
             with mock.patch.object(worker.gpt,'probe_device',return_value=expected) as probe:
                 self.assertEqual(worker.probe_layout('/dev/vda',value['snapshot']['device'],slots),expected)
                 probe.assert_called_once_with('/dev/vda',value['snapshot']['device'],preserve_slots=slots)
-        for slots in (None,[True],[3,3],[1,2,3],[-1],[4097]):
+        for slots in (None,[True],[3,3],[3,4,5,6],[-1],[4097]):
             with mock.patch.object(worker.gpt,'probe_device') as probe:
                 with self.assertRaises(ValueError):worker.probe_layout('/dev/vda',value['snapshot']['device'],slots)
                 probe.assert_not_called()

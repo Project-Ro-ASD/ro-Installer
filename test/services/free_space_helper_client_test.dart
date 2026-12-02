@@ -50,6 +50,31 @@ void main() {
     },
   );
   test(
+    'install-free-space requires and sends the confirmed systems fingerprint',
+    () async {
+      final process = f.FakeHelperProcess(
+        f.messages([
+          response('install-free-space', {'installed': true}),
+        ]),
+      );
+      final fp = 'ef' * 32;
+      await HelperClient(
+        protocolVersion: 2,
+        start: (_, _) async => process,
+      ).installFreeSpace(proposal(), (_, _) {}, systemsFingerprint: fp);
+      expect(jsonDecode(process.sent)['confirmedSystemsFingerprint'], fp);
+      for (final bad in ['', 'EF' * 32, 'e' * 63]) {
+        await expectLater(
+          HelperClient(
+            protocolVersion: 2,
+            start: (_, _) async => throw StateError('must not start'),
+          ).installFreeSpace(proposal(), (_, _) {}, systemsFingerprint: bad),
+          throwsA(f.helperError('INVALID_REQUEST')),
+        );
+      }
+    },
+  );
+  test(
     'v2 validates only compact selected intent and verifies helper recomputation',
     () async {
       final plan = proposal();

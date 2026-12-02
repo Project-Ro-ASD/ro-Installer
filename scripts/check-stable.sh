@@ -71,10 +71,13 @@ run_check "QEMU SPICE harness tests (no VM boot)" \
   python3 test/scripts/qemu_spice_test.py
 
 run_check "QMP/QGA helper python syntax" \
-  python3 -m py_compile linux/qmp_send_keys.py linux/qga_client.py
+  python3 -m py_compile linux/qmp_send_keys.py linux/qga_client.py scripts/qemu-helper-driver.py
 
 run_check "QGA transport tests (fake Unix server)" \
   python3 test/scripts/qga_client_test.py
+
+run_check "QEMU boot-menu helper driver requests and framing (no VM boot)" \
+  python3 -B test/scripts/qemu_helper_driver_test.py
 
 run_check "GitHub release-state tests" \
   python3 test/scripts/release_state_test.py
@@ -99,6 +102,8 @@ run_check "P0-04 unprivileged export attacks" \
   python3 -B test/scripts/export_security_test.py
 run_check "P0-04 helper v1/v2 compatibility and framing" \
   python3 -B test/scripts/helper_v2_test.py
+run_check "read-only scan for other operating systems" \
+  python3 -B test/scripts/systems_probe_test.py
 run_check "read-only GPT worker and helper admission" \
   python3 -B test/scripts/gpt_probe_test.py
 run_check "read-only NTFS GPT proof transport, binding and leased child cleanup" \

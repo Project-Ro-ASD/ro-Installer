@@ -79,7 +79,8 @@ final class ManualPartitionChoice {
         };
 }
 
-enum ManualPartitionRole { esp, root }
+/// Slots are always allocated in this order.
+enum ManualPartitionRole { esp, boot, root }
 
 /// Resolved from the snapshot; callers cannot supply paths, GUIDs or flags.
 final class ManualPartitionBinding {
@@ -99,11 +100,17 @@ final class ManualPartitionBinding {
   final String disk;
   bool get isNew => choice.source == ManualPartitionSource.create;
   bool get formatOnInstall => choice.formatOnInstall;
-  String get fileSystem => role == ManualPartitionRole.esp ? 'fat32' : 'btrfs';
-  String get mountPoint => role == ManualPartitionRole.esp ? '/boot/efi' : '/';
-  String get typeGuid => role == ManualPartitionRole.esp
-      ? ManualInstallationPlan.espTypeGuid
-      : ManualInstallationPlan.rootTypeGuid;
+  String get fileSystem => switch (role) {
+    ManualPartitionRole.esp => 'fat32',
+    ManualPartitionRole.boot => 'ext4',
+    ManualPartitionRole.root => 'btrfs',
+  };
+  String get mountPoint => switch (role) {
+    ManualPartitionRole.esp => '/boot/efi',
+    ManualPartitionRole.boot => '/boot',
+    ManualPartitionRole.root => '/',
+  };
+  String get typeGuid => ManualInstallationPlan.typeGuidOf(role);
   String get target =>
       '$disk${RegExp(r'[0-9]$').hasMatch(disk) ? 'p' : ''}$number';
   Map<String, dynamic> get json => {
@@ -146,23 +153,41 @@ final class ManualPlanOperation {
 /// Pure planning input. No helper admission, disk access or legacy-state adapter.
 /// Filesystem type, ESP capacity and safe reuse require fresh privileged probes.
 final class ManualInstallationPlan {
-  ManualInstallationPlan._(this.snapshot, this.esp, this.root);
+  ManualInstallationPlan._(this.snapshot, this.esp, this.boot, this.root);
   static const espTypeGuid = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b';
   static const rootTypeGuid = '0fc63daf-8483-4772-8e79-3d69d8477de4';
+
+  /// Plain Linux filesystem, deliberately not XBOOTLDR: systemd would claim it.
+  static const bootTypeGuid = rootTypeGuid;
+  static String typeGuidOf(ManualPartitionRole role) => switch (role) {
+    ManualPartitionRole.esp => espTypeGuid,
+    ManualPartitionRole.boot => bootTypeGuid,
+    ManualPartitionRole.root => rootTypeGuid,
+  };
+  static int minimumBytesOf(ManualPartitionRole role) => switch (role) {
+    ManualPartitionRole.esp => StandardStorageLayout.espBytes,
+    ManualPartitionRole.boot => StandardStorageLayout.bootBytes,
+    ManualPartitionRole.root => StandardStorageLayout.temporaryMinimumRootBytes,
+  };
   static const maximumOccupiedPartitions = 32;
   final GptDiskSnapshot snapshot;
-  final ManualPartitionBinding esp, root;
+  final ManualPartitionBinding esp, boot, root;
+  List<ManualPartitionBinding> get parts => [esp, boot, root];
 
   factory ManualInstallationPlan.build({
     required GptDiskSnapshot snapshot,
     required ManualPartitionChoice esp,
+    required ManualPartitionChoice boot,
     required ManualPartitionChoice root,
   }) {
-    if (!root.formatOnInstall) {
-      throw const FormatException('Manual root requires explicit formatting');
+    if (!root.formatOnInstall || !boot.formatOnInstall) {
+      throw const FormatException(
+        'Manual boot and root require explicit formatting',
+      );
     }
     final additions = [
       esp,
+      boot,
       root,
     ].where((c) => c.source == ManualPartitionSource.create).length;
     if (snapshot.partitions.length + additions > maximumOccupiedPartitions) {
@@ -185,10 +210,7 @@ final class ManualInstallationPlan {
           );
         }
         existing = selected.single;
-        final expectedType = role == ManualPartitionRole.esp
-            ? espTypeGuid
-            : rootTypeGuid;
-        if (existing.typeGuid != expectedType ||
+        if (existing.typeGuid != typeGuidOf(role) ||
             existing.attributesHex != '0000000000000000') {
           throw const FormatException(
             'Unsupported writable partition type or attributes',
@@ -228,10 +250,8 @@ final class ManualInstallationPlan {
         number = slot;
         used.add(slot);
       }
-      final minimum = role == ManualPartitionRole.esp
-          ? StandardStorageLayout.espBytes
-          : StandardStorageLayout.temporaryMinimumRootBytes;
-      if ((end - start + 1) * snapshot.logicalSectorBytes < minimum) {
+      if ((end - start + 1) * snapshot.logicalSectorBytes <
+          minimumBytesOf(role)) {
         throw const FormatException(
           'Selected partition is below the safety floor',
         );
@@ -249,13 +269,24 @@ final class ManualInstallationPlan {
 
     // Slot allocation is stable regardless of JSON map order or physical order.
     final resolvedEsp = resolve(ManualPartitionRole.esp, esp);
+    final resolvedBoot = resolve(ManualPartitionRole.boot, boot);
     final resolvedRoot = resolve(ManualPartitionRole.root, root);
-    if (resolvedEsp.number == resolvedRoot.number ||
-        (resolvedEsp.startSector <= resolvedRoot.endSector &&
-            resolvedRoot.startSector <= resolvedEsp.endSector)) {
-      throw const FormatException('Manual roles overlap');
+    final ordered = [resolvedEsp, resolvedBoot, resolvedRoot]
+      ..sort((a, b) => a.startSector.compareTo(b.startSector));
+    if (ordered.map((part) => part.number).toSet().length != ordered.length) {
+      throw const FormatException('One partition cannot serve two roles');
     }
-    return ManualInstallationPlan._(snapshot, resolvedEsp, resolvedRoot);
+    for (var i = 1; i < ordered.length; i++) {
+      if (ordered[i].startSector <= ordered[i - 1].endSector) {
+        throw const FormatException('Manual roles overlap');
+      }
+    }
+    return ManualInstallationPlan._(
+      snapshot,
+      resolvedEsp,
+      resolvedBoot,
+      resolvedRoot,
+    );
   }
 
   factory ManualInstallationPlan.fromJson(Object? value) {
@@ -265,6 +296,7 @@ final class ManualInstallationPlan {
           'mode',
           'snapshot',
           'esp',
+          'boot',
           'root',
         }) ||
         value['schemaVersion'] is! int ||
@@ -275,6 +307,7 @@ final class ManualInstallationPlan {
     return ManualInstallationPlan.build(
       snapshot: GptDiskSnapshot.fromJson(value['snapshot']),
       esp: ManualPartitionChoice.fromJson(value['esp']),
+      boot: ManualPartitionChoice.fromJson(value['boot']),
       root: ManualPartitionChoice.fromJson(value['root']),
     );
   }
@@ -282,16 +315,14 @@ final class ManualInstallationPlan {
   /// Only unselected partitions are untouched, including their filesystems.
   List<GptPartitionSnapshot> get untouchedPartitions => List.unmodifiable(
     snapshot.partitions.where(
-      (p) =>
-          p.number != esp.existingPartition?.number &&
-          p.number != root.existingPartition?.number,
+      (p) => parts.every((part) => p.number != part.existingPartition?.number),
     ),
   );
   List<ManualPlanOperation> get operations => List.unmodifiable([
-    for (final part in [esp, root])
+    for (final part in parts)
       if (part.isNew)
         ManualPlanOperation._(ManualOperationKind.createPartition, part),
-    for (final part in [esp, root])
+    for (final part in parts)
       ManualPlanOperation._(
         part.formatOnInstall
             ? ManualOperationKind.formatPartition
@@ -301,7 +332,7 @@ final class ManualInstallationPlan {
   ]);
   Map<String, dynamic> get intentJson => {
     'schemaVersion': 1,
-    'layoutVersion': 1,
+    'layoutVersion': StandardStorageLayout.layoutVersion,
     'mode': 'manual',
     'device': snapshot.device.json,
     'tableFingerprint': snapshot.tableFingerprint,
@@ -309,6 +340,7 @@ final class ManualInstallationPlan {
     'diskSwap': false,
     'subvolumes': Map<String, String>.of(StandardStorageLayout.subvolumes),
     'esp': esp.json,
+    'boot': boot.json,
     'root': root.json,
   };
   Map<String, dynamic> get json => {
@@ -316,6 +348,7 @@ final class ManualInstallationPlan {
     'mode': 'manual',
     'snapshot': snapshot.json,
     'esp': esp.choice.json,
+    'boot': boot.choice.json,
     'root': root.choice.json,
   };
   bool matchesSnapshot(GptDiskSnapshot current) =>

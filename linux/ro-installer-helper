@@ -24,6 +24,7 @@ PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 16384
 REQUEST_TIMEOUT = 5
 TOOL_TIMEOUT = 5
+SYSTEMS_TIMEOUT = 30
 MAX_TOPOLOGY_BYTES = 1024 * 1024
 LOCK_DIRECTORY = "/run/ro-installer"
 CHILD_ENV = {"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C", "HOME": "/root"}
@@ -42,15 +43,16 @@ STAGE_KEYS = (
     "install_stage_post_validation", "install_stage_cleanup",
 )
 OPERATIONS = frozenset({"audit-live", "probe-disk", "install-full-disk"})
-V2_READ_OPERATIONS = frozenset({'probe-free-space','validate-free-space-plan','validate-manual-plan','assess-ntfs-shrink','prepare-ntfs-shrink'})
+V2_READ_OPERATIONS = frozenset({'probe-systems','probe-free-space','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink'})
 V2_INSTALL_OPERATIONS = frozenset({'install-free-space','install-manual'})
 GPT_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_gpt.py','--probe')
 MANUAL_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py')
+SYSTEMS_ARGV = ('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_systems.py','--probe')
 NTFS_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--check-fd')
 NTFS_PREPARE_ARGV = (*NTFS_ARGV[:-1], '--prepare-fd')
 NTFS_PREPARE_TIMEOUT = 370
 NTFS_TIMEOUT = 100
-GPT_TIMEOUT = 10
+GPT_TIMEOUT = 30
 INSTALLER_UI_LANGUAGES = frozenset({
     "tr", "en", "es", "de", "fr", "pt_BR", "it", "ru", "ar", "fa", "zh_CN", "ja",
 })
@@ -117,16 +119,19 @@ class Request:
     manual_choices: dict | None = None
     ntfs_choices: dict | None = None
     inspection_fingerprint: str | None = None
+    systems_fingerprint: str | None = None
+    retained_systems: list | None = None
+    boot_menu: str | None = None
 
 
 def full_disk_plan(device):
     disk=device['path']
     partition=lambda n: disk+('p' if any(word in disk for word in ('nvme','loop','mmcblk')) else '')+str(n)
     operations=[{'type':kind,'target':target,'destructive':True} for kind,target in (
-        ('wipe_disk',disk),('create_efi',disk),('create_btrfs_root',disk),
-        ('format_efi',partition(1)),('format_btrfs_root',partition(2)))]
-    return {'schemaVersion':1,'layoutVersion':1,'device':dict(device),'partitionTable':'gpt',
-            'espBytes':512*1024*1024,'espFileSystem':'fat32','diskSwap':False,
+        ('wipe_disk',disk),('create_efi',disk),('create_boot',disk),('create_btrfs_root',disk),
+        ('format_efi',partition(1)),('format_boot',partition(2)),('format_btrfs_root',partition(3)))]
+    return {'schemaVersion':1,'layoutVersion':2,'device':dict(device),'partitionTable':'gpt',
+            'espBytes':512*1024*1024,'espFileSystem':'fat32','bootBytes':2*1024**3,'bootFileSystem':'ext4','diskSwap':False,
             'subvolumes':{'root':'/','home':'/home','var_log':'/var/log','var_cache':'/var/cache','var_tmp':'/var/tmp'},
             'storagePlan':{'planId':'full-'+re.sub(r'[^A-Za-z0-9._-]','_',disk),
                            'mode':'full','targetDisk':disk,'fileSystem':'btrfs',
@@ -153,12 +158,14 @@ def parse_request(raw, version=1):
     if not isinstance(operation, str) or operation not in (OPERATIONS | V2_READ_OPERATIONS | V2_INSTALL_OPERATIONS if version == 2 else OPERATIONS):
         fail("INVALID_REQUEST", "Unsupported operation.")
     allowed = {"protocolVersion", "operation"}
-    if operation != "audit-live":
+    if operation not in ("audit-live", "probe-systems"):
         allowed.add("disk")
     if operation == 'validate-free-space-plan':
         allowed.update({'expectedDevice','tableFingerprint','selectedExtent'})
+    if operation == 'describe-manual-candidates':
+        allowed.update({'expectedDevice','tableFingerprint'})
     if operation == 'validate-manual-plan':
-        allowed.update({'expectedDevice','tableFingerprint','esp','root'})
+        allowed.update({'expectedDevice','tableFingerprint','esp','boot','root'})
     if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
         allowed.update({'expectedDevice','tableFingerprint','sourceNumber','espNumber','rootBytes'})
     if operation == 'prepare-ntfs-shrink':allowed.add('inspectionFingerprint')
@@ -166,6 +173,7 @@ def parse_request(raw, version=1):
         allowed.update({"confirmDestructive", "expectedDevice"})
         if operation=='install-full-disk':allowed.update({'partitionMethod','fileSystem'})
         else:allowed.add('confirmedPlan')
+        if version == 2:allowed.add('confirmedSystemsFingerprint')
         if version == 2 and 'confirmedPlan' in data:
             allowed.add('confirmedPlan')
         if version == 2 and "includeCopyProgress" in data:
@@ -179,8 +187,12 @@ def parse_request(raw, version=1):
                 fail("INVALID_REQUEST", "Unsupported installer UI language hint.")
     if set(data) != allowed:
         fail("INVALID_REQUEST", "Missing or unknown request fields.")
-    if operation == "audit-live":
+    if operation in ("audit-live", "probe-systems"):
         return Request(operation, protocol_version=version)
+    systems_fingerprint = data.get('confirmedSystemsFingerprint')
+    if 'confirmedSystemsFingerprint' in allowed and (not isinstance(systems_fingerprint, str)
+            or not re.fullmatch('[0-9a-f]{64}', systems_fingerprint)):
+        fail('INVALID_REQUEST', 'Invalid detected systems confirmation.')
     disk = data["disk"]
     # Canonical /dev names only. The authoritative checks below use stat/sysfs.
     if not isinstance(disk, str) or not re.fullmatch(r"/dev/[A-Za-z0-9_-]{1,128}", disk):
@@ -190,7 +202,7 @@ def parse_request(raw, version=1):
         if (data["partitionMethod"] != "full" or data["fileSystem"] != "btrfs"
                 or data["confirmDestructive"] is not True):
             fail("INVALID_REQUEST", "Only explicitly confirmed full/Btrfs installation is supported.")
-    if operation in ('install-full-disk','install-free-space','install-manual','validate-free-space-plan','validate-manual-plan','assess-ntfs-shrink','prepare-ntfs-shrink'):
+    if operation in ('install-full-disk','install-free-space','install-manual','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink'):
         expected = data["expectedDevice"]
         if (not isinstance(expected, dict)
                 or set(expected) != {"majorMinor", "size", "diskSequence"}
@@ -208,13 +220,14 @@ def parse_request(raw, version=1):
         if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit free-space confirmation required.')
         plan=data['confirmedPlan']
         try:
-            if (not isinstance(plan,dict) or set(plan)!={'schemaVersion','mode','device','tableFingerprint','selectedExtent','fileSystem','diskSwap','esp','root'}
+            if (not isinstance(plan,dict) or set(plan)!={'schemaVersion','layoutVersion','mode','device','tableFingerprint','selectedExtent','fileSystem','diskSwap','esp','boot','root'}
                     or type(plan['schemaVersion']) is not int or plan['schemaVersion']!=1 or plan['mode']!='free_space'
+                    or type(plan['layoutVersion']) is not int or plan['layoutVersion']!=gpt_module().LAYOUT_VERSION
                     or plan['fileSystem']!='btrfs' or plan['diskSwap'] is not False
                     or not same_plan_value(plan['device'],{'path':disk,**expected})
                     or not isinstance(plan['tableFingerprint'],str) or not re.fullmatch('[0-9a-f]{64}',plan['tableFingerprint'])
                     or not isinstance(plan['selectedExtent'],dict) or set(plan['selectedExtent'])!={'startSector','endSector'}):raise ValueError()
-            for key in ('esp','root'):
+            for key in gpt_module().ROLES:
                 row=plan[key]
                 if not isinstance(row,dict) or set(row)!={'number','startSector','endSector'}:raise ValueError()
                 if type(row['number']) is not int or not 1<=row['number']<=4096:raise ValueError()
@@ -244,11 +257,15 @@ def parse_request(raw, version=1):
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
             fail('INVALID_REQUEST', 'Invalid source fingerprint.')
         try:
-            choices = {role: gpt_module().manual_choice(data[role]) for role in ('esp', 'root')}
-            if choices['root'].get('formatOnInstall', True) is not True:
+            choices = {role: gpt_module().manual_choice(data[role]) for role in gpt_module().ROLES}
+            if any(choices[role].get('formatOnInstall', True) is not True for role in ('boot', 'root')):
                 raise ValueError()
         except (ValueError, TypeError, KeyError):
             fail('INVALID_REQUEST', 'Invalid manual role choices.')
+    if operation == 'describe-manual-candidates':
+        fingerprint = data['tableFingerprint']
+        if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
+            fail('INVALID_REQUEST', 'Invalid source fingerprint.')
     ntfs_choices = observed_fingerprint = None
     if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
         fingerprint = data['tableFingerprint']
@@ -266,7 +283,7 @@ def parse_request(raw, version=1):
         observed_fingerprint = data['inspectionFingerprint']
         if not isinstance(observed_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', observed_fingerprint):
             fail('INVALID_REQUEST','Invalid NTFS inspection fingerprint.')
-    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, ntfs_choices=ntfs_choices, inspection_fingerprint=observed_fingerprint)
+    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, ntfs_choices=ntfs_choices, inspection_fingerprint=observed_fingerprint, systems_fingerprint=systems_fingerprint)
 
 
 def gpt_module():
@@ -281,6 +298,162 @@ def manual_module():
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec); loader.exec_module(module)
     return module
+
+
+def systems_module():
+    loader = importlib.machinery.SourceFileLoader('ro_helper_systems', str(Path(__file__).with_name('ro_installer_systems.py')))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec); loader.exec_module(module)
+    return module
+
+
+SYSTEM_DISK = re.compile(r'/dev/[A-Za-z0-9._-]{1,128}')
+SYSTEM_FIELDS = frozenset({'kind','label','disk','partitionNumber','partitionGuid','espUuid','loaderPath'})
+
+
+def normalize_systems_scan(value, live_disks):
+    """Worker output is untrusted: exact shapes, bounded lists and a recomputed fingerprint."""
+    if (not isinstance(value, dict) or set(value) != {'schemaVersion','systems','unreadable','systemsFingerprint'}
+            or type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or not isinstance(value['systems'], list) or not isinstance(value['unreadable'], list)
+            or len(value['systems']) > 16 or len(value['unreadable']) > 16
+            or not isinstance(value['systemsFingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', value['systemsFingerprint'])):
+        raise ValueError('Invalid detected systems')
+    place = lambda row: (type(row['partitionNumber']) is int and 1 <= row['partitionNumber'] <= 4096
+                         and isinstance(row['disk'], str) and SYSTEM_DISK.fullmatch(row['disk']) and row['disk'] not in live_disks)
+    esps = {}; loaders = set(); unreadable = set()
+    for row in value['systems']:
+        if (not isinstance(row, dict) or set(row) != SYSTEM_FIELDS or not place(row)
+                or row['kind'] not in ('windows','linux')
+                or not isinstance(row['label'], str) or not re.fullmatch(r'[A-Za-z0-9 ()!._/-]{1,64}', row['label'])
+                or not isinstance(row['partitionGuid'], str)
+                or not re.fullmatch('[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', row['partitionGuid'])
+                or not isinstance(row['espUuid'], str) or not re.fullmatch('[A-Za-z0-9-]{1,36}', row['espUuid'])
+                or not isinstance(row['loaderPath'], str) or not re.fullmatch(r'(/[A-Za-z0-9._-]{1,32}){3,4}', row['loaderPath'])
+                or any(part in ('.','..') for part in row['loaderPath'].split('/'))):
+            raise ValueError('Invalid detected system')
+        key = (row['disk'], row['partitionNumber'])
+        if esps.setdefault(key, (row['partitionGuid'], row['espUuid'])) != (row['partitionGuid'], row['espUuid']) or (key, row['loaderPath']) in loaders:
+            raise ValueError('Inconsistent detected system')
+        loaders.add((key, row['loaderPath']))
+    for row in value['unreadable']:
+        if not isinstance(row, dict) or set(row) != {'disk','partitionNumber'} or not place(row):
+            raise ValueError('Invalid unreadable ESP')
+        key = (row['disk'], row['partitionNumber'])
+        if key in unreadable or key in esps:raise ValueError('Inconsistent unreadable ESP')
+        unreadable.add(key)
+    if len({guid for guid, _ in esps.values()}) != len(esps):raise ValueError('Ambiguous ESP identity')
+    systems = [dict(row) for row in value['systems']]; missing = [dict(row) for row in value['unreadable']]
+    if systems_module().fingerprint(systems, missing) != value['systemsFingerprint']:
+        raise ValueError('Detected systems fingerprint mismatch')
+    return {'systems':systems, 'unreadable':missing, 'systemsFingerprint':value['systemsFingerprint']}
+
+
+def live_medium_disks(system):
+    # Only the medium the live system runs from: whole disks backing "/" (overlay ->
+    # loop -> squashfs/erofs -> medium) or a mount under /run/initramfs. Other disks
+    # with mounted filesystems are still scanned; the worker reads them in its own namespace.
+    # Returns (removable, internal). A USB stick carries no system of this computer and is
+    # left out. An internal disk (an ISO started from it, e.g. by Ventoy) may well do.
+    try:
+        topology = Topology(system); numbers = set()
+        for mount in topology.mounts:
+            if mount.target in ('/', '/run/initramfs') or mount.target.startswith('/run/initramfs/'):
+                backing = topology.backing_mount(mount)
+                if mount.target == '/' and not backing:fail('AMBIGUOUS_TOPOLOGY', 'Root backing storage is unresolved.')
+                numbers.update(backing)
+        removable = set(); internal = set()
+        for number in numbers:
+            node = topology.nodes[number]
+            if node['type'] != 'disk':continue
+            # USB disks often report RM=0, so the bus decides as well.
+            usb = re.search(r'/usb[0-9]+/', system.sysfs(number)['path'])
+            (removable if node['rm'] or usb else internal).add(node['name'])
+    except FileNotFoundError:
+        fail('AMBIGUOUS_TOPOLOGY', 'Required topology data disappeared.')
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        fail('AMBIGUOUS_TOPOLOGY', 'Live medium topology could not be validated.')
+    disks = removable | internal
+    if len(disks) > 64 or any(not SYSTEM_DISK.fullmatch(disk) for disk in disks):
+        fail('AMBIGUOUS_TOPOLOGY', 'Live medium topology is unsupported.')
+    return removable, internal
+
+
+def systems_scan(system):
+    removable, internal = live_medium_disks(system)
+    value = system.probe_systems(removable)
+    try:
+        scan = normalize_systems_scan(value, removable)
+        # The disk the live system runs from may hold systems no ESP scan can show (a
+        # legacy Ventoy layout): count it as not fully read, so the menu stays visible.
+        known = {row['disk'] for row in scan['unreadable']}
+        added = [{'disk':disk, 'partitionNumber':1} for disk in sorted(internal - known)]
+        if added:
+            scan['unreadable'] += added
+            if len(scan['unreadable']) > 16:raise ValueError('Too many unreadable places')
+            scan['systemsFingerprint'] = systems_module().fingerprint(scan['systems'], scan['unreadable'])
+        return scan
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected systems.')
+
+
+def retained_systems(scan, mode, target_disk):
+    if mode == 'full':return [dict(row) for row in scan['systems'] if row['disk'] != target_disk]
+    if mode in ('free_space', 'manual'):return [dict(row) for row in scan['systems']]
+    raise ValueError('Unknown installation mode')
+
+
+def admitted_systems(request, system):
+    """Fresh scan under the lease; v2 binds it to the user's confirmation."""
+    scan = systems_scan(system)
+    if request.protocol_version == 2 and scan['systemsFingerprint'] != request.systems_fingerprint:
+        fail('DEVICE_CHANGED', 'Detected operating systems changed since confirmation.')
+    return scan
+
+
+def bind_retained(request, scan, mode):
+    retained = retained_systems(scan, mode, request.disk)
+    # A full-disk install wipes the target, so its unreadable ESPs cannot hold a kept system.
+    unknown = [row for row in scan['unreadable'] if mode != 'full' or row['disk'] != request.disk]
+    return dataclasses.replace(request, retained_systems=retained,
+                               boot_menu='hidden' if not retained and not unknown else 'visible')
+
+
+def refuse_occupied_esp(scan, disk, number, guid):
+    if any(row['disk'] == disk and row['partitionNumber'] == number or guid is not None and row['partitionGuid'] == guid
+           for row in scan['systems']):
+        fail('INVALID_REQUEST', 'ESP contains another operating system.')
+    if any(row['disk'] == disk and row['partitionNumber'] == number for row in scan['unreadable']):
+        fail('INVALID_REQUEST', 'ESP could not be inspected and cannot be formatted.')
+
+
+def normalize_manual_candidates(value, snapshot):
+    """Display rows for exactly the partitions a manual role could use. A row
+    that is not understood becomes unknown; it never blocks the others."""
+    module = gpt_module()
+    label_text = re.compile('[' + manual_module().LABEL_CHARACTERS + ']{1,24}')
+    types = {p['number']: p['typeGuid'] for p in snapshot['partitions']
+             if p['typeGuid'] in module.ROLE_TYPES.values() and p['attributesHex'] == '0' * 16}
+    rows = value['candidates']
+    if (not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get('number')) is not int for row in rows)
+            or [row['number'] for row in rows] != sorted(types)):
+        rows = [{'number': number} for number in sorted(types)]
+    result = []
+    for row in rows:
+        unknown = {'number': row['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
+        kind, label, usable = row.get('fileSystem'), row.get('label'), row.get('usable')
+        accepted = {'vfat'} if types[row['number']] == module.ESP_TYPE else {'btrfs', 'ext4', 'xfs'}
+        if set(row) != set(unknown) or type(usable) is not bool:
+            result.append(unknown)
+        elif row['state'] in ('unrecognized', 'busy') and kind is None and label is None and not usable:
+            result.append(dict(unknown, state=row['state']))
+        elif (row['state'] == 'known' and isinstance(kind, str) and re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind)
+                and (not usable or kind in accepted)):
+            valid = isinstance(label, str) and label_text.fullmatch(label)
+            result.append(dict(unknown, state='known', fileSystem=kind, label=label if valid else None, usable=usable))
+        else:
+            result.append(unknown)
+    return result
 
 
 def normalize_ntfs_inspection(value, snapshot, source):
@@ -439,8 +612,46 @@ class System:
     def mounts(self):
         return Path("/proc/self/mountinfo").read_text()
 
-    def gpt_snapshot(self, device, preserve_slots=None, manual_roles=None, layout_slots=None, admit_manual=False, ntfs_layout=None):
-        if sum(value is not None for value in (preserve_slots,manual_roles,layout_slots,ntfs_layout)) > 1:
+    def probe_systems(self, live_disks):
+        # Fixed worker in a private mount namespace; same bounded stream discipline as lsblk.
+        systems_args = (*SYSTEMS_ARGV, json.dumps(sorted(live_disks), separators=(',', ':')))
+        try:
+            process = subprocess.Popen(systems_args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=CHILD_ENV, close_fds=True, start_new_session=True,
+                                       pass_fds=() if getattr(self, 'lease_fd', None) is None else (self.lease_fd,))
+        except OSError:
+            fail('SYSTEM_ERROR', 'System detection could not start.')
+        streams = [process.stdout, process.stderr]; output = bytearray(); total = 0
+        deadline = time.monotonic() + SYSTEMS_TIMEOUT
+        try:
+            while streams:
+                remaining = deadline - time.monotonic()
+                ready = select.select(streams, [], [], max(0, remaining))[0]
+                if remaining <= 0 or not ready:fail('SYSTEM_ERROR', 'System detection timed out.')
+                for stream in ready:
+                    chunk = os.read(stream.fileno(), 4096); total += len(chunk)
+                    if total > MAX_TOPOLOGY_BYTES:fail('AMBIGUOUS_TOPOLOGY', 'System detection output exceeds the safety limit.')
+                    if not chunk:streams.remove(stream)
+                    elif stream is process.stdout:output.extend(chunk)
+            status = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+            if status == 3:fail('AMBIGUOUS_TOPOLOGY', 'Detected systems exceed the supported limit.')
+            if status != 0:fail('SYSTEM_ERROR', 'System detection failed.')
+            try:
+                return json.loads(output, object_pairs_hook=unique_object,
+                                  parse_constant=lambda _: fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected systems number.'))
+            except (HelperError, ValueError, UnicodeError, TypeError, RecursionError):
+                fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected systems JSON.')
+        except (OSError, subprocess.TimeoutExpired):
+            fail('SYSTEM_ERROR', 'System detection transport failed.')
+        finally:
+            try:os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):pass
+            try:process.wait(timeout=1)
+            except subprocess.TimeoutExpired:pass
+            process.stdout.close(); process.stderr.close()
+
+    def gpt_snapshot(self, device, preserve_slots=None, manual_roles=None, layout_slots=None, admit_manual=False, ntfs_layout=None, candidates=False):
+        if sum(value is not None for value in (preserve_slots,manual_roles,layout_slots,ntfs_layout)) + candidates > 1:
             fail('INVALID_REQUEST','Conflicting probe modes.')
         if ntfs_layout is not None:
             try:ntfs_layout=gpt_module().normalize_ntfs_layout(ntfs_layout)
@@ -457,8 +668,10 @@ class System:
         if layout_slots is not None:
             if preserve_slots is not None or manual_roles is not None:fail('INVALID_REQUEST','Conflicting probe modes.')
             gpt_args=(*MANUAL_ARGV,'--layout',device.path,json.dumps(device.public(),separators=(',',':')),json.dumps(layout_slots,separators=(',',':')))
+        if candidates:
+            gpt_args=(*MANUAL_ARGV,'--candidates',device.path,json.dumps(device.public(),separators=(',',':')))
         child_env=CHILD_ENV
-        if manual_roles is not None and getattr(self,'lease_fd',None) is not None:
+        if (candidates or manual_roles is not None) and getattr(self,'lease_fd',None) is not None:
             child_env=dict(CHILD_ENV,RO_INSTALLER_LEASE_FD=str(self.lease_fd))
         process=subprocess.Popen(gpt_args,
             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=child_env,close_fds=True,
@@ -478,6 +691,9 @@ class System:
                 fail('AMBIGUOUS_TOPOLOGY','GPT metadata could not be verified.')
             try:
                 value=json.loads(output,object_pairs_hook=unique_object,parse_constant=lambda _:fail('AMBIGUOUS_TOPOLOGY','Invalid GPT number.'))
+                if candidates:
+                    if not isinstance(value,dict) or set(value)!={'tableFingerprint','candidates'}:raise ValueError()
+                    return value
                 if manual_roles is not None:
                     if not isinstance(value,dict) or set(value)!={'snapshot','plan'}:raise ValueError()
                     snapshot=gpt_module().normalize_snapshot(value['snapshot'],device.public())
@@ -961,6 +1177,18 @@ def stop_backend_group(process):
         pass
 
 
+def backend_payload(request, confirmed):
+    payload={"protocolVersion":1,"operation":request.operation,"disk":confirmed.path,"expectedDevice":request.expected_device}
+    if request.ui_language is not None:payload['uiLanguage']=request.ui_language
+    if request.include_copy_progress:payload['includeCopyProgress']=True
+    if request.confirmed_plan is not None:payload['confirmedPlan']=request.confirmed_plan
+    if request.source_snapshot is not None:payload['sourceSnapshot']=request.source_snapshot
+    if request.boot_menu is not None:payload['retainedSystems']=request.retained_systems;payload['bootMenu']=request.boot_menu
+    encoded=json.dumps(payload,separators=(',',':')).encode()+b'\n'
+    if len(encoded)>MAX_MESSAGE_BYTES:fail('INVALID_REQUEST','Too many partitions and detected systems for one installation.')
+    return encoded
+
+
 def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     # The backend is compiled from the existing Dart engine, in this same RPM.
     # No caller executable, argv, environment or engine configuration is used.
@@ -968,13 +1196,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     # until the independent backend (and its synchronous children) exits.
     reports = request.protocol_version == 2
     child_env = dict(CHILD_ENV, RO_INSTALLER_SESSION_REPORT='2') if reports else CHILD_ENV
-    payload={"protocolVersion":1,"operation":request.operation,"disk":confirmed.path,"expectedDevice":request.expected_device}
-    if request.ui_language is not None:payload['uiLanguage']=request.ui_language
-    if request.include_copy_progress:payload['includeCopyProgress']=True
-    if request.confirmed_plan is not None:payload['confirmedPlan']=request.confirmed_plan
-    if request.source_snapshot is not None:payload['sourceSnapshot']=request.source_snapshot
-    encoded=json.dumps(payload,separators=(',',':')).encode()+b'\n'
-    if len(encoded)>MAX_MESSAGE_BYTES:fail('INVALID_REQUEST','Approved backend plan exceeds the message limit.')
+    encoded=backend_payload(request,confirmed)
     try:
         process = subprocess.Popen(BACKEND_ARGV, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1045,7 +1267,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                             if request.operation=='install-manual':
                                 approval=request.confirmed_plan;intent=approval['intent']
                                 verified=system.gpt_snapshot(confirmed,manual_roles=request.manual_choices,admit_manual=True)
-                                slots=[intent[role]['number'] for role in ('esp','root') if intent[role]['source']=='create']
+                                slots=[intent[role]['number'] for role in gpt_module().ROLES if intent[role]['source']=='create']
                                 fresh=system.gpt_snapshot(confirmed,layout_slots=slots)
                                 if (not same_plan_value(verified['snapshot'],request.source_snapshot)
                                         or not same_plan_value(verified['plan'],intent)
@@ -1053,7 +1275,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                                         or fresh['preservationFingerprint']!=approval['preservationFingerprint']):
                                     fail('DEVICE_CHANGED','Manual plan changed before mutation.')
                             elif request.operation=='install-free-space':
-                                approval=request.confirmed_plan;intent=approval['intent'];slots=[intent['esp']['number'],intent['root']['number']]
+                                approval=request.confirmed_plan;intent=approval['intent'];slots=[intent[role]['number'] for role in gpt_module().ROLES]
                                 fresh=system.gpt_snapshot(confirmed,preserve_slots=slots)
                                 if (fresh['snapshot']['tableFingerprint']!=request.source_snapshot['tableFingerprint']
                                         or fresh['preservationFingerprint']!=approval['preservationFingerprint']
@@ -1124,6 +1346,7 @@ def handle(request, system, emit=lambda _: None):
         with InstallerLock() as lock:
             system.lease_fd=lock.fd
             try:
+                if request.operation=='probe-systems':return systems_scan(system)
                 before=validate_device(system,request.disk)
                 if request.expected_device is not None and before.public()!={'path':request.disk,**request.expected_device}:
                     fail('DEVICE_CHANGED','Target no longer matches the selected device.')
@@ -1133,6 +1356,15 @@ def handle(request, system, emit=lambda _: None):
                 except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid GPT snapshot.')
                 if request.operation=='probe-free-space':return {'snapshot':snapshot}
                 if snapshot['tableFingerprint']!=request.table_fingerprint:fail('DEVICE_CHANGED','Partition table changed since selection.')
+                if request.operation=='describe-manual-candidates':
+                    described=system.gpt_snapshot(before,candidates=True)
+                    try:
+                        if set(described)!={'tableFingerprint','candidates'}:raise ValueError()
+                        changed=described['tableFingerprint']!=snapshot['tableFingerprint']
+                        rows=None if changed else normalize_manual_candidates(described,snapshot)
+                    except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid candidate description.')
+                    if changed or validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during candidate probe.')
+                    return {'candidates':rows}
                 if request.operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
                     proposal = {'schemaVersion': 1, 'snapshot': snapshot, **request.ntfs_choices}
                     try:
@@ -1164,6 +1396,10 @@ def handle(request, system, emit=lambda _: None):
                         except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid prepared NTFS plan.')
                     return {'plan': computed, 'inspection': inspection}
                 if request.operation == 'validate-manual-plan':
+                    esp=request.manual_choices['esp']
+                    if esp['source']=='existing' and esp['formatOnInstall'] is True:
+                        guid=next((p['partitionGuid'] for p in snapshot['partitions'] if p['number']==esp['number']),None)
+                        refuse_occupied_esp(systems_scan(system),request.disk,esp['number'],guid)
                     try:gpt_module().manual_plan(snapshot,request.manual_choices)
                     except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Invalid manual allocation.')
                     verified=system.gpt_snapshot(before,manual_roles=request.manual_choices)
@@ -1181,16 +1417,19 @@ def handle(request, system, emit=lambda _: None):
         with InstallerLock() as lock:
             system.lease_fd=lock.fd
             try:
+                scan=admitted_systems(request,system);esp=request.confirmed_plan['esp']
+                if esp['source']=='existing' and esp['formatOnInstall'] is True:
+                    refuse_occupied_esp(scan,request.disk,esp['number'],esp['partitionGuid'])
                 before=validate_device(system,request.disk)
                 if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
                 verified=system.gpt_snapshot(before,manual_roles=request.manual_choices,admit_manual=True)
                 initial=verified['snapshot'];intent=verified['plan']
                 if not same_plan_value(intent,request.confirmed_plan):fail('DEVICE_CHANGED','Manual plan changed since confirmation.')
-                slots=[intent[role]['number'] for role in ('esp','root') if intent[role]['source']=='create']
+                slots=[intent[role]['number'] for role in gpt_module().ROLES if intent[role]['source']=='create']
                 proof=system.gpt_snapshot(before,layout_slots=slots)
                 if not same_plan_value(initial,proof['snapshot']):fail('DEVICE_CHANGED','GPT changed during manual admission.')
                 used={p['partitionGuid'] for p in initial['partitions']}|{initial['diskGuid']};ids={}
-                for role in ('esp','root'):
+                for role in gpt_module().ROLES:
                     if intent[role]['source']=='create':
                         value=str(uuid.uuid4())
                         if value in used:fail('SYSTEM_ERROR','Partition identity allocation failed.')
@@ -1198,7 +1437,7 @@ def handle(request, system, emit=lambda _: None):
                 approval={'intent':intent,'allocationGuids':ids,'preservationFingerprint':proof['preservationFingerprint']}
                 effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
-                return run_backend(effective,before,system,emit,lock_fd=lock.fd)
+                return run_backend(bind_retained(effective,scan,'manual'),before,system,emit,lock_fd=lock.fd)
             finally:del system.lease_fd
     if request.operation=='install-free-space':
         if request.protocol_version!=2:fail('INVALID_REQUEST','Free-space installation requires helper v2.')
@@ -1206,31 +1445,38 @@ def handle(request, system, emit=lambda _: None):
         with InstallerLock() as lock:
             system.lease_fd=lock.fd
             try:
+                scan=admitted_systems(request,system)
                 before=validate_device(system,request.disk)
                 if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
                 initial=system.gpt_snapshot(before);intent=request.confirmed_plan
                 try:computed=gpt_module().compact_plan(initial,intent['selectedExtent'])
                 except (ValueError,KeyError,TypeError):fail('INVALID_REQUEST','Invalid free-space allocation.')
                 if not same_plan_value(computed,intent):fail('DEVICE_CHANGED','Selected partition table changed.')
-                if len(initial['partitions'])>30:fail('INVALID_REQUEST','Free-space installation exceeds the verified inventory limit.')
-                proof=system.gpt_snapshot(before,preserve_slots=[intent['esp']['number'],intent['root']['number']])
+                if len(initial['partitions'])>gpt_module().MAX_PARTITIONS-len(gpt_module().ROLES):fail('INVALID_REQUEST','Free-space installation exceeds the verified inventory limit.')
+                proof=system.gpt_snapshot(before,preserve_slots=[intent[role]['number'] for role in gpt_module().ROLES])
                 if proof['snapshot']['tableFingerprint']!=initial['tableFingerprint']:fail('DEVICE_CHANGED','GPT changed during admission.')
                 used={p['partitionGuid'] for p in initial['partitions']}|{initial['diskGuid']}
                 ids={}
-                for role in ('esp','root'):
+                for role in gpt_module().ROLES:
                     value=str(uuid.uuid4())
                     if value in used:fail('SYSTEM_ERROR','Partition identity allocation failed.')
                     ids[role]=value;used.add(value)
                 approved={'intent':computed,'allocationGuids':ids,'preservationFingerprint':proof['preservationFingerprint']}
                 effective=dataclasses.replace(request,confirmed_plan=approved,source_snapshot=proof['snapshot'])
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during admission.')
-                return run_backend(effective,before,system,emit,lock_fd=lock.fd)
+                return run_backend(bind_retained(effective,scan,'free_space'),before,system,emit,lock_fd=lock.fd)
             finally:del system.lease_fd
     if request.operation != "install-full-disk":
         fail("INVALID_REQUEST", "Unsupported operation.")
     if not system.platform_supported():
         fail("UNSUPPORTED_PLATFORM", "Installation requires x86_64 UEFI.")
     with InstallerLock() as lock:
+        system.lease_fd = lock.fd
+        try:
+            # v1 carries no confirmation: its scan only decides retention and menu visibility.
+            scan = admitted_systems(request, system)
+        finally:
+            del system.lease_fd
         before = validate_device(system, request.disk)
         expected = {key: value for key, value in before.public().items() if key != "path"}
         if expected != request.expected_device:
@@ -1240,7 +1486,7 @@ def handle(request, system, emit=lambda _: None):
         after = validate_device(system, request.disk)
         if before != after:
             fail("DEVICE_CHANGED", "Target identity changed before installation.")
-        return run_backend(request, after, system, emit, lock_fd=lock.fd)
+        return run_backend(bind_retained(request, scan, 'full'), after, system, emit, lock_fd=lock.fd)
 
 
 def emit_message(message, version, fd):
