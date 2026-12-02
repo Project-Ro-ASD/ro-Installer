@@ -156,6 +156,8 @@ run_check "manual role validation and read-only filesystem eligibility" \
   python3 -B test/scripts/manual_probe_test.py
 run_check "create-only free-space admission and metadata preservation" \
   python3 -B test/scripts/free_space_install_test.py
+run_check "replace-one-partition plan, slots and ESP choice" \
+  python3 -B test/scripts/replace_plan_test.py
 run_check "P0-04 generated schema is current" \
   python3 scripts/generate-observability-schema.py --check
 
