@@ -535,7 +535,7 @@ class FilesystemTests(unittest.TestCase):
         tree = ast.parse((legacy.ROOT/'linux/ro_installer_manual.py').read_text())
         calls = [n for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)
                  and isinstance(n.func.value,ast.Name) and n.func.value.id == 'subprocess']
-        # Popen runs the read-only probes; run is run_tool, the read-only mount of replace candidates.
+        # Popen runs the read-only probes; run is run_tool: read-only mounts and blkid UUID searches of replace.
         self.assertEqual(sorted(c.func.attr for c in calls),['Popen','run'])
         self.assertEqual(calls[0].args[0].id,'argv')
         self.assertEqual(worker.MOUNT,'/usr/bin/mount'); self.assertEqual(worker.UMOUNT,'/usr/bin/umount')

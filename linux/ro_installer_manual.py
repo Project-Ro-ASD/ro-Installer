@@ -39,6 +39,16 @@ READ_BUDGET = 2
 # btrfs 8 s), the plan check and the final table read. Killing earlier can leave
 # a mount behind; the helper uses this as its kill timeout.
 REPLACE_CANDIDATES_HARD_LIMIT = 30
+# --replace-evidence: one ESP mount (mount + read + unmount) inside ESP_EVIDENCE_TIMEOUT,
+# plus the replaced partition's signature and two whole-system UUID searches
+# (UNIQUE_TIMEOUT each) and the table reads. The helper kills the worker after
+# the hard limit; it runs in a private mount namespace, so no mount outlives it.
+ESP_EVIDENCE_TIMEOUT = 20
+UNIQUE_TIMEOUT = 4
+ESP_EVIDENCE_HARD_LIMIT = 40
+MAX_LEFTOVER_DIRECTORIES = 16
+SAFE_DIRECTORY = re.compile(r'[A-Za-z0-9._-]{1,32}')
+RAW_UUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|[0-9A-Fa-f]{16}')
 MAX_SYSTEM_NAME = 64
 READ_LIMIT = 16384
 SCAN_LIMIT = 4096
@@ -57,6 +67,13 @@ gpt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gpt)
 probe_device = gpt.probe_device
 manual_plan = gpt.manual_plan
+
+
+def systems_module():
+    loaded = importlib.util.spec_from_file_location('ro_manual_systems', Path(__file__).with_name('ro_installer_systems.py'))
+    module = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(module)
+    return module
 
 
 class NoSignature(ValueError):
@@ -275,13 +292,17 @@ def probe_candidates(path, expected):
         raise ValueError('GPT changed during candidate probe')
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
 
-def run_tool(argv, timeout):
-    """Fixed argv, minimal env. Returns (returncode or None on timeout, stderr text)."""
+def run_tool(argv, timeout, *, output=False):
+    """Fixed argv, minimal env. Returns (returncode or None on timeout, stderr text),
+    or (returncode or None, stdout bytes) with `output`."""
     try:
-        done = subprocess.run(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        done = subprocess.run(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if output else subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL if output else subprocess.PIPE,
                               close_fds=True, env=REPLACE_TOOL_ENV, timeout=max(0.01, timeout))
     except subprocess.TimeoutExpired:
-        return None, ''
+        return None, b'' if output else ''
+    if output:
+        return done.returncode, done.stdout
     return done.returncode, done.stderr[:4096].decode('utf-8', errors='replace')
 
 
@@ -502,24 +523,28 @@ def mount_and_read(snapshot, part, path, number, kind, row, deadline):
         read_tree(target, kind, row, time.monotonic() + READ_BUDGET)
         return None
     finally:
-        # Whatever happened, a mount that exists must go. Unknown state: assume mounted.
-        mounted = False
-        if attempted:
-            if code == 0:
+        release_mount(target, attempted, code)
+
+
+def release_mount(target, attempted, code):
+    """Whatever happened, a mount that exists must go. Unknown state: assume mounted."""
+    mounted = False
+    if attempted:
+        if code == 0:
+            mounted = True
+        else:
+            try:
+                mounted = target_is_mounted(target)
+            except Exception:
                 mounted = True
-            else:
-                try:
-                    mounted = target_is_mounted(target)
-                except Exception:
-                    mounted = True
-        if mounted:
-            code, _ = run_tool((UMOUNT, target), UMOUNT_TIMEOUT)
-            if code != 0:
-                raise SystemExit(2)
-        try:
-            os.rmdir(target)
-        except OSError:
-            pass
+    if mounted:
+        result, _ = run_tool((UMOUNT, target), UMOUNT_TIMEOUT)
+        if result != 0:
+            raise SystemExit(2)
+    try:
+        os.rmdir(target)
+    except OSError:
+        pass
 
 
 def read_replace_row(snapshot, part, row, deadline, live, swaps):
@@ -584,6 +609,146 @@ def probe_replace_candidates(path, expected):
     if probe_device(path, expected) != snapshot:
         raise ValueError('GPT changed during candidate probe')
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
+
+
+def devices_with(tag, value):
+    """Every block device whose `tag` is `value`, probed directly (no blkid cache).
+    [] when there is none; None when the search itself failed."""
+    if tag not in ('UUID', 'PARTUUID') or not isinstance(value, str) or not RAW_UUID.fullmatch(value):
+        raise ValueError('Invalid identity search')
+    try:
+        code, out = run_tool(('/usr/sbin/blkid', '-c', '/dev/null', '-t', f'{tag}={value}', '-o', 'device'),
+                             UNIQUE_TIMEOUT, output=True)
+    except OSError:
+        return None
+    if code == 2 and not out:
+        return []
+    if code != 0 or len(out) > 65536:
+        return None
+    try:
+        return out.decode('utf-8').splitlines()
+    except UnicodeDecodeError:
+        return None
+
+
+def replaced_identity(snapshot, part):
+    """The replaced partition's file-system UUID and whether it and its PARTUUID
+    exist on this partition only, among every block device of the computer."""
+    with opened_partition(snapshot, part) as (path, fd, inherited):
+        try:
+            fields = blkid_fields(run_probe('signature', fd, inherited))
+        except NoSignature:
+            fields = {}
+    raw = fields.get('UUID', '')
+    known = RAW_UUID.fullmatch(raw) is not None
+    return {'fsUuid': raw.lower() if known else None,
+            'fsUnique': known and devices_with('UUID', raw) == [path],
+            'partUnique': devices_with('PARTUUID', part['partitionGuid']) == [path]}
+
+
+def leftover_bytes(root, directory, cluster):
+    """Allocated bytes of the files below EFI/<directory> (case-insensitive names).
+    0 when it cannot be measured completely, so nothing is credited to the ESP budget."""
+    systems = systems_module()
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
+    opened = []
+    try:
+        handle = root
+        for name in ('efi', directory.lower()):
+            real = systems._child_at(handle, name)
+            if real is None:
+                return 0
+            handle = os.open(real, flags, dir_fd=handle); opened.append(handle)
+        total = count = 0
+        def walk(fd, depth):
+            nonlocal total, count
+            if depth > 8:
+                raise ValueError('Leftover folder too deep')
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    count += 1
+                    if count > SCAN_LIMIT:
+                        raise ValueError('Leftover folder too large')
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child = os.open(entry.name, flags, dir_fd=fd)
+                        try:
+                            walk(child, depth + 1)
+                        finally:
+                            os.close(child)
+                    elif stat.S_ISREG(info.st_mode):
+                        total += (info.st_size + cluster - 1) // cluster * cluster
+                    else:
+                        raise ValueError('Symlink or special file in leftover folder')
+        walk(handle, 0)
+        return total
+    except (OSError, ValueError):
+        return 0
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+
+
+def read_esp_evidence(snapshot, part, directories, deadline):
+    """Mount the ESP read-only, measure the Ro-ASD budget, read each folder's stub and size."""
+    if deadline - time.monotonic() < MOUNT_TIMEOUT + READ_BUDGET + UMOUNT_TIMEOUT:
+        raise ValueError('No time left to read the ESP')
+    path, number = partition_descriptor(snapshot, part)
+    target = tempfile.mkdtemp(prefix='ro-replace-esp-', dir=replace_mount_base())
+    attempted = False; code = None
+    try:
+        fstype, extra = REPLACE_MOUNTS['vfat']
+        attempted = True
+        code, _ = run_tool((MOUNT, '-t', fstype, '-o', MOUNT_COMMON + extra, '--', path, target), MOUNT_TIMEOUT)
+        if code != 0 or not mount_matches(target, number):
+            raise ValueError('ESP could not be mounted')
+        systems = systems_module()
+        fd = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            budget = esp_budget(fd, number)
+            rows = []
+            for directory in directories:
+                found = systems.stub_target(target, directory)
+                rows.append({'directory': directory, 'stub': None if found is None else {'kind': found[0], 'uuid': found[1]},
+                             'bytes': leftover_bytes(fd, directory, budget['clusterBytes'])})
+        finally:
+            os.close(fd)
+        return {'availableBytes': budget['availableBytes'], 'requiredBytes': budget['requiredBytes'], 'directories': rows}
+    finally:
+        release_mount(target, attempted, code)
+
+
+def evidence_request(value):
+    if not isinstance(value, dict) or set(value) != {'replaced', 'esp', 'directories'}:
+        raise ValueError('Invalid evidence request')
+    for key in ('replaced', 'esp'):
+        if value[key] is not None:
+            gpt.integer(value[key], 1, 4096)
+    directories = value['directories']
+    if (not isinstance(directories, list) or len(directories) > MAX_LEFTOVER_DIRECTORIES
+            or any(not isinstance(d, str) or not SAFE_DIRECTORY.fullmatch(d) or d in ('.', '..') for d in directories)
+            or directories != sorted(set(directories)) or directories and value['esp'] is None):
+        raise ValueError('Invalid leftover folders')
+    return value
+
+
+def probe_replace_evidence(path, expected, request):
+    """What install-replace needs beyond the candidate rows. Reads only."""
+    request = evidence_request(request)
+    deadline = time.monotonic() + ESP_EVIDENCE_TIMEOUT
+    snapshot = probe_device(path, expected)
+    parts = {p['number']: p for p in snapshot['partitions']}
+    replaced = esp = None
+    if request['replaced'] is not None:
+        replaced = replaced_identity(snapshot, parts[request['replaced']])
+    if request['esp'] is not None:
+        part = parts[request['esp']]
+        if part['typeGuid'] != gpt.ESP_TYPE:
+            raise ValueError('Not an ESP')
+        esp = read_esp_evidence(snapshot, part, request['directories'], deadline)
+    if probe_device(path, expected) != snapshot:
+        raise ValueError('GPT changed during evidence probe')
+    return {'tableFingerprint': snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
 
 
 def probe_manual(path, expected, choices, *, admission=False):
@@ -686,23 +851,30 @@ def mounted_esp_budget(path, device):
         raise ValueError('Invalid inspected ESP target')
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        info = os.fstat(fd)
-        if f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}' != device:
-            raise ValueError('Inspected ESP mount changed')
-        fs = os.fstatvfs(fd)
-        # Linux fat_statfs reports the cluster allocation unit in f_bsize.
-        if fs.f_frsize != fs.f_bsize or not 0 <= fs.f_bavail <= fs.f_blocks:
-            raise ValueError('Invalid ESP allocation counters')
-        result = source_budget(EFI_SOURCE, fs.f_bsize)
-        current = os.fstatvfs(fd)
-        if current.f_bsize != fs.f_bsize or current.f_frsize != fs.f_frsize or not 0 <= current.f_bavail <= current.f_blocks:
-            raise ValueError('ESP allocation geometry changed')
-        available = current.f_bavail * current.f_frsize
-        if not 0 <= available <= gpt.MAX_BYTES:
-            raise ValueError('ESP capacity exceeds safety limit')
-        return {**result, 'availableBytes': available, 'sufficient': available >= result['requiredBytes']}
+        return esp_budget(fd, device)
     finally:
         os.close(fd)
+
+
+def esp_budget(fd, device):
+    """Ro-ASD's EFI files against the free space of the ESP mounted at `fd` (device `major:minor`)."""
+    if not isinstance(device, str) or not re.fullmatch(r'(0|[1-9][0-9]*):(0|[1-9][0-9]*)', device):
+        raise ValueError('Invalid inspected ESP target')
+    info = os.fstat(fd)
+    if f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}' != device:
+        raise ValueError('Inspected ESP mount changed')
+    fs = os.fstatvfs(fd)
+    # Linux fat_statfs reports the cluster allocation unit in f_bsize.
+    if fs.f_frsize != fs.f_bsize or not 0 <= fs.f_bavail <= fs.f_blocks:
+        raise ValueError('Invalid ESP allocation counters')
+    result = source_budget(EFI_SOURCE, fs.f_bsize)
+    current = os.fstatvfs(fd)
+    if current.f_bsize != fs.f_bsize or current.f_frsize != fs.f_frsize or not 0 <= current.f_bavail <= current.f_blocks:
+        raise ValueError('ESP allocation geometry changed')
+    available = current.f_bavail * current.f_frsize
+    if not 0 <= available <= gpt.MAX_BYTES:
+        raise ValueError('ESP capacity exceeds safety limit')
+    return {**result, 'availableBytes': available, 'sufficient': available >= result['requiredBytes']}
 
 
 def main():
@@ -719,6 +891,8 @@ def main():
             result=probe_candidates(sys.argv[2],json.loads(sys.argv[3]))
         elif len(sys.argv)==4 and sys.argv[1]=='--replace-candidates':
             result=probe_replace_candidates(sys.argv[2],json.loads(sys.argv[3]))
+        elif len(sys.argv)==5 and sys.argv[1]=='--replace-evidence':
+            result=probe_replace_evidence(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
         elif len(sys.argv)==4 and sys.argv[1]=='--efi-budget':
             result=mounted_esp_budget(sys.argv[2],sys.argv[3])
         elif len(sys.argv)==5 and sys.argv[1]=='--layout':

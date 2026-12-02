@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Replace-one-partition helper operations and the ESP evidence worker; fakes only, no device is read."""
+import contextlib
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import uuid
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest import mock
+import installer_helper_test as legacy
+
+helper = legacy.helper
+gpt = helper.gpt_module()
+worker = legacy.load_module('replace_evidence_worker', legacy.ROOT / 'linux/ro_installer_manual.py')
+
+MIB = 1048576
+GIB = 1024 * MIB
+ESP = gpt.ESP_TYPE
+NTFS = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+UUID2 = '0a1b2c3d-1111-4222-8333-444455556666'
+ESP_GUID = '22222222-2222-2222-2222-222222222222'
+PART2_GUID = '33333333-3333-3333-3333-333333333333'
+
+
+def snapshot(esp=True):
+    """ESP #1 (bit 63), #2 ~79.5 GiB (replaced), #7 10 GiB."""
+    value = json.loads((legacy.ROOT / 'test/fixtures/gpt_disk_snapshot_v1.json').read_text())
+    if not esp:
+        value['partitions'] = [p for p in value['partitions'] if p['number'] != 1]
+    return value
+
+
+def system_row(directory, loader, kind='linux', label=None, disk='/dev/vda', number=1, guid=ESP_GUID, esp_uuid='1234-ABCD'):
+    return {'kind': kind, 'label': label or directory, 'disk': disk, 'partitionNumber': number, 'partitionGuid': guid,
+            'espUuid': esp_uuid, 'loaderPath': '/EFI/%s/%s' % (directory, loader)}
+
+
+UBUNTU = system_row('ubuntu', 'shimx64.efi', label='Ubuntu')
+WINDOWS = system_row('Microsoft', 'Boot/bootmgfw.efi', kind='windows', label='Windows')
+ARCH = system_row('arch', 'grubx64.efi', label='Arch Linux')
+ELSEWHERE = system_row('ubuntu', 'shimx64.efi', label='Ubuntu', disk='/dev/sdb', guid='aaaaaaaa-0000-4000-8000-000000000001', esp_uuid='9999-9999')
+
+
+def candidates(s, second=None, seventh=None):
+    size = lambda p: (p['endSector'] - p['startSector'] + 1) * 512
+    rows = []
+    for p in s['partitions']:
+        row = {'number': p['number'], 'sizeBytes': size(p), 'typeGuid': p['typeGuid'], 'label': None, 'fileSystem': None,
+               'fsUuid': None, 'usedBytes': None, 'system': None, 'replaceable': False, 'reason': None, 'linkedBoot': None}
+        if p['typeGuid'] == ESP:
+            row['reason'] = 'esp'
+        elif p['number'] == 2:
+            row.update(label='Ubuntu', fileSystem='ext4', fsUuid=UUID2, usedBytes=10 * GIB,
+                       system={'kind': 'linux', 'name': 'Ubuntu 24.04.1 LTS'}, replaceable=True)
+            row.update(second or {})
+        else:
+            row.update(label='Data', fileSystem='ntfs', fsUuid='0123456789abcdef', usedBytes=GIB,
+                       system={'kind': 'windows', 'name': 'Windows'}, reason='too_small')
+            row.update(seventh or {})
+        rows.append(row)
+    return {'tableFingerprint': s['tableFingerprint'], 'candidates': rows}
+
+
+class System(legacy.FakeSystem):
+    """Target /dev/vda; /dev/sda is the live USB stick of the legacy fake."""
+    def __init__(self, esp=True):
+        super().__init__()
+        self.snapshot = snapshot(esp)
+        size = self.snapshot['device']['size']
+        self.data['blockdevices'][0]['size'] = size; self.infos['252:0']['size'] = size
+        self.systems = legacy.systems_output([UBUNTU, WINDOWS, ARCH, ELSEWHERE] if esp else [ELSEWHERE])
+        self.second = {}; self.seventh = {}
+        self.stubs = {'ubuntu': {'kind': 'fs', 'uuid': UUID2}}
+        self.dir_bytes = {'ubuntu': 25 * MIB, 'arch': 40 * MIB}
+        self.available = 10 * MIB; self.required = 30 * MIB
+        self.fs_unique = True; self.part_unique = True; self.evidence_uuid = UUID2
+        self.calls = []; self.after = {}
+
+    def tick(self, name):
+        self.calls.append(name)
+        count = self.calls.count(name)
+        for change in self.after.get((name, count), ()):
+            change(self)
+
+    def gpt_snapshot(self, device, layout_slots=None, **kwargs):
+        assert not kwargs, kwargs
+        self.tick('gpt')
+        value = copy.deepcopy(self.snapshot)
+        if layout_slots is None:
+            return value
+        self.calls.append(('slots', list(layout_slots)))
+        return {'snapshot': value, 'preservationFingerprint': 'c' * 64}
+
+    def replace_candidates(self, device):
+        self.tick('candidates')
+        assert device.path == '/dev/vda' and hasattr(self, 'lease_fd')
+        return candidates(self.snapshot, self.second, self.seventh)
+
+    def replace_evidence(self, device, request):
+        self.tick('evidence')
+        self.calls.append(('evidence', copy.deepcopy(request)))
+        esp = None
+        if request['esp'] is not None:
+            esp = {'availableBytes': self.available, 'requiredBytes': self.required,
+                   'directories': [{'directory': d, 'stub': copy.deepcopy(self.stubs.get(d)), 'bytes': self.dir_bytes.get(d, 0)}
+                                   for d in request['directories']]}
+        replaced = None
+        if request['replaced'] is not None:
+            replaced = {'fsUuid': self.evidence_uuid, 'fsUnique': self.fs_unique, 'partUnique': self.part_unique}
+        return {'tableFingerprint': self.snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
+
+
+def identity(s):
+    return {k: v for k, v in s['device'].items() if k != 'path'}
+
+
+def describe_request(s=None):
+    s = s or snapshot()
+    return {'protocolVersion': 2, 'operation': 'describe-replace-candidates', 'disk': '/dev/vda',
+            'expectedDevice': identity(s), 'tableFingerprint': s['tableFingerprint']}
+
+
+def validate_request(system, number=2, **change):
+    s = system.snapshot
+    data = {'protocolVersion': 2, 'operation': 'validate-replace-plan', 'disk': '/dev/vda', 'expectedDevice': identity(s),
+            'tableFingerprint': s['tableFingerprint'], 'systemsFingerprint': system.systems['systemsFingerprint'],
+            'replace': {'number': number, 'partitionGuid': PART2_GUID, 'fsUuid': UUID2}}
+    data.update(change)
+    return data
+
+
+def expected_plan(s=None, leftovers=None, esp=True):
+    s = s or snapshot(esp)
+    plan = gpt.replace_plan(s, 2, {'number': 1} if esp else None, True)
+    plan['replacedContent'] = {'fileSystem': 'ext4', 'fsUuid': UUID2}
+    plan['leftovers'] = leftovers if leftovers is not None else (
+        [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'},
+         {'directory': 'arch', 'kind': 'linux', 'action': 'keep'},
+         {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'}] if esp else [])
+    return plan
+
+
+def install_request(system, plan=None):
+    s = system.snapshot
+    return {'protocolVersion': 2, 'operation': 'install-replace', 'disk': '/dev/vda', 'expectedDevice': identity(s),
+            'confirmDestructive': True, 'confirmedPlan': plan if plan is not None else expected_plan(esp=any(p['typeGuid'] == ESP for p in s['partitions'])),
+            'confirmedSystemsFingerprint': system.systems['systemsFingerprint']}
+
+
+class Base(unittest.TestCase):
+    def error(self, code, action, *args, **kwargs):
+        with self.assertRaises(helper.HelperError) as caught:
+            action(*args, **kwargs)
+        self.assertEqual(caught.exception.code, code, caught.exception.message)
+        return caught.exception
+
+    def parse(self, data, version=2):
+        return helper.parse_request(json.dumps(data).encode(), version)
+
+    @contextlib.contextmanager
+    def privileged(self, backend_result=None):
+        with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock') as lock, \
+             mock.patch.object(helper, 'run_backend', return_value={'installed': True}) as backend, \
+             mock.patch.object(helper.uuid, 'uuid4', side_effect=[uuid.UUID(int=n) for n in range(1, 9)]):
+            lock.return_value.__enter__.return_value.fd = 123
+            yield backend
+
+    def handle(self, data, system):
+        with self.privileged() as backend:
+            try:
+                result = helper.handle(self.parse(data), system)
+            finally:
+                self.assertFalse(hasattr(system, 'lease_fd'))
+            return result, backend
+
+
+class RequestTests(Base):
+    def test_three_operations_are_v2_only_with_exact_fields(self):
+        system = System()
+        for data in (describe_request(), validate_request(system), install_request(system)):
+            with self.subTest(operation=data['operation']):
+                self.assertEqual(self.parse(data).operation, data['operation'])
+                self.error('INVALID_REQUEST', self.parse, {**data, 'protocolVersion': 1}, 1)
+                for field in ('command', 'argv', 'sourceSnapshot', 'allocationGuids', 'preservationFingerprint', 'liveDisks'):
+                    self.error('INVALID_REQUEST', self.parse, {**data, field: True})
+                for key in data:
+                    if key not in ('protocolVersion', 'operation'):
+                        self.error('INVALID_REQUEST', self.parse, {k: v for k, v in data.items() if k != key})
+        self.error('INVALID_REQUEST', self.parse, {**describe_request(), 'systemsFingerprint': 'a' * 64})
+        self.error('INVALID_REQUEST', self.parse, {**describe_request(), 'replace': validate_request(system)['replace']})
+        with mock.patch.object(helper.os, 'geteuid', return_value=0):
+            for operation in ('describe-replace-candidates', 'validate-replace-plan', 'install-replace'):
+                self.error('INVALID_REQUEST', helper.handle, helper.Request(operation, '/dev/vda', protocol_version=1), system)
+
+    def test_replace_identity_is_strict(self):
+        system = System()
+        self.assertEqual(self.parse(validate_request(system)).replace_choices, {'number': 2, 'partitionGuid': PART2_GUID, 'fsUuid': UUID2})
+        for fs in (None, '1234-abcd', '0123456789abcdef'):
+            data = validate_request(system); data['replace']['fsUuid'] = fs
+            self.assertEqual(self.parse(data).replace_choices['fsUuid'], fs)
+        for wrong in ({'number': True}, {'number': 0}, {'number': '2'}, {'partitionGuid': 'abcdef00-0000-4000-8000-000000000000'.upper()},
+                      {'partitionGuid': '0' * 36}, {'fsUuid': UUID2.upper()}, {'fsUuid': 'x' * 8}, {'fsUuid': 1},
+                      {'extra': 1}):
+            data = validate_request(system); data['replace'].update(wrong)
+            with self.subTest(wrong=wrong):
+                self.error('INVALID_REQUEST', self.parse, data)
+        for wrong in (None, [], {'number': 2}, 'a' * 64):
+            self.error('INVALID_REQUEST', self.parse, validate_request(system, replace=wrong))
+        for wrong in ('A' * 64, 'a' * 63, None, True):
+            self.error('INVALID_REQUEST', self.parse, validate_request(system, systemsFingerprint=wrong))
+            self.error('INVALID_REQUEST', self.parse, validate_request(system, tableFingerprint=wrong))
+
+    def test_confirmed_plan_is_parsed_strictly(self):
+        system = System()
+        request = self.parse(install_request(system))
+        self.assertEqual(request.replace_choices, {'number': 2, 'partitionGuid': PART2_GUID, 'fsUuid': UUID2})
+        self.assertEqual(request.confirmed_plan, expected_plan())
+        mutations = [
+            lambda p: p.pop('leftovers'), lambda p: p.pop('replacedContent'), lambda p: p.update(extra=1),
+            lambda p: p.update(mode='manual'), lambda p: p['root'].update(number=3),
+            lambda p: p['leftovers'].append({'directory': 'zz', 'kind': 'linux', 'action': 'remove'}),
+            lambda p: p['leftovers'].append({'directory': '..', 'kind': 'linux', 'action': 'keep'}),
+            lambda p: p['leftovers'].append({'directory': 'zz', 'kind': 'macos', 'action': 'keep'}),
+            lambda p: p['leftovers'].append({'directory': 'zz', 'kind': 'linux', 'action': 'keep', 'x': 1}),
+            lambda p: p['leftovers'].insert(0, {'directory': 'zz', 'kind': 'linux', 'action': 'keep'}),
+            lambda p: p['leftovers'].append(dict(p['leftovers'][-1])),
+            lambda p: p.update(leftovers=[{'directory': 'd%02d' % i, 'kind': 'linux', 'action': 'keep'} for i in range(17)]),
+            lambda p: p.update(leftovers=None),
+            lambda p: p['replacedContent'].update(fileSystem='crypto_LUKS'),
+            lambda p: p['replacedContent'].update(fsUuid='ZZ'),
+            lambda p: p['replacedContent'].update(extra=1),
+            lambda p: p.update(replacedContent=None),
+        ]
+        for mutate in mutations:
+            data = install_request(system); mutate(data['confirmedPlan'])
+            with self.subTest(plan=data['confirmedPlan'].get('leftovers')):
+                self.error('INVALID_REQUEST', self.parse, data)
+        for change in ({'confirmDestructive': False}, {'confirmDestructive': 1}):
+            self.error('INVALID_REQUEST', self.parse, {**install_request(system), **change})
+        data = install_request(system); data['confirmedPlan']['device'] = {**data['confirmedPlan']['device'], 'diskSequence': 99}
+        self.error('INVALID_REQUEST', self.parse, data)
+
+
+class DescribeTests(Base):
+    def test_candidates_esp_and_budget_under_lease(self):
+        system = System()
+        result, backend = self.handle(describe_request(), system)
+        backend.assert_not_called()
+        s = system.snapshot
+        self.assertEqual(result, {'candidates': candidates(s)['candidates'],
+                                  'esp': {'number': 1, 'sizeBytes': 512 * MIB,
+                                          'budget': {'availableBytes': 10 * MIB, 'requiredBytes': 30 * MIB}},
+                                  'espReason': None})
+        self.assertIn(('evidence', {'replaced': None, 'esp': 1, 'directories': []}), system.calls)
+
+    def test_no_esp_and_two_esps(self):
+        system = System(esp=False)
+        result, _ = self.handle(describe_request(system.snapshot), system)
+        self.assertEqual((result['esp'], result['espReason']), (None, None))
+        self.assertNotIn('evidence', system.calls)
+        system = System(); second = dict(system.snapshot['partitions'][2], typeGuid=ESP)
+        system.snapshot['partitions'][2] = second
+        result, _ = self.handle(describe_request(system.snapshot), system)
+        self.assertEqual((result['esp'], result['espReason']), (None, 'two_esps'))
+        self.assertNotIn('evidence', system.calls)
+
+    def test_unreadable_esp_shows_no_budget(self):
+        system = System()
+        system.replace_evidence = mock.Mock(side_effect=helper.HelperError('AMBIGUOUS_TOPOLOGY', 'x'))
+        result, _ = self.handle(describe_request(), system)
+        self.assertEqual(result['esp'], {'number': 1, 'sizeBytes': 512 * MIB, 'budget': None})
+
+    def test_stale_table_and_live_disk_refused_before_any_probe(self):
+        system = System()
+        self.error('DEVICE_CHANGED', self.handle, {**describe_request(), 'tableFingerprint': 'b' * 64}, system)
+        self.assertNotIn('candidates', system.calls)
+        system = System()
+        with mock.patch.object(helper, 'live_medium_disks', return_value=(set(), {'/dev/vda'})):
+            self.error('UNSAFE_DEVICE', self.handle, describe_request(), system)
+        self.assertEqual(system.calls, [])
+        system = System(); system.after[('candidates', 1)] = [lambda s: s.snapshot.update(tableFingerprint='b' * 64)]
+        self.error('DEVICE_CHANGED', self.handle, describe_request(), system)
+
+    def test_worker_rows_are_never_trusted(self):
+        s = snapshot()
+        good = candidates(s)
+        bad = []
+        for change in ({'reason': 'nope'}, {'replaceable': True}, {'replaceable': 1}, {'sizeBytes': 1}, {'typeGuid': NTFS.upper()},
+                       {'label': 'x' * 25}, {'label': 'a\nb'}, {'fileSystem': 'a b'}, {'fsUuid': 'ZZ'}, {'usedBytes': -1},
+                       {'usedBytes': True}, {'system': {'kind': 'macos', 'name': 'x'}}, {'system': {'kind': 'linux', 'name': ''}},
+                       {'system': {'kind': 'linux'}}, {'linkedBoot': 'x'}, {'extra': 1}):
+            value = copy.deepcopy(good); value['candidates'][2].update(change); bad.append(value)
+        value = copy.deepcopy(good); value['candidates'][1].update(fileSystem='crypto_LUKS'); bad.append(value)  # replaceable needs a readable fs
+        value = copy.deepcopy(good); value['candidates'][0].update(reason=None, replaceable=True, fileSystem='vfat'); bad.append(value)  # ESP never
+        value = copy.deepcopy(good); value['candidates'].pop(); bad.append(value)
+        value = copy.deepcopy(good); value['candidates'].reverse(); bad.append(value)
+        bad += [dict(good, extra=1), {'candidates': good['candidates']}, None, []]
+        for value in bad:
+            with self.subTest(value=value if not isinstance(value, dict) else value.get('candidates', [None])[-1:]):
+                self.assertRaises(ValueError, helper.normalize_replace_candidates, value, s)
+        self.assertEqual(helper.normalize_replace_candidates(good, s), good['candidates'])
+        system = System(); system.replace_candidates = lambda device: bad[0]
+        self.error('AMBIGUOUS_TOPOLOGY', self.handle, describe_request(), system)
+
+    def test_oversized_answer_is_a_clean_refusal(self):
+        # 32 rows with long non-ASCII names cannot be one bounded result frame (8192 bytes).
+        s = snapshot(); template = s['partitions'][2]
+        s['partitions'] = [dict(template, number=n, partitionGuid='%08x-0000-4000-8000-000000000000' % n,
+                                startSector=2048 + (n - 1) * 2 * 2048, endSector=2048 + (n - 1) * 2 * 2048 + 2047)
+                           for n in range(1, 33)]
+        rows = candidates(s)
+        for row in rows['candidates']:
+            row.update(label='一' * 24, system={'kind': 'linux', 'name': '一' * 64}, reason='too_small', replaceable=False)
+        system = System(); system.snapshot = s; system.replace_candidates = lambda device: copy.deepcopy(rows)
+        error = self.error('AMBIGUOUS_TOPOLOGY', self.handle, describe_request(s), system)
+        self.assertEqual(error.message, 'Candidate description exceeds the protocol limit.')
+
+
+class ValidateTests(Base):
+    def test_plan_with_leftovers_and_budget(self):
+        system = System()
+        result, backend = self.handle(validate_request(system), system)
+        backend.assert_not_called()
+        self.assertEqual(result, {'plan': expected_plan()})
+        self.assertIn(('evidence', {'replaced': 2, 'esp': 1, 'directories': ['Microsoft', 'arch', 'ubuntu']}), system.calls)
+        self.assertEqual(len(system.system_probes), 1)
+
+    def test_budget_counts_only_deleted_folders(self):
+        system = System(); system.dir_bytes['ubuntu'] = 5 * MIB  # 10 + 5 < 30; arch is kept, its 40 MiB never count
+        error = self.error('INVALID_REQUEST', self.handle, validate_request(system), system)
+        self.assertEqual(error.message, 'Insufficient ESP space')
+        system = System(); system.available = 30 * MIB; system.dir_bytes['ubuntu'] = 0
+        self.assertEqual(self.handle(validate_request(system), system)[0], {'plan': expected_plan()})
+
+    def test_uuid_seen_elsewhere_or_unknown_keeps_the_folder(self):
+        keep = [{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'}, {'directory': 'arch', 'kind': 'linux', 'action': 'keep'},
+                {'directory': 'ubuntu', 'kind': 'linux', 'action': 'keep'}]
+        for setup in (lambda s: setattr(s, 'fs_unique', False),
+                      lambda s: s.stubs.update(ubuntu={'kind': 'part', 'uuid': PART2_GUID}) or setattr(s, 'part_unique', False)):
+            system = System(); setup(system); system.available = 64 * MIB
+            self.assertEqual(self.handle(validate_request(system), system)[0], {'plan': expected_plan(leftovers=keep)})
+        system = System(); system.stubs['ubuntu'] = {'kind': 'part', 'uuid': PART2_GUID}
+        self.assertEqual(self.handle(validate_request(system), system)[0], {'plan': expected_plan()})
+
+    def test_windows_rules_use_candidate_rows(self):
+        windows = {'system': {'kind': 'windows', 'name': 'Windows'}, 'fileSystem': 'ntfs', 'label': None}
+        system = System(); system.second = windows; system.available = 64 * MIB
+        plan = self.handle(validate_request(system), system)[0]['plan']
+        self.assertEqual(plan['leftovers'][0], {'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'})  # Windows on #7 stays
+        system = System(); system.second = windows; system.seventh = {'system': None}; system.available = 64 * MIB
+        plan = self.handle(validate_request(system), system)[0]['plan']
+        self.assertEqual(plan['leftovers'][0], {'directory': 'Microsoft', 'kind': 'windows', 'action': 'hide'})
+        self.assertEqual(plan['replacedContent'], {'fileSystem': 'ntfs', 'fsUuid': UUID2})
+
+    def test_linked_boot_hides(self):
+        system = System(); system.second = {'linkedBoot': '9f8e7d6c-1111-4222-8333-444455556666'}
+        system.stubs['arch'] = {'kind': 'fs', 'uuid': '9f8e7d6c-1111-4222-8333-444455556666'}
+        plan = self.handle(validate_request(system), system)[0]['plan']
+        self.assertEqual(plan['leftovers'][1], {'directory': 'arch', 'kind': 'linux', 'action': 'hide'})
+
+    def test_new_esp_when_disk_has_none(self):
+        system = System(esp=False)
+        result, _ = self.handle(validate_request(system), system)
+        self.assertEqual(result, {'plan': expected_plan(esp=False)})
+        self.assertIn(('evidence', {'replaced': 2, 'esp': None, 'directories': []}), system.calls)
+
+    def test_refusals(self):
+        system = System(); system.second = {'replaceable': False, 'reason': 'busy'}
+        self.assertEqual(self.error('INVALID_REQUEST', self.handle, validate_request(system), system).message, 'Partition is not replaceable.')
+        system = System()
+        self.error('INVALID_REQUEST', self.handle, validate_request(system, number=7, replace={'number': 7, 'partitionGuid': '44444444-4444-4444-4444-444444444444', 'fsUuid': '0123456789abcdef'}), system)
+        self.error('INVALID_REQUEST', self.handle, validate_request(system, replace={'number': 9, 'partitionGuid': PART2_GUID, 'fsUuid': UUID2}), system)
+        self.error('INVALID_REQUEST', self.handle, validate_request(system, replace={'number': 1, 'partitionGuid': ESP_GUID, 'fsUuid': None}), system)
+        system = System(); system.snapshot['partitions'][2]['typeGuid'] = ESP
+        self.assertEqual(self.error('INVALID_REQUEST', self.handle, validate_request(system), system).message, 'Ambiguous ESP')
+        for change in ({'fsUuid': '1234-abcd'}, {'partitionGuid': '99999999-9999-4999-8999-999999999999'}):
+            system = System(); data = validate_request(system); data['replace'].update(change)
+            self.error('DEVICE_CHANGED', self.handle, data, system)
+        system = System(); system.evidence_uuid = '1234-abcd'
+        self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
+        system = System()
+        self.error('DEVICE_CHANGED', self.handle, validate_request(system, systemsFingerprint='f' * 64), system)
+        self.assertNotIn('candidates', system.calls)
+        system = System(); system.after[('evidence', 1)] = [lambda s: s.snapshot.update(tableFingerprint='b' * 64)]
+        self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
+        system = System()
+        with mock.patch.object(helper, 'live_medium_disks', return_value=({'/dev/vda'}, set())):
+            self.error('UNSAFE_DEVICE', self.handle, validate_request(system), system)
+        self.assertNotIn('candidates', system.calls)
+
+    def test_evidence_is_never_trusted(self):
+        system = System()
+        good = system.replace_evidence(SimpleNamespace(path='/dev/vda'), {'replaced': 2, 'esp': 1, 'directories': ['arch', 'ubuntu']})
+        request = {'replaced': 2, 'esp': 1, 'directories': ['arch', 'ubuntu']}
+        self.assertEqual(helper.normalize_replace_evidence(good, system.snapshot, request), good)
+        bad = []
+        for mutate in (lambda v: v.update(extra=1), lambda v: v.update(tableFingerprint='x'), lambda v: v.update(replaced=None),
+                       lambda v: v.update(esp=None), lambda v: v['replaced'].update(fsUnique=1), lambda v: v['replaced'].update(fsUuid='ZZ'),
+                       lambda v: v['esp'].update(availableBytes=-1), lambda v: v['esp'].update(requiredBytes=True),
+                       lambda v: v['esp'].update(requiredBytes=MIB), lambda v: v['esp']['directories'].pop(),
+                       lambda v: v['esp']['directories'].reverse(), lambda v: v['esp']['directories'][0].update(bytes=-1),
+                       lambda v: v['esp']['directories'][1].update(stub={'kind': 'disk', 'uuid': UUID2}),
+                       lambda v: v['esp']['directories'][1].update(stub={'kind': 'fs', 'uuid': 'A;B'}),
+                       lambda v: v['esp']['directories'][1].update(stub=['fs', UUID2]),
+                       lambda v: v['esp']['directories'][0].update(directory='ubuntu')):
+            value = copy.deepcopy(good); mutate(value); bad.append(value)
+        for value in bad + [None, []]:
+            with self.subTest(value=value):
+                self.assertRaises(ValueError, helper.normalize_replace_evidence, value, system.snapshot, request)
+        system.replace_evidence = lambda device, request: bad[0]
+        self.error('AMBIGUOUS_TOPOLOGY', self.handle, validate_request(system), system)
+
+
+class InstallTests(Base):
+    def test_admission_payload_and_retained_systems(self):
+        for esp in (True, False):
+            system = System(esp)
+            result, backend = self.handle(install_request(system), system)
+            self.assertEqual(result, {'installed': True})
+            effective, device = backend.call_args.args[:2]
+            approval = effective.confirmed_plan
+            self.assertEqual(approval['intent'], expected_plan(esp=esp))
+            self.assertEqual(approval['preservationFingerprint'], 'c' * 64)
+            roles = ['boot', 'root'] if esp else ['esp', 'boot', 'root']
+            self.assertEqual(sorted(approval['allocationGuids']), sorted(roles))
+            used = {p['partitionGuid'] for p in system.snapshot['partitions']}
+            self.assertFalse(used & set(approval['allocationGuids'].values()))
+            self.assertIn(('slots', [2, 3] if esp else [2, 1, 3]), system.calls)
+            self.assertEqual(effective.source_snapshot, system.snapshot)
+            payload = json.loads(helper.backend_payload(effective, device))
+            self.assertEqual(payload['operation'], 'install-replace')
+            self.assertEqual(payload['confirmedPlan'], approval)
+            # Deleted (ubuntu on this ESP) and hidden folders leave the menu; kept ones and other disks stay.
+            self.assertEqual(payload['retainedSystems'], [WINDOWS, ARCH, ELSEWHERE] if esp else [ELSEWHERE])
+            self.assertEqual(payload['bootMenu'], 'visible')
+            self.assertLessEqual(len(helper.backend_payload(effective, device)), helper.MAX_MESSAGE_BYTES)
+
+    def test_hidden_systems_are_not_retained(self):
+        system = System(); system.second = {'linkedBoot': '9f8e7d6c-1111-4222-8333-444455556666'}
+        system.stubs['arch'] = {'kind': 'fs', 'uuid': '9f8e7d6c-1111-4222-8333-444455556666'}
+        plan = expected_plan(leftovers=[{'directory': 'Microsoft', 'kind': 'windows', 'action': 'keep'},
+                                        {'directory': 'arch', 'kind': 'linux', 'action': 'hide'},
+                                        {'directory': 'ubuntu', 'kind': 'linux', 'action': 'delete'}])
+        _, backend = self.handle(install_request(system, plan), system)
+        payload = json.loads(helper.backend_payload(*backend.call_args.args[:2]))
+        self.assertEqual(payload['retainedSystems'], [WINDOWS, ELSEWHERE])
+        request = helper.Request('install-replace', '/dev/vda', protocol_version=2,
+                                 confirmed_plan={'intent': dict(plan, leftovers=[dict(r, action='hide') for r in plan['leftovers']])})
+        scan = legacy.systems_output([UBUNTU, WINDOWS, ARCH])
+        self.assertEqual(helper.bind_retained(request, scan, 'replace').boot_menu, 'hidden')
+        scan = legacy.systems_output([UBUNTU], [{'disk': '/dev/vda', 'partitionNumber': 9}])
+        self.assertEqual(helper.bind_retained(request, scan, 'replace').boot_menu, 'visible')
+
+    def test_changes_since_confirmation_are_device_changed(self):
+        # Review Focus 3: table, candidate identity or leftovers differ -> nothing reaches the backend.
+        setups = {
+            'table': lambda s: s.snapshot.update(tableFingerprint='b' * 64),
+            'fsUuid': lambda s: (s.second.update(fsUuid='1234-abcd'), setattr(s, 'evidence_uuid', '1234-abcd')),
+            'fileSystem': lambda s: s.second.update(fileSystem='xfs'),
+            'partitionGuid': lambda s: s.snapshot['partitions'][1].update(partitionGuid='99999999-9999-4999-8999-999999999999'),
+            'range': lambda s: s.snapshot['partitions'][1].update(endSector=s.snapshot['partitions'][1]['endSector'] - 2048),
+            'leftovers': lambda s: (s.stubs.clear(), setattr(s, 'available', 64 * MIB)),
+            'uniqueness': lambda s: (setattr(s, 'fs_unique', False), setattr(s, 'available', 64 * MIB)),
+            'windows': lambda s: (s.second.update(system={'kind': 'windows', 'name': 'Windows'}), s.seventh.update(system=None)),
+        }
+        for name, setup in setups.items():
+            with self.subTest(change=name):
+                system = System(); data = install_request(system); setup(system)
+                self.error('DEVICE_CHANGED', self.handle, data, system)
+        system = System(); data = install_request(system); system.systems = legacy.systems_output([UBUNTU])
+        self.error('DEVICE_CHANGED', self.handle, data, system)
+        self.assertNotIn('candidates', system.calls)
+
+    def test_not_replaceable_or_live_is_refused(self):
+        system = System(); data = install_request(system); system.second = {'replaceable': False, 'reason': 'busy'}
+        self.error('INVALID_REQUEST', self.handle, data, system)
+        system = System()
+        with mock.patch.object(helper, 'live_medium_disks', return_value=(set(), {'/dev/vda'})):
+            self.error('UNSAFE_DEVICE', self.handle, install_request(system), system)
+        self.assertNotIn('candidates', system.calls)
+
+    def test_uuid_collision_is_rejected_before_backend(self):
+        system = System()
+        with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock'), \
+             mock.patch.object(helper.uuid, 'uuid4', return_value=uuid.UUID(PART2_GUID)), mock.patch.object(helper, 'run_backend') as backend:
+            self.error('SYSTEM_ERROR', helper.handle, self.parse(install_request(system)), system)
+            backend.assert_not_called()
+
+    def run_child(self, system, data=None):
+        body = legacy.BackendBridgeTests.prefix + '''
+assert request['operation']=='install-replace'
+assert request['confirmedPlan']['intent']['mode']=='replace'
+print(json.dumps({'protocolVersion':1,'type':'ready','confirmedPlan':request['confirmedPlan']}),flush=True)
+gate=json.loads(sys.stdin.readline())
+assert gate['confirmedPlan']==request['confirmedPlan']
+print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),flush=True)
+'''
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'backend.py'; path.write_text(body)
+            with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock') as lock, \
+                 mock.patch.object(helper, 'BACKEND_ARGV', (sys.executable, '-I', str(path))), \
+                 mock.patch.object(helper.uuid, 'uuid4', side_effect=[uuid.UUID(int=n) for n in range(1, 9)]):
+                lock.return_value.__enter__.return_value.fd = None
+                try:
+                    return helper.handle(self.parse(data or install_request(system)), system)
+                finally:
+                    self.assertFalse(hasattr(system, 'lease_fd'))
+
+    def test_ready_gate_repeats_every_check(self):
+        system = System()
+        self.assertEqual(self.run_child(system), {'installed': True})
+        for name in ('candidates', 'evidence'):
+            self.assertEqual(system.calls.count(name), 2)
+        self.assertEqual(len(system.system_probes), 2)
+        self.assertEqual([c for c in system.calls if isinstance(c, tuple) and c[0] == 'slots'], [('slots', [2, 3])] * 2)
+
+    def test_ready_gate_refuses_changes(self):
+        changes = {
+            ('candidates', 2): lambda s: s.second.update(fsUuid='1234-abcd'),
+            ('evidence', 2): lambda s: s.stubs.clear(),
+            ('gpt', 3): lambda s: s.snapshot.update(tableFingerprint='b' * 64),
+        }
+        for key, change in changes.items():
+            with self.subTest(change=key):
+                system = System(); system.available = 64 * MIB; system.after[key] = [change]
+                self.error('DEVICE_CHANGED', self.run_child, system)
+        system = System(); system.after[('candidates', 1)] = [lambda s: setattr(s, 'systems', legacy.systems_output([UBUNTU]))]
+        self.error('DEVICE_CHANGED', self.run_child, system)
+
+
+class TransportTests(Base):
+    def test_workers_run_in_a_private_mount_namespace_with_their_hard_limits(self):
+        self.assertEqual(helper.REPLACE_ARGV, ('/usr/bin/unshare', '--mount', '--propagation', 'private',
+                                               '/usr/bin/python3', '-I', '/usr/libexec/ro_installer_manual.py'))
+        device = helper.Device('/dev/vda', '252:0', 274877906944, 11, '/sys/mock/vda')
+        system = helper.System()
+        with mock.patch.object(system, 'replace_worker', return_value={'x': 1}) as call:
+            system.replace_candidates(device)
+            system.replace_evidence(device, {'replaced': 2, 'esp': 1, 'directories': ['ubuntu']})
+        public = json.dumps(device.public(), separators=(',', ':'))
+        self.assertEqual(call.call_args_list[0].args, (('--replace-candidates', '/dev/vda', public), worker.REPLACE_CANDIDATES_HARD_LIMIT))
+        self.assertEqual(call.call_args_list[1].args, (('--replace-evidence', '/dev/vda', public,
+                                                         '{"replaced":2,"esp":1,"directories":["ubuntu"]}'), worker.ESP_EVIDENCE_HARD_LIMIT))
+        self.assertEqual(worker.REPLACE_CANDIDATES_HARD_LIMIT, 30)
+
+    def test_real_worker_transport_limits(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = Path(td) / 'worker.py'
+            def run(body, timeout=5):
+                lease = os.open(td, os.O_RDONLY)
+                try:
+                    script.write_text('import json,os,sys\nLEASE=%d\n' % lease + body)
+                    with mock.patch.object(helper, 'REPLACE_ARGV', (sys.executable, '-I', str(script))):
+                        system = helper.System(); system.lease_fd = lease
+                        return system.replace_worker(('--replace-candidates', '/dev/vda', '{}'), timeout)
+                finally:
+                    os.close(lease)
+            value = run('assert sys.argv[1:]==["--replace-candidates","/dev/vda","{}"],sys.argv\nos.fstat(LEASE)\n'
+                        'assert dict(os.environ)=={"PATH":"/usr/sbin:/usr/bin","LC_ALL":"C","HOME":"/root","RO_INSTALLER_LEASE_FD":str(LEASE)},dict(os.environ)\n'
+                        'print(json.dumps({"ok":1}))\n')
+            self.assertEqual(value, {'ok': 1})
+            self.error('AMBIGUOUS_TOPOLOGY', run, 'sys.exit(2)\n')
+            self.error('SYSTEM_ERROR', run, 'import time;time.sleep(5)\n', timeout=0.3)
+            self.error('AMBIGUOUS_TOPOLOGY', run, 'sys.stdout.write("x"*8193)\n')
+            self.error('AMBIGUOUS_TOPOLOGY', run, 'print("{")\n')
+            self.error('AMBIGUOUS_TOPOLOGY', run, 'print(\'{"a":1,"a":2}\')\n')
+            # The kill reaches the whole group, so a stuck mount child is stopped with the worker.
+            marker = Path(td) / 'alive'
+            self.error('SYSTEM_ERROR', run, 'import subprocess,time\nsubprocess.Popen([sys.executable,"-c","import time,pathlib;time.sleep(0.6);pathlib.Path(%r).write_text(\'x\')"])\ntime.sleep(5)\n' % str(marker), timeout=0.2)
+            import time; time.sleep(0.8)
+            self.assertFalse(marker.exists())
+
+
+class EvidenceWorkerTests(unittest.TestCase):
+    """--replace-evidence: mounts the ESP read-only in its own namespace, reads stubs and sizes, always unmounts."""
+    def setUp(self):
+        self.snapshot = snapshot(); self.log = []; self.mounted = {}; self.tree = {}
+        self.signature = ('UUID=%s\nTYPE=ext4\nUSAGE=filesystem\n' % UUID2).encode()
+        self.devices = {('UUID', UUID2): ['/dev/vda2'], ('PARTUUID', PART2_GUID): ['/dev/vda2']}
+        self.mount_code = 0; self.umount_code = 0; self.drift = False
+
+    def tool(self, argv, timeout):
+        self.log.append(argv)
+        if argv[0] == worker.MOUNT:
+            if self.mount_code:
+                return self.mount_code, 'bad'
+            target = argv[-1]
+            for name, content in self.tree.items():
+                path = Path(target) / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(content)
+            self.mounted[target] = True
+            return 0, ''
+        if argv[0] == worker.UMOUNT:
+            if self.umount_code:
+                return self.umount_code, 'busy'
+            self.mounted.pop(argv[1])
+            import shutil
+            for child in Path(argv[1]).iterdir():
+                shutil.rmtree(child)
+            return 0, ''
+        raise AssertionError(argv)
+
+    @contextlib.contextmanager
+    def opened(self, snapshot, binding):
+        n = binding['number']; yield f'/dev/vda{n}', 100 + n, ()
+
+    def probe(self, kind, fd, inherited, uuid=None):
+        assert kind == 'signature' and fd == 102
+        return self.signature
+
+    def run_worker(self, request):
+        calls = {'probe': 0}
+        def probe_device(*args, **kwargs):
+            calls['probe'] += 1
+            value = copy.deepcopy(self.snapshot)
+            if self.drift and calls['probe'] > 1:
+                value['tableFingerprint'] = 'b' * 64
+            return value
+        with tempfile.TemporaryDirectory() as base, contextlib.ExitStack() as stack:
+            os.chmod(base, 0o700)
+            stack.enter_context(mock.patch.object(worker, 'REPLACE_MOUNT_BASE', base))
+            stack.enter_context(mock.patch.object(worker, 'probe_device', side_effect=probe_device))
+            stack.enter_context(mock.patch.object(worker, 'partition_descriptor', side_effect=lambda s, b, fd=None: (f'/dev/vda{b["number"]}', f'252:{b["number"]}')))
+            stack.enter_context(mock.patch.object(worker, 'opened_partition', side_effect=self.opened))
+            stack.enter_context(mock.patch.object(worker, 'run_probe', side_effect=self.probe))
+            stack.enter_context(mock.patch.object(worker, 'run_tool', side_effect=self.tool))
+            stack.enter_context(mock.patch.object(worker, 'mount_matches', side_effect=lambda t, n: t in self.mounted and n == '252:1'))
+            stack.enter_context(mock.patch.object(worker, 'target_is_mounted', side_effect=lambda t: t in self.mounted))
+            stack.enter_context(mock.patch.object(worker, 'devices_with', side_effect=lambda tag, value: self.devices.get((tag, value), [])))
+            stack.enter_context(mock.patch.object(worker, 'esp_budget', side_effect=lambda fd, device: {
+                'requiredBytes': 30 * MIB, 'availableBytes': 10 * MIB, 'sourceBytes': 1, 'fileCount': 2, 'clusterBytes': 4096, 'sufficient': False}))
+            try:
+                return worker.probe_replace_evidence('/dev/vda', self.snapshot['device'], request)
+            finally:
+                self.leftover = list(Path(base).iterdir())
+                if not self.umount_code:
+                    self.assertEqual(self.mounted, {})
+
+    def test_reads_stubs_sizes_budget_and_uniqueness(self):
+        self.tree = {'EFI/ubuntu/grub.cfg': ("search.fs_uuid %s root\nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n" % UUID2).encode(),
+                     'EFI/ubuntu/shimx64.efi': b'x' * 5000, 'EFI/arch/grubx64.efi': b'y' * 10}
+        result = self.run_worker({'replaced': 2, 'esp': 1, 'directories': ['Microsoft', 'arch', 'ubuntu']})
+        self.assertEqual(result, {'tableFingerprint': self.snapshot['tableFingerprint'],
+                                  'replaced': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True},
+                                  'esp': {'availableBytes': 10 * MIB, 'requiredBytes': 30 * MIB, 'directories': [
+                                      {'directory': 'Microsoft', 'stub': None, 'bytes': 0},
+                                      {'directory': 'arch', 'stub': None, 'bytes': 4096},
+                                      {'directory': 'ubuntu', 'stub': {'kind': 'fs', 'uuid': UUID2}, 'bytes': 3 * 4096}]}})
+        mount = next(argv for argv in self.log if argv[0] == worker.MOUNT)
+        self.assertEqual(mount[:5], (worker.MOUNT, '-t', 'vfat', '-o', 'ro,nosuid,nodev,noexec,noatime,umask=077'))
+        self.assertEqual(mount[5:7], ('--', '/dev/vda1'))
+        self.assertEqual(self.leftover, [])
+
+    def test_uniqueness_needs_exactly_the_replaced_partition(self):
+        for devices, fs, part in (({('UUID', UUID2): ['/dev/vda2', '/dev/sdb3'], ('PARTUUID', PART2_GUID): ['/dev/vda2']}, False, True),
+                                  ({('UUID', UUID2): ['/dev/vda2'], ('PARTUUID', PART2_GUID): ['/dev/vda2', '/dev/sdc1']}, True, False),
+                                  ({('UUID', UUID2): None, ('PARTUUID', PART2_GUID): None}, False, False),
+                                  ({}, False, False)):
+            self.devices = devices
+            result = self.run_worker({'replaced': 2, 'esp': None, 'directories': []})
+            self.assertEqual(result['replaced'], {'fsUuid': UUID2, 'fsUnique': fs, 'partUnique': part})
+            self.assertIsNone(result['esp'])
+        self.signature = b'TYPE=swap\nUSAGE=other\n'; self.devices = {('PARTUUID', PART2_GUID): ['/dev/vda2']}
+        self.assertEqual(self.run_worker({'replaced': 2, 'esp': None, 'directories': []})['replaced'],
+                         {'fsUuid': None, 'fsUnique': False, 'partUnique': True})
+
+    def test_uuid_search_is_a_direct_blkid_probe(self):
+        calls = []
+        def tool(argv, timeout, output=False):
+            calls.append((argv, timeout, output)); return answer
+        for answer, expected in (((0, b'/dev/vda2\n'), ['/dev/vda2']), ((0, b'/dev/vda2\n/dev/sdb2\n'), ['/dev/vda2', '/dev/sdb2']),
+                                 ((2, b''), []), ((None, b''), None), ((1, b'/dev/vda2\n'), None), ((0, b'\xff'), None),
+                                 ((0, b'x' * 65537), None)):
+            with mock.patch.object(worker, 'run_tool', side_effect=tool):
+                self.assertEqual(worker.devices_with('UUID', UUID2.upper()), expected)
+        self.assertEqual(calls[0], (('/usr/sbin/blkid', '-c', '/dev/null', '-t', 'UUID=' + UUID2.upper(), '-o', 'device'),
+                                    worker.UNIQUE_TIMEOUT, True))
+        for tag, value in (('LABEL', UUID2), ('UUID', 'a=b'), ('UUID', None), ('PARTUUID', 'x' * 40), ('UUID', UUID2 + ' x')):
+            with self.assertRaises(ValueError):
+                worker.devices_with(tag, value)
+
+    def test_symlinked_or_odd_folder_counts_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); (root / 'EFI/a').mkdir(parents=True); (root / 'EFI/a/f').write_bytes(b'x' * 10)
+            os.symlink('/etc/passwd', root / 'EFI/a/link')
+            (root / 'EFI/b').mkdir(); (root / 'EFI/b/f').write_bytes(b'x' * 4097)
+            os.symlink(root / 'EFI/b', root / 'EFI/c')
+            fd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self.assertEqual(worker.leftover_bytes(fd, 'a', 4096), 0)
+                self.assertEqual(worker.leftover_bytes(fd, 'B', 4096), 8192)
+                self.assertEqual(worker.leftover_bytes(fd, 'c', 4096), 0)
+                self.assertEqual(worker.leftover_bytes(fd, 'missing', 4096), 0)
+            finally:
+                os.close(fd)
+
+    def test_failures_never_leave_a_mount(self):
+        self.mount_code = 32
+        with self.assertRaises(ValueError):
+            self.run_worker({'replaced': None, 'esp': 1, 'directories': []})
+        self.assertFalse(any(argv[0] == worker.UMOUNT for argv in self.log) and self.mounted)
+        self.mount_code = 0; self.drift = True
+        with self.assertRaises(ValueError):
+            self.run_worker({'replaced': None, 'esp': 1, 'directories': []})
+        self.assertTrue(any(argv[0] == worker.UMOUNT for argv in self.log))
+        self.drift = False; self.umount_code = 1; self.log = []
+        with self.assertRaises(SystemExit):
+            self.run_worker({'replaced': None, 'esp': 1, 'directories': []})
+        self.mounted.clear()
+
+    def test_request_is_strict(self):
+        for request in (None, {}, {'replaced': 2, 'esp': 1}, {'replaced': True, 'esp': None, 'directories': []},
+                        {'replaced': None, 'esp': 7, 'directories': []},  # not an ESP
+                        {'replaced': 5, 'esp': None, 'directories': []},  # absent
+                        {'replaced': None, 'esp': None, 'directories': ['ubuntu']},
+                        {'replaced': None, 'esp': 1, 'directories': ['b', 'a']},
+                        {'replaced': None, 'esp': 1, 'directories': ['a', 'a']},
+                        {'replaced': None, 'esp': 1, 'directories': ['..']},
+                        {'replaced': None, 'esp': 1, 'directories': ['a/b']},
+                        {'replaced': None, 'esp': 1, 'directories': ['d%02d' % i for i in range(17)]}):
+            with self.subTest(request=request), self.assertRaises((ValueError, TypeError, KeyError)):
+                self.run_worker(request)
+
+    def test_cli_and_answer_cap(self):
+        out = io.StringIO()
+        with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, 'probe_replace_evidence', return_value={'ok': 1}) as probe, \
+             mock.patch.object(sys, 'argv', ['w', '--replace-evidence', '/dev/vda', '{"majorMinor":"252:0"}', '{"replaced":2,"esp":null,"directories":[]}']), redirect_stdout(out):
+            self.assertEqual(worker.main(), 0)
+        probe.assert_called_once_with('/dev/vda', {'majorMinor': '252:0'}, {'replaced': 2, 'esp': None, 'directories': []})
+        self.assertEqual(json.loads(out.getvalue()), {'ok': 1})
+        # The worker answer is capped at 8191 bytes: a larger one is exit 2, nothing printed.
+        for name, argv in (('probe_replace_evidence', ['w', '--replace-evidence', '/dev/vda', '{}', '{}']),
+                           ('probe_replace_candidates', ['w', '--replace-candidates', '/dev/vda', '{}'])):
+            out = io.StringIO()
+            with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, name, return_value={'x': 'y' * 8200}), \
+                 mock.patch.object(sys, 'argv', argv), redirect_stdout(out):
+                self.assertEqual(worker.main(), 2)
+            self.assertEqual(out.getvalue(), '')
+        self.assertGreaterEqual(worker.ESP_EVIDENCE_HARD_LIMIT, worker.ESP_EVIDENCE_TIMEOUT + worker.UMOUNT_TIMEOUT + 2 * 4)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
