@@ -155,12 +155,23 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, ntfs_layout=None
         raise ValueError('Invalid preservation slots')
     masked=[]
     for raw in (mbr,ph,p_array,b_array,bh):masked.append(bytearray(raw))
+    _canonical_pmbr(masked[0],sector,device['size'])
     for raw in (masked[1],masked[4]):raw[16:20]=bytes(4);raw[88:92]=bytes(4)
     for raw in (masked[2],masked[3]):
         for n in preserve_slots:raw[(n-1)*entry:n*entry]=bytes(entry)
     proof=hashlib.sha256(b'ro-gpt-preservation-v1\0'+struct.pack('<QQQQ',device['size'],sector,p_lba,b_lba))
     for raw in masked:proof.update(struct.pack('<Q',len(raw)));proof.update(raw)
     return {'snapshot':snapshot,'preservationFingerprint':proof.hexdigest()}
+
+
+def _canonical_pmbr(raw, sector, size):
+    """Windows writes 0xffffffff as the protective size and its own CHS values;
+    sfdisk rewrites both when it adds partitions. They describe the same
+    table (GPT ignores CHS), so the proofs see one canonical form."""
+    raw[447:450] = bytes(3)  # Start CHS.
+    raw[451:454] = bytes(3)  # End CHS.
+    if struct.unpack_from('<I', raw, 458)[0] == 0xffffffff:
+        struct.pack_into('<I', raw, 458, min(size // sector - 1, 0xffffffff))
 
 
 def _unique_ntfs_fields(pairs):
@@ -195,6 +206,7 @@ def _ntfs_preservation(snapshot, metadata, layout):
                                   or rows[root]['attributesHex'] != '0000000000000000')):
         raise ValueError('Unsupported NTFS preservation binding')
     masked = [bytearray(raw) for raw in metadata]
+    _canonical_pmbr(masked[0], snapshot['logicalSectorBytes'], snapshot['device']['size'])
     for raw in (masked[1], masked[4]):
         raw[16:20] = bytes(4)  # Header CRC.
         raw[88:92] = bytes(4)  # Entry-array CRC.

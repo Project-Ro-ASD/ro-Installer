@@ -139,6 +139,16 @@ class GptBytesTests(unittest.TestCase):
         for size in (0xfffffffe,2):
             image=Image();raw=bytearray(image.blocks[0]);struct.pack_into('<I',raw,458,size);image.blocks[0]=bytes(raw)
             with self.assertRaises(ValueError):image.snapshot()
+    def test_preservation_proof_ignores_how_the_protective_size_is_written(self):
+        # sfdisk rewrites Windows' 0xffffffff as the disk size when it adds partitions.
+        def proof(size,chs=b'\xff\xff\xff'):
+            image=Image();raw=bytearray(image.blocks[0]);struct.pack_into('<I',raw,458,size);raw[451:454]=chs;image.blocks[0]=bytes(raw)
+            return gpt.verified_snapshot(image.read,image.data['device'],image.sector,[5,6])['preservationFingerprint']
+        total=Image().data['device']['size']//Image().sector
+        self.assertEqual(proof(0xffffffff,b'\xfe\xbf\x49'),proof(min(total-1,0xffffffff)))
+        # Anything else in the protective MBR still counts.
+        image=Image();raw=bytearray(image.blocks[0]);raw[100]=1;image.blocks[0]=bytes(raw)
+        self.assertNotEqual(gpt.verified_snapshot(image.read,image.data['device'],image.sector,[5,6])['preservationFingerprint'],proof(min(total-1,0xffffffff)))
     def test_header_geometry_revision_capacity_and_copy_disagreement_rejected(self):
         for index,value in [(1,0x20000),(2,513),(4,1),(5,2),(6,1),(7,1),(10,2048),(11,4097),(12,129)]:
             image=Image();image.header_change(index,value)
