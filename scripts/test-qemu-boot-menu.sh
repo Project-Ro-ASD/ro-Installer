@@ -515,10 +515,14 @@ before, after, scen = load(sys.argv[1]), load(sys.argv[2]), sys.argv[3]
 if after is None:
     print('FAIL ESP listing unreadable or no ESP after the install (esp-*.txt)'); sys.exit()
 new = lambda n: n.lower().startswith('./efi/fedora/')
+# A new ESP also gets what the shim/grub2 packages ship next to EFI/fedora:
+# the removable-media fallback EFI/BOOT and grub2-efi's Mac stubs.
+ours = lambda n: new(n) or n.lower().startswith(('./efi/boot/', './system/library/coreservices/')) or n.lower() == './mach_kernel'
 if not any(new(n) for n in after): print('FAIL no EFI/fedora file on the ESP after the install')
 else: print('PASS ESP: EFI/fedora is on the ESP')
 if before is None:
-    print('PASS ESP: the new ESP only holds Ro-ASD files' if all(new(n) for n in after) else 'FAIL ESP: new ESP holds files outside EFI/fedora'); sys.exit()
+    bad = sorted(n for n in after if not ours(n))
+    print('PASS ESP: the new ESP only holds Ro-ASD files' if not bad else 'FAIL ESP: new ESP holds unexpected files: ' + ' '.join(bad[:6])); sys.exit()
 changed = sorted(n for n in after if before.get(n) != after[n] and not new(n))
 removed = sorted(n for n in before if n not in after)
 want = sorted(n for n in before if n.lower().startswith('./efi/ubuntu/')) if scen == 'r1' else []
@@ -796,22 +800,22 @@ boot_installed() {
 }
 
 menu_entries() {
-  # menu_entries LOG: the GRUB menu entry lines, as the menu check sees them (the
-  # block after the last "Press enter to boot the selected OS" / highlighted draw).
+  # menu_entries LOG: the GRUB menu entry names of the first menu drawn on LOG.
+  # GRUB draws the key hint first, then each entry at column 3 of a row inside the
+  # box (ESC[row;003H name); the countdown line ends the first drawing.
   python3 - "$1" <<'PY'
 import re, sys
 text = open(sys.argv[1], 'rb').read().decode('utf-8', 'replace')
-text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '\n', text)
-marks = [m.start() for m in re.finditer(r'Press enter to boot the selected OS|highlighted', text)]
-if marks:
-    text = text[:marks[-1]]
-    # a drawn menu is the run of lines "*Name" / " Name" before the hint
-    lines = [l.strip().strip('*').strip() for l in text.splitlines()]
-    tail = []
-    for l in reversed(lines[-25:]):
-        if re.search(r'Use the .* keys|Press enter|^(BdsDxe|Boot[0-9A-F]{4}|Loading|Start|UEFI|Shim)', l): continue
-        tail.append(l)
-    print('\n'.join(reversed(tail)))
+i = text.find('Use the ')
+if i >= 0:
+    j = text.find('executed automatically', i)
+    block = text[i:j if j > 0 else len(text)]
+    seen = []
+    for m in re.finditer(r'\x1b\[0*[0-9]+;0*3H([^\x1b]*)', block):
+        name = m.group(1).strip().lstrip('*').strip()
+        if name and name not in seen:
+            seen.append(name)
+    print('\n'.join(seen))
 PY
 }
 
@@ -862,7 +866,8 @@ check_hidden_boot() {
     record FAIL "${label}: ${passes} firmware passes on serial (expected 1)"
   fi
   check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
-  if sed -n 2p "${RUN_DIR}/grubenv-guest-${label}.txt" | grep -qE '^/dev/[sv]da[0-9]+ ext4 /boot$'; then
+  # grep, not a fixed line: grub2-editenv warnings on stderr may come first.
+  if grep -qE '^/dev/[sv]da[0-9]+ ext4 /boot$' "${RUN_DIR}/grubenv-guest-${label}.txt"; then
     record PASS "${label}: /boot is the ext4 partition"
   else
     record FAIL "${label}: /boot is not mounted from an ext4 partition"
@@ -1103,13 +1108,14 @@ if (( install_ok )); then
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"
-      check_windows_entry boot1
-      # The Ro-ASD entry of the same menu, on a fresh start.
-      boot_installed boot2
-      wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120 || record FAIL "boot2: menu not shown"
-      sleep 1; shot menu-boot2; keys --combo ret
-      wait_booted boot2 && { sleep 45; shot screen-boot2; } || true
+      # Ro-ASD first: a real Windows boot may put "Windows Boot Manager" ahead of
+      # Ro-ASD in the firmware BootOrder (known; left to the user by design).
+      boot_installed boot1
+      wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120 || record FAIL "boot1: menu not shown"
+      sleep 1; shot menu-boot1-roasd; keys --combo ret
+      wait_booted boot1 && { sleep 45; shot screen-boot1; } || true
       power_off
+      check_windows_entry boot2
       foreign_hash after-boots ;;
     t4) scenario_t4 ;;
   esac
