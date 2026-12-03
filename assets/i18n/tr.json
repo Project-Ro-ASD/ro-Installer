@@ -570,5 +570,8 @@
   "replace_reason_hibernated": "Windows hızlı başlatma veya hazırda bekletme açık olabilir. Windows'u tamamen kapatın (Shift + Kapat) ve yeniden deneyin.",
   "replace_reason_too_small": "Bölüm Ro-ASD için çok küçük (en az yaklaşık 42 GiB gerekir). Elle kurulum veya tam disk seçeneğini kullanabilirsiniz.",
   "replace_reason_swap_active": "Bu takas bölümü şu anda kullanımda.",
-  "replace_reason_no_slot": "Yeni bölümler için boş bölüm kaydı kalmadı."
+  "replace_reason_no_slot": "Yeni bölümler için boş bölüm kaydı kalmadı.",
+  "replace_linked_boot": "Bu sistem {n}. bölümü de kullanıyor; o bölüm silinmiyor.",
+  "replace_linked_boot_missing": "Bu sistemin /boot bölümü bu diskte bulunamadı.",
+  "replace_kept_roasd": "Eski Ro-ASD bölümleri kalıyor: {list}"
 }

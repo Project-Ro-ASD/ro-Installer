@@ -570,5 +570,8 @@
   "replace_reason_hibernated": "Windows est peut-être en démarrage rapide ou en hibernation. Éteignez complètement Windows (Maj + Arrêter) puis réessayez.",
   "replace_reason_too_small": "Trop petite pour Ro-ASD (environ 42 GiB nécessaires). Vous pouvez utiliser le partitionnement manuel ou le disque entier.",
   "replace_reason_swap_active": "Cette partition d'échange est en cours d'utilisation.",
-  "replace_reason_no_slot": "Aucune entrée de partition libre pour les nouvelles partitions."
+  "replace_reason_no_slot": "Aucune entrée de partition libre pour les nouvelles partitions.",
+  "replace_linked_boot": "Ce système utilise aussi la partition {n} ; elle n'est pas supprimée.",
+  "replace_linked_boot_missing": "La partition /boot de ce système est introuvable sur ce disque.",
+  "replace_kept_roasd": "Les anciennes partitions Ro-ASD sont conservées : {list}"
 }

@@ -318,6 +318,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
       }),
       replaceLayoutLines(state, plan).join('\n'),
       ...replaceSystemWarnings(state, candidate),
+      ...replaceNoteLines(state, selection),
       replaceLeftoverLines(state, plan).join('\n'),
     ].where((part) => part.isNotEmpty).join('\n\n');
     final accepted = await _showDecisionDialog(

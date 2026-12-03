@@ -15,14 +15,20 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/widgets/nebula_ui.dart';
+import 'package:ro_installer/widgets/replace_partition_picker.dart';
 import '../models/replace_installation_plan_test.dart' as r;
 import '../services/replace_helper_client_test.dart' as h;
 
 class Probe extends HelperClient {
-  Probe({this.leftovers, this.twoEsps = false, this.rows})
-    : super(protocolVersion: 2);
+  Probe({
+    this.leftovers,
+    this.twoEsps = false,
+    this.rows,
+    this.failValidate = false,
+  }) : super(protocolVersion: 2);
   final List<Map<String, dynamic>>? leftovers;
   final bool twoEsps;
+  final bool failValidate;
   final List<Map<String, dynamic>>? rows;
   final calls = <String>[];
   late final Map<String, dynamic> fixture = () {
@@ -90,6 +96,7 @@ class Probe extends HelperClient {
     required String systemsFingerprint,
   }) async {
     calls.add('validate:${candidate.number}');
+    if (failValidate) throw const HelperException('DEVICE_CHANGED');
     return ReplaceInstallationPlan.fromHelper(fixture['plan'], snapshot);
   }
 }
@@ -282,5 +289,110 @@ void main() {
     expect(find.byKey(const ValueKey('replace-esp-two')), findsOneWidget);
     expect(find.byKey(const ValueKey('replace-row-2')), findsNothing);
     expect(nextEnabled(tester, state), isFalse);
+  });
+
+  testWidgets('a systems rescan drops the pick and the tick', (tester) async {
+    final state = await show(tester, Probe());
+    await pick(tester, 2);
+    final check = find.byKey(const ValueKey('replace-confirm-check'));
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(nextEnabled(tester, state), isTrue);
+    final rescan = find.text(state.t('systems_rescan'));
+    await tester.ensureVisible(rescan);
+    await tester.tap(rescan);
+    await tester.pumpAndSettle();
+    expect(state.selectedReplacePlan, isNull);
+    expect(find.byKey(const ValueKey('replace-summary')), findsNothing);
+    expect(nextEnabled(tester, state), isFalse);
+  });
+
+  testWidgets('a refused validation leaves nothing selected', (tester) async {
+    final state = await show(tester, Probe(failValidate: true));
+    await pick(tester, 2);
+    expect(state.selectedReplacePlan, isNull);
+    expect(find.byKey(const ValueKey('replace-summary')), findsNothing);
+    expect(nextEnabled(tester, state), isFalse);
+  });
+
+  testWidgets('leaving the method and coming back leaves next disabled', (
+    tester,
+  ) async {
+    final state = await show(tester, Probe());
+    await pick(tester, 2);
+    final check = find.byKey(const ValueKey('replace-confirm-check'));
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(nextEnabled(tester, state), isTrue);
+    state.updatePartitionMethod('full');
+    await tester.pumpAndSettle();
+    state.updatePartitionMethod('replace');
+    await tester.pumpAndSettle();
+    expect(state.selectedReplacePlan, isNull);
+    expect(nextEnabled(tester, state), isFalse);
+  });
+
+  testWidgets(
+    'the dialog names label, size, leftovers, linked /boot and old Ro-ASD',
+    (tester) async {
+      final state = await show(
+        tester,
+        Probe(
+          rows: h.rows(
+            changes: {
+              2: {'linkedBoot': 'abcd-1234'},
+              7: {'label': 'RoASD_Root'},
+            },
+          ),
+        ),
+      );
+      await pick(tester, 2);
+      final linked = state.t('replace_linked_boot', {'n': '1'});
+      final old = state.t('replace_kept_roasd', {'list': '#7 RoASD_Root'});
+      expect(find.text(linked), findsOneWidget);
+      expect(find.text(old), findsOneWidget);
+      final check = find.byKey(const ValueKey('replace-confirm-check'));
+      await tester.ensureVisible(check);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      await tester.tap(next(state));
+      await tester.pumpAndSettle();
+      final dialog = find.byType(Dialog);
+      String inDialog() => tester
+          .widgetList<Text>(
+            find.descendant(of: dialog, matching: find.byType(Text)),
+          )
+          .map((t) => t.data ?? '')
+          .join('\n');
+      final text = inDialog();
+      final size = replaceSize(166721536 * 512);
+      expect(text, contains('Windows 11 #2'));
+      expect(
+        text,
+        contains(state.t('replace_leftover_delete', {'name': 'ubuntu'})),
+      );
+      expect(text, contains(linked));
+      expect(text, contains(old));
+      expect(text, contains(size));
+    },
+  );
+
+  testWidgets('a /boot partition that is not on this disk is said so', (
+    tester,
+  ) async {
+    final state = await show(
+      tester,
+      Probe(
+        rows: h.rows(
+          changes: {
+            2: {'linkedBoot': 'ffff-0000'},
+          },
+        ),
+      ),
+    );
+    await pick(tester, 2);
+    expect(find.text(state.t('replace_linked_boot_missing')), findsOneWidget);
   });
 }

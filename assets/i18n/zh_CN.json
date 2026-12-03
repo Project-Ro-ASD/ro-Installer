@@ -570,5 +570,8 @@
   "replace_reason_hibernated": "Windows 可能处于快速启动或休眠状态。请完全关闭 Windows(Shift + 关机)后重试。",
   "replace_reason_too_small": "对 Ro-ASD 来说太小(约需 42 GiB)。可以改用手动分区或整个磁盘。",
   "replace_reason_swap_active": "此交换分区目前正在使用。",
-  "replace_reason_no_slot": "没有剩余的空闲分区表项来创建新分区。"
+  "replace_reason_no_slot": "没有剩余的空闲分区表项来创建新分区。",
+  "replace_linked_boot": "此系统还使用分区 {n};该分区不会被删除。",
+  "replace_linked_boot_missing": "在此磁盘上找不到此系统的 /boot 分区。",
+  "replace_kept_roasd": "旧的 Ro-ASD 分区将保留:{list}"
 }

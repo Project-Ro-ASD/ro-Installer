@@ -14,14 +14,18 @@ final class ReplaceSelection {
   const ReplaceSelection(
     this.candidate,
     this.plan, {
+    this.others = const [],
     this.acknowledged = false,
   });
   final ReplaceCandidate candidate;
+
+  /// The disk's other partitions, to name what this system also uses.
+  final List<ReplaceCandidate> others;
   final ReplaceInstallationPlan plan;
   final bool acknowledged;
 
   ReplaceSelection withAcknowledged(bool value) =>
-      ReplaceSelection(candidate, plan, acknowledged: value);
+      ReplaceSelection(candidate, plan, others: others, acknowledged: value);
 }
 
 /// "12.0 GiB" from one GiB up, whole MiB below (as the other confirmations).
@@ -95,6 +99,30 @@ List<String> replaceSystemWarnings(
   return [
     state.t('replace_os_warning', {'system': system.name}),
     if (system.kind == 'windows') state.t('replace_windows_firmware_note'),
+  ];
+}
+
+/// What else the removed system touches: the partition its /boot lives on
+/// (kept), and old Ro-ASD partitions that stay.
+List<String> replaceNoteLines(InstallerState state, ReplaceSelection s) {
+  final linked = s.candidate.linkedBoot;
+  final boot = linked == null
+      ? null
+      : s.others
+            .where((o) => o.number != s.candidate.number && o.fsUuid == linked)
+            .firstOrNull;
+  final old = [
+    for (final o in s.others)
+      if (o.number != s.candidate.number &&
+          (o.label?.startsWith('RoASD_') ?? false))
+        '#${o.number} ${o.label}',
+  ];
+  return [
+    if (linked != null)
+      boot == null
+          ? state.t('replace_linked_boot_missing')
+          : state.t('replace_linked_boot', {'n': '${boot.number}'}),
+    if (old.isNotEmpty) state.t('replace_kept_roasd', {'list': old.join(', ')}),
   ];
 }
 
@@ -224,7 +252,13 @@ class _ReplacePartitionPickerState extends State<ReplacePartitionPicker> {
         return;
       }
       _revision = state.diskSelectionRevision;
-      widget.onSelection(ReplaceSelection(candidate, plan));
+      widget.onSelection(
+        ReplaceSelection(
+          candidate,
+          plan,
+          others: _candidates?.candidates ?? const [],
+        ),
+      );
     } on HelperException catch (error) {
       if (mounted && state.diskSelectionRevision == revision) {
         ScaffoldMessenger.of(
@@ -329,7 +363,10 @@ class _ReplacePartitionPickerState extends State<ReplacePartitionPicker> {
     final plan = selection.plan, candidate = selection.candidate;
     final theme = Theme.of(context);
     final taken = replaceFedoraTaken(plan);
-    final warnings = replaceSystemWarnings(state, candidate);
+    final warnings = [
+      ...replaceSystemWarnings(state, candidate),
+      ...replaceNoteLines(state, selection),
+    ];
     Widget lines(List<String> items, {Color? color}) => Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [

@@ -570,5 +570,8 @@
   "replace_reason_hibernated": "قد يكون Windows في وضع التشغيل السريع أو السكون. أغلق Windows كليًا (Shift + إيقاف التشغيل) وأعد المحاولة.",
   "replace_reason_too_small": "صغير جدًا لـ Ro-ASD (يلزم نحو 42 GiB). يمكنك استخدام التقسيم اليدوي أو القرص بالكامل.",
   "replace_reason_swap_active": "قسم التبديل هذا قيد الاستخدام الآن.",
-  "replace_reason_no_slot": "لا يوجد إدخال قسم حر لإنشاء الأقسام الجديدة."
+  "replace_reason_no_slot": "لا يوجد إدخال قسم حر لإنشاء الأقسام الجديدة.",
+  "replace_linked_boot": "يستخدم هذا النظام القسم {n} أيضًا؛ ولا يُحذف ذلك القسم.",
+  "replace_linked_boot_missing": "لم يُعثر على قسم /boot الخاص بهذا النظام في هذا القرص.",
+  "replace_kept_roasd": "تبقى أقسام Ro-ASD القديمة: {list}"
 }

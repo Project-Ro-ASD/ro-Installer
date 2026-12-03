@@ -570,5 +570,8 @@
   "replace_reason_hibernated": "Windows may be in Fast Startup or hibernation. Shut Windows down completely (Shift + Shut down) and try again.",
   "replace_reason_too_small": "Too small for Ro-ASD (about 42 GiB needed). You can use manual partitioning or the full disk instead.",
   "replace_reason_swap_active": "This swap partition is in use right now.",
-  "replace_reason_no_slot": "No free partition entry is left for the new partitions."
+  "replace_reason_no_slot": "No free partition entry is left for the new partitions.",
+  "replace_linked_boot": "This system also uses partition {n}; that partition is not deleted.",
+  "replace_linked_boot_missing": "This system's /boot partition was not found on this disk.",
+  "replace_kept_roasd": "Old Ro-ASD partitions are kept: {list}"
 }

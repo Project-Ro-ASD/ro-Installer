@@ -570,5 +570,8 @@
   "replace_reason_hibernated": "Windows befindet sich möglicherweise im Schnellstart oder Ruhezustand. Fahren Sie Windows vollständig herunter (Umschalt + Herunterfahren) und versuchen Sie es erneut.",
   "replace_reason_too_small": "Zu klein für Ro-ASD (etwa 42 GiB nötig). Nutzen Sie stattdessen die manuelle Partitionierung oder den ganzen Datenträger.",
   "replace_reason_swap_active": "Diese Auslagerungspartition ist gerade in Benutzung.",
-  "replace_reason_no_slot": "Es ist kein freier Partitionseintrag für die neuen Partitionen übrig."
+  "replace_reason_no_slot": "Es ist kein freier Partitionseintrag für die neuen Partitionen übrig.",
+  "replace_linked_boot": "Dieses System nutzt auch Partition {n}; sie wird nicht gelöscht.",
+  "replace_linked_boot_missing": "Die /boot-Partition dieses Systems wurde auf diesem Datenträger nicht gefunden.",
+  "replace_kept_roasd": "Alte Ro-ASD-Partitionen bleiben erhalten: {list}"
 }
