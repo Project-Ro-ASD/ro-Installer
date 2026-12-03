@@ -2,6 +2,8 @@ import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import '../models/replace_candidate.dart';
 import '../models/replace_installation_plan.dart';
+import '../models/shrink_candidate.dart';
+import '../models/shrink_installation_plan.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -69,6 +71,10 @@ class HelperClient {
   /// validate-replace-plan mounts and reads the replaced partition and the
   /// ESP under its own bounds; it gets its own wait, not [readTimeout].
   static const replaceValidationTimeout = Duration(seconds: 150);
+
+  /// describe-shrink-candidates and validate-shrink-plan inspect and mount
+  /// every NTFS volume, each under its own bound.
+  static const shrinkProbeTimeout = Duration(seconds: 150);
   static const executable = '/usr/bin/pkexec';
   static const arguments = [
     '--disable-internal-agent',
@@ -337,6 +343,105 @@ class HelperClient {
     }
   }
 
+  /// Read-only, for display: which NTFS partitions could be shrunk and why not.
+  Future<ShrinkCandidates> describeShrinkCandidates(
+    GptDiskSnapshot snapshot,
+  ) async {
+    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'describe-shrink-candidates',
+      'disk': snapshot.device.path,
+      'expectedDevice': snapshot.device.expected,
+      'tableFingerprint': snapshot.tableFingerprint,
+    }, readLimit: shrinkProbeTimeout);
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'candidates',
+        'esp',
+        'espReason',
+      })) {
+        throw const FormatException();
+      }
+      return ShrinkCandidates.fromJson(
+        result['candidates'],
+        result['esp'],
+        result['espReason'],
+        snapshot,
+      );
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
+  /// The helper builds the plan for [candidate] with [roBytes] for Ro-ASD from
+  /// fresh evidence; the answer is believed only if it is the canonical plan
+  /// for that very partition, volume state and size.
+  Future<ShrinkInstallationPlan> validateShrinkPlan(
+    GptDiskSnapshot snapshot,
+    ShrinkCandidate candidate,
+    int roBytes, {
+    required String systemsFingerprint,
+  }) async {
+    final partition = snapshot.partitions
+        .where((p) => p.number == candidate.number)
+        .firstOrNull;
+    final fingerprint = candidate.inspectionFingerprint;
+    if (protocolVersion != 2 ||
+        partition == null ||
+        fingerprint == null ||
+        !candidate.selectable ||
+        roBytes != clampRoBytes(candidate, roBytes) ||
+        !DetectedSystems.validFingerprint(systemsFingerprint)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'validate-shrink-plan',
+      'disk': snapshot.device.path,
+      'expectedDevice': snapshot.device.expected,
+      'tableFingerprint': snapshot.tableFingerprint,
+      'systemsFingerprint': systemsFingerprint,
+      'shrink': {
+        'number': candidate.number,
+        'roBytes': roBytes,
+        'partitionGuid': partition.partitionGuid,
+        'inspectionFingerprint': fingerprint,
+      },
+    }, readLimit: shrinkProbeTimeout);
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'plan',
+      })) {
+        throw const FormatException();
+      }
+      final plan = ShrinkInstallationPlan.fromHelper(result['plan'], snapshot);
+      final shrunk = plan.shrunk;
+      if (shrunk.number != candidate.number ||
+          shrunk.partitionGuid != partition.partitionGuid ||
+          shrunk.inspectionFingerprint != fingerprint ||
+          shrunk.roBytes != roBytes ||
+          shrunk.resume != candidate.resumable ||
+          // A resumed volume's tail is the one the row announced.
+          (shrunk.resume &&
+              candidate.sizeBytes - shrunk.targetBytes !=
+                  candidate.roMinBytes)) {
+        throw const FormatException('Plan is for another partition');
+      }
+      return plan;
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
   Future<void> installManualPlan(
     ManualInstallationPlan plan,
     void Function(double, String) onProgress, {
@@ -395,6 +500,47 @@ class HelperClient {
       {
         'protocolVersion': 2,
         'operation': 'install-replace',
+        'disk': plan.snapshot.device.path,
+        'expectedDevice': plan.snapshot.device.expected,
+        'confirmDestructive': true,
+        'confirmedPlan': plan.json,
+        'confirmedSystemsFingerprint': systemsFingerprint,
+        'uiLanguage': ?uiLanguage,
+        if (onCopyProgress != null) 'includeCopyProgress': true,
+      },
+      onProgress: onProgress,
+      onCopyProgress: onCopyProgress,
+      onReport: onReport,
+    );
+    if (!exactFields(result, {
+          'protocolVersion',
+          'type',
+          'operation',
+          'ok',
+          'installed',
+        }) ||
+        result['installed'] != true) {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
+  Future<void> installShrink(
+    ShrinkInstallationPlan plan,
+    void Function(double, String) onProgress, {
+    String? uiLanguage,
+    void Function(CopyProgress)? onCopyProgress,
+    void Function(SessionReport?, String)? onReport,
+    required String systemsFingerprint,
+  }) async {
+    if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        uiLanguage != null && !installerUiLanguages.contains(uiLanguage)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call(
+      {
+        'protocolVersion': 2,
+        'operation': 'install-shrink',
         'disk': plan.snapshot.device.path,
         'expectedDevice': plan.snapshot.device.expected,
         'confirmDestructive': true,
@@ -523,6 +669,7 @@ class HelperClient {
       'install-free-space',
       'install-manual',
       'install-replace',
+      'install-shrink',
     ].contains(request['operation']);
     var reportSeen = false;
     var currentStage = 0;

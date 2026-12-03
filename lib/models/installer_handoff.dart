@@ -27,6 +27,7 @@ bool isValidInstallerHandoff(
     'free_space',
     'manual',
     'replace',
+    'shrink',
   ].contains(expectedMode)) {
     return false;
   }

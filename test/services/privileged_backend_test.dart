@@ -676,4 +676,114 @@ void main() {
       expect(engine.state, isNull);
     });
   });
+
+  group('install-shrink', () {
+    final fixture =
+        jsonDecode(File('test/fixtures/shrink_plan_v1.json').readAsStringSync())
+            as Map<String, dynamic>;
+    final disk = DeviceIdentity.fromJson(fixture['snapshot']['device']);
+    Map<String, dynamic> approval() => {
+      'intent': jsonDecode(jsonEncode(fixture['plan'])),
+      'allocationGuids': {
+        'boot': '66666666-6666-6666-6666-666666666666',
+        'root': '77777777-7777-7777-7777-777777777777',
+      },
+      'preservationFingerprint': 'c' * 64,
+      'shrinkDevice': '/dev/vda2',
+    };
+    Map<String, dynamic> shrinkRequest(
+      Map<String, dynamic> approved, {
+      String operation = 'install-shrink',
+    }) => {
+      ...request,
+      'operation': operation,
+      'disk': disk.path,
+      'expectedDevice': disk.expected,
+      'confirmedPlan': approved,
+      'sourceSnapshot': fixture['snapshot'],
+    };
+    Map<String, dynamic> shrinkGate(Map<String, dynamic> approved) => {
+      ...gate,
+      'device': disk.json,
+      'confirmedPlan': approved,
+    };
+
+    test('binds the approval, the shrink state and the gate', () async {
+      final events = <Map<String, dynamic>>[];
+      final engine = BridgeEngine();
+      expect(
+        await runPrivilegedBackend(
+          input([shrinkRequest(approval()), shrinkGate(approval())]),
+          events.add,
+          service: engine,
+          rootCheck: () async => true,
+        ),
+        0,
+      );
+      expect(
+        events.singleWhere((v) => v['type'] == 'ready')['confirmedPlan'],
+        approval(),
+      );
+      expect(engine.state!['partitionMethod'], 'shrink');
+      final approved =
+          engine.state!['_approvedManualPlan'] as Map<String, dynamic>;
+      expect(approved['approval'], approval());
+      expect(engine.state!.containsKey('_approvedFullDiskPlan'), isFalse);
+    });
+    test('an altered approval or gate stops before any mutation', () async {
+      final altered = <Map<String, dynamic> Function()>[
+        () => approval()..['intent']['shrunk']['newEndSector'] -= 2048,
+        () => approval()..['intent']['shrunk']['roBytes'] += 4194304,
+        () => approval()..remove('shrinkDevice'),
+        () => approval()..['shrinkDevice'] = '/dev/vda3',
+        () => approval()
+          ..['allocationGuids']['esp'] = '88888888-8888-8888-8888-888888888888',
+        () => approval()..['preservationFingerprint'] = 'x',
+      ];
+      for (final make in altered) {
+        final engine = BridgeEngine();
+        expect(
+          await runPrivilegedBackend(
+            input([shrinkRequest(make()), shrinkGate(make())]),
+            (_) {},
+            service: engine,
+            rootCheck: () async => true,
+          ),
+          9,
+        );
+        expect(engine.state, isNull);
+      }
+      final engine = BridgeEngine();
+      expect(
+        await runPrivilegedBackend(
+          input([
+            shrinkRequest(approval()),
+            shrinkGate(approval()..['shrinkDevice'] = '/dev/vda3'),
+          ]),
+          (_) {},
+          service: engine,
+          rootCheck: () async => true,
+        ),
+        9,
+      );
+    });
+    test('one operation never takes the other\'s approval', () async {
+      for (final operation in ['install-manual', 'install-replace']) {
+        final engine = BridgeEngine();
+        expect(
+          await runPrivilegedBackend(
+            input([
+              shrinkRequest(approval(), operation: operation),
+              shrinkGate(approval()),
+            ]),
+            (_) {},
+            service: engine,
+            rootCheck: () async => true,
+          ),
+          9,
+        );
+        expect(engine.state, isNull);
+      }
+    });
+  });
 }
