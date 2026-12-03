@@ -110,6 +110,38 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(install.systems_fingerprint, FINGERPRINT)
         self.assertEqual(install.confirmed_plan, intent)
 
+    def test_replace_requests_are_accepted_by_the_helper(self):
+        ext4 = {'number': 2, 'startSector': 534528, 'endSector': 134217694,
+                'typeGuid': '0fc63daf-8483-4772-8e79-3d69d8477de4',
+                'partitionGuid': '21111111-2222-4333-8444-555555555555', 'attributesHex': '0000000000000000'}
+        snap = snapshot([WINDOWS_ESP, ext4])
+        describe = parse(driver.describe_replace_request(snap))
+        self.assertEqual(describe.operation, 'describe-replace-candidates')
+        rows = [{'number': 2, 'fsUuid': '5f3c1d2e-0a1b-4c3d-8e4f-123456789abc', 'replaceable': True, 'reason': None}]
+        row, identity = driver.replace_target(snap, rows, 2)
+        self.assertEqual(identity, {'number': 2, 'partitionGuid': ext4['partitionGuid'], 'fsUuid': rows[0]['fsUuid']})
+        validate = parse(driver.validate_replace_request(snap, identity, FINGERPRINT))
+        self.assertEqual(validate.operation, 'validate-replace-plan')
+        self.assertEqual(validate.replace_choices['number'], 2)
+        with self.assertRaises(driver.DriverError):
+            driver.replace_target(snap, rows, 3)
+        with self.assertRaises(driver.DriverError):
+            driver.validate_replace_request(snap, identity, 'xyz')
+
+    def test_replace_install_request_keeps_the_plan_and_names_the_operation(self):
+        plan = {'device': dict(IDENTITY), 'leftovers': [], 'replacedContent': {}}
+        request = driver.replace_install_request(plan, FINGERPRINT)
+        self.assertEqual(request['operation'], 'install-replace')
+        self.assertIs(request['confirmedPlan'], plan)
+        self.assertEqual(request['confirmedSystemsFingerprint'], FINGERPRINT)
+        self.assertIs(request['confirmDestructive'], True)
+
+    def test_expected_leftovers_are_parsed_strictly(self):
+        self.assertEqual(driver.parse_expect_leftovers(['ubuntu=delete', 'x=keep']), {'ubuntu': 'delete', 'x': 'keep'})
+        for bad in ('ubuntu', 'ubuntu=remove', '=keep'):
+            with self.assertRaises(driver.DriverError):
+                driver.parse_expect_leftovers([bad])
+
     def test_too_small_or_stale_extent_is_refused(self):
         small = snapshot([dict(WINDOWS_ESP), dict(WINDOWS_ESP, number=2, startSector=40 * 2048 * 1024,
                                                       endSector=134217694,

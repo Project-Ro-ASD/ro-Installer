@@ -132,6 +132,21 @@ every target mount, and proved by a dry run. If that is not possible,
 `/.autorelabel` is left as a fallback, at the cost of one extra restart during the
 first start; the session record says which way was taken.
 
+"Bir bölümün yerine kur" (replace one partition) installs Ro-ASD into the range of
+one existing partition that the user picks and confirms with a second checkbox naming
+the partition and its size. Only that partition's contents are deleted; every other
+partition stays byte-identical, and the disk's single EFI partition is reused (any
+size, only `EFI/fedora` is added there) or, on a disk without one, a new 512 MiB EFI
+partition is created first in the freed range, followed by `/boot` and the Btrfs
+root. Only readable, unencrypted NTFS, ext4, single-device Btrfs, XFS, FAT (non-EFI)
+and inactive swap partitions are offered; BitLocker, LUKS, LVM, RAID, unknown or
+busy partitions, the EFI, MSR and recovery partitions and the live medium are
+refused with the reason shown. Boot folders on the EFI partition (and their firmware
+entries) of a system that lived only on the replaced partition are removed when the
+helper proves it from the folder's stub and a unique file system or partition UUID;
+folders it cannot prove stay, and `EFI/Microsoft`, `EFI/Boot` and Ro-ASD's own
+folder are never touched. A failed cleanup is a warning, not a failed installation.
+
 ### Read-only free-space admission (helper v2)
 
 `probe-free-space` accepts only `{protocolVersion:2, operation, disk}` and returns
