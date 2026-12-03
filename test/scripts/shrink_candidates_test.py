@@ -82,6 +82,15 @@ class ShrinkCandidateTests(unittest.TestCase):
         high = probe(s, {2: NTFS_SIG}, {2: clean(minimum=GIB)})
         self.assertEqual(high.by[2]['roDefaultBytes'], (clean()['volumeBytes'] - USED) // 2 // MIB * MIB)
 
+    def test_impossible_used_bytes_make_only_that_row_unreadable(self):
+        # A mounted size larger than the measured volume: ro_default refuses it; the probe goes on.
+        s = esp_disk((2, NTFS, BIG, ZERO), (3, NTFS, BIG, ZERO))
+        odd = lambda fd: type('V', (), {'f_blocks': clean()['volumeBytes'] // 4096 + 10, 'f_bfree': 0, 'f_frsize': 4096})()
+        fake = probe(s, {2: NTFS_SIG, 3: NTFS_SIG}, {2: clean(), 3: {'refusal': 'dirty'}}, statvfs=odd)
+        row = fake.by[2]
+        self.assertEqual((row['reason'], row['shrinkable'], row['roDefaultBytes']), ('unreadable', False, None))
+        self.assertEqual(fake.by[3]['reason'], 'dirty')
+
     def test_resumable_row_is_fixed_to_the_tail_the_plan_creates(self):
         s = esp_disk((2, NTFS, BIG, ZERO))
         facts = resumable()

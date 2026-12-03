@@ -262,8 +262,8 @@ class SystemsBindingTests(unittest.TestCase):
             self.error('AMBIGUOUS_TOPOLOGY',run,'print("{")\n')
             self.error('AMBIGUOUS_TOPOLOGY',run,'print(\'{"a":1,"a":2}\')\n')
     def test_install_requires_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace
-        for data in [dict(V2),free.public_request(),manual.request(),replace.install_request(replace.System())]:
+        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace,shrink_install_test as shrink
+        for data in [dict(V2),free.public_request(),manual.request(),replace.install_request(replace.System()),shrink.install_request(shrink.System())]:
             data={**data,'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT}
             self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).systems_fingerprint,legacy.EMPTY_SYSTEMS_FINGERPRINT)
             missing={k:v for k,v in data.items() if k!='confirmedSystemsFingerprint'}
@@ -275,9 +275,10 @@ class SystemsBindingTests(unittest.TestCase):
         for op in ['probe-disk','probe-free-space']:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':2,'operation':op,'disk':'/dev/vda','confirmedSystemsFingerprint':'a'*64}).encode(),2)
     def test_install_rejects_changed_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace
+        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace,shrink_install_test as shrink
         for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),(manual.request(),manual.System()),
-                            ({**replace.install_request(replace.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},replace.System())]:
+                            ({**replace.install_request(replace.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},replace.System()),
+                            ({**shrink.install_request(shrink.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},shrink.System())]:
             with self.subTest(operation=data['operation']):
                 system.systems=legacy.systems_output([WINDOWS])
                 system.gpt_snapshot=mock.Mock(side_effect=AssertionError('GPT admission before systems binding'))
@@ -301,6 +302,7 @@ class SystemsBindingTests(unittest.TestCase):
         self.assertEqual(helper.retained_systems(system.systems,'full','/dev/vda'),[WINDOWS])
         self.assertEqual(helper.retained_systems(system.systems,'free_space','/dev/vda'),[on_target,WINDOWS])
         self.assertEqual(helper.retained_systems(system.systems,'manual','/dev/vda'),[on_target,WINDOWS])
+        self.assertEqual(helper.retained_systems(system.systems,'shrink','/dev/vda'),[on_target,WINDOWS])
         self.assertRaises(ValueError,helper.retained_systems,system.systems,'other','/dev/vda')
     def test_boot_menu_hidden_only_when_nothing_retained_or_unreadable(self):
         cases=[(legacy.systems_output(),[],'hidden'),
@@ -319,6 +321,7 @@ class SystemsBindingTests(unittest.TestCase):
         request=helper.Request('install-free-space','/dev/vda',protocol_version=2)
         self.assertEqual(helper.bind_retained(request,scan,'free_space').boot_menu,'visible')
         self.assertEqual(helper.bind_retained(request,scan,'manual').boot_menu,'visible')
+        self.assertEqual(helper.bind_retained(request,scan,'shrink').boot_menu,'visible')
         self.assertEqual(helper.bind_retained(request,scan,'full').boot_menu,'hidden')
     def test_only_live_medium_disks_are_excluded_from_scan(self):
         system=legacy.FakeSystem()

@@ -136,6 +136,8 @@ run_check "NTFS shrink candidates, floors and reasons" \
   python3 -B test/scripts/shrink_candidates_test.py
 run_check "replace-one-partition helper operations and ESP evidence" \
   python3 -B test/scripts/replace_install_test.py
+run_check "NTFS shrink helper operations, admission and ready gate" \
+  python3 -B test/scripts/shrink_install_test.py
 run_check "P0-04 generated schema is current" \
   python3 scripts/generate-observability-schema.py --check
 

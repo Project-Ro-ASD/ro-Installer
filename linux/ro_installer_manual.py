@@ -702,7 +702,11 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
         reason, _ = shrink_plan_reason(snapshot, number, ro, facts, floor, esp)
         if reason is not None:
             row['reason'] = reason; return True
-    row['roDefaultBytes'] = ntfs.ro_default(facts['volumeBytes'], row['usedBytes'], ro_min, ro_max)
+    try:
+        row['roDefaultBytes'] = ntfs.ro_default(facts['volumeBytes'], row['usedBytes'], ro_min, ro_max)
+    except ValueError:
+        # One odd partition (used > volume) must not abort the whole probe.
+        row['roDefaultBytes'] = None; row['reason'] = 'unreadable'
     return True
 
 
@@ -888,12 +892,17 @@ def probe_manual(path, expected, choices, *, admission=False):
     return {'snapshot': snapshot, 'plan': plan}
 
 
-def probe_layout(path, expected, slots):
-    if (not isinstance(slots,list) or len(slots)>len(gpt.ROLES)
+def probe_layout(path, expected, slots, *, shrunk=None):
+    """Preservation proof of everything but `slots`; with `shrunk`, that slot (one of
+    them) is masked only in its endSector, so a fourth slot is allowed."""
+    if (shrunk is not None and (type(shrunk) is not int or not 1<=shrunk<=4096)
+            or not isinstance(slots,list) or len(slots)>len(gpt.ROLES)+(shrunk is not None)
             or any(type(n) is not int or not 1<=n<=4096 for n in slots)
-            or len(set(slots))!=len(slots)):
+            or len(set(slots))!=len(slots) or shrunk is not None and shrunk not in slots):
         raise ValueError('Invalid owned GPT slots')
-    return gpt.probe_device(path,expected,preserve_slots=slots)
+    if shrunk is None:
+        return gpt.probe_device(path,expected,preserve_slots=slots)
+    return gpt.probe_device(path,expected,preserve_slots=slots,shrunk=shrunk)
 
 
 def mount_id(fd):
@@ -1033,8 +1042,12 @@ def main():
             result=probe_replace_evidence(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
         elif len(sys.argv)==4 and sys.argv[1]=='--efi-budget':
             result=mounted_esp_budget(sys.argv[2],sys.argv[3])
-        elif len(sys.argv)==5 and sys.argv[1]=='--layout':
-            result=probe_layout(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
+        elif len(sys.argv) in (5,6) and sys.argv[1]=='--layout':
+            shrunk=None
+            if len(sys.argv)==6:
+                if not re.fullmatch('[1-9][0-9]{0,3}',sys.argv[5]) or int(sys.argv[5])>4096:return 2
+                shrunk=int(sys.argv[5])
+            result=probe_layout(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),shrunk=shrunk)
         elif len(sys.argv)==4:
             result=probe_manual(sys.argv[1],json.loads(sys.argv[2]),json.loads(sys.argv[3]))
         else:

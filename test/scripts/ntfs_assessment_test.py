@@ -29,9 +29,10 @@ def snapshot():
 
 
 def inspection():
+    """The --check-fd shrink facts of a clean volume that fills its partition."""
     size = SOURCE_SECTORS * SECTOR
-    return dict(schemaVersion=1, deviceBytes=size, volumeBytes=size-4096+SECTOR,
-                clusterBytes=4096, minimumBytes=50*1024**3, inspectionFingerprint='c'*64)
+    return dict(deviceBytes=size, volumeBytes=size-4096+SECTOR, clusterBytes=4096, minimumBytes=50*1024**3,
+                state='clean', inspectionFingerprint='c'*64)
 
 
 class AssessmentTests(unittest.TestCase):
@@ -70,6 +71,23 @@ class AssessmentTests(unittest.TestCase):
                     with self.assertRaises(OSError):os.fstat(fd)
             with mock.patch.object(helper,'manual_module',return_value=SimpleNamespace(partition_descriptor=mock.Mock(side_effect=ValueError('SECRET')))):
                 self.error('AMBIGUOUS_TOPOLOGY',system.inspect_ntfs,s,source)
+
+    def test_check_fd_answer_is_facts_or_a_known_refusal(self):
+        s=snapshot();source=s['partitions'][0];system=helper.System()
+        def inspect(value):
+            fake=SimpleNamespace(partition_descriptor=lambda snapshot,binding,fd=None:('/dev/null','1:3'))
+            with mock.patch.object(helper,'manual_module',return_value=fake), \
+                 mock.patch.object(helper,'fcntl',SimpleNamespace(ioctl=mock.Mock(return_value=struct.pack('=I',512)))), \
+                 mock.patch.object(system,'ntfs_worker',return_value=value):
+                return system.inspect_ntfs(s,source)
+        self.assertEqual(inspect(inspection()),inspection())
+        resumed=dict(inspection(),volumeBytes=50*1024**3+SECTOR,state='resumable')
+        self.assertEqual(inspect(resumed),resumed)
+        for reason in ('hibernated','dirty','unreadable'):
+            self.assertEqual(inspect({'refusal':reason}),{'refusal':reason})
+        for value in [{'refusal':'changed'},{'refusal':'SECRET'},dict(inspection(),schemaVersion=1),dict(inspection(),state='resumable'),
+                      dict(inspection(),deviceBytes=1),dict(inspection(),clusterBytes=131072),{**inspection(),'refusal':'dirty'},None]:
+            with self.subTest(value=value):self.error('AMBIGUOUS_TOPOLOGY',inspect,value)
 
 
 class ChildTests(unittest.TestCase):
