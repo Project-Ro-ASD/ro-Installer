@@ -1,8 +1,11 @@
 #!/usr/bin/python3 -I
-"""Private read-only NTFS primitives. The CLI is never installation admission."""
+"""Private NTFS shrink engine: read-only facts, the bounded trial and the one
+ntfsresize write. The CLI is never installation admission; the helper owns
+plans, identity and the partition table."""
 import ctypes as c
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -16,10 +19,25 @@ import sys
 import time
 
 LIBRARY = '/usr/lib64/libntfs-3g.so.89'
+NTFSRESIZE = '/usr/bin/ntfsresize'
 MAX_BYTES = 8 * 1024**4
+MIB = 1024**2
+GIB = 1024**3
+BLKGETSIZE64 = 0x80081272
+BLKSSZGET = 0x1268
 RO_FORENSIC = 0x04000001
 sys.dont_write_bytecode = True
 FILLDIR = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_int, c.c_int64, c.c_uint64, c.c_uint)
+REFUSALS = frozenset({'hibernated', 'dirty', 'unreadable', 'changed', 'trial_failed', 'resize_failed'})
+
+
+class NtfsRefusal(ValueError):
+    """A user-facing reason. Still a ValueError for every read-only caller."""
+    def __init__(self, reason, message=None):
+        if reason not in REFUSALS:
+            raise ValueError('Unknown NTFS refusal')
+        super().__init__(message or reason)
+        self.reason = reason
 
 
 def boot_sector(fd, size, sector):
@@ -82,13 +100,26 @@ def resized_volume_information(raw):
 
 
 def volume_information(raw):
+    if len(raw) == 12 and raw[:8] == bytes(8) and raw[8:10] == b'\x03\x01' and raw[10:12] == b'\x01\x00':
+        raise NtfsRefusal('dirty', 'NTFS volume is scheduled for a disk check')
     if len(raw) != 12 or raw[:8] != bytes(8) or raw[8:10] != b'\x03\x01' or raw[10:12] != bytes(2):
         raise ValueError('Only clean NTFS 3.1 volume metadata is supported')
 
 
+def resumable_volume_information(raw):
+    # A volume shrunk by our own ntfsresize carries its scheduled-check bit
+    # until Windows runs chkdsk; both values are the same resumable state.
+    if len(raw) != 12 or raw[:8] != bytes(8) or raw[8:10] != b'\x03\x01' or raw[10:12] not in (bytes(2), b'\x01\x00'):
+        raise ValueError('Unexpected resumable NTFS volume state')
+
+
 def hibernation_header(raw):
-    if len(raw) != 4096 or raw != bytes(4096):
-        raise ValueError('Unknown or active hibernation header')
+    # Like ntfs-3g: any non-zero header page is a hibernated or Fast Startup
+    # image (hibr/HIBR/wake/...). A short page is unreadable, not hibernation.
+    if len(raw) != 4096:
+        raise ValueError('Unknown hibernation header')
+    if raw != bytes(4096):
+        raise NtfsRefusal('hibernated', 'Active hibernation header')
 
 
 def restart_header(raw):
@@ -197,7 +228,15 @@ class NativeNtfs:
     def resized_metadata(self, fd):
         return self._metadata(fd, resized_volume_information)
 
+    def resumable_metadata(self, fd):
+        return self._metadata(fd, resumable_volume_information)
+
     def _metadata(self, fd, check_volume):
+        """Refusal priority: hibernated, then dirty, then anything else.
+
+        Fast Startup must always read as hibernated even when its volume flag
+        or journal also looks dirty; a dirty flag outranks later failures.
+        """
         volume = self.mount(f'/proc/self/fd/{fd}'.encode(), RO_FORENSIC)
         if not volume:
             raise ValueError('Read-only NTFS metadata open failed')
@@ -210,52 +249,73 @@ class NativeNtfs:
                 raise ValueError('NTFS volume metadata missing')
             try:
                 info = self.read(inode, 0x70, 12)
-                check_volume(info)
             finally:
                 if self.close_inode(inode) != 0:
                     raise ValueError('NTFS volume metadata close failed')
-            hiber = self.hibernation(volume)
-            inode = self.inode(volume, 2)  # $LogFile / DATA
-            if not inode:
-                raise ValueError('NTFS journal missing')
+            deferred = None
             try:
-                attr = self.attribute(inode, 0x80, self.unnamed, 0)
-                if not attr:
-                    raise ValueError('NTFS journal data missing')
-                restart = c.c_void_p()
-                try:
-                    if self.check_log(attr, c.byref(restart)) != 1 or self.clean_log(attr, restart) != 1:
-                        raise ValueError('NTFS journal is not clean')
-                    if restart.value:
-                        journal = c.string_at(restart, 32)
-                        restart_header(journal)
-                    else:
-                        journal = b'empty-validated-journal'
-                finally:
-                    if restart.value:
-                        self.free(restart)
-                    self.close_attribute(attr)
-            finally:
-                if self.close_inode(inode) != 0:
-                    raise ValueError('NTFS journal close failed')
+                check_volume(info)
+            except NtfsRefusal as refusal:
+                deferred = refusal
+            try:
+                hiber = self.hibernation(volume)
+            except NtfsRefusal:
+                raise
+            except ValueError:
+                if deferred: raise deferred from None
+                raise
+            try:
+                journal = self.journal(volume)
+            except NtfsRefusal:
+                raise
+            except ValueError:
+                if deferred: raise deferred from None
+                raise
+            if deferred:
+                raise deferred
             return info + hiber + journal
         finally:
             if self.unmount(volume, 0) != 0:
                 raise ValueError('Read-only NTFS metadata close failed')
 
+    def journal(self, volume):
+        inode = self.inode(volume, 2)  # $LogFile / DATA
+        if not inode:
+            raise ValueError('NTFS journal missing')
+        try:
+            attr = self.attribute(inode, 0x80, self.unnamed, 0)
+            if not attr:
+                raise ValueError('NTFS journal data missing')
+            restart = c.c_void_p()
+            try:
+                if self.check_log(attr, c.byref(restart)) != 1:
+                    raise ValueError('NTFS journal is not valid')
+                if self.clean_log(attr, restart) != 1:
+                    raise NtfsRefusal('dirty', 'NTFS journal is not clean')
+                if restart.value:
+                    journal = c.string_at(restart, 32)
+                    restart_header(journal)
+                else:
+                    journal = b'empty-validated-journal'
+            finally:
+                if restart.value:
+                    self.free(restart)
+                self.close_attribute(attr)
+        finally:
+            if self.close_inode(inode) != 0:
+                raise ValueError('NTFS journal close failed')
+        return journal
 
-def run_tool(kind, fd, *, target_bytes=None):
-    if kind == 'trial' and (type(target_bytes) is not int
-            or not 1048576 <= target_bytes <= MAX_BYTES or target_bytes % 1048576):
-        raise ValueError('Invalid read-only NTFS target')
-    node = f'/proc/self/fd/{fd}'
-    environment = {'PATH':'/usr/sbin:/usr/bin','LC_ALL':'C'}
-    argv = {'signature': ('/usr/sbin/blkid', '-p', '-o', 'export', '--', node),
-            'minimum': ('/usr/bin/ntfsresize', '--info', '--no-action', '-P', node),
-            # Post-check only: allow the independently verified dirty bit for a
-            # read-only allocation scan. Initial eligibility never uses force.
-            'resized-minimum': ('/usr/bin/ntfsresize', '--info', '--no-action', '--force', '-P', node),
-            'trial': ('/usr/bin/ntfsresize', '--no-action', '-P', '--size', str(target_bytes), node)}[kind]
+
+TOOL_ENV = {'PATH':'/usr/sbin:/usr/bin','LC_ALL':'C'}
+
+
+def valid_target(target_bytes):
+    return type(target_bytes) is int and MIB <= target_bytes <= MAX_BYTES and not target_bytes % MIB
+
+
+def inherited_fds(fd):
+    """The source descriptor plus the helper's installation lease, if any."""
     inherited = [fd]
     lease = os.environ.get('RO_INSTALLER_LEASE_FD')
     if lease is not None:
@@ -265,11 +325,28 @@ def run_tool(kind, fd, *, target_bytes=None):
         if lease_fd < 3 or lease_fd == fd or not stat.S_ISREG(os.fstat(lease_fd).st_mode):
             raise ValueError('Invalid inspection lease descriptor')
         inherited.append(lease_fd)
+    return tuple(sorted(set(inherited)))
+
+
+def run_tool(kind, fd, *, target_bytes=None):
+    """Bounded read-only tools. Never the write: see run_resize."""
+    if kind == 'trial' and not valid_target(target_bytes):
+        raise ValueError('Invalid read-only NTFS target')
+    node = f'/proc/self/fd/{fd}'
+    argv = {'signature': ('/usr/sbin/blkid', '-p', '-o', 'export', '--', node),
+            'minimum': (NTFSRESIZE, '--info', '--no-action', '-P', node),
+            # Post-check and resumable state only: allow the independently
+            # verified dirty bit for a read-only allocation scan. Initial
+            # eligibility of a full-size volume never uses force.
+            'resized-minimum': (NTFSRESIZE, '--info', '--no-action', '--force', '-P', node),
+            'trial': (NTFSRESIZE, '--no-action', '-P', '--size', str(target_bytes), node)}[kind]
+    inherited = inherited_fds(fd)
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        close_fds=True, pass_fds=tuple(sorted(set(inherited))), env=environment)
+        close_fds=True, pass_fds=inherited, env=dict(TOOL_ENV))
     streams = [process.stdout, process.stderr]; output = bytearray(); total = 0
     limit = 4096 if kind == 'signature' else 65536
-    deadline = time.monotonic() + (2 if kind == 'signature' else 90)
+    # The trial walks every allocation like the write, without writing.
+    deadline = time.monotonic() + {'signature': 2, 'trial': 300}.get(kind, 90)
     try:
         while streams:
             remaining = deadline - time.monotonic()
@@ -322,11 +399,15 @@ def _info_fields(raw):
     return {'deviceBytes':device, 'volumeBytes':volume, 'clusterBytes':unit, 'minimumBytes':minimum}
 
 
-def parse_minimum(raw, size, sector, cluster):
+def parse_minimum(raw, size, sector, cluster, allow_smaller_volume=False):
+    """Full-size volumes only, unless the resumable path asks for a volume
+    that is smaller than its partition by at least one cluster (and then
+    requires exactly that)."""
     result = _info_fields(raw)
     device, volume, unit, minimum = (result[key] for key in ('deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes'))
     if (device != size or unit != cluster or not 0 < minimum <= volume <= size
-            or minimum % sector or (volume-sector) % cluster or size-volume >= cluster):
+            or minimum % sector or (volume-sector) % cluster
+            or (size-volume >= cluster) != bool(allow_smaller_volume)):
         raise ValueError('NTFS inspection geometry mismatch')
     return {'deviceBytes':device, 'volumeBytes':volume, 'clusterBytes':unit, 'minimumBytes':minimum}
 
@@ -386,6 +467,198 @@ def inspect_fd(fd, size, sector):
     return {'schemaVersion':1, **result, 'inspectionFingerprint':digest.hexdigest()}
 
 
+def facts_fingerprint(boot_evidence, metadata, result):
+    """deviceBytes and volumeBytes are separate fields of the digest."""
+    return hashlib.sha256(b'ro-ntfs-shrink-facts-v1\0' + struct.pack('<Q', len(boot_evidence)) + boot_evidence
+                          + struct.pack('<Q', len(metadata)) + metadata
+                          + json.dumps(result, sort_keys=True).encode()).hexdigest()
+
+
+def ceil_mib(value):
+    return -(-value // MIB) * MIB
+
+
+def _signature(fd):
+    signature = run_tool('signature', fd).decode('utf-8', errors='strict')
+    fields = {}
+    for row in signature.splitlines():
+        key, sep, value = row.partition('=')
+        if not sep or not re.fullmatch('[A-Z_0-9]+', key) or key in fields:
+            raise ValueError('Ambiguous filesystem signature')
+        fields[key] = value
+    if fields.get('TYPE') != 'ntfs' or fields.get('USAGE') != 'filesystem':
+        raise ValueError('Unambiguous NTFS signature required')
+
+
+def _read_facts(fd, size, sector):
+    if type(size) is not int or not 1024**2 <= size <= MAX_BYTES or sector not in (512, 4096) or size % sector:
+        raise ValueError('Unsupported NTFS geometry')
+    primary = os.pread(fd, sector, 0)
+    if len(primary) != sector or primary[3:11] != b'NTFS    ':
+        raise ValueError('NTFS boot sector required')
+    volume_boot = (struct.unpack_from('<Q', primary, 40)[0] + 1) * sector
+    native = NativeNtfs()
+    if volume_boot == size:
+        def boot():
+            return boot_sector(fd, size, sector)
+        state, tool, metadata_of = 'clean', 'minimum', native.metadata
+    else:
+        # A volume shrunk by a previous attempt whose partition table was
+        # never written: the original backup boot sector still ends the
+        # partition and binds the old full-size geometry; the new backup sits
+        # at the MiB-aligned target ntfsresize was given.
+        original = os.pread(fd, sector, size - sector)
+        target = ceil_mib(volume_boot)
+        def boot():
+            current, unit = resized_boot_sector(fd, size, target, sector, original)
+            return original + current, unit
+        state, tool, metadata_of = 'resumable', 'resized-minimum', native.resumable_metadata
+    before, cluster = boot()
+    _signature(fd)
+    metadata = metadata_of(fd)
+    result = parse_minimum(run_tool(tool, fd), size, sector, cluster, allow_smaller_volume=state == 'resumable')
+    if state == 'resumable' and result['volumeBytes'] != volume_boot:
+        raise ValueError('Resumable NTFS volume size mismatch')
+    if boot() != (before, cluster) or metadata_of(fd) != metadata:
+        raise ValueError('NTFS metadata changed during inspection')
+    result = {**result, 'state': state}
+    return {**result, 'inspectionFingerprint': facts_fingerprint(before, metadata, result)}, before
+
+
+def _facts(fd, size, sector):
+    if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+        raise ValueError('Read-only source descriptor required')
+    try:
+        return _read_facts(fd, size, sector)
+    except NtfsRefusal:
+        raise
+    except (ValueError, OSError, UnicodeError, TypeError, KeyError, struct.error):
+        raise NtfsRefusal('unreadable') from None
+
+
+def shrink_facts(fd, size, sector):
+    """Read-only shrink eligibility of one NTFS partition (fd, size in bytes).
+
+    state 'clean': volume fills the partition, clean, not hibernated.
+    state 'resumable': a previous resize shrank the volume by at least one
+    cluster but the partition was never shortened; only the scheduled-check
+    bit left by that resize is accepted. Raises NtfsRefusal('hibernated' |
+    'dirty' | 'unreadable'); never --force for a full-size volume.
+    """
+    return _facts(fd, size, sector)[0]
+
+
+def _ignore_session_signals():
+    # Runs in the write child before exec; ignored dispositions survive exec.
+    # A vanished log reader (SIGPIPE) or a closing session must never stop
+    # ntfsresize half way.
+    for number in (signal.SIGPIPE, signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.SIG_IGN)
+
+
+def run_resize(fd, target_bytes, *, log_fd=2):
+    """The only NTFS write: ntfsresize on the inspected descriptor's inode.
+
+    No --force, no timeout, no kill: the call waits as long as ntfsresize
+    runs. Output goes to log_fd (stderr). Returns the exit status.
+    A launch failure means nothing was written: NtfsRefusal('trial_failed').
+    """
+    if not valid_target(target_bytes):
+        raise ValueError('Invalid NTFS target')
+    argv = (NTFSRESIZE, '-P', '--size', str(target_bytes), f'/proc/self/fd/{fd}')
+    inherited = inherited_fds(fd)
+    try:
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=log_fd, stderr=log_fd, close_fds=True,
+            pass_fds=inherited, env=dict(TOOL_ENV), start_new_session=True, restore_signals=False,
+            preexec_fn=_ignore_session_signals)
+    except OSError:
+        raise NtfsRefusal('trial_failed') from None
+    try:
+        try:
+            process.stdin.write(b'y\n'); process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass  # ntfsresize stopped before its question; its status decides.
+    finally:
+        status = process.wait()
+    return status
+
+
+def shrink_fd(fd, size, sector, target_bytes, expected_fingerprint, *, log_fd=2):
+    """Testable core of shrink() on any read-only descriptor of the partition."""
+    if not isinstance(expected_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', expected_fingerprint):
+        raise ValueError('Invalid NTFS fingerprint')
+    if not valid_target(target_bytes) or type(size) is not int or not target_bytes < size:
+        raise ValueError('Invalid NTFS target')
+    facts, boot = _facts(fd, size, sector)
+    if not hmac.compare_digest(facts['inspectionFingerprint'], expected_fingerprint):
+        raise NtfsRefusal('changed')
+    cluster = facts['clusterBytes']
+    volume = ((target_bytes - sector) // cluster) * cluster + sector
+    if facts['state'] == 'resumable':
+        # The plan was built from this volume; nothing is written again.
+        if volume != facts['volumeBytes']:
+            raise NtfsRefusal('changed')
+        return {'resized': False, 'volumeBytes': facts['volumeBytes']}
+    if volume >= facts['volumeBytes']:
+        raise ValueError('NTFS target does not shrink the volume')
+    try:
+        validate_resize_target_test(run_tool('trial', fd, target_bytes=target_bytes), facts, target_bytes, sector)
+        if boot_sector(fd, size, sector)[0] != boot:
+            raise ValueError('NTFS boot sector changed before resize')
+    except (ValueError, OSError, UnicodeError):
+        raise NtfsRefusal('trial_failed') from None
+    if run_resize(fd, target_bytes, log_fd=log_fd) != 0:
+        raise NtfsRefusal('resize_failed')
+    try:
+        checked = inspect_resized_fd(fd, size, target_bytes, sector, boot)
+        if checked['volumeBytes'] != volume:
+            raise ValueError('Resized NTFS volume mismatch')
+    except Exception:
+        raise NtfsRefusal('resize_failed') from None
+    return {'resized': True, 'volumeBytes': volume}
+
+
+def shrink(device, target_bytes, expected_fingerprint):
+    """Shrink the NTFS volume on one block device to target_bytes.
+
+    The device is opened read-only and without O_EXCL (ntfsresize claims it
+    exclusively itself, which also refuses a mounted volume); facts are re-read
+    and must carry expected_fingerprint. Returns {'resized', 'volumeBytes'}.
+    """
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISBLK(os.fstat(fd).st_mode):
+            raise ValueError('Block device required')
+        size = struct.unpack('=Q', fcntl.ioctl(fd, BLKGETSIZE64, bytes(8)))[0]
+        sector = struct.unpack('=I', fcntl.ioctl(fd, BLKSSZGET, bytes(4)))[0]
+        return shrink_fd(fd, size, sector, target_bytes, expected_fingerprint)
+    finally:
+        os.close(fd)
+
+
+def _byte_count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError('Invalid byte count')
+    return value
+
+
+def keep_floor(minimum, windows):
+    """Smallest size the NTFS partition may keep: measured minimum + 20 GiB
+    on the Windows partition (feature updates), + 1 GiB otherwise; MiB up."""
+    if _byte_count(minimum) == 0 or type(windows) is not bool:
+        raise ValueError('Invalid keep floor input')
+    return ceil_mib(minimum + (20 if windows else 1) * GIB)
+
+
+def ro_default(volume, used, ro_min, ro_max):
+    """Half of the NTFS free space (volume - used), MiB down, clamped."""
+    for value in (volume, used, ro_min, ro_max):
+        _byte_count(value)
+    if used > volume or ro_min % MIB or ro_max % MIB or ro_min > ro_max:
+        raise ValueError('Invalid Ro-ASD size bounds')
+    return min(max((volume - used) // 2 // MIB * MIB, ro_min), ro_max)
+
+
 def restrict_limit(kind, maximum):
     soft, hard = resource.getrlimit(kind)
     hard = maximum if hard == resource.RLIM_INFINITY else min(hard, maximum)
@@ -397,25 +670,42 @@ def main():
     armed = False
     try:
         if os.geteuid() != 0: return 2
-        if len(sys.argv) == 5 and sys.argv[1] == '--check-fd':
-            fd, size, sector = (int(v) for v in sys.argv[2:])
+        args = sys.argv[1:]
+        if len(args) == 4 and args[0] == '--check-fd':
+            fd, size, sector = (int(v) for v in args[1:])
+            if fd < 3 or not stat.S_ISBLK(os.fstat(fd).st_mode): return 2
+            restrict_limit(resource.RLIMIT_CORE, 0)
+            restrict_limit(resource.RLIMIT_AS, 1024**3)
+            restrict_limit(resource.RLIMIT_CPU, 120)
+            signal.alarm(120)
+            armed = True
+            def action():
+                return shrink_facts(fd, size, sector)
+        elif len(args) == 4 and args[0] == '--shrink':
+            device, target, fingerprint = args[1:]
+            if (not re.fullmatch('/dev/[A-Za-z0-9_./:-]{1,250}', device) or '..' in device
+                    or not re.fullmatch('[1-9][0-9]{0,15}', target)
+                    or not re.fullmatch('[0-9a-f]{64}', fingerprint)):
+                return 2
+            # No alarm and no CPU/memory caps: limits are inherited by the
+            # ntfsresize write, which must never be stopped half way.
+            restrict_limit(resource.RLIMIT_CORE, 0)
+            def action():
+                return shrink(device, int(target), fingerprint)
         else: return 2
-        if fd < 3 or not stat.S_ISBLK(os.fstat(fd).st_mode): return 2
-        restrict_limit(resource.RLIMIT_CORE, 0)
-        restrict_limit(resource.RLIMIT_AS, 1024**3)
-        restrict_limit(resource.RLIMIT_CPU, 120)
-        signal.alarm(120)
-        armed = True
-        result = inspect_fd(fd, size, sector)
+        try:
+            result = action()
+        except NtfsRefusal as refusal:
+            result = {'refusal': refusal.reason}
         raw = json.dumps(result, separators=(',', ':'))
         if len(raw.encode()) > 1023: return 2
         sys.stdout.write(raw + '\n')
+        sys.stdout.flush()
         return 0
     except Exception:
         return 2
     finally:
         if armed: signal.alarm(0)
-
 
 if __name__ == '__main__':
     sys.exit(main())
