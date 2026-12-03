@@ -95,7 +95,10 @@ def normalize_snapshot(value, expected=None):
     return result
 
 
-def read_snapshot(read, device, sector, preserve_slots=None):
+def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
+    """`preserve_slots` entries are masked whole; the `shrunk` one of them
+    (shrink mode) only in its endSector, so its start, type, GUID,
+    attributes and name stay in the proof."""
     device=identity(device)
     if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
     total=device['size']//sector
@@ -145,17 +148,23 @@ def read_snapshot(read, device, sector, preserve_slots=None):
     snapshot=normalize_snapshot({'schemaVersion':1,'device':device,'logicalSectorBytes':sector,'firstUsableSector':first,
         'lastUsableSector':last,'entryCount':count,'entryBytes':entry,'primaryEntriesLba':p_lba,'backupEntriesLba':b_lba,
         'diskGuid':str(uuid.UUID(bytes_le=primary[9])),'tableFingerprint':digest.hexdigest(),'partitions':parts},device)
-    if preserve_slots is None:return snapshot
-    if (not isinstance(preserve_slots,list) or len(preserve_slots)>len(ROLES)
-            or any(type(n) is not int or not 1<=n<=count for n in preserve_slots) or len(set(preserve_slots))!=len(preserve_slots)):
+    if preserve_slots is None:
+        if shrunk is not None:raise ValueError('Invalid preservation slots')
+        return snapshot
+    if (not isinstance(preserve_slots,list) or len(preserve_slots)>len(ROLES)+(shrunk is not None)
+            or any(type(n) is not int or not 1<=n<=count for n in preserve_slots) or len(set(preserve_slots))!=len(preserve_slots)
+            or shrunk is not None and (type(shrunk) is not int or shrunk not in preserve_slots)):
         raise ValueError('Invalid preservation slots')
     masked=[]
     for raw in (mbr,ph,p_array,b_array,bh):masked.append(bytearray(raw))
     _canonical_pmbr(masked[0],sector,device['size'])
     for raw in (masked[1],masked[4]):raw[16:20]=bytes(4);raw[88:92]=bytes(4)
     for raw in (masked[2],masked[3]):
-        for n in preserve_slots:raw[(n-1)*entry:n*entry]=bytes(entry)
-    proof=hashlib.sha256(b'ro-gpt-preservation-v1\0'+struct.pack('<QQQQ',device['size'],sector,p_lba,b_lba))
+        for n in preserve_slots:
+            if n==shrunk:raw[(n-1)*entry+40:(n-1)*entry+48]=bytes(8)  # endSector only
+            else:raw[(n-1)*entry:n*entry]=bytes(entry)
+    domain=b'ro-gpt-preservation-v1\0' if shrunk is None else b'ro-gpt-shrink-preservation-v1\0'+struct.pack('<Q',shrunk)
+    proof=hashlib.sha256(domain+struct.pack('<QQQQ',device['size'],sector,p_lba,b_lba))
     for raw in masked:proof.update(struct.pack('<Q',len(raw)));proof.update(raw)
     return {'snapshot':snapshot,'preservationFingerprint':proof.hexdigest()}
 
@@ -170,8 +179,8 @@ def _canonical_pmbr(raw, sector, size):
         struct.pack_into('<I', raw, 458, min(size // sector - 1, 0xffffffff))
 
 
-def verified_snapshot(read, device, sector, preserve_slots=None):
-    first=read_snapshot(read,device,sector,preserve_slots);second=read_snapshot(read,device,sector,preserve_slots)
+def verified_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
+    first=read_snapshot(read,device,sector,preserve_slots,shrunk=shrunk);second=read_snapshot(read,device,sector,preserve_slots,shrunk=shrunk)
     if first!=second:raise ValueError('GPT changed during probe')
     return second
 
@@ -430,6 +439,185 @@ def replace_intent_choices(value, expected):
     return {'number': number, 'esp': esp}
 
 
+BASIC_DATA_TYPE = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+SHRINK_FACT_KEYS = {'deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes', 'state', 'inspectionFingerprint'}
+SHRUNK_KEYS = {'number', 'partitionGuid', 'startSector', 'oldEndSector', 'newEndSector', 'targetBytes', 'resume',
+               'roBytes', 'inspectionFingerprint'}
+MAX_CLUSTER_BYTES = 2 * 1048576
+
+
+def ntfs_volume_bytes(target, sector, cluster):
+    """Volume bytes ntfsresize produces for target T (same rule as the NTFS worker)."""
+    return ((target - sector) // cluster) * cluster + sector
+
+
+def shrink_facts_for(facts, size, sector):
+    """Shape and geometry of the NTFS worker's shrink_facts for a partition of `size` bytes."""
+    if not isinstance(facts, dict) or set(facts) != SHRINK_FACT_KEYS:
+        raise ValueError('Invalid shrink facts')
+    device, volume, cluster, minimum = (facts[key] for key in ('deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes'))
+    if (any(type(value) is not int for value in (device, volume, cluster, minimum))
+            or not sector <= cluster <= MAX_CLUSTER_BYTES or cluster & (cluster - 1)
+            or device != size or not 0 < minimum <= volume <= device
+            or minimum % sector or (volume - sector) % cluster
+            or facts['state'] not in ('clean', 'resumable')
+            or (device - volume >= cluster) != (facts['state'] == 'resumable')
+            or not isinstance(facts['inspectionFingerprint'], str)
+            or not re.fullmatch('[0-9a-f]{64}', facts['inspectionFingerprint'])):
+        raise ValueError('Invalid shrink facts')
+    return dict(facts)
+
+
+def shrink_plan(snapshot, number, ro_bytes, facts, keep_floor_bytes, esp, esp_bytes_ok):
+    """Shorten NTFS partition `number` (same start, earlier end) and lay out
+    [ESP] -> boot -> root in the freed tail [new end + 1, old end], aligned inward.
+
+    `facts` is the NTFS worker's shrink_facts for this partition; a 'resumable'
+    volume (already shrunk by an earlier attempt) fixes the retained size at
+    ceil_MiB(volumeBytes) and `ro_bytes` is ignored. ESP rules are replace's."""
+    s = normalize_snapshot(snapshot)
+    integer(number, 1, s['entryCount'])
+    integer(ro_bytes, 1, MAX_BYTES)
+    if esp is not None and (not isinstance(esp, dict) or set(esp) != {'number'}):
+        raise ValueError('Invalid ESP choice')
+    if esp is not None:
+        integer(esp['number'], 1, s['entryCount'])
+    if type(esp_bytes_ok) is not bool:
+        raise ValueError('Invalid ESP budget verdict')
+    rows = [p for p in s['partitions'] if p['number'] == number]
+    if len(rows) != 1:
+        raise ValueError('Shrunk partition missing')
+    source = rows[0]
+    # The file-system signature is the candidate probe's; here: a plain basic
+    # data entry (no platform-required bit, as WinRE may carry) with NTFS facts.
+    if source['typeGuid'] != BASIC_DATA_TYPE or int(source['attributesHex'], 16) & 1 or facts is None:
+        raise ValueError('Not NTFS')
+    sector = s['logicalSectorBytes']; align = 1048576 // sector
+    start, old_end = source['startSector'], source['endSector']
+    size = (old_end - start + 1) * sector
+    f = shrink_facts_for(facts, size, sector)
+    integer(keep_floor_bytes, 1, MAX_BYTES)
+    if keep_floor_bytes % 1048576 or keep_floor_bytes < f['minimumBytes']:
+        raise ValueError('Invalid keep floor')
+    esps = [p['number'] for p in s['partitions'] if p['typeGuid'] == ESP_TYPE]
+    if len(esps) > 1 or esp is None and esps:
+        raise ValueError('Ambiguous ESP')
+    if esp is not None and esps != [esp['number']]:
+        raise ValueError('ESP not on this disk')
+    if esp is not None and not esp_bytes_ok:
+        raise ValueError('Insufficient ESP space')
+    cluster = f['clusterBytes']
+    resume = f['state'] == 'resumable'
+    if resume:
+        retained = -(-f['volumeBytes'] // 1048576) * 1048576
+        # The partition must end exactly where this volume would come from: never inside it.
+        if retained >= size or ntfs_volume_bytes(retained, sector, cluster) != f['volumeBytes']:
+            raise ValueError('Resumable volume mismatch')
+    else:
+        retained = (size - ro_bytes) // 1048576 * 1048576
+        if retained < keep_floor_bytes or ntfs_volume_bytes(retained, sector, cluster) < f['minimumBytes']:
+            raise ValueError('Below keep floor')
+    if ntfs_volume_bytes(retained, sector, cluster) > retained or retained % sector:
+        raise ValueError('Invalid shrink target')
+    new_end = start + retained // sector - 1
+    tail_start = (new_end + 1 + align - 1) // align * align
+    tail_end = (old_end + 1) // align * align - 1
+    need = (BOOT_BYTES + MIN_ROOT_BYTES + (ESP_BYTES if esp is None else 0)) // sector
+    if tail_end < tail_start or tail_end - tail_start + 1 < need:
+        raise ValueError('Range too small')
+    used = {p['number'] for p in s['partitions']}
+    created = ['boot', 'root'] if esp is not None else ['esp', 'boot', 'root']
+    if len([n for n in range(1, s['entryCount'] + 1) if n not in used]) < len(created):
+        raise ValueError('No unused GPT slot')
+    cursor = tail_start; choices = {}
+    if esp is None:
+        choices['esp'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + ESP_BYTES // sector - 1}
+        cursor += ESP_BYTES // sector
+    else:
+        choices['esp'] = {'source': 'existing', 'number': esp['number'], 'formatOnInstall': False}
+    choices['boot'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + BOOT_BYTES // sector - 1}
+    choices['root'] = {'source': 'create', 'startSector': cursor + BOOT_BYTES // sector, 'endSector': tail_end}
+    # The fingerprint stays the real table's: the plan is approved against it.
+    virtual = dict(s, partitions=[dict(p, endSector=new_end) if p['number'] == number else p for p in s['partitions']])
+    plan = manual_plan(virtual, choices, esp_floor=False, esp_any_attributes=True)
+    if number in {plan[role]['number'] for role in ROLES}:
+        raise ValueError('One partition cannot serve two roles')
+    plan['mode'] = 'shrink'
+    plan['shrunk'] = {'number': number, 'partitionGuid': source['partitionGuid'], 'startSector': start,
+                      'oldEndSector': old_end, 'newEndSector': new_end, 'targetBytes': retained, 'resume': resume,
+                      'roBytes': ro_bytes, 'inspectionFingerprint': f['inspectionFingerprint']}
+    return plan
+
+
+def shrink_slots(plan):
+    """GPT entries the install may change: N (endSector only) and the new slots, for read_snapshot(shrunk=N)."""
+    if not isinstance(plan, dict) or plan.get('mode') != 'shrink' or not isinstance(plan.get('shrunk'), dict):
+        raise ValueError('Invalid shrink plan')
+    number = plan['shrunk'].get('number')
+    if type(number) is not int:
+        raise ValueError('Invalid shrink plan')
+    slots = [number] + [plan[role]['number'] for role in ROLES if plan[role]['source'] == 'create']
+    if (len(set(slots)) != len(slots) or len(slots) > len(ROLES) + 1
+            or any(type(n) is not int for n in slots)):
+        raise ValueError('Invalid shrink plan')
+    return slots
+
+
+def shrink_intent_choices(value, expected):
+    """Strict parse of a confirmed shrink plan; returns the request it was built from.
+
+    The caller takes fresh facts (same inspectionFingerprint), rebuilds the plan
+    from a fresh snapshot and requires equality."""
+    if (not isinstance(value, dict) or set(value) != {'schemaVersion', 'layoutVersion', 'mode', 'device', 'tableFingerprint',
+                                                      'fileSystem', 'diskSwap', 'subvolumes', 'shrunk', *ROLES}
+            or type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or type(value['layoutVersion']) is not int or value['layoutVersion'] != LAYOUT_VERSION
+            or value['mode'] != 'shrink' or value['fileSystem'] != 'btrfs' or value['diskSwap'] is not False
+            or identity(value['device']) != identity(expected)
+            or not isinstance(value['tableFingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', value['tableFingerprint'])
+            or value['subvolumes'] != {'root': '/', 'home': '/home', 'var_log': '/var/log', 'var_cache': '/var/cache', 'var_tmp': '/var/tmp'}):
+        raise ValueError('Invalid shrink intent')
+    shrunk = value['shrunk']
+    if not isinstance(shrunk, dict) or set(shrunk) != SHRUNK_KEYS:
+        raise ValueError('Invalid shrink intent')
+    number = integer(shrunk['number'], 1, 4096)
+    start = integer(shrunk['startSector'], 0, MAX_BYTES)
+    new_end = integer(shrunk['newEndSector'], start, MAX_BYTES)
+    integer(shrunk['oldEndSector'], new_end + 1, MAX_BYTES)
+    target = integer(shrunk['targetBytes'], 1048576, MAX_BYTES)
+    if target % 1048576 or target % (new_end - start + 1) or target // (new_end - start + 1) not in (512, 4096):
+        raise ValueError('Invalid shrink intent')
+    if type(shrunk['resume']) is not bool:
+        raise ValueError('Invalid shrink intent')
+    ro_bytes = integer(shrunk['roBytes'], 1, MAX_BYTES)
+    guid(shrunk['partitionGuid'])
+    fingerprint = shrunk['inspectionFingerprint']
+    if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
+        raise ValueError('Invalid shrink intent')
+    for role in ROLES:
+        row = value[role]
+        fields = {'source', 'number', 'startSector', 'endSector', 'typeGuid', 'fileSystem', 'mountPoint', 'formatOnInstall'}
+        if not isinstance(row, dict):
+            raise ValueError('Invalid shrink binding')
+        existing = role == 'esp' and row.get('source') == 'existing'
+        if existing:
+            fields |= {'partitionGuid', 'attributesHex'}
+        elif row.get('source') != 'create':
+            raise ValueError('Invalid shrink binding')
+        if set(row) != fields or type(row['formatOnInstall']) is not bool:
+            raise ValueError('Invalid shrink binding')
+        integer(row['number'], 1, 4096); begin = integer(row['startSector'], 0, MAX_BYTES); integer(row['endSector'], begin, MAX_BYTES)
+        if (row['typeGuid'] != ROLE_TYPES[role] or row['fileSystem'] != ROLE_FILESYSTEMS[role] or row['mountPoint'] != ROLE_MOUNTS[role]
+                or row['formatOnInstall'] is not (not existing) or row['number'] == number):
+            raise ValueError('Unsupported shrink binding')
+        if existing:
+            guid(row['partitionGuid'])
+            if not isinstance(row['attributesHex'], str) or not re.fullmatch('[0-9a-f]{16}', row['attributesHex']):
+                raise ValueError('Unsupported attributes')
+    return {'number': number, 'roBytes': ro_bytes, 'partitionGuid': shrunk['partitionGuid'],
+            'inspectionFingerprint': fingerprint}
+
+
 
 def fd_geometry(fd, expected):
     info=os.fstat(fd)
@@ -459,14 +647,14 @@ def verify_kernel_layout(snapshot):
     if actual!=expected:raise ValueError('Kernel and GPT partitions disagree')
 
 
-def probe_device(path, expected, preserve_slots=None):
+def probe_device(path, expected, preserve_slots=None, *, shrunk=None):
     expected=identity(expected)
     if path!=expected['path']:raise ValueError('Device path mismatch')
     fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_EXCL)
     try:
         sector=fd_geometry(fd,expected)
         read=lambda offset,length:os.pread(fd,length,offset)
-        snapshot=verified_snapshot(read,expected,sector,preserve_slots)
+        snapshot=verified_snapshot(read,expected,sector,preserve_slots,shrunk=shrunk)
         verify_kernel_layout(snapshot if preserve_slots is None else snapshot['snapshot'])
         if fd_geometry(fd,expected)!=sector:raise ValueError('Sector geometry changed')
         return snapshot
