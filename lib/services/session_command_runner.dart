@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'command_runner.dart';
 import 'helper_protocol.dart';
-import '../models/approved_ntfs_shrink_plan.dart';
-import '../models/ntfs_transaction_result.dart';
 
 /// The target topology could not be read, or not read consistently, just now.
 /// Never permission: callers may only ask again.
@@ -91,31 +89,6 @@ class SessionCommandRunner extends CommandRunner {
       throw const FormatException('Invalid session response');
     }
     return rows.single;
-  }
-
-  @override
-  Future<NtfsTransactionResult> runNtfsTransaction(
-    ApprovedNtfsShrinkPlan approved,
-  ) async {
-    try {
-      NtfsTransactionResult? result;
-      await for (final value in _exchange({
-        'op': 'ntfs-transaction',
-        'approvedPlan': approved.json,
-      }, frameLimit: 16384)) {
-        if (result != null || !exactFields(value, {'result'})) {
-          throw const FormatException('Invalid NTFS session response');
-        }
-        result = NtfsTransactionResult.fromJson(
-          value['result'],
-          approved: approved,
-        );
-      }
-      return result ?? const NtfsTransactionResult.unknown();
-    } catch (_) {
-      // Never retry or log private worker stdout after a transport failure.
-      return const NtfsTransactionResult.unknown();
-    }
   }
 
   @override

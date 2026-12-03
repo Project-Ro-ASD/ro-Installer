@@ -51,8 +51,6 @@ class MountingStage {
     switch (partitionMethod) {
       case 'full':
         return _mountFullDisk(ctx, selectedDisk, rootFs);
-      case 'alongside':
-        return _mountAlongside(ctx, selectedDisk, rootFs);
       case 'free_space':
         if (!ctx.usesStandardStorage || !await ctx.verifyFreeSpaceLayoutNow()) {
           return StageResult.fail(
@@ -141,59 +139,6 @@ class MountingStage {
     );
   }
 
-  /// Alongside modunda bağlama
-  Future<StageResult> _mountAlongside(
-    StageContext ctx,
-    String selectedDisk,
-    String rootFs,
-  ) async {
-    final String rootPart = ctx.state['_resolvedRootPart'] ?? '';
-    final String swapPart = ctx.state['_resolvedSwapPart'] ?? '';
-    final bool hasExistingEfi = ctx.state['hasExistingEfi'] == true;
-    final String existingEfiPart =
-        (ctx.state['existingEfiPartition'] ?? '') as String;
-
-    if (rootPart.isEmpty) {
-      return StageResult.fail(
-        'Root bölüm yolu bulunamadı (formatting aşamasından gelmedi).',
-      );
-    }
-
-    // Root bölümünü bağla
-    if (!await _mountRoot(ctx, rootPart, rootFs)) {
-      return StageResult.fail('Root bölümü bağlanamadı: $rootPart');
-    }
-
-    // EFI bölümünü bağla (mevcut olanı kullan, formatlamadan)
-    if (hasExistingEfi && existingEfiPart.isNotEmpty) {
-      ctx.log(
-        'Mevcut EFI bölümü kullanılıyor (formatlanmayacak): $existingEfiPart',
-      );
-      if (!await _mountEfi(ctx, existingEfiPart)) {
-        return StageResult.fail(
-          'Mevcut EFI bölümü bağlanamadı: $existingEfiPart',
-        );
-      }
-    } else {
-      ctx.log(
-        'UYARI: Mevcut EFI bulunamadı, bootloader kurulumu başarısız olabilir.',
-      );
-    }
-
-    // SWAP'ı aktif et
-    if (swapPart.isNotEmpty) {
-      await ctx.runCmd('swapon', [swapPart], ctx.log, isMock: ctx.isMock);
-    }
-
-    ctx.log('[AŞAMA 4] Alongside bağlama tamamlandı.');
-    return StageResult.ok(
-      ctx.t(
-        'stage_result_mount_alongside_done',
-        'Alongside bağlama tamamlandı.',
-      ),
-    );
-  }
-
   /// Stock Fedora modes (rpm filesystem) of the mount-point directories that
   /// the installer creates; the root directory itself is fixed after its mount.
   static const _mountPointModes = {
@@ -264,73 +209,6 @@ class MountingStage {
         ctx.log,
         isMock: ctx.isMock,
       )) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /// Root bölümünü bağlar. BTRFS ise subvolume oluşturur.
-  Future<bool> _mountRoot(
-    StageContext ctx,
-    String rootPart,
-    String rootFs, {
-    bool createHomeSubvolume = true,
-  }) async {
-    if (rootFs == 'btrfs') {
-      // Önce geçici bağla, subvolume'ları oluştur
-      if (!await _mount(ctx, [rootPart, '/mnt'], ctx.log, isMock: ctx.isMock)) {
-        return false;
-      }
-      if (!await ctx.runCmd(
-        'btrfs',
-        ['subvolume', 'create', '/mnt/@'],
-        ctx.log,
-        isMock: ctx.isMock,
-      )) {
-        return false;
-      }
-      if (createHomeSubvolume) {
-        if (!await ctx.runCmd(
-          'btrfs',
-          ['subvolume', 'create', '/mnt/@home'],
-          ctx.log,
-          isMock: ctx.isMock,
-        )) {
-          return false;
-        }
-      }
-      await ctx.mountSession!.unmount('/mnt');
-
-      // Subvolume'ları bağla (fstab ile tutarlı seçenekler: compress=zstd:1)
-      if (!await _mount(
-        ctx,
-        ['-o', 'subvol=@,compress=zstd:1', rootPart, '/mnt'],
-        ctx.log,
-        isMock: ctx.isMock,
-      )) {
-        return false;
-      }
-      if (createHomeSubvolume) {
-        if (!await ctx.runCmd(
-          'mkdir',
-          ['-p', '/mnt/home'],
-          ctx.log,
-          isMock: ctx.isMock,
-        )) {
-          return false;
-        }
-        if (!await _mount(
-          ctx,
-          ['-o', 'subvol=@home,compress=zstd:1', rootPart, '/mnt/home'],
-          ctx.log,
-          isMock: ctx.isMock,
-        )) {
-          return false;
-        }
-      }
-    } else {
-      if (!await _mount(ctx, [rootPart, '/mnt'], ctx.log, isMock: ctx.isMock)) {
         return false;
       }
     }

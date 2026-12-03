@@ -1,6 +1,3 @@
-import '../models/ntfs_shrink_assessment.dart';
-import '../models/prepared_ntfs_shrink.dart';
-import '../models/ntfs_shrink_installation_plan.dart';
 import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import '../models/replace_candidate.dart';
@@ -62,13 +59,12 @@ class HelperClient {
   HelperClient({
     HelperProcessStarter? start,
     this.readTimeout = const Duration(minutes: 2),
-    this.preparationTimeout = const Duration(minutes: 7),
     this.protocolVersion = 1,
   }) : _start = start ?? _startNative;
   static final instance = HelperClient();
   final HelperProcessStarter _start;
   final int protocolVersion;
-  final Duration readTimeout, preparationTimeout;
+  final Duration readTimeout;
 
   /// validate-replace-plan mounts and reads the replaced partition and the
   /// ESP under its own bounds; it gets its own wait, not [readTimeout].
@@ -336,96 +332,6 @@ class HelperClient {
         throw const FormatException('Plan is for another partition');
       }
       return plan;
-    } on FormatException {
-      throw const HelperException('PROTOCOL_ERROR');
-    }
-  }
-
-  Future<NtfsShrinkAssessment> assessNtfsShrink({
-    required GptDiskSnapshot snapshot,
-    required int sourceNumber,
-    required int espNumber,
-    required int rootBytes,
-  }) async {
-    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
-    try {
-      // A structural check only; the helper must independently inspect NTFS.
-      NtfsShrinkInstallationPlan.build(
-        snapshot: snapshot,
-        sourceNumber: sourceNumber,
-        espNumber: espNumber,
-        rootBytes: rootBytes,
-        minimumFilesystemBytes: 1,
-      );
-    } on FormatException {
-      throw const HelperException('INVALID_REQUEST');
-    }
-    final result = await _call({
-      'protocolVersion': 2,
-      'operation': 'assess-ntfs-shrink',
-      'disk': snapshot.device.path,
-      'expectedDevice': snapshot.device.expected,
-      'tableFingerprint': snapshot.tableFingerprint,
-      'sourceNumber': sourceNumber,
-      'espNumber': espNumber,
-      'rootBytes': rootBytes,
-    });
-    try {
-      if (!exactFields(result, {
-        'protocolVersion',
-        'type',
-        'operation',
-        'ok',
-        'plan',
-        'inspection',
-      })) {
-        throw const FormatException('Invalid assessment result');
-      }
-      return NtfsShrinkAssessment.fromJson(
-        {'plan': result['plan'], 'inspection': result['inspection']},
-        snapshot: snapshot,
-        sourceNumber: sourceNumber,
-        espNumber: espNumber,
-        rootBytes: rootBytes,
-      );
-    } on FormatException {
-      throw const HelperException('PROTOCOL_ERROR');
-    }
-  }
-
-  Future<PreparedNtfsShrink> prepareNtfsShrink(
-    NtfsShrinkAssessment assessment,
-  ) async {
-    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
-    final plan = assessment.plan;
-    final result = await _call({
-      'protocolVersion': 2,
-      'operation': 'prepare-ntfs-shrink',
-      'disk': plan.snapshot.device.path,
-      'expectedDevice': plan.snapshot.device.expected,
-      'tableFingerprint': plan.snapshot.tableFingerprint,
-      'sourceNumber': plan.source.number,
-      'espNumber': plan.esp.number,
-      'rootBytes': plan.rootBytes,
-      'inspectionFingerprint': assessment.inspectionFingerprint,
-    }, readLimit: preparationTimeout);
-    try {
-      if (!exactFields(result, {
-        'protocolVersion',
-        'type',
-        'operation',
-        'ok',
-        'plan',
-        'inspection',
-        'preparation',
-      })) {
-        throw const FormatException('Invalid preparation response');
-      }
-      return PreparedNtfsShrink.fromJson({
-        'plan': result['plan'],
-        'inspection': result['inspection'],
-        'preparation': result['preparation'],
-      }, expected: assessment);
     } on FormatException {
       throw const HelperException('PROTOCOL_ERROR');
     }

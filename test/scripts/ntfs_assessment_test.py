@@ -15,39 +15,23 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 import installer_helper_test as legacy
-from gpt_probe_test import FakeGptSystem
 
 helper = legacy.helper
 
 
-def proposal():
-    p = json.loads((legacy.ROOT/'test/fixtures/ntfs_shrink_plans_v1.json').read_text())[0]['input']
-    p['snapshot']['device'].update(path='/dev/vda', majorMinor='252:0')
-    return p
+SECTOR = 512
+SOURCE_SECTORS = 100 * 2**21  # 100 GiB
+
+
+def snapshot():
+    return {'logicalSectorBytes': SECTOR,
+            'partitions': [{'number': 2, 'startSector': 2048, 'endSector': 2048 + SOURCE_SECTORS - 1}]}
 
 
 def inspection():
-    p = proposal(); sector = p['snapshot']['logicalSectorBytes']; source = p['snapshot']['partitions'][1]
-    size = (source['endSector'] - source['startSector'] + 1) * sector
-    return dict(schemaVersion=1, deviceBytes=size, volumeBytes=size-4096+sector,
+    size = SOURCE_SECTORS * SECTOR
+    return dict(schemaVersion=1, deviceBytes=size, volumeBytes=size-4096+SECTOR,
                 clusterBytes=4096, minimumBytes=50*1024**3, inspectionFingerprint='c'*64)
-
-
-def request():
-    p = proposal(); s = p['snapshot']
-    return dict(protocolVersion=2, operation='assess-ntfs-shrink', disk=s['device']['path'],
-                expectedDevice={k:v for k,v in s['device'].items() if k!='path'},
-                tableFingerprint=s['tableFingerprint'], sourceNumber=2, espNumber=1, rootBytes=p['rootBytes'])
-
-
-class System(FakeGptSystem):
-    def __init__(self):
-        super().__init__(); self.snapshot = proposal()['snapshot']; self.inspections = 0; self.drift = False
-    def inspect_ntfs(self, snapshot, source):
-        assert hasattr(self, 'lease_fd') and source['number'] == 2
-        self.inspections += 1
-        if self.drift: self.snapshot['tableFingerprint'] = 'b'*64
-        return inspection()
 
 
 class AssessmentTests(unittest.TestCase):
@@ -55,63 +39,9 @@ class AssessmentTests(unittest.TestCase):
         with self.assertRaises(helper.HelperError) as raised: action(*args, **kwargs)
         self.assertEqual(raised.exception.code, code)
         self.assertNotIn('SECRET', str(raised.exception))
-    def parse(self, value=None, version=2):
-        return helper.parse_request(json.dumps(request() if value is None else value).encode(), version)
-    def run_assessment(self, system, value=None):
-        with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock') as lock, \
-             mock.patch.object(helper, 'run_backend') as backend:
-            lock.return_value.__enter__.return_value.fd = 123
-            result = helper.handle(self.parse(value), system)
-            backend.assert_not_called()
-            return result
-    def test_strict_readonly_v2_request_has_no_caller_minimum_or_private_authority(self):
-        self.assertEqual(self.parse().ntfs_choices, {'sourceNumber':2,'espNumber':1,'rootBytes':64*1024**3})
-        for patch in [{'minimumFilesystemBytes':1}, {'minimumBytes':1}, {'sourceSnapshot':proposal()['snapshot']},
-                      {'inspectionFingerprint':'a'*64}, {'fd':3}, {'commands':[]}, {'confirmedPlan':{}},
-                      {'confirmDestructive':True}, {'sourceNumber':True}, {'espNumber':True}, {'rootBytes':True},
-                      {'sourceNumber':0}, {'rootBytes':64.0*1024**3}, {'tableFingerprint':'A'*64}]:
-            self.error('INVALID_REQUEST', self.parse, {**request(), **patch})
-        self.error('INVALID_REQUEST', self.parse, {**request(),'protocolVersion':1}, 1)
-        self.error('INVALID_REQUEST', self.parse, {**request(),'operation':'install-ntfs-shrink'})
-    def test_assessment_uses_observed_minimum_and_returns_no_snapshot_or_write_authority(self):
-        system = System(); result = self.run_assessment(system)
-        self.assertEqual(result, {'plan':helper.gpt_module().ntfs_shrink_plan(proposal()), 'inspection':inspection()})
-        self.assertEqual(system.inspections, 1); self.assertEqual(system.calls, 2)
-        self.assertFalse(hasattr(system, 'lease_fd'))
-        self.assertLess(len(json.dumps(result).encode()), helper.MAX_MESSAGE_BYTES-256)
-    def test_stale_identity_table_and_postinspection_drift_fail_closed(self):
-        self.error('DEVICE_CHANGED', self.run_assessment, System(), {**request(),'tableFingerprint':'b'*64})
-        self.error('DEVICE_CHANGED', self.run_assessment, System(), {**request(),'expectedDevice':{**request()['expectedDevice'],'diskSequence':12}})
-        system=System();system.drift=True
-        self.error('DEVICE_CHANGED', self.run_assessment, system)
-        self.assertFalse(hasattr(system,'lease_fd'))
-    def test_impossible_or_unnecessary_geometry_rejects_before_inspection(self):
-        for patch in [{'rootBytes':40*1024**3}, {'rootBytes':41*1024**3}, {'sourceNumber':7}, {'espNumber':2}, {'rootBytes':64*1024**3+1}]:
-            system=System(); self.error('INVALID_REQUEST', self.run_assessment, system, {**request(),**patch})
-            self.assertEqual(system.inspections,0);self.assertFalse(hasattr(system,'lease_fd'))
-    def test_inspection_schema_capacity_and_hash_are_validated_independently(self):
-        p=proposal();s=p['snapshot'];source=s['partitions'][1]
-        for patch in [{'schemaVersion':True}, {'deviceBytes':True}, {'deviceBytes':1}, {'volumeBytes':1},
-                      {'clusterBytes':True}, {'clusterBytes':513}, {'clusterBytes':131072}, {'minimumBytes':True},
-                      {'minimumBytes':0}, {'minimumBytes':50*1024**3+1}, {'inspectionFingerprint':'A'*64},
-                      {'safeForWrite':True}, {'stdout':'SECRET'}]:
-            with self.assertRaises(ValueError):helper.normalize_ntfs_inspection({**inspection(),**patch},s,source)
-        with mock.patch.object(System,'inspect_ntfs',return_value={**inspection(),'minimumBytes':135*1024**3}):
-            self.error('AMBIGUOUS_TOPOLOGY',self.run_assessment,System())
-    def test_root_platform_and_busy_guards_precede_filesystem_inspection(self):
-        system=System()
-        with mock.patch.object(helper.os,'geteuid',return_value=1000):
-            self.error('ROOT_REQUIRED',helper.handle,self.parse(),system)
-        with mock.patch.object(helper.os,'geteuid',return_value=0):
-            system.supported=False
-            self.error('UNSUPPORTED_PLATFORM',helper.handle,self.parse(),system)
-            system.supported=True
-            with mock.patch.object(helper,'InstallerLock',side_effect=helper.HelperError('BUSY','busy')):
-                self.error('BUSY',helper.handle,self.parse(),system)
-        self.assertEqual(system.inspections,0)
 
     def test_source_fd_is_readonly_exclusive_and_closed_after_identity_or_sector_failure(self):
-        s=proposal()['snapshot'];source=s['partitions'][1];system=helper.System()
+        s=snapshot();source=s['partitions'][0];system=helper.System()
         with tempfile.TemporaryDirectory() as td:
             path=Path(td)/'source.img';path.write_bytes(b'fixture');opened=[]
             def descriptor(snapshot,binding,fd=None):

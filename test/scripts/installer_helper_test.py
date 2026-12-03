@@ -829,12 +829,10 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
         self.assertEqual(helper.GPT_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_gpt.py','--probe'))
         self.assertEqual(helper.MANUAL_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py'))
         self.assertEqual(helper.NTFS_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--check-fd'))
-        self.assertEqual(helper.NTFS_PREPARE_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--prepare-fd'))
         ntfs_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='ntfs_args' for target in node.targets)]
-        self.assertEqual(len(ntfs_args),2)
+        self.assertEqual(len(ntfs_args),1)
         self.assertEqual({ast.unparse(value) for value in ntfs_args}, {
             '(*NTFS_ARGV, str(fd), str(size), str(sector))',
-            '(*NTFS_PREPARE_ARGV, str(fd), str(size), str(sector), str(target_bytes), inspection_fingerprint)',
         })
         ntfs_call=next(call for call in process_calls if call.args[0].id=='ntfs_args')
         keywords={k.arg:ast.unparse(k.value) for k in ntfs_call.keywords}
@@ -857,10 +855,6 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
             for directory in ("BUILD", "BUILDROOT", "RPMS", "SOURCES", "SPECS", "SRPMS", "tmp"):
                 (top / directory).mkdir()
             (top / "SOURCES/backend").write_bytes(b"\x7fELFpayload-fixture")
-            shutil.copy2(ROOT / 'linux/ro_installer_ntfs_commit.py', top / 'SOURCES/commit')
-            shutil.copy2(ROOT / 'linux/ro_installer_ntfs_transaction.py', top / 'SOURCES/transaction')
-            adapter_header = b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\x00\x3e\x00'
-            (top / 'SOURCES/bound').write_bytes(adapter_header)
             shutil.copy2(ROOT / "linux/ro-installer-helper", top / "SOURCES/helper")
             shutil.copy2(ROOT / "linux/ro_installer_gpt.py", top / "SOURCES/gpt")
             shutil.copy2(ROOT / "linux/ro_installer_manual.py", top / "SOURCES/manual")
@@ -882,21 +876,6 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                 ("0755", "0644", "0644", "0644", "root", "missing"),
                 ("0755", "0644", "0644", "0644", "root", "bad-shebang"),
                 ("0755", "0644", "0644", "0644", "root", "symlink"),
-                ("0755", "0644", "0644", "0644", "root", "bound-missing"),
-                ("0755", "0644", "0644", "0644", "root", "bound-symlink"),
-                ("0755", "0644", "0644", "0644", "root", "bound-mode"),
-                ("0755", "0644", "0644", "0644", "root", "bound-user"),
-                ("0755", "0644", "0644", "0644", "root", "bound-elf"),
-                ("0755", "0644", "0644", "0644", "root", "commit-missing"),
-                ("0755", "0644", "0644", "0644", "root", "commit-symlink"),
-                ("0755", "0644", "0644", "0644", "root", "commit-mode"),
-                ("0755", "0644", "0644", "0644", "root", "commit-user"),
-                ("0755", "0644", "0644", "0644", "root", "commit-shebang"),
-                ("0755", "0644", "0644", "0644", "root", "transaction-missing"),
-                ("0755", "0644", "0644", "0644", "root", "transaction-symlink"),
-                ("0755", "0644", "0644", "0644", "root", "transaction-mode"),
-                ("0755", "0644", "0644", "0644", "root", "transaction-user"),
-                ("0755", "0644", "0644", "0644", "root", "transaction-shebang"),
             ]
             for release_number, (mode, gpt_mode, manual_mode, ntfs_mode, ntfs_user, ntfs_kind) in enumerate(cases, 1):
                 release = str(release_number)
@@ -910,45 +889,6 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                     (top / 'SOURCES/ntfs').write_bytes(b'#!/usr/bin/env python3\n')
                 else:
                     shutil.copy2(ROOT / 'linux/ro_installer_ntfs.py', top / 'SOURCES/ntfs')
-                bound_install = f'install -Dm644 %{{_sourcedir}}/bound %{{buildroot}}{package.BOUND_IO}'
-                bound_listing = f'%attr(0644,root,root) {package.BOUND_IO}'
-                (top / 'SOURCES/bound').write_bytes(adapter_header)
-                if ntfs_kind == 'bound-missing':
-                    bound_install = bound_listing = ''
-                elif ntfs_kind == 'bound-symlink':
-                    bound_install = f'ln -s ro_installer_gpt.py %{{buildroot}}{package.BOUND_IO}'
-                elif ntfs_kind == 'bound-mode':
-                    bound_listing = f'%attr(0666,root,root) {package.BOUND_IO}'
-                elif ntfs_kind == 'bound-user':
-                    bound_listing = f'%attr(0644,nobody,root) {package.BOUND_IO}'
-                elif ntfs_kind == 'bound-elf':
-                    (top / 'SOURCES/bound').write_bytes(b'not a shared object')
-                commit_install = f'install -Dm644 %{{_sourcedir}}/commit %{{buildroot}}{package.NTFS_COMMIT}'
-                commit_listing = f'%attr(0644,root,root) {package.NTFS_COMMIT}'
-                shutil.copy2(ROOT / 'linux/ro_installer_ntfs_commit.py', top / 'SOURCES/commit')
-                if ntfs_kind == 'commit-missing':
-                    commit_install = commit_listing = ''
-                elif ntfs_kind == 'commit-symlink':
-                    commit_install = f'ln -s ro_installer_gpt.py %{{buildroot}}{package.NTFS_COMMIT}'
-                elif ntfs_kind == 'commit-mode':
-                    commit_listing = f'%attr(0666,root,root) {package.NTFS_COMMIT}'
-                elif ntfs_kind == 'commit-user':
-                    commit_listing = f'%attr(0644,nobody,root) {package.NTFS_COMMIT}'
-                elif ntfs_kind == 'commit-shebang':
-                    (top / 'SOURCES/commit').write_bytes(b'#!/usr/bin/env python3\n')
-                transaction_install = f'install -Dm644 %{{_sourcedir}}/transaction %{{buildroot}}{package.NTFS_TRANSACTION}'
-                transaction_listing = f'%attr(0644,root,root) {package.NTFS_TRANSACTION}'
-                shutil.copy2(ROOT / 'linux/ro_installer_ntfs_transaction.py', top / 'SOURCES/transaction')
-                if ntfs_kind == 'transaction-missing':
-                    transaction_install = transaction_listing = ''
-                elif ntfs_kind == 'transaction-symlink':
-                    transaction_install = f'ln -s ro_installer_gpt.py %{{buildroot}}{package.NTFS_TRANSACTION}'
-                elif ntfs_kind == 'transaction-mode':
-                    transaction_listing = f'%attr(0666,root,root) {package.NTFS_TRANSACTION}'
-                elif ntfs_kind == 'transaction-user':
-                    transaction_listing = f'%attr(0644,nobody,root) {package.NTFS_TRANSACTION}'
-                elif ntfs_kind == 'transaction-shebang':
-                    (top / 'SOURCES/transaction').write_bytes(b'#!/usr/bin/env python3\n')
                 spec = top / "SPECS/fixture.spec"
                 spec.write_text(f'''Name: helper-payload-fixture
 Version: 1
@@ -965,9 +905,6 @@ install -Dm644 %{{_sourcedir}}/gpt %{{buildroot}}{package.GPT}
 install -Dm644 %{{_sourcedir}}/manual %{{buildroot}}{package.MANUAL}
 install -Dm644 %{{_sourcedir}}/systems %{{buildroot}}{package.SYSTEMS}
 {ntfs_install}
-{bound_install}
-{commit_install}
-{transaction_install}
 install -Dm644 %{{_sourcedir}}/schema %{{buildroot}}{package.SCHEMA}
 install -Dm755 %{{_sourcedir}}/session %{{buildroot}}{package.SESSION}
 install -Dm755 %{{_sourcedir}}/helper %{{buildroot}}{package.HELPER}
@@ -980,9 +917,6 @@ install -Dm644 %{{_sourcedir}}/policy %{{buildroot}}{package.POLICY}
 %attr({manual_mode},root,root) {package.MANUAL}
 %attr(0644,root,root) {package.SYSTEMS}
 {ntfs_listing}
-{bound_listing}
-{commit_listing}
-{transaction_listing}
 %attr(0644,root,root) {package.SCHEMA}
 %attr(0755,root,root) {package.SESSION}
 %attr({mode},root,root) {package.HELPER}

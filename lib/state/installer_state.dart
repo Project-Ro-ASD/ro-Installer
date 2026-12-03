@@ -233,7 +233,7 @@ class InstallerState extends ChangeNotifier {
   // Manuel Bölümlendirme Planı / Haritası
   List<Map<String, dynamic>> manualPartitions = [];
 
-  // ---- Alongside (Yanına Kur) Algılama ----
+  // ---- Disk algılama ----
   bool hasExistingOS = false;
   String detectedOS = '';
   bool hasExistingEfi = false;
@@ -245,8 +245,6 @@ class InstallerState extends ChangeNotifier {
   String shrinkCandidatePartition = '';
   String shrinkCandidateFs = '';
   int shrinkCandidateSizeBytes = 0;
-  int alongsideMaxLinuxSizeBytes = 0;
-  List<String> alongsideBlockers = [];
   List<String> unsupportedStorageBlockers = [];
   List<String> unsupportedStorageDetails = [];
   bool isDetectingOS = false; // UI'da loading göstermek için
@@ -328,9 +326,7 @@ class InstallerState extends ChangeNotifier {
   void updateLinuxDiskSize(double sizeGb) {
     if (installationActive) return;
     clearConfirmation();
-    final maxGb = alongsideMaxLinuxSizeBytes > 0
-        ? alongsideMaxLinuxSizeBytes / (1024 * 1024 * 1024)
-        : totalDiskSizeGB;
+    final maxGb = totalDiskSizeGB;
     linuxDiskSizeGB = sizeGb.clamp(40.0, maxGb < 40.0 ? 40.0 : maxGb);
     notifyListeners();
   }
@@ -366,8 +362,6 @@ class InstallerState extends ChangeNotifier {
     shrinkCandidatePartition = '';
     shrinkCandidateFs = '';
     shrinkCandidateSizeBytes = 0;
-    alongsideMaxLinuxSizeBytes = 0;
-    alongsideBlockers = [];
     unsupportedStorageBlockers = [];
     unsupportedStorageDetails = [];
 
@@ -382,7 +376,7 @@ class InstallerState extends ChangeNotifier {
     }
     notifyListeners();
 
-    // Alongside için arka planda disk detaylarını çek
+    // Arka planda disk detaylarını çek
     _detectDiskOS(newDisk);
   }
 
@@ -406,11 +400,6 @@ class InstallerState extends ChangeNotifier {
       shrinkCandidateFs = (details['shrinkCandidateFs'] as String?) ?? '';
       shrinkCandidateSizeBytes =
           (details['shrinkCandidateSizeBytes'] as int?) ?? 0;
-      alongsideMaxLinuxSizeBytes =
-          (details['alongsideMaxLinuxSizeBytes'] as int?) ?? 0;
-      alongsideBlockers = (details['alongsideBlockers'] as List<dynamic>? ?? [])
-          .map((entry) => entry.toString())
-          .toList();
       unsupportedStorageBlockers =
           (details['unsupportedStorageBlockers'] as List<dynamic>? ?? [])
               .map((entry) => entry.toString())
@@ -419,9 +408,7 @@ class InstallerState extends ChangeNotifier {
           (details['unsupportedStorageDetails'] as List<dynamic>? ?? [])
               .map((entry) => entry.toString())
               .toList();
-      final maxGb = alongsideMaxLinuxSizeBytes > 0
-          ? alongsideMaxLinuxSizeBytes / (1024 * 1024 * 1024)
-          : totalDiskSizeGB;
+      final maxGb = totalDiskSizeGB;
       if (maxGb >= 40.0) {
         linuxDiskSizeGB = linuxDiskSizeGB.clamp(40.0, maxGb);
       }
@@ -437,8 +424,6 @@ class InstallerState extends ChangeNotifier {
       shrinkCandidatePartition = '';
       shrinkCandidateFs = '';
       shrinkCandidateSizeBytes = 0;
-      alongsideMaxLinuxSizeBytes = 0;
-      alongsideBlockers = [];
       unsupportedStorageBlockers = [];
       unsupportedStorageDetails = [];
     }

@@ -142,11 +142,6 @@ void main() {
       expect(details['partitionTable'], 'gpt');
       expect(details['shrinkCandidatePartition'], '/dev/sda2');
       expect(details['shrinkCandidateFs'], 'ntfs');
-      expect(details['alongsideMaxLinuxSizeBytes'], 32212254720);
-      expect(
-        (details['alongsideBlockers'] as List<dynamic>),
-        contains('alongside_minimum_not_met'),
-      );
     });
 
     test('boş disk algılandığında OS yok döner', () async {
@@ -175,28 +170,20 @@ void main() {
       expect(details['hasExistingOS'], false);
       expect(details['detectedOS'], '');
       expect(details['hasEfiPartition'], false);
-      expect(
-        (details['alongsideBlockers'] as List<dynamic>).map(
-          (entry) => entry.toString(),
-        ),
-        containsAll(['no_existing_os', 'missing_efi']),
-      );
     });
 
-    test(
-      'BitLocker algılanırsa alongside güvenlik nedeniyle kilitlenir',
-      () async {
-        final fake = FakeCommandRunner();
-        fake.addResponse(
-          'lsblk',
-          [
-            '-J',
-            '-b',
-            '-o',
-            'NAME,TYPE,FSTYPE,SIZE,START,PARTTYPE,PTTYPE,MOUNTPOINTS',
-            '/dev/nvme0n1',
-          ],
-          stdout: '''
+    test('BitLocker bölümü shrink adayı olarak seçilmez', () async {
+      final fake = FakeCommandRunner();
+      fake.addResponse(
+        'lsblk',
+        [
+          '-J',
+          '-b',
+          '-o',
+          'NAME,TYPE,FSTYPE,SIZE,START,PARTTYPE,PTTYPE,MOUNTPOINTS',
+          '/dev/nvme0n1',
+        ],
+        stdout: '''
 {
   "blockdevices": [
     {
@@ -224,36 +211,29 @@ void main() {
     }
   ]
 }''',
-        );
-        fake.addResponse('blkid', [
-          '-s',
-          'TYPE',
-          '-o',
-          'value',
-          '/dev/nvme0n1p1',
-        ], stdout: 'vfat');
-        fake.addResponse('blkid', [
-          '-s',
-          'TYPE',
-          '-o',
-          'value',
-          '/dev/nvme0n1p3',
-        ], stdout: 'BitLocker');
-        fake.addResponseForCommand('sgdisk', stdout: '', exitCode: 0);
+      );
+      fake.addResponse('blkid', [
+        '-s',
+        'TYPE',
+        '-o',
+        'value',
+        '/dev/nvme0n1p1',
+      ], stdout: 'vfat');
+      fake.addResponse('blkid', [
+        '-s',
+        'TYPE',
+        '-o',
+        'value',
+        '/dev/nvme0n1p3',
+      ], stdout: 'BitLocker');
+      fake.addResponseForCommand('sgdisk', stdout: '', exitCode: 0);
 
-        final service = DiskService(commandRunner: fake);
-        final details = await service.detectDiskDetails('/dev/nvme0n1');
+      final service = DiskService(commandRunner: fake);
+      final details = await service.detectDiskDetails('/dev/nvme0n1');
 
-        expect(details['hasExistingOS'], false);
-        expect(details['shrinkCandidatePartition'], '');
-        expect(
-          (details['alongsideBlockers'] as List<dynamic>).map(
-            (entry) => entry.toString(),
-          ),
-          containsAll(['bitlocker_enabled', 'no_existing_os']),
-        );
-      },
-    );
+      expect(details['hasExistingOS'], false);
+      expect(details['shrinkCandidatePartition'], '');
+    });
 
     test(
       'LUKS veya nested blok aygıt algılanırsa unsupported topology taşınır',
@@ -323,87 +303,13 @@ void main() {
           containsAll(['unsupported_luks', 'unsupported_nested']),
         );
         expect(
-          (details['alongsideBlockers'] as List<dynamic>).map(
-            (entry) => entry.toString(),
-          ),
-          contains('unsupported_storage_topology'),
-        );
-        expect(
           (details['unsupportedStorageDetails'] as List<dynamic>).join('\n'),
           contains('/dev/sda2'),
         );
       },
     );
 
-    test('dirty NTFS shrink adayi olarak kalir ama uyarı kodu taşır', () async {
-      final fake = FakeCommandRunner();
-      fake.addResponse(
-        'lsblk',
-        [
-          '-J',
-          '-b',
-          '-o',
-          'NAME,TYPE,FSTYPE,SIZE,START,PARTTYPE,PTTYPE,MOUNTPOINTS',
-          '/dev/sda',
-        ],
-        stdout: '''
-{
-  "blockdevices": [
-    {
-      "name": "sda",
-      "size": 214748364800,
-      "pttype": "gpt",
-      "children": [
-        {
-          "name": "sda1",
-          "fstype": "vfat",
-          "size": 536870912,
-          "start": 2048,
-          "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
-          "mountpoints": [null]
-        },
-        {
-          "name": "sda2",
-          "fstype": "ntfs",
-          "size": 150000000000,
-          "start": 1050624,
-          "parttype": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
-          "mountpoints": [null]
-        }
-      ]
-    }
-  ]
-}''',
-      );
-      fake.addResponse(
-        'ntfsresize',
-        ['--info', '--force', '/dev/sda2'],
-        exitCode: 1,
-        stderr: 'Volume is dirty. Run chkdsk.',
-      );
-      fake.addResponseForCommand('sgdisk', stdout: '', exitCode: 0);
-
-      final service = DiskService(commandRunner: fake);
-      final details = await service.detectDiskDetails('/dev/sda');
-
-      expect(details['shrinkCandidatePartition'], '/dev/sda2');
-      expect(details['shrinkCandidateFs'], 'ntfs');
-      expect(details['alongsideMaxLinuxSizeBytes'], greaterThan(0));
-      expect(
-        (details['alongsideBlockers'] as List<dynamic>).map(
-          (entry) => entry.toString(),
-        ),
-        contains('ntfs_dirty'),
-      );
-      expect(
-        (details['alongsideBlockers'] as List<dynamic>).map(
-          (entry) => entry.toString(),
-        ),
-        isNot(contains('ntfs_check_failed')),
-      );
-    });
-
-    test('BTRFS Linux bolumu alongside shrink adayi olabilir', () async {
+    test('BTRFS Linux bolumu shrink adayi olabilir', () async {
       final fake = FakeCommandRunner();
       fake.addResponse(
         'lsblk',
@@ -452,7 +358,6 @@ void main() {
       expect(details['detectedOS'], 'Linux');
       expect(details['shrinkCandidatePartition'], '/dev/sda2');
       expect(details['shrinkCandidateFs'], 'btrfs');
-      expect((details['alongsideBlockers'] as List<dynamic>), isEmpty);
     });
   });
 }

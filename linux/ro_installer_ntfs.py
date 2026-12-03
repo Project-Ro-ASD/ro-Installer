@@ -1,12 +1,10 @@
 #!/usr/bin/python3 -I
-"""Private NTFS primitives. The CLI is read-only, never installation admission."""
+"""Private read-only NTFS primitives. The CLI is never installation admission."""
 import ctypes as c
-import datetime
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import resource
 import select
@@ -18,10 +16,7 @@ import sys
 import time
 
 LIBRARY = '/usr/lib64/libntfs-3g.so.89'
-BOUND_IO = '/usr/libexec/ro-installer-ntfs-bound-io.so'
-BOUND_ALIAS = '/proc/self/fd/ro-installer-ntfs-bound'
 MAX_BYTES = 8 * 1024**4
-RESIZE_TIMEOUT = 2 * 60 * 60
 RO_FORENSIC = 0x04000001
 sys.dont_write_bytecode = True
 FILLDIR = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_int, c.c_int64, c.c_uint64, c.c_uint)
@@ -249,39 +244,19 @@ class NativeNtfs:
                 raise ValueError('Read-only NTFS metadata close failed')
 
 
-def bound_io_environment(fd):
-    """Only a fixed root-owned adapter may bind the private no-action child."""
-    adapter = os.open(BOUND_IO, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    try:
-        info = os.fstat(adapter)
-        header = os.pread(adapter, 20, 0)
-        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o644
-                or info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
-                or len(header) != 20 or header[:7] != b'\x7fELF\x02\x01\x01'
-                or header[16:20] != b'\x03\x00\x3e\x00'):
-            raise ValueError('Untrusted NTFS descriptor adapter')
-    finally:
-        os.close(adapter)
-    return {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C',
-            'LD_PRELOAD': BOUND_IO, 'RO_INSTALLER_NTFS_BOUND_FD': str(fd)}
-
-
 def run_tool(kind, fd, *, target_bytes=None):
-    if kind == 'resize-target' and (type(target_bytes) is not int
+    if kind == 'trial' and (type(target_bytes) is not int
             or not 1048576 <= target_bytes <= MAX_BYTES or target_bytes % 1048576):
         raise ValueError('Invalid read-only NTFS target')
-    node = BOUND_ALIAS if kind == 'resize-target' else f'/proc/self/fd/{fd}'
-    environment = bound_io_environment(fd) if kind == 'resize-target' else {'PATH':'/usr/sbin:/usr/bin','LC_ALL':'C'}
+    node = f'/proc/self/fd/{fd}'
+    environment = {'PATH':'/usr/sbin:/usr/bin','LC_ALL':'C'}
     argv = {'signature': ('/usr/sbin/blkid', '-p', '-o', 'export', '--', node),
             'minimum': ('/usr/bin/ntfsresize', '--info', '--no-action', '-P', node),
             # Post-check only: allow the independently verified dirty bit for a
             # read-only allocation scan. Initial eligibility never uses force.
             'resized-minimum': ('/usr/bin/ntfsresize', '--info', '--no-action', '--force', '-P', node),
-            'resize-version': ('/usr/bin/ntfsresize', '--version'),
-            'resize-packages': ('/usr/bin/rpm', '-qf', '--qf', '%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}\n',
-                                '/usr/bin/ntfsresize', LIBRARY),
-            'resize-target': ('/usr/bin/ntfsresize', '--no-action', '-P', '--size', str(target_bytes), node)}[kind]
-    inherited = [] if kind in {'resize-version', 'resize-packages'} else [fd]
+            'trial': ('/usr/bin/ntfsresize', '--no-action', '-P', '--size', str(target_bytes), node)}[kind]
+    inherited = [fd]
     lease = os.environ.get('RO_INSTALLER_LEASE_FD')
     if lease is not None:
         if not re.fullmatch('[0-9]{1,6}', lease):
@@ -293,8 +268,8 @@ def run_tool(kind, fd, *, target_bytes=None):
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         close_fds=True, pass_fds=tuple(sorted(set(inherited))), env=environment)
     streams = [process.stdout, process.stderr]; output = bytearray(); total = 0
-    limit = 4096 if kind in {'signature', 'resize-version', 'resize-packages'} else 65536
-    deadline = time.monotonic() + (5 if kind == 'resize-packages' else 2 if kind in {'signature', 'resize-version'} else 90)
+    limit = 4096 if kind == 'signature' else 65536
+    deadline = time.monotonic() + (2 if kind == 'signature' else 90)
     try:
         while streams:
             remaining = deadline - time.monotonic()
@@ -315,158 +290,6 @@ def run_tool(kind, fd, *, target_bytes=None):
         process.wait(); process.stdout.close(); process.stderr.close()
 
 
-class NativeResizeError(RuntimeError):
-    def __init__(self, started, phase, cleanup_failed=False):
-        super().__init__('NTFS_RESIZE_FAILED')
-        self.started, self.phase, self.cleanup_failed = started, phase, cleanup_failed
-
-
-def _resize_group_members(leader):
-    members = []
-    for entry in Path('/proc').iterdir():
-        if not entry.name.isdigit() or int(entry.name) == leader: continue
-        try:
-            fields = (entry/'stat').read_text().rsplit(')', 1)[1].split()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        if int(fields[2]) == leader and fields[0] not in ('Z', 'X'):
-            members.append(int(entry.name))
-    return members
-
-
-def run_native_resize(fd, size, sector, target_bytes, lease_fd):
-    """Private write invocation, not admission or filesystem completion proof.
-
-    Caller owns namespace, trusted lease, identity and fresh target preparation.
-    Its post-resize check must pass before any GPT write. Regular descriptors
-    support isolated fixtures; production transaction admission is block-only.
-    """
-    owned = process = None
-    started, failed, cleanup_failed, phase = False, True, False, 'admission'
-    try:
-        if (type(fd) is not int or fd < 3 or type(size) is not int
-                or type(target_bytes) is not int or not 1048576 <= target_bytes < size <= MAX_BYTES
-                or type(sector) is not int or sector not in (512, 4096) or size % sector or target_bytes % 1048576
-                or type(lease_fd) is not int or lease_fd < 3 or lease_fd == fd
-                or os.environ.get('RO_INSTALLER_LEASE_FD') != str(lease_fd)
-                or not stat.S_ISREG(os.fstat(lease_fd).st_mode)):
-            raise ValueError('Invalid native resize binding')
-        owned = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
-        flags, info = fcntl.fcntl(owned, fcntl.F_GETFL), os.fstat(owned)
-        if flags & os.O_ACCMODE != os.O_RDWR or flags & (os.O_PATH | os.O_APPEND):
-            raise ValueError('Writable positional source required')
-        if stat.S_ISBLK(info.st_mode):
-            actual_size = struct.unpack('=Q', fcntl.ioctl(owned, 0x80081272, bytes(8)))[0]
-            actual_sector = struct.unpack('=I', fcntl.ioctl(owned, 0x1268, bytes(4)))[0]
-            if (actual_size, actual_sector) != (size, sector): raise ValueError('Source extent changed')
-        elif not stat.S_ISREG(info.st_mode) or info.st_size != size:
-            raise ValueError('Unsupported source descriptor')
-        qualify_resize_toolchain(run_tool('resize-version', None), run_tool('resize-packages', None))
-        environment = {**bound_io_environment(owned), 'RO_INSTALLER_LEASE_FD': str(lease_fd)}
-        argv = ('/usr/bin/ntfsresize', '-P', '--size', str(target_bytes), BOUND_ALIAS)
-        phase = 'native'
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            close_fds=True, pass_fds=(owned, lease_fd), env=environment, start_new_session=True)
-        started = True
-        try:
-            process.stdin.write(b'y\n')
-            process.stdin.close()
-        except BrokenPipeError:
-            pass  # Inspect the terminal status; refusal is never success.
-        streams, total, deadline = [process.stdout, process.stderr], 0, time.monotonic() + RESIZE_TIMEOUT
-        while streams:
-            remaining = deadline - time.monotonic()
-            ready = select.select(streams, [], [], max(0, remaining))[0]
-            if remaining <= 0 or not ready: raise ValueError('Native resize deadline')
-            for stream in ready:
-                chunk = os.read(stream.fileno(), 4096); total += len(chunk)
-                if total > 65536: raise ValueError('Native resize output limit')
-                if not chunk: streams.remove(stream)
-        while True:
-            status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-            if status is not None: break
-            if time.monotonic() >= deadline: raise ValueError('Native resize exit deadline')
-            time.sleep(0.01)
-        if (status.si_code != os.CLD_EXITED or status.si_status != 0 or _resize_group_members(process.pid)):
-            raise ValueError('Native resize did not finish alone successfully')
-        failed = False
-    except Exception:
-        failed = True
-    finally:
-        if process is not None:
-            # Keep the leader PID reserved until the owned group has stopped.
-            try:
-                try: os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError: pass
-                if _resize_group_members(process.pid): cleanup_failed = True
-            except Exception:
-                cleanup_failed = True
-            try: process.wait(timeout=1)
-            except subprocess.TimeoutExpired: cleanup_failed = True  # Survivor retains the lease.
-            except Exception: cleanup_failed = True
-            for stream in (process.stdin, process.stdout, process.stderr):
-                try: stream.close()
-                except Exception: cleanup_failed = True
-        if cleanup_failed:
-            if not failed: phase = 'cleanup'
-            failed = True
-        if not failed:
-            phase = 'flush'
-            try: os.fsync(owned)
-            except Exception: failed = True
-        if owned is not None:
-            try: os.close(owned)
-            except OSError:
-                if not failed: phase = 'cleanup'
-                cleanup_failed, failed = True, True
-    if failed: raise NativeResizeError(started, phase, cleanup_failed) from None
-    return True
-
-
-def qualify_resize_toolchain(version_output, package_output):
-    """Compatibility gate for future writes, not package integrity attestation."""
-    if len(version_output) > 4096 or len(package_output) > 4096 or b'\0' in version_output + package_output:
-        raise ValueError('Invalid NTFS toolchain output')
-    def release(value):
-        if not re.fullmatch(r'[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}', value):
-            raise ValueError('Unrecognized NTFS release')
-        try:
-            return datetime.date(*(int(part) for part in value.split('.')))
-        except ValueError:
-            raise ValueError('Invalid NTFS release date') from None
-    lines = version_output.decode('utf-8', errors='strict').splitlines()
-    match = re.fullmatch(r'ntfsresize v([0-9.]+) \(libntfs-3g\)', lines[0] if lines else '')
-    if match is None or sum(line.startswith('ntfsresize v') for line in lines) != 1:
-        raise ValueError('Unrecognized NTFS resize version')
-    version = release(match[1])
-    if version < datetime.date(2026, 9, 28):
-        raise ValueError('Unsupported NTFS resize release')
-    packages = {}
-    for line in package_output.decode('ascii', errors='strict').splitlines():
-        fields = line.split('|')
-        if (len(fields) != 5 or fields[0] not in {'ntfsprogs', 'ntfs-3g-libs'} or fields[0] in packages
-                or not re.fullmatch(r'0|[1-9][0-9]{0,7}', fields[1])
-                or not re.fullmatch(r'[0-9][A-Za-z0-9._+~^\-]{0,63}', fields[3]) or fields[4] != 'x86_64'
-                or release(fields[2]) != version):
-            raise ValueError('Mismatched NTFS dependency package')
-        packages[fields[0]] = fields[1:]
-    if set(packages) != {'ntfsprogs', 'ntfs-3g-libs'} or packages['ntfsprogs'] != packages['ntfs-3g-libs']:
-        raise ValueError('NTFS dependencies must have matching EVR and architecture')
-    epoch, name, revision, arch = packages['ntfsprogs']
-    return {'version': name, 'epoch': int(epoch), 'release': revision, 'arch': arch}
-
-
-class ResizeToolchainError(ValueError):
-    pass
-
-
-def qualified_resize_toolchain():
-    try:
-        return qualify_resize_toolchain(run_tool('resize-version', None), run_tool('resize-packages', None))
-    except Exception:
-        raise ResizeToolchainError('NTFS_TOOLS_UNSUPPORTED') from None
-
-
 def validate_resize_target_test(raw, inspection, target_bytes, sector):
     if len(raw) > 65536 or b'\0' in raw:
         raise ValueError('Invalid NTFS target test output')
@@ -483,45 +306,6 @@ def validate_resize_target_test(raw, inspection, target_bytes, sector):
             or cluster != inspection['clusterBytes'] or target != ((target_bytes-sector)//cluster)*cluster+sector
             or len(re.findall(r'^The read-only test run ended successfully\.$', text, re.M)) != 1):
         raise ValueError('NTFS target test does not match preparation')
-
-
-def _prepare_resize_evidence(fd, size, sector, target_bytes, expected_fingerprint):
-    """Read-only implementation; caller owns identity, exclusion and lease.
-
-    Return inspection and exact-target evidence from the same checked pass.
-    Preparation grants no resize authority and must be regenerated at mutation.
-    """
-    if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
-            or type(size) is not int or not 1048576 <= size <= MAX_BYTES or sector not in (512, 4096)
-            or type(target_bytes) is not int or not 40*1024**3 <= target_bytes < size or target_bytes % 1048576
-            or not isinstance(expected_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', expected_fingerprint)):
-        raise ValueError('Invalid NTFS target preparation')
-    toolchain = qualified_resize_toolchain()
-    inspection = inspect_fd(fd, size, sector)
-    if (inspection['inspectionFingerprint'] != expected_fingerprint
-            or target_bytes < inspection['minimumBytes'] + 1024**3):
-        raise ValueError('Stale or insufficient NTFS target capacity')
-    before = boot_sector(fd, size, sector); native = NativeNtfs(); metadata = native.metadata(fd)
-    validate_resize_target_test(run_tool('resize-target', fd, target_bytes=target_bytes), inspection, target_bytes, sector)
-    if (boot_sector(fd, size, sector) != before or native.metadata(fd) != metadata or inspect_fd(fd, size, sector) != inspection
-            or qualified_resize_toolchain() != toolchain):
-        raise ValueError('NTFS source or toolchain changed during preparation')
-    result = {'schemaVersion': 1, 'deviceBytes': size, 'targetBytes': target_bytes,
-              'inspectionFingerprint': expected_fingerprint, 'toolchain': toolchain}
-    digest = hashlib.sha256(b'ro-ntfs-target-preparation-v1\0' + before[0] + metadata
-                            + json.dumps(result, sort_keys=True).encode())
-    return {'inspection': inspection,
-            'preparation': {**result, 'preparationFingerprint': digest.hexdigest()}}
-
-
-def prepare_resize_target(fd, size, sector, target_bytes, expected_fingerprint):
-    """Private exact-target preparation, unchanged evidence/fingerprint contract."""
-    return _prepare_resize_evidence(fd, size, sector, target_bytes, expected_fingerprint)['preparation']
-
-
-def prepare_resize_evidence(fd, size, sector, target_bytes, expected_fingerprint):
-    """Read-only preparation plus its inspection, without another minimum scan."""
-    return _prepare_resize_evidence(fd, size, sector, target_bytes, expected_fingerprint)
 
 
 def _info_fields(raw):
@@ -610,30 +394,23 @@ def restrict_limit(kind, maximum):
 
 
 def main():
-    armed, preparing = False, False
+    armed = False
     try:
         if os.geteuid() != 0: return 2
         if len(sys.argv) == 5 and sys.argv[1] == '--check-fd':
             fd, size, sector = (int(v) for v in sys.argv[2:])
-        elif len(sys.argv) == 7 and sys.argv[1] == '--prepare-fd':
-            fd, size, sector, target = (int(v) for v in sys.argv[2:6])
-            fingerprint, preparing = sys.argv[6], True
         else: return 2
         if fd < 3 or not stat.S_ISBLK(os.fstat(fd).st_mode): return 2
         restrict_limit(resource.RLIMIT_CORE, 0)
         restrict_limit(resource.RLIMIT_AS, 1024**3)
-        restrict_limit(resource.RLIMIT_CPU, 360 if preparing else 120)
-        signal.alarm(360 if preparing else 120)
+        restrict_limit(resource.RLIMIT_CPU, 120)
+        signal.alarm(120)
         armed = True
-        result = (prepare_resize_evidence(fd, size, sector, target, fingerprint)
-                  if preparing else inspect_fd(fd, size, sector))
+        result = inspect_fd(fd, size, sector)
         raw = json.dumps(result, separators=(',', ':'))
-        if len(raw.encode()) > (2047 if preparing else 1023): return 2
+        if len(raw.encode()) > 1023: return 2
         sys.stdout.write(raw + '\n')
         return 0
-    except ResizeToolchainError:
-        if preparing: sys.stdout.write('{"error":"NTFS_TOOLS_UNSUPPORTED"}\n')
-        return 2
     except Exception:
         return 2
     finally:

@@ -17,9 +17,6 @@ class DiskService {
   // EFI System Partition GPT Type UUID (Standart)
   static const String _efiPartTypeUUID = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b';
   static const List<String> _supportedShrinkFs = ['ntfs', 'btrfs'];
-  static const int _minAlongsideLinuxBytes = 40 * 1024 * 1024 * 1024;
-  static const int _minSourcePartitionBytes = 40 * 1024 * 1024 * 1024;
-  static const int _sourcePartitionExtraMarginBytes = 10 * 1024 * 1024 * 1024;
 
   Future<discovery.DiskDiscoveryResult> discoverDisks() =>
       discovery.discoverDisks(_commandRunner);
@@ -47,15 +44,11 @@ class DiskService {
     int totalDiskBytes = 0;
     int sectorSize = 512;
     int largestFreeContiguousBytes = 0;
-    int alongsideMaxLinuxBytes = 0;
     String bootMode = 'unknown';
     String partitionTable = 'unknown';
     String shrinkCandidatePartition = '';
     String shrinkCandidateFs = '';
     int shrinkCandidateSizeBytes = 0;
-    int gapAfterShrinkCandidateBytes = 0;
-    bool bitlockerDetected = false;
-    final alongsideBlockers = <String>[];
     final unsupportedStorageBlockers = <String>{};
     final unsupportedStorageDetails = <String>[];
     final partitions = <Map<String, dynamic>>[];
@@ -121,9 +114,6 @@ class DiskService {
                     : null;
                 final blkidType = await _readBlkidType(partPath);
                 final normalizedFs = blkidType.isNotEmpty ? blkidType : fsType;
-                if (normalizedFs == 'bitlocker') {
-                  bitlockerDetected = true;
-                }
 
                 bool isMountedAsLive = false;
                 if (child.containsKey('mountpoints') &&
@@ -206,28 +196,10 @@ class DiskService {
     }
 
     final shrinkCandidate = _pickShrinkCandidate(partitions, detectedOS);
-    String? shrinkSafetyIssue;
-    bool canShrinkCandidateBeUsed = false;
     if (shrinkCandidate != null) {
       shrinkCandidatePartition = shrinkCandidate['path'] as String;
       shrinkCandidateFs = shrinkCandidate['fsType'] as String;
       shrinkCandidateSizeBytes = shrinkCandidate['sizeBytes'] as int;
-      final candidateType = shrinkCandidate['fsType'] as String;
-      final candidatePath = shrinkCandidate['path'] as String;
-
-      if (candidateType == 'bitlocker') {
-        shrinkSafetyIssue = 'bitlocker_enabled';
-      } else if (candidateType == 'ntfs') {
-        shrinkSafetyIssue = await _checkNtfsSafety(candidatePath);
-      } else if (candidateType == 'btrfs') {
-        if (!await _hasCommand('btrfs')) {
-          shrinkSafetyIssue = 'btrfs_resize_tool_missing';
-        }
-      }
-
-      if (shrinkSafetyIssue == null || shrinkSafetyIssue == 'ntfs_dirty') {
-        canShrinkCandidateBeUsed = true;
-      }
     }
 
     largestFreeContiguousBytes = _computeLargestFreeContiguousBytes(
@@ -236,57 +208,6 @@ class DiskService {
       sectorSize,
       partitionTable,
     );
-    if (shrinkCandidate != null && canShrinkCandidateBeUsed) {
-      gapAfterShrinkCandidateBytes = _computeGapAfterCandidateBytes(
-        partitions,
-        shrinkCandidate['path'] as String,
-        totalDiskBytes,
-        sectorSize,
-        partitionTable,
-      );
-      final candidateSizeBytes = shrinkCandidate['sizeBytes'] as int;
-      final shrinkableBytes =
-          candidateSizeBytes - _minimumSourcePartitionBytes(candidateSizeBytes);
-      alongsideMaxLinuxBytes =
-          gapAfterShrinkCandidateBytes +
-          (shrinkableBytes > 0 ? shrinkableBytes : 0);
-    }
-    if (largestFreeContiguousBytes > alongsideMaxLinuxBytes) {
-      alongsideMaxLinuxBytes = largestFreeContiguousBytes;
-    }
-
-    if (bootMode != 'uefi') {
-      alongsideBlockers.add('boot_mode_not_uefi');
-    }
-    if (partitionTable != 'gpt') {
-      alongsideBlockers.add('partition_table_not_gpt');
-    }
-    if (!hasExistingOS) {
-      alongsideBlockers.add('no_existing_os');
-    }
-    if (!hasEfiPartition) {
-      alongsideBlockers.add('missing_efi');
-    }
-    if (bitlockerDetected) {
-      alongsideBlockers.add('bitlocker_enabled');
-    }
-    if (unsupportedStorageBlockers.isNotEmpty) {
-      alongsideBlockers.add('unsupported_storage_topology');
-    }
-    if (shrinkSafetyIssue == 'ntfs_dirty') {
-      alongsideBlockers.add('ntfs_dirty');
-    }
-    if (alongsideMaxLinuxBytes < _minAlongsideLinuxBytes) {
-      if (shrinkCandidate == null &&
-          largestFreeContiguousBytes < _minAlongsideLinuxBytes) {
-        alongsideBlockers.add('no_shrink_candidate');
-      }
-      if (shrinkSafetyIssue != null && shrinkSafetyIssue != 'ntfs_dirty') {
-        alongsideBlockers.add(shrinkSafetyIssue);
-      } else {
-        alongsideBlockers.add('alongside_minimum_not_met');
-      }
-    }
 
     return {
       'hasExistingOS': hasExistingOS,
@@ -300,8 +221,6 @@ class DiskService {
       'shrinkCandidatePartition': shrinkCandidatePartition,
       'shrinkCandidateFs': shrinkCandidateFs,
       'shrinkCandidateSizeBytes': shrinkCandidateSizeBytes,
-      'alongsideMaxLinuxSizeBytes': alongsideMaxLinuxBytes,
-      'alongsideBlockers': alongsideBlockers,
       'unsupportedStorageBlockers': unsupportedStorageBlockers.toList()..sort(),
       'unsupportedStorageDetails': unsupportedStorageDetails,
     };
@@ -313,14 +232,6 @@ class DiskService {
       '/sys/firmware/efi',
     ]);
     return result.exitCode == 0 ? 'uefi' : 'bios';
-  }
-
-  Future<bool> _hasCommand(String command) async {
-    final result = await _commandRunner.run('sh', [
-      '-c',
-      'command -v $command >/dev/null 2>&1',
-    ]);
-    return result.started && result.exitCode == 0;
   }
 
   Future<String> _readBlkidType(String device) async {
@@ -386,38 +297,6 @@ class DiskService {
     return candidates.first;
   }
 
-  Future<String?> _checkNtfsSafety(String device) async {
-    if (!await _hasCommand('ntfsresize')) {
-      return 'ntfs_resize_tool_missing';
-    }
-
-    final result = await _commandRunner.run('ntfsresize', [
-      '--info',
-      '--force',
-      device,
-    ]);
-    final text = '${result.stdout}\n${result.stderr}'.toLowerCase();
-
-    if (text.contains('bitlocker')) {
-      return 'bitlocker_enabled';
-    }
-    if (text.contains('hibernat') ||
-        text.contains('fast restart') ||
-        text.contains('fast startup') ||
-        text.contains('resume and shutdown windows fully')) {
-      return 'ntfs_hibernated_or_fast_startup';
-    }
-    if (text.contains('dirty') ||
-        text.contains('inconsistent') ||
-        text.contains('chkdsk')) {
-      return 'ntfs_dirty';
-    }
-    if (result.exitCode != 0) {
-      return 'ntfs_check_failed';
-    }
-    return null;
-  }
-
   int _computeLargestFreeContiguousBytes(
     List<Map<String, dynamic>> partitions,
     int totalDiskBytes,
@@ -479,58 +358,4 @@ class DiskService {
     return largest * sectorSize;
   }
 
-  int _computeGapAfterCandidateBytes(
-    List<Map<String, dynamic>> partitions,
-    String candidatePath,
-    int totalDiskBytes,
-    int sectorSize,
-    String partitionTable,
-  ) {
-    if (sectorSize <= 0 || totalDiskBytes <= 0) {
-      return 0;
-    }
-
-    final sorted =
-        partitions
-            .where(
-              (part) => part['startSector'] is int && part['endSector'] is int,
-            )
-            .cast<Map<String, dynamic>>()
-            .toList()
-          ..sort(
-            (a, b) =>
-                (a['startSector'] as int).compareTo(b['startSector'] as int),
-          );
-
-    if (sorted.isEmpty) {
-      return 0;
-    }
-
-    final index = sorted.indexWhere((part) => part['path'] == candidatePath);
-    if (index == -1) {
-      return 0;
-    }
-
-    final totalSectors = totalDiskBytes ~/ sectorSize;
-    final lastUsable = partitionTable == 'gpt'
-        ? totalSectors - 34
-        : totalSectors - 1;
-    final candidateEnd = sorted[index]['endSector'] as int;
-    final nextStart = index < sorted.length - 1
-        ? sorted[index + 1]['startSector'] as int
-        : lastUsable + 1;
-    final gapSectors = nextStart - candidateEnd - 1;
-    if (gapSectors <= 0) {
-      return 0;
-    }
-    return gapSectors * sectorSize;
-  }
-
-  int _minimumSourcePartitionBytes(int currentSizeBytes) {
-    final percentReserve = (currentSizeBytes * 0.10).round();
-    final baseReserve = percentReserve > _minSourcePartitionBytes
-        ? percentReserve
-        : _minSourcePartitionBytes;
-    return baseReserve + _sourcePartitionExtraMarginBytes;
-  }
 }
