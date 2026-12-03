@@ -441,11 +441,12 @@ def run_replace(args, out, helper, fingerprint):
     plan = validated.get('plan')
     if not isinstance(plan, dict) or not isinstance(plan.get('leftovers'), list):
         raise DriverError('PROTOCOL_ERROR', 'replace plan')
-    got = {item.get('directory'): item.get('action') for item in plan['leftovers']}
+    # One row per system folder on the ESP; folder names compare without case (FAT).
+    got = {str(item.get('directory')).lower(): item.get('action') for item in plan['leftovers']}
     out.line('REPLACE_PLAN %s' % json.dumps({'esp': plan.get('esp'), 'boot': plan.get('boot'), 'root': plan.get('root'),
                                               'replacedContent': plan.get('replacedContent'),
                                               'leftovers': plan['leftovers']}, sort_keys=True, separators=(',', ':')))
-    want = parse_expect_leftovers(args.expect_leftover)
+    want = {name.lower(): action for name, action in parse_expect_leftovers(args.expect_leftover).items()}
     if got != want:
         raise DriverError('UNEXPECTED_LEFTOVERS', 'got %s want %s' % (json.dumps(got, sort_keys=True),
                                                                     json.dumps(want, sort_keys=True)))

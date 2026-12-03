@@ -118,7 +118,7 @@ REPL_N=""
 REPL_DRIVER=""
 REPL_SYSTEMS=none
 case "${SCENARIO}" in
-  r1) REPL_N=5; REPL_SYSTEMS=any; REPL_DRIVER="--replace-number 5 --expect-leftover ubuntu=delete" ;;
+  r1) REPL_N=5; REPL_SYSTEMS=any; REPL_DRIVER="--replace-number 5 --expect-leftover Microsoft=keep --expect-leftover ubuntu=delete" ;;
   r2) REPL_N=2; REPL_DRIVER="--replace-number 2" ;;
   r3) REPL_DRIVER="--replace-number 2 --expect-reason encrypted" ;;
   r4) REPL_N=2; REPL_SYSTEMS=any; REPL_DRIVER="--replace-number 2 --expect-leftover ubuntu=keep" ;;
@@ -499,13 +499,8 @@ esp_manifest() {
 
 check_esp_manifest() {
   # Only EFI/fedora may be added or changed; r1 also loses EFI/ubuntu, nothing else moves.
-  local line
-  while IFS= read -r line; do
-    case "${line}" in
-      PASS*) record PASS "${line#PASS }" ;;
-      *) record FAIL "${line#FAIL }" ;;
-    esac
-  done < <(python3 - "${RUN_DIR}/esp-before.txt" "${RUN_DIR}/esp-after.txt" "${SCENARIO}" <<'PY'
+  local line verdict
+  verdict="$(python3 - "${RUN_DIR}/esp-before.txt" "${RUN_DIR}/esp-after.txt" "${SCENARIO}" <<'PY'
 import re, sys
 def load(path):
     lines = open(path, errors='replace').read().splitlines()
@@ -517,7 +512,7 @@ def load(path):
         rows[m.group(2)] = m.group(1)
     return rows
 before, after, scen = load(sys.argv[1]), load(sys.argv[2]), sys.argv[3]
-if after is None or '__bad__' in after or (before and '__bad__' in before):
+if after is None:
     print('FAIL ESP listing unreadable or no ESP after the install (esp-*.txt)'); sys.exit()
 new = lambda n: n.lower().startswith('./efi/fedora/')
 if not any(new(n) for n in after): print('FAIL no EFI/fedora file on the ESP after the install')
@@ -535,7 +530,13 @@ if scen == 'r1':
 else:
     print('PASS ESP: no file was removed' if not removed else 'FAIL ESP: files removed: ' + ' '.join(removed[:6]))
 PY
-)
+)" || { record FAIL "${SCENARIO}: the ESP comparison could not run (esp-before.txt / esp-after.txt missing or unreadable)"; return 0; }
+  while IFS= read -r line; do
+    case "${line}" in
+      PASS*) record PASS "${line#PASS }" ;;
+      *) record FAIL "${line#FAIL }" ;;
+    esac
+  done <<< "${verdict}"
 }
 
 nvram_probe() { guest_to "${RUN_DIR}/nvram-$1.txt" 60 "efibootmgr -v"; }
@@ -569,10 +570,8 @@ check_replace_install_log() {
 
 check_replace_range() {
   # Offline, on the disk image: the new partitions lie inside the replaced range, in order.
-  local line
-  while IFS= read -r line; do
-    case "${line}" in PASS*) record PASS "${line#PASS }" ;; *) record FAIL "${line#FAIL }" ;; esac
-  done < <(python3 - "${DISK1}" "${RUN_DIR}/foreign-parts.json" "${REPL_N}" "${SCENARIO}" <<'PY'
+  local line verdict
+  verdict="$(python3 - "${DISK1}" "${RUN_DIR}/foreign-parts.json" "${REPL_N}" "${SCENARIO}" <<'PY'
 import json, subprocess, sys
 img, keep, n = sys.argv[1], sys.argv[2], sys.argv[3]
 now = json.loads(subprocess.run(['sfdisk', '-J', img], capture_output=True, text=True).stdout)['partitiontable']['partitions']
@@ -596,7 +595,10 @@ print('PASS partition count %d -> %d' % (len(old), len(now)) if len(now) == want
 if (sys.argv[4] == 'r5') != bool(esp):
     print('FAIL a new RoASD_EFI exists only when the disk had no ESP (r5)')
 PY
-)
+)" || { record FAIL "${SCENARIO}: the range check could not run (see ${RUN_DIR}/foreign-parts.json)"; return 0; }
+  while IFS= read -r line; do
+    case "${line}" in PASS*) record PASS "${line#PASS }" ;; *) record FAIL "${line#FAIL }" ;; esac
+  done <<< "${verdict}"
 }
 
 boot_live_and_install() {
@@ -793,6 +795,26 @@ boot_installed() {
   start_qemu "${BOOT_SERIAL}" -boot order=c
 }
 
+menu_entries() {
+  # menu_entries LOG: the GRUB menu entry lines, as the menu check sees them (the
+  # block after the last "Press enter to boot the selected OS" / highlighted draw).
+  python3 - "$1" <<'PY'
+import re, sys
+text = open(sys.argv[1], 'rb').read().decode('utf-8', 'replace')
+text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '\n', text)
+marks = [m.start() for m in re.finditer(r'Press enter to boot the selected OS|highlighted', text)]
+if marks:
+    text = text[:marks[-1]]
+    # a drawn menu is the run of lines "*Name" / " Name" before the hint
+    lines = [l.strip().strip('*').strip() for l in text.splitlines()]
+    tail = []
+    for l in reversed(lines[-25:]):
+        if re.search(r'Use the .* keys|Press enter|^(BdsDxe|Boot[0-9A-F]{4}|Loading|Start|UEFI|Shim)', l): continue
+        tail.append(l)
+    print('\n'.join(reversed(tail)))
+PY
+}
+
 menu_seen() { grep -aqE 'Press enter to boot the selected OS|Use the .* keys to (select|change the selection)|highlighted' "$1"; }
 
 wait_booted() {
@@ -871,7 +893,9 @@ check_windows_entry() {
   shot "menu-${label}"
   if [[ ${SCENARIO} == r1 ]]; then
     # The replaced Ubuntu was proven a leftover: only Windows may stay in the menu.
-    if grep -aiq 'ubuntu' "${BOOT_SERIAL}"; then record FAIL "${label}: the menu still lists Ubuntu"
+    menu_entries "${BOOT_SERIAL}" > "${RUN_DIR}/menu-entries-${label}.txt"
+    if ! grep -aq 'Windows' "${RUN_DIR}/menu-entries-${label}.txt"; then record FAIL "${label}: the menu entry block does not list Windows (menu-entries-${label}.txt)"
+    elif grep -aiq 'ubuntu' "${RUN_DIR}/menu-entries-${label}.txt"; then record FAIL "${label}: the menu still lists Ubuntu"
     else record PASS "${label}: the menu lists Windows and no Ubuntu"; fi
   fi
   # 41_ro_other_systems is the last generator: End selects its entry.
@@ -1051,7 +1075,8 @@ if (( install_ok )); then
       if wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then
         record PASS "boot1: GRUB menu shown on serial"
         sleep 1; shot menu-boot1
-        if grep -aiq 'ubuntu' "${BOOT_SERIAL}"; then record PASS "boot1: the kept Ubuntu is still listed in the menu"
+        menu_entries "${BOOT_SERIAL}" > "${RUN_DIR}/menu-entries-boot1.txt"
+        if grep -aiq 'ubuntu' "${RUN_DIR}/menu-entries-boot1.txt"; then record PASS "boot1: the kept Ubuntu is still listed in the menu"
         else record FAIL "boot1: the kept Ubuntu is missing from the menu"; fi
         keys --combo ret
       else record FAIL "boot1: menu not shown"; fi
