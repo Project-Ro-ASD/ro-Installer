@@ -613,6 +613,39 @@ print(json.dumps({"protocolVersion":1,"type":"progress","stage":2,"progress":0.2
         with mock.patch.object(helper, "BACKEND_TIMEOUT", 0.05):
             self.error("BACKEND_ERROR", self.run_stub, "import time; time.sleep(30)")
 
+    def test_authorized_watchdog_pauses_for_the_ntfs_write_and_never_sigkills(self):
+        # After authorization the session gets SIGTERM, not SIGKILL, and the
+        # deadline waits while the session marks a running NTFS write.
+        import threading, time
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td, "session-x", "ntfs-write")
+            marker.parent.mkdir()
+            got = Path(td, "sigterm")
+            body = self.ready + "import signal,time\n" + \
+                "signal.signal(signal.SIGTERM, lambda *_: (open(" + repr(str(got)) + ",'w').write('x'), sys.exit(9)))\n" + \
+                "open(" + repr(str(marker)) + ",'w').close()\n" + \
+                "time.sleep(30)\n"
+            remover = threading.Timer(1.2, lambda: marker.unlink(missing_ok=True))
+            remover.start()
+            started = time.monotonic()
+            try:
+                with mock.patch.object(helper, "BACKEND_TIMEOUT", 0.3), \
+                        mock.patch.object(helper, "LOCK_DIRECTORY", td):
+                    self.error("BACKEND_ERROR", self.run_stub, body)
+            finally:
+                remover.cancel()
+            self.assertGreater(time.monotonic() - started, 1.2)
+            self.assertTrue(got.exists())
+
+    def test_unauthorized_watchdog_still_kills_the_group(self):
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            got = Path(td, "sigterm")
+            body = "import signal\nsignal.signal(signal.SIGTERM, lambda *_: open(" + repr(str(got)) + ",'w').write('x'))\nimport time; time.sleep(30)"
+            with mock.patch.object(helper, "BACKEND_TIMEOUT", 0.1):
+                self.error("BACKEND_ERROR", self.run_stub, body)
+            self.assertFalse(got.exists())
+
     def test_backend_crash_stops_remaining_stage_children(self):
         with tempfile.TemporaryDirectory() as td:
             pidfile = Path(td, "child.pid")

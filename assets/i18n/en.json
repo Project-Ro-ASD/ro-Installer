@@ -539,5 +539,5 @@
   "replace_kept_roasd": "Old Ro-ASD partitions are kept: {list}",
   "shrink_do_not_power_off": "Do not turn off the computer; keep a laptop plugged in. The Windows partition is being shrunk.",
   "shrink_chkdsk_note": "Windows will check its disk once on the next start; this is normal.",
-  "shrink_failed_windows_intact": "Windows could not be shrunk. The partition table was not changed; Windows should start as before. Its file system may have been left slightly smaller than its partition, which is harmless. If Windows starts a disk check, let it finish."
+  "shrink_failed_windows_intact": "Windows could not be shrunk. The partition table was not changed, and after the failure the installer did not touch the Windows partition again. Its file system may have been left slightly smaller than the partition, which is harmless. If Windows starts a disk check, let it finish."
 }

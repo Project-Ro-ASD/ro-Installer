@@ -539,5 +539,5 @@
   "replace_kept_roasd": "Se conservan particiones antiguas de Ro-ASD: {list}",
   "shrink_do_not_power_off": "No apague el equipo; mantenga el portátil conectado a la corriente. Se está reduciendo la partición de Windows.",
   "shrink_chkdsk_note": "Windows comprobará su disco una vez en el próximo inicio; es normal.",
-  "shrink_failed_windows_intact": "No se pudo reducir Windows. La tabla de particiones no se modificó; Windows debería iniciar como antes. Su sistema de archivos puede haber quedado algo más pequeño que la partición, lo cual es inofensivo. Si Windows inicia una comprobación de disco, déjela terminar."
+  "shrink_failed_windows_intact": "No se pudo reducir Windows. La tabla de particiones no se modificó y, tras el fallo, el instalador no volvió a tocar la partición de Windows. Su sistema de archivos puede haber quedado algo más pequeño que la partición, lo cual es inofensivo. Si Windows inicia una comprobación de disco, déjela terminar."
 }

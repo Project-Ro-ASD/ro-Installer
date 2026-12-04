@@ -1622,6 +1622,31 @@ def stop_backend_group(process):
         pass
 
 
+def ntfs_write_running():
+    """The session marks a running NTFS write (ntfsresize) in its directory."""
+    try:return any(Path(LOCK_DIRECTORY).glob('session-*/ntfs-write'))
+    except OSError:return False
+
+
+def stop_authorized_backend(process):
+    """After authorization the session is asked to stop (SIGTERM): it ends the
+    engine, waits for a running NTFS write to finish by itself, sweeps the
+    rest and exits. It is waited for without a deadline; SIGKILL would leave
+    the write unsupervised."""
+    if process.poll() is None:
+        try:os.kill(process.pid, signal.SIGTERM)
+        except ProcessLookupError:pass
+        # Drain (and drop) its output meanwhile, so it never blocks on a pipe.
+        open_streams = [s for s in (process.stdout, process.stderr) if s is not None and not s.closed]
+        while process.poll() is None:
+            ready = select.select(open_streams, [], [], .5)[0] if open_streams else time.sleep(.5)
+            for stream in ready or ():
+                try:data = os.read(stream.fileno(), 65536)
+                except OSError:data = b''
+                if not data:open_streams.remove(stream)
+        process.wait()
+
+
 def backend_payload(request, confirmed):
     payload={"protocolVersion":1,"operation":request.operation,"disk":confirmed.path,"expectedDevice":request.expected_device}
     if request.ui_language is not None:payload['uiLanguage']=request.ui_language
@@ -1661,12 +1686,17 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     streams = [process.stdout, process.stderr]
     pending = bytearray()
     total = stderr_bytes = messages = 0
-    deadline = time.monotonic() + BACKEND_TIMEOUT
+    deadline = last = time.monotonic()
+    deadline += BACKEND_TIMEOUT
     try:
         process.stdin.write(encoded)
         process.stdin.flush()
         while streams:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            # The watchdog pauses while the session reports an NTFS write.
+            if authorized and ntfs_write_running():deadline += now - last
+            last = now
+            remaining = deadline - now
             ready = select.select(streams, [], [], max(0, min(remaining, 1)))[0]
             if remaining <= 0:
                 failure = HelperError("BACKEND_ERROR", "Privileged backend exceeded the installation deadline.")
@@ -1771,8 +1801,10 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
             # drain without forwarding and retain the lock until engine exit.
             if failure is not None and not authorized:
                 break
-        if failure is not None and not authorized or time.monotonic() >= deadline:
+        if failure is not None and not authorized:
             stop_backend_group(process)
+        elif time.monotonic() >= deadline:
+            stop_authorized_backend(process) if authorized else stop_backend_group(process)
         status = process.wait(timeout=max(1, deadline - time.monotonic()))
         if failure is not None:
             raise failure
@@ -1786,6 +1818,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     finally:
         # A crashed engine must not leave a formatting/copy grandchild running
         # after the installation lock is released. Success has no live children.
+        if authorized:stop_authorized_backend(process)
         stop_backend_group(process)
         process.wait()
         for stream in (process.stdin, process.stdout, process.stderr):

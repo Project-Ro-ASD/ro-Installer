@@ -191,8 +191,8 @@ Future<StageResult?> _shrinkSourcePartition(
     return StageResult.fail(
       ctx.t(
         'shrink_failed_windows_intact',
-        'Windows küçültülemedi. Bölüm tablosu değiştirilmedi; Windows '
-            'eskisi gibi açılmalıdır.',
+        'Windows küçültülemedi. Bölüm tablosu değiştirilmedi ve hatadan '
+            'sonra kurulum programı Windows bölümüne bir daha dokunmadı.',
       ),
       code: 'SHRINK_FAILED',
     );
@@ -202,10 +202,14 @@ Future<StageResult?> _shrinkSourcePartition(
     return refuse('küçültülecek bölüm aygıtı geçersiz');
   }
   // The helper resolved N's kernel node; it must still be a block device.
-  final isBlock = await ctx.commandRunner.run('test', [
-    '-b',
-    node,
-  ], timeout: const Duration(seconds: 10));
+  // Mock mode simulates this check like every other command; the write
+  // below is mocked too, so a mock install never reaches the device.
+  final isBlock = await ctx.commandRunner.run(
+    'test',
+    ['-b', node],
+    isMock: ctx.isMock,
+    timeout: const Duration(seconds: 10),
+  );
   if (!isBlock.started || isBlock.exitCode != 0) {
     return refuse('$node bir blok aygıtı değil');
   }

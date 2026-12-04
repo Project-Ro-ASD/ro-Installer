@@ -539,5 +539,5 @@
   "replace_kept_roasd": "Le vecchie partizioni Ro-ASD restano: {list}",
   "shrink_do_not_power_off": "Non spegnere il computer; tieni il portatile collegato alla corrente. La partizione di Windows viene ridotta.",
   "shrink_chkdsk_note": "Al prossimo avvio Windows controllerà il disco una volta; è normale.",
-  "shrink_failed_windows_intact": "Impossibile ridurre Windows. La tabella delle partizioni non è stata modificata; Windows dovrebbe avviarsi come prima. Il suo file system potrebbe essere rimasto un po' più piccolo della partizione, il che è innocuo. Se Windows avvia un controllo del disco, lascialo terminare."
+  "shrink_failed_windows_intact": "Impossibile ridurre Windows. La tabella delle partizioni non è stata modificata e, dopo l'errore, il programma di installazione non ha più toccato la partizione di Windows. Il suo file system potrebbe essere rimasto un po' più piccolo della partizione, il che è innocuo. Se Windows avvia un controllo del disco, lascialo terminare."
 }

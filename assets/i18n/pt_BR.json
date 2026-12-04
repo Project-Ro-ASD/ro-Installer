@@ -539,5 +539,5 @@
   "replace_kept_roasd": "As partições antigas do Ro-ASD são mantidas: {list}",
   "shrink_do_not_power_off": "Não desligue o computador; mantenha o notebook na tomada. A partição do Windows está sendo reduzida.",
   "shrink_chkdsk_note": "O Windows verificará o disco uma vez na próxima inicialização; isso é normal.",
-  "shrink_failed_windows_intact": "Não foi possível reduzir o Windows. A tabela de partições não foi alterada; o Windows deve iniciar como antes. O sistema de arquivos pode ter ficado um pouco menor que a partição, o que é inofensivo. Se o Windows iniciar uma verificação de disco, deixe-a terminar."
+  "shrink_failed_windows_intact": "Não foi possível reduzir o Windows. A tabela de partições não foi alterada e, após a falha, o instalador não mexeu mais na partição do Windows. O sistema de arquivos pode ter ficado um pouco menor que a partição, o que é inofensivo. Se o Windows iniciar uma verificação de disco, deixe-a terminar."
 }

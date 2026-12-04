@@ -539,5 +539,5 @@
   "replace_kept_roasd": "Eski Ro-ASD bölümleri kalıyor: {list}",
   "shrink_do_not_power_off": "Bilgisayarı kapatmayın; dizüstü bilgisayarı şarja takılı tutun. Windows bölümü küçültülüyor.",
   "shrink_chkdsk_note": "Windows bir sonraki açılışta diskini bir kez denetleyecek; bu normaldir.",
-  "shrink_failed_windows_intact": "Windows küçültülemedi. Bölüm tablosu değiştirilmedi; Windows eskisi gibi açılmalıdır. Dosya sistemi bölümünden biraz küçük kalmış olabilir, bu zararsızdır. Windows disk denetimi başlatırsa bitmesini bekleyin."
+  "shrink_failed_windows_intact": "Windows küçültülemedi. Bölüm tablosu değiştirilmedi ve hatadan sonra kurulum programı Windows bölümüne bir daha dokunmadı. Dosya sistemi bölümünden biraz küçük kalmış olabilir; bu zararsızdır. Windows disk denetimi başlatırsa bitmesini bekleyin."
 }
