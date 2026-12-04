@@ -99,7 +99,9 @@ const _schemaJson = r'''
     "STAGE_9_FAILED",
     "OBSERVATION_INCOMPLETE",
     "COMMAND_OUTPUT_LIMIT",
-    "SHRINK_FAILED"
+    "SHRINK_REFUSED",
+    "SHRINK_INCOMPLETE",
+    "SHRINK_TABLE_FAILED"
   ],
   "limits": {
     "eventBytes": 1024,
@@ -262,7 +264,9 @@ const _schemaJson = r'''
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ]
@@ -318,7 +322,9 @@ const _schemaJson = r'''
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ],
@@ -529,7 +535,9 @@ const _schemaJson = r'''
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ]
@@ -651,7 +659,9 @@ const _schemaJson = r'''
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ],
@@ -764,7 +774,9 @@ const _schemaJson = r'''
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ],

@@ -150,7 +150,12 @@ void main() {
     },
   );
 
-  for (final primary in ['SHRINK_FAILED', 'STAGE_2_FAILED']) {
+  const shrinkTexts = {
+    'SHRINK_REFUSED': 'shrink_refused_windows_unchanged',
+    'SHRINK_INCOMPLETE': 'shrink_incomplete_table_unchanged',
+    'SHRINK_TABLE_FAILED': 'shrink_incomplete_table_entry',
+  };
+  for (final primary in [...shrinkTexts.keys, 'STAGE_2_FAILED']) {
     testWidgets('a $primary install ends with the matching message', (
       tester,
     ) async {
@@ -182,10 +187,13 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(exported, isTrue);
       expect(find.text(state.t('install_badge_failure')), findsOneWidget);
-      expect(
-        find.text(state.t('shrink_failed_windows_intact')),
-        primary == 'SHRINK_FAILED' ? findsOneWidget : findsNothing,
-      );
+      // Exactly the text of this failure, never another shrink text.
+      for (final entry in shrinkTexts.entries) {
+        expect(
+          find.text(state.t(entry.value)),
+          entry.key == primary ? findsOneWidget : findsNothing,
+        );
+      }
       // A finished install never holds the window.
       expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
       expect(tester.takeException(), isNull);

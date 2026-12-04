@@ -9,7 +9,7 @@ class StageResult {
   final String message;
 
   /// A failure with its own primary error instead of `STAGE_<n>_FAILED`
-  /// (observability catalogue only), e.g. SHRINK_FAILED.
+  /// (observability catalogue only), e.g. SHRINK_REFUSED.
   final String? code;
 
   /// Başarılı sonuç oluşturur.

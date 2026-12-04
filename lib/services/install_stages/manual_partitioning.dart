@@ -180,21 +180,42 @@ Future<StageResult?> _removeReplacedPartition(
 /// fingerprint, runs a bounded trial, then ntfsresize to completion. No
 /// timeout and no kill here. Anything but the exact success answer fails the
 /// install with the partition table untouched.
+///
+/// Each failure says only what holds. SHRINK_REFUSED: nothing was written
+/// (refused before the write: no CLI started, or the CLI reported a refusal
+/// it raises before ntfsresize runs). SHRINK_INCOMPLETE: the file system may
+/// already be smaller (resize_failed, a lost or unreadable CLI answer, any
+/// answer that is not the exact success, or a resumed plan, whose volume an
+/// earlier run already shrank). SHRINK_TABLE_FAILED: the volume was shrunk
+/// but sfdisk -N failed, so only N's end may have moved.
 Future<StageResult?> _shrinkSourcePartition(
   StageContext ctx,
   ApprovedManualPlan approved,
 ) async {
   final shrunk = approved.shrink!.shrunk;
   final node = approved.shrinkDevice;
-  StageResult refuse(String detail) {
-    ctx.log('Windows küçültme adımı durdu: $detail');
+  StageResult incomplete(String detail) {
+    ctx.log('Windows küçültmesi tamamlanmadı: $detail');
     return StageResult.fail(
       ctx.t(
-        'shrink_failed_windows_intact',
-        'Windows küçültülemedi. Bölüm tablosu değiştirilmedi ve hatadan '
-            'sonra kurulum programı Windows bölümüne bir daha dokunmadı.',
+        'shrink_incomplete_table_unchanged',
+        'Windows dosya sistemi bölümünün içinde zaten küçültülmüş olabilir; '
+            'bölüm tablosu değiştirilmedi.',
       ),
-      code: 'SHRINK_FAILED',
+      code: 'SHRINK_INCOMPLETE',
+    );
+  }
+
+  StageResult refuse(String detail) {
+    // A resumed plan's volume was already shrunk by an earlier run.
+    if (shrunk.resume) return incomplete(detail);
+    ctx.log('Windows küçültme adımı reddedildi: $detail');
+    return StageResult.fail(
+      ctx.t(
+        'shrink_refused_windows_unchanged',
+        'Windows değiştirilmedi; bölüm tablosu değiştirilmedi.',
+      ),
+      code: 'SHRINK_REFUSED',
     );
   }
 
@@ -213,6 +234,8 @@ Future<StageResult?> _shrinkSourcePartition(
   if (!isBlock.started || isBlock.exitCode != 0) {
     return refuse('$node bir blok aygıtı değil');
   }
+  // null: the CLI never started (nothing written); `{}`: it ran but its
+  // answer is lost or unreadable (a resize may have run).
   Future<Map<String, dynamic>?> action() async {
     final result = await ctx.commandRunner.run(
       '/usr/bin/python3',
@@ -227,15 +250,14 @@ Future<StageResult?> _shrinkSourcePartition(
       isMock: ctx.isMock,
       // No timeout: the real ntfsresize must never be stopped half way.
     );
-    if (!result.started ||
-        result.exitCode != 0 ||
-        utf8.encode(result.stdout).length > 1024) {
-      return null;
+    if (!result.started) return null;
+    if (result.exitCode != 0 || utf8.encode(result.stdout).length > 1024) {
+      return const {};
     }
     try {
       return decodeProtocolObject(result.stdout.trim(), limit: 1024);
     } catch (_) {
-      return null;
+      return const {};
     }
   }
 
@@ -245,14 +267,27 @@ Future<StageResult?> _shrinkSourcePartition(
       : await observation.span(
           'partition.ntfsShrink',
           action,
-          success: (v) => v != null && !v.containsKey('refusal'),
+          success: (v) =>
+              v != null && v.isNotEmpty && !v.containsKey('refusal'),
         );
-  if (value == null) return refuse('küçültme aracı başarısız oldu');
+  if (value == null) return refuse('küçültme aracı başlatılamadı');
+  if (value.isEmpty) return incomplete('küçültme aracının yanıtı alınamadı');
   if (exactFields(value, {'refusal'})) {
     final reason = value['refusal'];
-    return refuse(
-      'reddedildi (${reason is String && RegExp(r'^[a-z_]{1,32}$').hasMatch(reason) ? reason : '?'})',
-    );
+    final safe = reason is String && RegExp(r'^[a-z_]{1,32}$').hasMatch(reason)
+        ? reason
+        : '?';
+    // Raised by the CLI before ntfsresize runs.
+    const beforeWrite = {
+      'hibernated',
+      'dirty',
+      'unreadable',
+      'changed',
+      'trial_failed',
+    };
+    return beforeWrite.contains(reason)
+        ? refuse('reddedildi ($safe)')
+        : incomplete('reddedildi ($safe)');
   }
   final volume = value['volumeBytes'];
   if (!exactFields(value, {'resized', 'volumeBytes'}) ||
@@ -263,7 +298,7 @@ Future<StageResult?> _shrinkSourcePartition(
       volume <= 0 ||
       // The volume must fit the partition N is about to become.
       volume > shrunk.targetBytes) {
-    return refuse('beklenmeyen küçültme sonucu');
+    return incomplete('beklenmeyen küçültme sonucu');
   }
   ctx.log(
     shrunk.resume
@@ -289,7 +324,15 @@ Future<StageResult?> _shrinkSourcePartition(
     timeout: const Duration(seconds: 60),
   );
   if (!resize.started || resize.exitCode != 0) {
-    return StageResult.fail('Küçültülen bölümün tablo girdisi güncellenemedi.');
+    ctx.log('Küçültülen bölümün tablo girdisi güncellenemedi.');
+    return StageResult.fail(
+      ctx.t(
+        'shrink_incomplete_table_entry',
+        'Windows dosya sistemi küçültüldü, ancak yeni boyut bölüm tablosuna '
+            'yazılamadı.',
+      ),
+      code: 'SHRINK_TABLE_FAILED',
+    );
   }
   return null;
 }

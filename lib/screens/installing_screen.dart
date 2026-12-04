@@ -555,10 +555,20 @@ class _InstallingScreenState extends State<InstallingScreen>
               ? state.t('install_leftover_cleanup_failed')
               : success && state.partitionMethod == 'shrink'
               ? state.t('shrink_chkdsk_note')
-              // Only a shrink that stopped before any table write says so.
-              : failed &&
-                    _sessionReport?.json['primaryError'] == 'SHRINK_FAILED'
-              ? state.t('shrink_failed_windows_intact')
+              // A failed shrink says exactly what it touched.
+              : failed
+              ? switch (_sessionReport?.json['primaryError']) {
+                  'SHRINK_REFUSED' => state.t(
+                    'shrink_refused_windows_unchanged',
+                  ),
+                  'SHRINK_INCOMPLETE' => state.t(
+                    'shrink_incomplete_table_unchanged',
+                  ),
+                  'SHRINK_TABLE_FAILED' => state.t(
+                    'shrink_incomplete_table_entry',
+                  ),
+                  _ => null,
+                }
               : null,
           rebootLabel: state.t('restart'),
           onReboot: _isFinished && !_isExporting ? _rebootSystem : null,

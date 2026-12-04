@@ -93,7 +93,9 @@
     "STAGE_9_FAILED",
     "OBSERVATION_INCOMPLETE",
     "COMMAND_OUTPUT_LIMIT",
-    "SHRINK_FAILED"
+    "SHRINK_REFUSED",
+    "SHRINK_INCOMPLETE",
+    "SHRINK_TABLE_FAILED"
   ],
   "limits": {
     "eventBytes": 1024,
@@ -256,7 +258,9 @@
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ]
@@ -312,7 +316,9 @@
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ],
@@ -523,7 +529,9 @@
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ]
@@ -645,7 +653,9 @@
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ],
@@ -758,7 +768,9 @@
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
             "COMMAND_OUTPUT_LIMIT",
-            "SHRINK_FAILED"
+            "SHRINK_REFUSED",
+            "SHRINK_INCOMPLETE",
+            "SHRINK_TABLE_FAILED"
           ]
         ]
       ],

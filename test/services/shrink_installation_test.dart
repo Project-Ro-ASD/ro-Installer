@@ -334,7 +334,24 @@ void main() {
     });
   }
 
+  // Each failure path and what it may honestly claim: SHRINK_REFUSED only
+  // when nothing was written (no CLI started, or a refusal the CLI raises
+  // before ntfsresize), SHRINK_INCOMPLETE whenever a resize may have run.
+  const refused = 'SHRINK_REFUSED', incomplete = 'SHRINK_INCOMPLETE';
+  const refusedCases = {
+    'refusal changed',
+    'refusal hibernated',
+    'refusal dirty',
+    'refusal unreadable',
+    'refusal trial_failed',
+    'not started',
+    'not a block device',
+  };
   final refusals = <String, void Function(ShrinkGraph)>{
+    for (final reason in ['hibernated', 'dirty', 'unreadable', 'trial_failed'])
+      'refusal $reason': (g) =>
+          g.shrinkOutput = jsonEncode({'refusal': reason}),
+    'unknown refusal': (g) => g.shrinkOutput = '{"refusal":"surprise"}',
     'exit 2': (g) => g
       ..shrinkExit = 2
       ..shrinkOutput = '',
@@ -378,50 +395,49 @@ void main() {
     'not a block device': (g) => g.blockDevice = false,
   };
   for (final entry in refusals.entries) {
-    test(
-      '${entry.key}: the install fails, Windows intact, no table write',
-      () async {
-        final g = ShrinkGraph();
-        entry.value(g);
-        final logs = <String>[];
-        final runner = service(g);
+    test('${entry.key}: the install fails, no table write', () async {
+      final code = refusedCases.contains(entry.key) ? refused : incomplete;
+      final g = ShrinkGraph();
+      entry.value(g);
+      final logs = <String>[];
+      final runner = service(g);
+      expect(
+        await runner.runInstall(state(g), (_, _) {}, logs.add, isMock: true),
+        false,
+      );
+      expect(runner.lastOutcome!.primaryFailure, code);
+      expect(g.wasCommandCalled('sfdisk'), false);
+      expect(g.wasCommandCalled('partprobe'), false);
+      expect(g.commandLog.where((c) => c.command.startsWith('mkfs.')), isEmpty);
+      expect(g.commandLog.where((c) => c.command == 'wipefs'), isEmpty);
+      // Nothing reads N or the table after the CLI is gone: a resize may
+      // still be running in its own session.
+      final cli = at(g, '/usr/bin/python3 -I $shrinkScript --shrink');
+      if (cli >= 0) {
         expect(
-          await runner.runInstall(state(g), (_, _) {}, logs.add, isMock: true),
-          false,
-        );
-        expect(runner.lastOutcome!.primaryFailure, 'SHRINK_FAILED');
-        expect(g.wasCommandCalled('sfdisk'), false);
-        expect(g.wasCommandCalled('partprobe'), false);
-        expect(
-          g.commandLog.where((c) => c.command.startsWith('mkfs.')),
+          g.order
+              .skip(cli + 1)
+              .where(
+                (c) =>
+                    c.contains('--layout') ||
+                    c.contains(node) ||
+                    c.startsWith('sfdisk'),
+              ),
           isEmpty,
         );
-        expect(g.commandLog.where((c) => c.command == 'wipefs'), isEmpty);
-        // Nothing reads N or the table after the CLI is gone: a resize may
-        // still be running in its own session.
-        final cli = at(g, '/usr/bin/python3 -I $shrinkScript --shrink');
-        if (cli >= 0) {
-          expect(
-            g.order
-                .skip(cli + 1)
-                .where(
-                  (c) =>
-                      c.contains('--layout') ||
-                      c.contains(node) ||
-                      c.startsWith('sfdisk'),
-                ),
-            isEmpty,
-          );
-        }
-        expect(
-          logs.join('\n'),
-          contains('Windows küçültülemedi'),
-          reason: logs.join('\n'),
-        );
-        expect(g.shrinkCalls, entry.key == 'not a block device' ? 0 : 1);
-        empty(g);
-      },
-    );
+      }
+      expect(
+        logs.join('\n'),
+        contains(
+          code == refused
+              ? 'Windows küçültme adımı reddedildi'
+              : 'Windows küçültmesi tamamlanmadı',
+        ),
+        reason: logs.join('\n'),
+      );
+      expect(g.shrinkCalls, entry.key == 'not a block device' ? 0 : 1);
+      empty(g);
+    });
   }
 
   test('the Windows entry of the pre-install scan stays in the menu', () async {
@@ -464,7 +480,19 @@ void main() {
       await runner.runInstall(state(g), (_, _) {}, (_) {}, isMock: true),
       false,
     );
-    expect(runner.lastOutcome!.primaryFailure, 'SHRINK_FAILED');
+    // An earlier run already shrank this volume: never "Windows unchanged".
+    expect(runner.lastOutcome!.primaryFailure, 'SHRINK_INCOMPLETE');
+    expect(g.wasCommandCalled('sfdisk'), false);
+  });
+
+  test('a refused resumed plan still says the volume may be smaller', () async {
+    final g = ShrinkGraph(resume: true)..shrinkOutput = '{"refusal":"changed"}';
+    final runner = service(g);
+    expect(
+      await runner.runInstall(state(g), (_, _) {}, (_) {}, isMock: true),
+      false,
+    );
+    expect(runner.lastOutcome!.primaryFailure, 'SHRINK_INCOMPLETE');
     expect(g.wasCommandCalled('sfdisk'), false);
   });
 
@@ -513,7 +541,8 @@ void main() {
       await runner.runInstall(state(g), (_, _) {}, (_) {}, isMock: true),
       false,
     );
-    expect(runner.lastOutcome!.primaryFailure, 'STAGE_2_FAILED');
+    // Only N's end may have moved; the text says so.
+    expect(runner.lastOutcome!.primaryFailure, 'SHRINK_TABLE_FAILED');
     expect(g.order.where((c) => c.startsWith('sfdisk --append')), isEmpty);
     expect(g.commandLog.where((c) => c.command.startsWith('mkfs.')), isEmpty);
   });
