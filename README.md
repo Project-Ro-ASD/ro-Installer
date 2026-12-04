@@ -266,7 +266,19 @@ the layout. Formatting retains its separate fresh-layout checks.
 
 ### NTFS shrink
 
-NTFS shrink: being rebuilt in Faz 2.
+"Bir NTFS bölümünü küçült" (shrink an NTFS partition) installs Ro-ASD into the tail of
+an existing, readable NTFS partition (typically Windows `C:`) after shrinking it with
+`ntfsresize` to the size the user picked on a slider. The helper offers only clean
+volumes: BitLocker, Fast Startup or hibernation, a dirty flag, a busy partition or the
+live medium refuse with the reason shown. Windows keeps its used space plus 20 GiB (1 GiB
+for a data volume); Ro-ASD gets at least 2 GiB `/boot` and a 40 GiB Btrfs root, preceded by
+a 512 MiB ESP only when the disk has none (one existing ESP is reused, two are refused).
+The NTFS write happens once, never under a timeout and never with `--force`; the partition
+table is written only after the shrunk volume is verified. An interrupted run leaves a
+`resumable` volume that the next attempt finishes without resizing again. Windows runs
+`chkdsk` once on its next start, and a Windows recovery partition stays where it is.
+The QEMU scenarios `s1`..`s6` of `scripts/test-qemu-boot-menu.sh` cover it
+(`scripts/qemu-prepare-windows.sh` makes the Windows disk they start from).
 
 ### Read-only manual validation (helper v2)
 

@@ -136,6 +136,46 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(request['confirmedSystemsFingerprint'], FINGERPRINT)
         self.assertIs(request['confirmDestructive'], True)
 
+    def shrink_fixture(self):
+        ntfs = {'number': 2, 'startSector': 534528, 'endSector': 134217694,
+                'typeGuid': 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7',
+                'partitionGuid': '21111111-2222-4333-8444-555555555555', 'attributesHex': '0000000000000000'}
+        snap = snapshot([WINDOWS_ESP, ntfs])
+        size = (ntfs['endSector'] - ntfs['startSector'] + 1) * 512
+        facts = {'deviceBytes': size, 'volumeBytes': ((size - 512) // 4096) * 4096 + 512, 'clusterBytes': 4096,
+                 'minimumBytes': 5 * 1024**3, 'state': 'clean', 'inspectionFingerprint': 'c' * 64}
+        row = {'number': 2, 'roMinBytes': 43 * 1024**3, 'roMaxBytes': 60 * 1024**3, 'roDefaultBytes': 50 * 1024**3,
+               'inspectionFingerprint': 'c' * 64}
+        return snap, ntfs, facts, row
+
+    def test_shrink_requests_are_accepted_by_the_helper(self):
+        snap, ntfs, facts, row = self.shrink_fixture()
+        self.assertEqual(parse(driver.describe_shrink_request(snap)).operation, 'describe-shrink-candidates')
+        found, part = driver.shrink_row(snap, [row], 2)
+        self.assertEqual((found, part['partitionGuid']), (row, ntfs['partitionGuid']))
+        ro = driver.choose_ro_bytes(row, 'min')
+        validate = parse(driver.validate_shrink_request(snap, 2, ntfs['partitionGuid'], ro, row['inspectionFingerprint'],
+                                                        FINGERPRINT))
+        self.assertEqual(validate.operation, 'validate-shrink-plan')
+        self.assertEqual(validate.shrink_choices['roBytes'], 43 * 1024**3)
+        plan = gpt.shrink_plan(snap, 2, ro, facts, 6 * 1024**3, {'number': 1}, True)
+        install = parse(driver.shrink_install_request(plan, FINGERPRINT))
+        self.assertEqual(install.operation, 'install-shrink')
+        self.assertEqual(install.systems_fingerprint, FINGERPRINT)
+        self.assertEqual(install.shrink_choices['number'], 2)
+        with self.assertRaises(driver.DriverError):
+            driver.shrink_row(snap, [row], 3)
+
+    def test_ro_size_choices_stay_inside_the_offered_bounds(self):
+        row = self.shrink_fixture()[3]
+        self.assertEqual([driver.choose_ro_bytes(row, c) for c in ('min', 'max', 'default', '47')],
+                         [43 * 1024**3, 60 * 1024**3, 50 * 1024**3, 47 * 1024**3])
+        for bad in ('42', '61', '0', 'big', '-1'):
+            with self.subTest(bad=bad), self.assertRaises(driver.DriverError):
+                driver.choose_ro_bytes(row, bad)
+        with self.assertRaises(driver.DriverError):
+            driver.choose_ro_bytes(dict(row, roMinBytes=None), 'min')
+
     def test_expected_leftovers_are_parsed_strictly(self):
         self.assertEqual(driver.parse_expect_leftovers(['ubuntu=delete', 'x=keep']), {'ubuntu': 'delete', 'x': 'keep'})
         for bad in ('ubuntu', 'ubuntu=remove', '=keep'):
@@ -165,6 +205,61 @@ class RequestTests(unittest.TestCase):
         internal = dict(base, systems=[], unreadable=[{'disk': '/dev/vdb', 'partitionNumber': 1}])
         self.assertEqual(driver.check_systems(internal, 'none', True), FINGERPRINT)
         with self.assertRaises(driver.DriverError):driver.check_systems(windows, 'none', True)
+
+
+class ShrinkFlowTests(unittest.TestCase):
+    """run_shrink against a scripted helper: the order of requests and what is graded."""
+
+    def helper_for(self, row, calls):
+        snap, ntfs, facts, _ = RequestTests('shrink_fixture').shrink_fixture()
+        plan = gpt.shrink_plan(snap, 2, row.get('roMinBytes') or 43 * 1024**3, facts, 6 * 1024**3, {'number': 1}, True)
+
+        def helper(request, out):
+            calls.append(request['operation'])
+            if request['operation'] == 'probe-free-space':
+                return {'snapshot': snap}
+            if request['operation'] == 'describe-shrink-candidates':
+                return {'candidates': [row], 'esp': {'number': 1}, 'espReason': None}
+            if request['operation'] == 'validate-shrink-plan':
+                if not row['shrinkable']:
+                    raise driver.DriverError('INVALID_REQUEST', 'Partition is not shrinkable.')
+                return {'plan': plan}
+            return {'installed': True}
+        return helper
+
+    def args(self, **kw):
+        base = dict(disk='/dev/vda', shrink_number=2, ro_size='min', expect_reason='', expect_state='', ui_language='en')
+        return types.SimpleNamespace(**{**base, **kw})
+
+    def row(self, **kw):
+        row = {'number': 2, 'shrinkable': True, 'reason': None, 'state': 'clean', 'roMinBytes': 43 * 1024**3,
+               'roMaxBytes': 60 * 1024**3, 'roDefaultBytes': 50 * 1024**3, 'inspectionFingerprint': 'c' * 64}
+        return {**row, **kw}
+
+    def test_clean_row_is_validated_then_installed(self):
+        calls, sink = [], Sink()
+        driver.run_shrink(self.args(expect_state='clean'), sink, self.helper_for(self.row(), calls), FINGERPRINT)
+        self.assertEqual(calls, ['probe-free-space', 'describe-shrink-candidates', 'validate-shrink-plan', 'install-shrink'])
+        self.assertTrue(any(line.startswith('SHRINK_PLAN ') for line in sink.lines))
+        self.assertEqual(sink.lines[-1], 'INSTALL_OK operation=install-shrink')
+
+    def test_refusal_is_graded_without_an_install(self):
+        calls, sink = [], Sink()
+        refused = self.row(shrinkable=False, reason='hibernated', inspectionFingerprint=None)
+        driver.run_shrink(self.args(expect_reason='hibernated'), sink, self.helper_for(refused, calls), FINGERPRINT)
+        self.assertNotIn('install-shrink', calls)
+        self.assertEqual(sink.lines[-1], 'DESCRIBE_OK number=2 reason=hibernated')
+        with self.assertRaises(driver.DriverError):
+            driver.run_shrink(self.args(expect_reason='dirty'), Sink(), self.helper_for(refused, []), FINGERPRINT)
+
+    def test_unexpected_state_or_shrinkable_refusal_stops_before_any_write(self):
+        calls = []
+        with self.assertRaises(driver.DriverError):
+            driver.run_shrink(self.args(expect_state='resumable'), Sink(), self.helper_for(self.row(), calls), FINGERPRINT)
+        refused = self.row(shrinkable=False, reason='dirty')
+        with self.assertRaises(driver.DriverError):
+            driver.run_shrink(self.args(), Sink(), self.helper_for(refused, calls), FINGERPRINT)
+        self.assertNotIn('install-shrink', calls)
 
 
 class FakeProcess:
