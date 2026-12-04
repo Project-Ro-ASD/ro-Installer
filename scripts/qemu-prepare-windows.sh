@@ -115,7 +115,19 @@ PY
     sleep 5; waited=$((waited + 5))
     (( waited < 900 )) || { kill "${pid}"; fail "Windows did not shut down in 15 minutes (${work})."; }
   done
-  info "Windows shut down cleanly; the volume flag is cleared."
+  # The shutdown must have left C: clean: ntfsresize --info without --force refuses a dirty volume.
+  local start size
+  read -r start size < <(python3 - "${img}" <<'PY'
+import json, subprocess, sys
+t = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)['partitiontable']['partitions']
+p = [p for p in t if p['type'].upper() == 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7'][0]
+print(p['start'], p['size'])
+PY
+)
+  dd if="${img}" of="${work}/c.img" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
+  ntfsresize --info --no-progress-bar "${work}/c.img" < /dev/null > "${work}/info.txt" 2>&1 ||
+    fail "C: is still dirty or inconsistent after the shutdown (${work}/info.txt); run settle again."
+  info "Windows shut down cleanly; the volume is clean."
   rm -rf "${work}"
 }
 

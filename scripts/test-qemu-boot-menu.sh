@@ -918,9 +918,15 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
       if grep -aq 'RO_S6_TRAP' "${serial}"; then record PASS "s6: the guest powered off at the partition-table write, right after the NTFS resize"
       else record FAIL "s6: the VM ended without reaching the sfdisk trap (serial-live.log)"; fi
       cp -f "${serial}" "${RUN_DIR}/serial-live-phase1.log"
-    elif grep -aq 'RO_DRIVER copy phase=' "${serial}"; then record PASS "s5: QEMU ended during the copy"
-    else record FAIL "s5: the VM ended before the copy started (serial-live.log)"; fi
+    elif grep -aq 'QEMU killed during copy' "${RESULT}" && grep -aq 'RO_DRIVER copy phase=' "${serial}"; then
+      record PASS "s5: QEMU was killed during the copy"
+    else record FAIL "s5: the VM ended without the planned kill during the copy (result.txt, serial-live.log)"; fi
     return 0
+  fi
+  if [[ ${EXPECT_KILL} == copy ]]; then
+    # The install ran to the end (or failed some other way): nothing was interrupted, so s5 proves nothing.
+    record FAIL "s5: QEMU was not killed during the copy (RO_KILL_COPY=${RO_KILL_COPY} never matched); the scenario is void"
+    return 1
   fi
   if [[ ${status} -eq 0 ]]; then
     record PASS "install: $(grep -aE 'INSTALL_OK|DESCRIBE_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
@@ -1229,6 +1235,8 @@ case "${SCENARIO}" in
       check_windows_c_size "${DISK1}" 3
       [[ ${SCENARIO} != s5 || -n "${RO_VARS_FROM:-}" ]] ||
         fail "s5 needs RO_VARS_FROM (the Windows variable store) so that the firmware starts Windows."
+      [[ ${SCENARIO} != s5 || ${SECURE_BOOT} == 1 ]] ||
+        fail "s5 is the Secure Boot lane: pass --secure-boot together with RO_VARS_FROM (win.fd)."
       if [[ ${SCENARIO} == s2 ]]; then
         patch_hiberfil "${DISK1}" 3
         sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt"
@@ -1300,7 +1308,7 @@ if (( install_ok )) && [[ ${SCENARIO} == s6 ]]; then
   boot_live_and_install && install_ok=1
   foreign_hash after-install
 fi
-if (( install_ok )) && [[ ${SCENARIO} =~ ^s[1346]$ ]]; then check_shrink_table done; fi
+if (( install_ok )) && [[ ${SCENARIO} =~ ^s[13456]$ ]]; then check_shrink_table done; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
