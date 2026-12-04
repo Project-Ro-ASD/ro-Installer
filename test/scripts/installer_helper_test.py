@@ -637,6 +637,23 @@ print(json.dumps({"protocolVersion":1,"type":"progress","stage":2,"progress":0.2
             self.assertGreater(time.monotonic() - started, 1.2)
             self.assertTrue(got.exists())
 
+    def test_authorized_watchdog_without_an_ntfs_write_still_kills_the_group(self):
+        # Full/free-space/manual/replace (and shrink before its write) never
+        # mark a write: the 2 h deadline keeps the plain group SIGKILL, so a
+        # stuck child cannot hang the GUI with the lock held.
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            got = Path(td, "sigterm")
+            body = self.ready + "import signal,time\n" + \
+                "signal.signal(signal.SIGTERM, lambda *_: open(" + repr(str(got)) + ",'w').write('x'))\n" + \
+                "time.sleep(30)\n"
+            started = time.monotonic()
+            with mock.patch.object(helper, "BACKEND_TIMEOUT", 0.3), \
+                    mock.patch.object(helper, "LOCK_DIRECTORY", td):
+                self.error("BACKEND_ERROR", self.run_stub, body)
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertFalse(got.exists())
+
     def test_unauthorized_watchdog_still_kills_the_group(self):
         import time
         with tempfile.TemporaryDirectory() as td:

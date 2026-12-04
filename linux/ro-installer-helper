@@ -1683,6 +1683,11 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     copy_bytes = 0
     current_stage = 0
     failure = None
+    # Sticky: once the session marked an NTFS write during this run, stopping
+    # is SIGTERM-and-wait (the write is never killed). Runs that never wrote
+    # NTFS (full, free-space, manual, replace, shrink before the write) keep
+    # the plain group SIGKILL, so a D-state child cannot hang the GUI.
+    write_seen = False
     streams = [process.stdout, process.stderr]
     pending = bytearray()
     total = stderr_bytes = messages = 0
@@ -1694,7 +1699,9 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
         while streams:
             now = time.monotonic()
             # The watchdog pauses while the session reports an NTFS write.
-            if authorized and ntfs_write_running():deadline += now - last
+            if authorized and ntfs_write_running():
+                write_seen = True
+                deadline += now - last
             last = now
             remaining = deadline - now
             ready = select.select(streams, [], [], max(0, min(remaining, 1)))[0]
@@ -1804,7 +1811,8 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
         if failure is not None and not authorized:
             stop_backend_group(process)
         elif time.monotonic() >= deadline:
-            stop_authorized_backend(process) if authorized else stop_backend_group(process)
+            write_seen = write_seen or authorized and ntfs_write_running()
+            stop_authorized_backend(process) if write_seen else stop_backend_group(process)
         status = process.wait(timeout=max(1, deadline - time.monotonic()))
         if failure is not None:
             raise failure
@@ -1818,7 +1826,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     finally:
         # A crashed engine must not leave a formatting/copy grandchild running
         # after the installation lock is released. Success has no live children.
-        if authorized:stop_authorized_backend(process)
+        if authorized and (write_seen or ntfs_write_running()):stop_authorized_backend(process)
         stop_backend_group(process)
         process.wait()
         for stream in (process.stdin, process.stdout, process.stderr):
