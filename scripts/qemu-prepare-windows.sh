@@ -116,14 +116,31 @@ PY
     (( waited < 900 )) || { kill "${pid}"; fail "Windows did not shut down in 15 minutes (${work})."; }
   done
   # The shutdown must have left C: clean: ntfsresize --info without --force refuses a dirty volume.
-  local start size
-  read -r start size < <(python3 - "${img}" <<'PY'
+  # C: is the largest basic-data partition that carries an NTFS boot sector
+  # (grow leaves exactly one; a standalone settle may meet more).
+  local start size volume
+  volume="$(python3 - "${img}" <<'PY'
 import json, subprocess, sys
-t = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)['partitiontable']['partitions']
-p = [p for p in t if p['type'].upper() == 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7'][0]
-print(p['start'], p['size'])
+img = sys.argv[1]
+t = json.loads(subprocess.run(['sfdisk', '-J', img], capture_output=True, check=True, text=True).stdout)['partitiontable']
+if t.get('sectorsize', 512) != 512:
+    sys.exit('expected 512-byte sectors')
+def ntfs(p):
+    with open(img, 'rb') as f:
+        f.seek(p['start'] * 512 + 3)
+        return f.read(8) == b'NTFS    '
+data = [p for p in t['partitions'] if p['type'].upper() == 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7' and ntfs(p)]
+if not data:
+    sys.exit('no basic-data NTFS partition')
+c = max(data, key=lambda p: p['size'])
+if sum(p['size'] == c['size'] for p in data) > 1:
+    sys.exit('two basic-data NTFS partitions of the same largest size; C: is ambiguous')
+print(c['start'], c['size'])
 PY
-)
+)" || fail "cannot find C: in ${img}: ${volume}"
+  read -r start size <<< "${volume}"
+  [[ ${start:-} =~ ^[0-9]+$ && ${size:-} =~ ^[1-9][0-9]*$ ]] || fail "cannot find C: in ${img} (got '${volume}')."
+  info "C: starts at sector ${start}, ${size} sectors"
   dd if="${img}" of="${work}/c.img" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
   ntfsresize --info --no-progress-bar "${work}/c.img" < /dev/null > "${work}/info.txt" 2>&1 ||
     fail "C: is still dirty or inconsistent after the shutdown (${work}/info.txt); run settle again."
