@@ -96,6 +96,45 @@ void main() {
         );
       }
     });
+
+    test(
+      'the dead alongside key is gone and shrink texts exist everywhere',
+      () {
+        final manifest =
+            (jsonDecode(File('assets/i18n/locales.json').readAsStringSync())
+                    as List<dynamic>)
+                .cast<Map<String, dynamic>>();
+        const reasons = [
+          'bitlocker',
+          'hibernated',
+          'dirty',
+          'unreadable',
+          'busy',
+          'live',
+          'too_small',
+          'no_slot',
+          'two_esps',
+        ];
+        for (final locale in manifest) {
+          final code = locale['code'] as String;
+          final translations = _readTranslation(code);
+          expect(
+            translations.containsKey('disk_alongside'),
+            false,
+            reason: code,
+          );
+          for (final key in [
+            'shrink_option',
+            'shrink_recovery_note',
+            'shrink_backup_check',
+            'shrink_resume_note',
+            for (final r in reasons) 'shrink_reason_$r',
+          ]) {
+            expect(translations[key], isA<String>(), reason: '$code $key');
+          }
+        }
+      },
+    );
   });
 }
 

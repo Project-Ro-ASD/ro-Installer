@@ -14,6 +14,7 @@ import '../widgets/nebula_ui.dart';
 import '../widgets/helper_error_text.dart';
 import '../widgets/manual_plan_editor.dart';
 import '../widgets/replace_partition_picker.dart';
+import '../widgets/shrink_partition_picker.dart';
 
 class DiskSelectionScreen extends StatefulWidget {
   const DiskSelectionScreen({super.key, this.diskService, this.helperClient});
@@ -34,6 +35,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
   List<FreeSpaceInstallationPlan> _freePlans = [];
   int? _freeRevision;
   ReplaceSelection? _replace;
+  ShrinkSelection? _shrink;
 
   // The one scan the user sees; its fingerprint is what gets confirmed.
   DetectedSystems? _systems;
@@ -48,6 +50,10 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
     if (state.partitionMethod == 'replace') {
       state.clearConfirmation();
       _replace = null;
+    }
+    if (state.partitionMethod == 'shrink') {
+      state.clearConfirmation();
+      _shrink = null;
     }
     setState(() {
       _systems = null;
@@ -341,6 +347,62 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
     }
   }
 
+  /// The picked plan, for the size the user chose, with the backup ticked.
+  bool _shrinkReady(InstallerState state) {
+    final selection = _shrink;
+    return selection != null &&
+        identical(selection.plan, state.selectedShrinkPlan) &&
+        selection.acknowledged;
+  }
+
+  Future<void> _confirmShrink(
+    InstallerState state,
+    DetectedSystems scan,
+  ) async {
+    final selection = _shrink;
+    final plan = state.selectedShrinkPlan;
+    if (selection == null ||
+        plan == null ||
+        !identical(selection.plan, plan) ||
+        !_shrinkReady(state) ||
+        _isConfirming) {
+      return;
+    }
+    final revision = state.diskSelectionRevision;
+    setState(() => _isConfirming = true);
+    final candidate = selection.candidate;
+    final label = shrinkLabel(candidate);
+    final message = [
+      state.t('shrink_confirm_body', {
+        'disk': plan.snapshot.device.path,
+        'label': label,
+        'size': replaceSize(candidate.sizeBytes),
+        'keep': replaceSize(plan.shrunk.targetBytes),
+        'ro': replaceSize(selection.roBytes),
+      }),
+      shrinkLayoutLines(state, plan).join('\n'),
+      ...shrinkNoteLines(state, selection),
+    ].where((part) => part.isNotEmpty).join('\n\n');
+    final accepted = await _showDecisionDialog(
+      accent: Colors.redAccent,
+      icon: Icons.compress_rounded,
+      title: state.t('shrink_confirm_title'),
+      message: message,
+      confirmLabel: state.t('shrink_install'),
+      cancelLabel: state.t('cancel'),
+    );
+    if (!mounted) return;
+    setState(() => _isConfirming = false);
+    if (accepted == true &&
+        identical(scan, _systems) &&
+        _shrinkReady(state) &&
+        identical(_shrink?.plan, plan) &&
+        state.confirmShrinkPlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
+      state.nextStep();
+    }
+  }
+
   Future<bool?> _showDecisionDialog({
     required Color accent,
     required IconData icon,
@@ -511,6 +573,10 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
       await _confirmReplace(state, scan);
       return;
     }
+    if (partitionMethod == 'shrink') {
+      await _confirmShrink(state, scan);
+      return;
+    }
     if (partitionMethod != 'full') {
       return;
     }
@@ -617,6 +683,19 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                       : _systems?.fingerprint,
                   selection: _replace,
                   onSelection: (value) => setState(() => _replace = value),
+                  enabled: !_isConfirming,
+                )
+              : state.partitionMethod == 'shrink'
+              ? ShrinkPartitionPicker(
+                  key: ValueKey('shrink:${state.selectedDisk}'),
+                  state: state,
+                  helper:
+                      widget.helperClient ?? HelperClient(protocolVersion: 2),
+                  systemsFingerprint: _systemsLoading
+                      ? null
+                      : _systems?.fingerprint,
+                  selection: _shrink,
+                  onSelection: (value) => setState(() => _shrink = value),
                   enabled: !_isConfirming,
                 )
               : null,
@@ -736,6 +815,9 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                           (state.partitionMethod == 'replace' &&
                               (state.selectedReplacePlan == null ||
                                   !_replaceReady(state))) ||
+                          (state.partitionMethod == 'shrink' &&
+                              (state.selectedShrinkPlan == null ||
+                                  !_shrinkReady(state))) ||
                           _isConfirming ||
                           _discovery?.succeeded != true
                       ? null
@@ -1132,6 +1214,8 @@ class _StorageSummaryPanel extends StatelessWidget {
                               ? 'manual_method'
                               : state.partitionMethod == 'replace'
                               ? 'replace_method'
+                              : state.partitionMethod == 'shrink'
+                              ? 'shrink_option'
                               : state.partitionMethod == 'free_space'
                               ? 'disk_free_space_label'
                               : 'install_type_standard',
@@ -1318,6 +1402,16 @@ class _CompactMethodGrid extends StatelessWidget {
           selected: state.partitionMethod == 'replace',
           disabled: false,
           onTap: () => state.updatePartitionMethod('replace'),
+        ),
+        const SizedBox(height: 12),
+        _CompactMethodOption(
+          label: state.t('shrink_option'),
+          caption: state.t('shrink_caption'),
+          icon: Icons.compress_rounded,
+          accent: Colors.tealAccent,
+          selected: state.partitionMethod == 'shrink',
+          disabled: false,
+          onTap: () => state.updatePartitionMethod('shrink'),
         ),
       ],
     );

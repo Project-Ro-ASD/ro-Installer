@@ -276,6 +276,7 @@ void main() {
     await tester.tap(find.text(state.t('next')));
     await tester.pumpAndSettle();
     expect(find.text(state.t('disk_danger_confirm_action')), findsNothing);
+    await tester.ensureVisible(find.text(state.t('systems_rescan')));
     await tester.tap(find.text(state.t('systems_rescan')));
     await tester.pumpAndSettle();
     expect(find.text(state.t('systems_probe_failed')), findsNothing);
@@ -294,6 +295,7 @@ void main() {
     final client = _Client([_scan([])]);
     final state = await show(tester, client);
     state.confirmedSystemsFingerprint = _fp('cc');
+    await tester.ensureVisible(find.text(state.t('systems_rescan')));
     await tester.tap(find.text(state.t('systems_rescan')));
     await tester.pumpAndSettle();
     expect(state.confirmedSystemsFingerprint, isNull);
