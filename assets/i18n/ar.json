@@ -536,5 +536,8 @@
   "replace_reason_no_slot": "لا يوجد إدخال قسم حر لإنشاء الأقسام الجديدة.",
   "replace_linked_boot": "يستخدم هذا النظام القسم {n} أيضًا؛ ولا يُحذف ذلك القسم.",
   "replace_linked_boot_missing": "لم يُعثر على قسم /boot الخاص بهذا النظام في هذا القرص.",
-  "replace_kept_roasd": "تبقى أقسام Ro-ASD القديمة: {list}"
+  "replace_kept_roasd": "تبقى أقسام Ro-ASD القديمة: {list}",
+  "shrink_do_not_power_off": "لا تُطفئ الحاسوب؛ أبقِ الحاسوب المحمول موصولًا بالشاحن. يجري تصغير قسم Windows.",
+  "shrink_chkdsk_note": "سيفحص Windows قرصه مرة واحدة عند التشغيل التالي؛ هذا أمر طبيعي.",
+  "shrink_failed_windows_intact": "تعذّر تصغير Windows. لم يتغيّر جدول الأقسام؛ يُفترض أن يعمل Windows كما كان. قد يكون نظام الملفات أصغر قليلًا من القسم، وهذا غير ضار. إذا بدأ Windows فحص القرص فدعه يكتمل."
 }

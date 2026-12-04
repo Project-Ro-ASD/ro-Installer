@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -43,6 +44,12 @@ class _InstallingScreenState extends State<InstallingScreen>
   String _reportStatus = 'unavailable';
   bool _systemsChanged = false;
 
+  /// A shrink install is in its partitioning stage: ntfsresize may be
+  /// writing Windows' file system. The window may not close meanwhile (the
+  /// helper never cancels an authorized install; this keeps the warning up).
+  bool _shrinkRunning = false;
+  late final AppLifecycleListener _exitGuard;
+
   final List<String> _statusHistory = [];
   final List<String> _technicalLogs = [];
   final ScrollController _scrollController = ScrollController();
@@ -63,6 +70,10 @@ class _InstallingScreenState extends State<InstallingScreen>
   @override
   void initState() {
     super.initState();
+    _exitGuard = AppLifecycleListener(
+      onExitRequested: () async =>
+          _shrinkRunning ? AppExitResponse.cancel : AppExitResponse.exit,
+    );
 
     Future.delayed(const Duration(seconds: 1), () {
       if (mounted) {
@@ -83,6 +94,7 @@ class _InstallingScreenState extends State<InstallingScreen>
 
   @override
   void dispose() {
+    _exitGuard.dispose();
     _copyExpiry?.cancel();
     _slideTimer?.cancel();
     _scrollController.dispose();
@@ -263,14 +275,18 @@ class _InstallingScreenState extends State<InstallingScreen>
             'free_space',
             'manual',
             'replace',
+            'shrink',
           ].contains(state.partitionMethod) ||
           state.fileSystem != 'btrfs') {
         throw const HelperException('MISSING_CONFIRMATION');
       }
+      final isShrink = state.partitionMethod == 'shrink';
       void progressChanged(double progress, String messageKey) {
         if (!mounted) return;
         final status = state.t(messageKey);
         setState(() {
+          _shrinkRunning =
+              isShrink && messageKey == 'install_stage_partitioning';
           if (messageKey != 'install_stage_file_copy') {
             _copyProgress = null;
             _copyExpiry?.cancel();
@@ -287,6 +303,7 @@ class _InstallingScreenState extends State<InstallingScreen>
       final isReplace = state.partitionMethod == 'replace';
       final manualPlan = state.confirmedManualPlan;
       final replacePlan = state.confirmedReplacePlan;
+      final shrinkPlan = state.confirmedShrinkPlan;
       final plan = state.confirmedPlan;
       final freePlan = state.confirmedFreeSpacePlan;
       // Protocol 2 installs are bound to the detected systems the user
@@ -295,7 +312,15 @@ class _InstallingScreenState extends State<InstallingScreen>
       if (client.protocolVersion == 2 && systemsFingerprint == null) {
         throw const HelperException('MISSING_CONFIRMATION');
       }
-      if (isReplace) {
+      if (isShrink) {
+        if (client.protocolVersion != 2 ||
+            shrinkPlan == null ||
+            !identical(shrinkPlan, state.selectedShrinkPlan) ||
+            !samePlanValue(shrinkPlan.snapshot.device.json, identity.json) ||
+            state.fileSystem != 'btrfs') {
+          throw const HelperException('MISSING_CONFIRMATION');
+        }
+      } else if (isReplace) {
         if (client.protocolVersion != 2 ||
             replacePlan == null ||
             !identical(replacePlan, state.selectedReplacePlan) ||
@@ -342,7 +367,16 @@ class _InstallingScreenState extends State<InstallingScreen>
         _reportStatus = status;
       }
 
-      if (isReplace) {
+      if (isShrink) {
+        await client.installShrink(
+          shrinkPlan!,
+          progressChanged,
+          systemsFingerprint: systemsFingerprint!,
+          uiLanguage: state.selectedLanguage,
+          onCopyProgress: copyChanged,
+          onReport: reportChanged,
+        );
+      } else if (isReplace) {
         await client.installReplace(
           replacePlan!,
           progressChanged,
@@ -397,6 +431,7 @@ class _InstallingScreenState extends State<InstallingScreen>
     }
     if (!mounted) return;
     setState(() {
+      _shrinkRunning = false;
       _isExporting = true;
       _copyExpiry?.cancel();
       _copyProgress = null;
@@ -468,7 +503,9 @@ class _InstallingScreenState extends State<InstallingScreen>
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final state = Provider.of<InstallerState>(context);
-    final visibleStatusText = _statusText.isEmpty
+    final visibleStatusText = _shrinkRunning
+        ? state.t('shrink_do_not_power_off')
+        : _statusText.isEmpty
         ? state.t('install_progress_initial')
         : _statusText;
     final success = _terminal == InstallationTerminalState.succeeded;
@@ -516,6 +553,12 @@ class _InstallingScreenState extends State<InstallingScreen>
               success &&
                   _sessionReport?.json['boot']?['leftoverCleanup'] == 'failed'
               ? state.t('install_leftover_cleanup_failed')
+              : success && state.partitionMethod == 'shrink'
+              ? state.t('shrink_chkdsk_note')
+              // Only a shrink that stopped before any table write says so.
+              : failed &&
+                    _sessionReport?.json['primaryError'] == 'SHRINK_FAILED'
+              ? state.t('shrink_failed_windows_intact')
               : null,
           rebootLabel: state.t('restart'),
           onReboot: _isFinished && !_isExporting ? _rebootSystem : null,

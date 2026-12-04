@@ -536,5 +536,8 @@
   "replace_reason_no_slot": "No queda ninguna entrada de partición libre para las nuevas particiones.",
   "replace_linked_boot": "Este sistema también usa la partición {n}; esa partición no se elimina.",
   "replace_linked_boot_missing": "No se encontró en este disco la partición /boot de este sistema.",
-  "replace_kept_roasd": "Se conservan particiones antiguas de Ro-ASD: {list}"
+  "replace_kept_roasd": "Se conservan particiones antiguas de Ro-ASD: {list}",
+  "shrink_do_not_power_off": "No apague el equipo; mantenga el portátil conectado a la corriente. Se está reduciendo la partición de Windows.",
+  "shrink_chkdsk_note": "Windows comprobará su disco una vez en el próximo inicio; es normal.",
+  "shrink_failed_windows_intact": "No se pudo reducir Windows. La tabla de particiones no se modificó; Windows debería iniciar como antes. Su sistema de archivos puede haber quedado algo más pequeño que la partición, lo cual es inofensivo. Si Windows inicia una comprobación de disco, déjela terminar."
 }

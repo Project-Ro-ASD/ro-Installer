@@ -536,5 +536,8 @@
   "replace_reason_no_slot": "新しいパーティション用の空きエントリがありません。",
   "replace_linked_boot": "このシステムはパーティション {n} も使用しています。そのパーティションは削除されません。",
   "replace_linked_boot_missing": "このシステムの /boot パーティションがこのディスク上に見つかりませんでした。",
-  "replace_kept_roasd": "古いRo-ASDのパーティションは残ります: {list}"
+  "replace_kept_roasd": "古いRo-ASDのパーティションは残ります: {list}",
+  "shrink_do_not_power_off": "コンピューターの電源を切らないでください。ノートPCは電源に接続したままにしてください。Windows パーティションを縮小しています。",
+  "shrink_chkdsk_note": "次回の起動時に Windows がディスクを一度チェックします。これは正常です。",
+  "shrink_failed_windows_intact": "Windows を縮小できませんでした。パーティションテーブルは変更されていないため、Windows はこれまでどおり起動するはずです。ファイルシステムがパーティションより少し小さいままになっている場合がありますが、問題ありません。Windows がディスクチェックを始めたら、終わるまで待ってください。"
 }

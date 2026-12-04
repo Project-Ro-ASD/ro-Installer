@@ -158,13 +158,16 @@ class StageContext {
 
   Future<Map<String, dynamic>> probeManualMetadata() async {
     final approved = approvedManualPlan!;
+    // A shrink proof masks N's end sector only (the helper's shrink_slots).
+    final shrunk = approved.shrink?.shrunkNumber;
     final result = await commandRunner.run('/usr/bin/python3', [
       '-I',
       '/usr/libexec/ro_installer_manual.py',
       '--layout',
       approved.plan.snapshot.device.path,
       jsonEncode(approved.plan.snapshot.device.json),
-      jsonEncode(approved.newSlots),
+      jsonEncode([?shrunk, ...approved.newSlots]),
+      if (shrunk != null) '$shrunk',
     ], timeout: const Duration(seconds: 12));
     if (!result.started ||
         result.exitCode != 0 ||
@@ -222,10 +225,11 @@ class StageContext {
               _createdFreeSpaceLayout != null &&
               approvedStateMatches));
 
-  /// Manual and replace installs share the approved manual layout.
+  /// Manual, replace and shrink installs share the approved manual layout.
   bool get usesManualLayout =>
       state['partitionMethod'] == 'manual' ||
-      state['partitionMethod'] == 'replace';
+      state['partitionMethod'] == 'replace' ||
+      state['partitionMethod'] == 'shrink';
   String _fullPartition(int number) {
     final disk = state['selectedDisk'] as String;
     return '$disk${disk.contains('nvme') || disk.contains('mmcblk') || disk.contains('loop') ? 'p' : ''}$number';

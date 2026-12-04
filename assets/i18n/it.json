@@ -536,5 +536,8 @@
   "replace_reason_no_slot": "Non resta nessuna voce di partizione libera per le nuove partizioni.",
   "replace_linked_boot": "Questo sistema usa anche la partizione {n}; non viene eliminata.",
   "replace_linked_boot_missing": "La partizione /boot di questo sistema non è stata trovata su questo disco.",
-  "replace_kept_roasd": "Le vecchie partizioni Ro-ASD restano: {list}"
+  "replace_kept_roasd": "Le vecchie partizioni Ro-ASD restano: {list}",
+  "shrink_do_not_power_off": "Non spegnere il computer; tieni il portatile collegato alla corrente. La partizione di Windows viene ridotta.",
+  "shrink_chkdsk_note": "Al prossimo avvio Windows controllerà il disco una volta; è normale.",
+  "shrink_failed_windows_intact": "Impossibile ridurre Windows. La tabella delle partizioni non è stata modificata; Windows dovrebbe avviarsi come prima. Il suo file system potrebbe essere rimasto un po' più piccolo della partizione, il che è innocuo. Se Windows avvia un controllo del disco, lascialo terminare."
 }

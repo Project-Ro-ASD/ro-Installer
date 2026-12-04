@@ -194,7 +194,8 @@ class InstallService {
         !(state['partitionMethod'] == 'free_space' &&
             state.containsKey('_approvedFreeSpacePlan')) &&
         !((state['partitionMethod'] == 'manual' ||
-                state['partitionMethod'] == 'replace') &&
+                state['partitionMethod'] == 'replace' ||
+                state['partitionMethod'] == 'shrink') &&
             state.containsKey('_approvedManualPlan'))) {
       log('Desteklenmeyen kurulum modu; disk işlemleri başlatılmadı.');
       lastOutcome = InstallOutcome(
@@ -234,10 +235,11 @@ class InstallService {
         retainedSystems = List.unmodifiable(retained);
         bootMenuHidden = hidden;
       }
-      // A replace plan is a manual layout plus the replaced entry; its
-      // approval only matches the 'replace' method (and manual only 'manual').
+      // A replace or shrink plan is a manual layout plus the replaced or
+      // shrunk entry; its approval only matches its own method.
       if (state['partitionMethod'] == 'manual' ||
-          state['partitionMethod'] == 'replace') {
+          state['partitionMethod'] == 'replace' ||
+          state['partitionMethod'] == 'shrink') {
         approvedManualPlan = ApprovedManualPlan.fromJson(
           state['_approvedManualPlan'],
         );
@@ -511,13 +513,14 @@ class InstallService {
           await observation.endStage(index, false, error: primaryFailure);
           rethrow;
         }
+        final failure = result.code ?? 'STAGE_${index}_FAILED';
         await observation.endStage(
           index,
           result.success,
-          error: result.success ? null : 'STAGE_${index}_FAILED',
+          error: result.success ? null : failure,
         );
         if (!result.success) {
-          primaryFailure = 'STAGE_${index}_FAILED';
+          primaryFailure = failure;
           stageFailed(index, result);
           await diagnostics();
           return false;

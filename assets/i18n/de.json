@@ -536,5 +536,8 @@
   "replace_reason_no_slot": "Es ist kein freier Partitionseintrag für die neuen Partitionen übrig.",
   "replace_linked_boot": "Dieses System nutzt auch Partition {n}; sie wird nicht gelöscht.",
   "replace_linked_boot_missing": "Die /boot-Partition dieses Systems wurde auf diesem Datenträger nicht gefunden.",
-  "replace_kept_roasd": "Alte Ro-ASD-Partitionen bleiben erhalten: {list}"
+  "replace_kept_roasd": "Alte Ro-ASD-Partitionen bleiben erhalten: {list}",
+  "shrink_do_not_power_off": "Schalten Sie den Computer nicht aus; lassen Sie einen Laptop am Netzteil. Die Windows-Partition wird verkleinert.",
+  "shrink_chkdsk_note": "Windows prüft beim nächsten Start einmal seinen Datenträger; das ist normal.",
+  "shrink_failed_windows_intact": "Windows konnte nicht verkleinert werden. Die Partitionstabelle wurde nicht geändert; Windows sollte wie bisher starten. Sein Dateisystem ist eventuell etwas kleiner als die Partition geblieben, das ist harmlos. Startet Windows eine Datenträgerprüfung, lassen Sie sie durchlaufen."
 }

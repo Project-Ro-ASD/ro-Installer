@@ -73,7 +73,8 @@ const _schemaJson = r'''
     "bootloader.dracut",
     "bootloader.kernel-install",
     "bootloader.grub-config",
-    "cleanup.verify"
+    "cleanup.verify",
+    "partition.ntfsShrink"
   ],
   "errors": [
     "UNSUPPORTED_MODE",
@@ -97,7 +98,8 @@ const _schemaJson = r'''
     "STAGE_8_FAILED",
     "STAGE_9_FAILED",
     "OBSERVATION_INCOMPLETE",
-    "COMMAND_OUTPUT_LIMIT"
+    "COMMAND_OUTPUT_LIMIT",
+    "SHRINK_FAILED"
   ],
   "limits": {
     "eventBytes": 1024,
@@ -202,7 +204,8 @@ const _schemaJson = r'''
           "bootloader.dracut",
           "bootloader.kernel-install",
           "bootloader.grub-config",
-          "cleanup.verify"
+          "cleanup.verify",
+          "partition.ntfsShrink"
         ]
       ],
       "status": [
@@ -258,7 +261,8 @@ const _schemaJson = r'''
             "STAGE_8_FAILED",
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
-            "COMMAND_OUTPUT_LIMIT"
+            "COMMAND_OUTPUT_LIMIT",
+            "SHRINK_FAILED"
           ]
         ]
       ]
@@ -313,7 +317,8 @@ const _schemaJson = r'''
             "STAGE_8_FAILED",
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
-            "COMMAND_OUTPUT_LIMIT"
+            "COMMAND_OUTPUT_LIMIT",
+            "SHRINK_FAILED"
           ]
         ]
       ],
@@ -466,7 +471,8 @@ const _schemaJson = r'''
           "bootloader.dracut",
           "bootloader.kernel-install",
           "bootloader.grub-config",
-          "cleanup.verify"
+          "cleanup.verify",
+          "partition.ntfsShrink"
         ]
       ],
       "status": [
@@ -522,7 +528,8 @@ const _schemaJson = r'''
             "STAGE_8_FAILED",
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
-            "COMMAND_OUTPUT_LIMIT"
+            "COMMAND_OUTPUT_LIMIT",
+            "SHRINK_FAILED"
           ]
         ]
       ]
@@ -643,7 +650,8 @@ const _schemaJson = r'''
             "STAGE_8_FAILED",
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
-            "COMMAND_OUTPUT_LIMIT"
+            "COMMAND_OUTPUT_LIMIT",
+            "SHRINK_FAILED"
           ]
         ]
       ],
@@ -755,7 +763,8 @@ const _schemaJson = r'''
             "STAGE_8_FAILED",
             "STAGE_9_FAILED",
             "OBSERVATION_INCOMPLETE",
-            "COMMAND_OUTPUT_LIMIT"
+            "COMMAND_OUTPUT_LIMIT",
+            "SHRINK_FAILED"
           ]
         ]
       ],

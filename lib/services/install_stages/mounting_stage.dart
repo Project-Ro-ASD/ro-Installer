@@ -69,6 +69,7 @@ class MountingStage {
         return StageResult.ok('Boş alan kurulumu bağlamaları tamamlandı.');
       case 'manual':
       case 'replace':
+      case 'shrink':
         if (!ctx.usesStandardStorage || !await ctx.verifyManualLayoutNow()) {
           return StageResult.fail('Manuel mount hedefleri değişti.');
         }
