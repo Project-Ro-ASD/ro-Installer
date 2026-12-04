@@ -281,14 +281,16 @@ class WriteGuard:
             else:self.fds[pid] = fd
 
     def _prune(self):
+        # Select and close under the lock: another thread (wait_engine's
+        # running(), the command thread's protected()/wait_processes()) never
+        # sees a pidfd closed or reused under its own select.
         with self.lock:
-            fds = dict(self.fds)
-        if fds:
-            done = select.select(list(fds.values()), [], [], 0)[0]
-            with self.lock:
-                for pid, fd in fds.items():
-                    if fd in done and self.fds.get(pid) == fd:
-                        del self.fds[pid];os.close(fd)
+            if not self.fds:return
+            try:done = select.select(list(self.fds.values()), [], [], 0)[0]
+            except (OSError, ValueError):return
+            for pid, fd in list(self.fds.items()):
+                if fd in done:
+                    del self.fds[pid];os.close(fd)
 
     def start(self, process):
         with self.lock:
@@ -311,12 +313,13 @@ class WriteGuard:
     def finish(self, follower):
         done, thread = follower
         done.set();thread.join()
-        self.wait_processes()
-        with self.lock:
-            self.active -= 1
-            if self.active == 0 and self.marker is not None:
-                try:os.unlink(self.marker)
-                except OSError:pass
+        try:self.wait_processes()
+        finally:
+            with self.lock:
+                self.active -= 1
+                if self.active == 0 and self.marker is not None:
+                    try:os.unlink(self.marker)
+                    except OSError:pass
 
     def protected(self):
         self._prune()
@@ -329,18 +332,35 @@ class WriteGuard:
         return active > 0 or bool(self.protected())
 
     def wait_processes(self):
-        """Until every recorded write process has exited. No timeout."""
+        """Until every recorded write process has exited. No timeout. The
+        long select runs on private duplicates, so a concurrent _prune closing
+        the originals cannot break it; any select error only means: look again."""
         while True:
             self._prune()
             with self.lock:
-                fds = list(self.fds.values())
-            if not fds:return
-            select.select(fds, [], [], .5)
+                fds = []
+                try:
+                    for fd in self.fds.values():fds.append(os.dup(fd))
+                except OSError:pass
+                empty = not self.fds
+            try:
+                if empty:return
+                if fds:
+                    try:select.select(fds, [], [], .5)
+                    except (OSError, ValueError):time.sleep(.05)
+                else:time.sleep(.05)
+            finally:
+                for fd in fds:os.close(fd)
 
     def wait(self):
-        """Until no write command is active and its processes are gone."""
-        while self.running():
-            self.wait_processes()
+        """Until no write command is active and its processes are gone. Never
+        raises: the caller ends the session only after this returns."""
+        while True:
+            try:
+                if not self.running():return
+                self.wait_processes()
+            except Exception:
+                pass
             time.sleep(.05)
 
 
@@ -603,7 +623,9 @@ class Supervisor:
         deadline += self.gate.BACKEND_TIMEOUT
         while not terminate.is_set():
             now = time.monotonic()
-            if WRITES.running():deadline += now - last
+            try:busy = WRITES.running()
+            except Exception:busy = True  # fail safe: never fire on a write
+            if busy:deadline += now - last
             last = now
             if now >= deadline:return None
             try:return self.engine.wait(timeout=max(.01, min(1, deadline - now)))

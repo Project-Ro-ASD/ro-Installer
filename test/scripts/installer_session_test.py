@@ -351,6 +351,93 @@ print(json.dumps(out))
         self.assertFalse(session.ntfs_write('/usr/bin/python3',['-I','/usr/libexec/ro_installer_ntfs.py','--check-fd','3','4','5']))
         self.assertFalse(session.ntfs_write('/usr/sbin/ntfsresize',['-P','--size','1','/dev/vda2']))
 
+class WriteGuardRaceTests(unittest.TestCase):
+    """The main thread's wait_engine prunes (running()) every <=1 s while the
+    command thread waits in wait_processes(): one closing a pidfd must never
+    break the other's select, and the session must keep supervising."""
+
+    def setUp(self):
+        self.guard=session.WriteGuard()
+        self.children=[]
+
+    def tearDown(self):
+        for child in self.children:
+            if child.poll() is None:child.kill()
+            child.wait()
+
+    def spawn(self,seconds):
+        child=subprocess.Popen(['sleep',str(seconds)])
+        self.children.append(child)
+        self.guard._add(child.pid)
+        return child
+
+    def test_prune_closing_a_pidfd_mid_select_keeps_waiting(self):
+        short,long=self.spawn(.1),self.spawn(1.0)
+        real=session.select.select
+        raced=[]
+        def racing_select(r,w,x,timeout=None):
+            if timeout and not raced:
+                # Between wait_processes' copy and its select, the short write
+                # ends and the other thread's running() prunes its pidfd.
+                raced.append(True)
+                short.wait()
+                other=threading.Thread(target=self.guard.running)
+                other.start();other.join()
+                self.assertNotIn(short.pid,self.guard.fds)
+            return real(r,w,x,timeout)
+        with mock.patch.object(session.select,'select',racing_select):
+            self.guard.wait_processes()
+        self.assertTrue(raced)
+        self.assertIsNotNone(long.poll())  # returned only after the last write ended
+        self.assertEqual(self.guard.fds,{})
+
+    def test_select_errors_never_end_the_final_wait_early(self):
+        child=self.spawn(.6)
+        real=session.select.select
+        failures=[0]
+        def failing_select(*args):
+            if failures[0]<6:
+                failures[0]+=1
+                raise OSError(9,'Bad file descriptor')
+            return real(*args)
+        with mock.patch.object(session.select,'select',failing_select):
+            self.guard.wait()
+        self.assertEqual(failures[0],6)
+        self.assertIsNotNone(child.poll())
+
+    def test_concurrent_prune_and_wait_under_load(self):
+        # Many writes ending at staggered times; one thread polls running()
+        # in a tight loop like wait_engine, another waits like the command.
+        children=[self.spawn(.02*i) for i in range(1,40)]
+        errors=[]
+        stop=threading.Event()
+        def poller():
+            while not stop.is_set():
+                try:self.guard.running()
+                except Exception as error:errors.append(error)
+        threads=[threading.Thread(target=poller) for _ in range(3)]
+        for thread in threads:thread.start()
+        try:self.guard.wait_processes()
+        except Exception as error:errors.append(error)
+        stop.set()
+        for thread in threads:thread.join()
+        self.assertEqual(errors,[])
+        self.assertTrue(all(child.poll() is not None for child in children))
+
+    def test_watchdog_never_fires_while_the_write_state_is_unreadable(self):
+        engine=subprocess.Popen(['sleep','30'])
+        self.children.append(engine)
+        started=time.monotonic()
+        def running():
+            if time.monotonic()-started<.8:raise OSError(9,'Bad file descriptor')
+            return False
+        sup=SimpleNamespace(gate=SimpleNamespace(BACKEND_TIMEOUT=.3),engine=engine)
+        with mock.patch.object(session.WRITES,'running',running):
+            status=session.Supervisor.wait_engine(sup,threading.Event())
+        self.assertIsNone(status)
+        self.assertGreater(time.monotonic()-started,.8)
+
+
 class TransportLeaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
