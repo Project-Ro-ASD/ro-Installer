@@ -913,7 +913,7 @@ check_linux_fs() {
   off=$((start * 512))
   out="${RUN_DIR}/fscheck-${mode}.txt"
   if [[ ${fs} == ext4 ]]; then
-    e2fsck -fn "${DISK1}?offset=${off}" > "${out}" 2>&1; rc=$?
+    rc=0; e2fsck -fn "${DISK1}?offset=${off}" > "${out}" 2>&1 || rc=$?
     if (( rc == 0 )) && grep -aq 'Pass 5' "${out}"; then record PASS "${SCENARIO} ${mode}: e2fsck -fn is clean on the shrunk ext4"
     else record FAIL "${SCENARIO} ${mode}: e2fsck -fn exit ${rc} (see fscheck-${mode}.txt)"; fi
     debugfs -R 'stats -h' "${DISK1}?offset=${off}" > "${RUN_DIR}/fsstats-${mode}.txt" 2>&1 || true
@@ -923,7 +923,9 @@ check_linux_fs() {
     if [[ ${blocks} =~ ^[0-9]+$ && ${bsize} =~ ^[0-9]+$ ]] && (( blocks * bsize == volume )); then
       record PASS "${SCENARIO} ${mode}: debugfs reports ${blocks} blocks of ${bsize} = the planned ${volume} bytes"
     else record FAIL "${SCENARIO} ${mode}: debugfs block count ${blocks:-?} x ${bsize:-?} is not the planned ${volume} bytes (fsstats-${mode}.txt)"; fi
-    if grep -a '^Filesystem features:' "${RUN_DIR}/fsstats-${mode}.txt" | grep -aq needs_recovery; then
+    if ! grep -aq '^Filesystem features:' "${RUN_DIR}/fsstats-${mode}.txt"; then
+      record FAIL "${SCENARIO} ${mode}: no feature line from debugfs (fsstats-${mode}.txt)"
+    elif grep -a '^Filesystem features:' "${RUN_DIR}/fsstats-${mode}.txt" | grep -aq needs_recovery; then
       record FAIL "${SCENARIO} ${mode}: needs_recovery is set on the shrunk ext4"
     else record PASS "${SCENARIO} ${mode}: no needs_recovery on the shrunk ext4"; fi
     while read -r hash name; do
@@ -934,8 +936,9 @@ check_linux_fs() {
     return 0
   fi
   scratch="${RUN_DIR}/btrfs-after.img"
-  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip="${off}" count="${volume}" conv=sparse status=none
-  btrfs check --readonly "${scratch}" > "${out}" 2>&1; rc=$?
+  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip="${off}" count="${volume}" conv=sparse status=none ||
+    { record FAIL "${SCENARIO} ${mode}: the volume could not be copied out of the image"; return 0; }
+  rc=0; btrfs check --readonly "${scratch}" > "${out}" 2>&1 || rc=$?
   if (( rc == 0 )); then record PASS "${SCENARIO} ${mode}: btrfs check --readonly is clean on the shrunk volume"
   else record FAIL "${SCENARIO} ${mode}: btrfs check --readonly exit ${rc} (see fscheck-${mode}.txt)"; fi
   line="$(btrfs inspect-internal dump-super "${scratch}" 2>/dev/null | awk '$1=="total_bytes"{print $2}')"
