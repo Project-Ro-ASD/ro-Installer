@@ -5,7 +5,7 @@ import '../tokens.dart';
 
 /// The primary action. While [busy] it morphs into a 50×50 circle with a
 /// spinner and ignores taps; it morphs back when [busy] clears.
-class RoMorphButton extends StatelessWidget {
+class RoMorphButton extends StatefulWidget {
   const RoMorphButton({
     super.key,
     required this.label,
@@ -26,14 +26,32 @@ class RoMorphButton extends StatelessWidget {
   static const double height = 50;
 
   @override
+  State<RoMorphButton> createState() => _RoMorphButtonState();
+}
+
+class _RoMorphButtonState extends State<RoMorphButton> {
+  final FocusNode _focus = FocusNode(debugLabel: 'RoMorphButton');
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final widget = this.widget;
+    final onPressed = widget.onPressed;
+    final busy = widget.busy;
+    final icon = widget.icon;
+    const height = RoMorphButton.height;
     final reduced = MotionScope.reducedOf(context);
     final duration = reduced ? RoMotion.reduced : RoMotion.morph;
     final enabled = onPressed != null && !busy;
-    final colour = danger ? RoColors.danger : RoColors.accent;
+    final colour = widget.danger ? RoColors.danger : RoColors.accent;
     final radius = BorderRadius.circular(busy ? height / 2 : 12);
     final label = Text(
-      this.label,
+      widget.label,
       maxLines: 1,
       style: const TextStyle(
         color: RoColors.base,
@@ -71,10 +89,13 @@ class RoMorphButton extends StatelessWidget {
       ),
     );
     return Semantics(
+      container: true,
       button: true,
       enabled: enabled,
-      label: this.label,
-      excludeSemantics: true,
+      label: widget.label,
+      focusable: true,
+      onFocus: _focus.requestFocus,
+      onTap: enabled ? onPressed : null,
       child: AnimatedOpacity(
         duration: duration,
         opacity: onPressed == null && !busy ? .35 : 1,
@@ -87,12 +108,13 @@ class RoMorphButton extends StatelessWidget {
             type: MaterialType.transparency,
             child: InkWell(
               borderRadius: radius,
-              autofocus: autofocus,
+              autofocus: widget.autofocus,
+              focusNode: _focus,
               onTap: enabled ? onPressed : null,
               child: AnimatedSize(
                 duration: duration,
                 curve: RoMotion.morphCurve,
-                child: busy ? spinner : idle,
+                child: ExcludeSemantics(child: busy ? spinner : idle),
               ),
             ),
           ),

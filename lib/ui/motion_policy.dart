@@ -13,6 +13,7 @@ class MotionPolicy extends ChangeNotifier {
     : _envReduced =
           (environment ?? const {})['RO_INSTALLER_REDUCED_MOTION'] == '1';
 
+  static const int _warmupFrames = 10;
   static const int _sampleFrames = 30;
   static const Duration _slowRaster = Duration(milliseconds: 12);
 
@@ -21,6 +22,7 @@ class MotionPolicy extends ChangeNotifier {
   bool _lowPower = false;
   bool _decided = false;
   final List<Duration> _samples = [];
+  int _seen = 0;
 
   bool get userReduced => _userReduced;
   set userReduced(bool value) {
@@ -37,12 +39,15 @@ class MotionPolicy extends ChangeNotifier {
   void observeFrameTimings(List<FrameTiming> timings) {
     if (_decided) return;
     for (final timing in timings) {
+      // Start-up frames (shader compilation, first layout) are not typical.
+      if (_seen++ < _warmupFrames) continue;
       _samples.add(timing.rasterDuration);
       if (_samples.length == _sampleFrames) {
         _decided = true;
-        final total = _samples.fold<int>(0, (s, d) => s + d.inMicroseconds);
+        _samples.sort();
+        final median = _samples[_sampleFrames ~/ 2];
         _samples.clear();
-        if (total / _sampleFrames > _slowRaster.inMicroseconds) {
+        if (median > _slowRaster) {
           _lowPower = true;
           notifyListeners();
         }

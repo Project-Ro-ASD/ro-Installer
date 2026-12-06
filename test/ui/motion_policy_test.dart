@@ -36,19 +36,20 @@ void main() {
   });
 
   test('low power after slow frames, decided once', () {
+    // 10 warm-up frames are ignored, then 30 are sampled.
     final slow = MotionPolicy(environment: const {});
-    slow.observeFrameTimings(List.generate(30, (_) => _frame(20000)));
+    slow.observeFrameTimings(List.generate(40, (_) => _frame(20000)));
     expect(slow.lowPower, isTrue);
     expect(slow.reduced, isTrue);
-    slow.observeFrameTimings(List.generate(30, (_) => _frame(1000)));
+    slow.observeFrameTimings(List.generate(40, (_) => _frame(1000)));
     expect(slow.lowPower, isTrue);
 
     final fast = MotionPolicy(environment: const {});
-    fast.observeFrameTimings(List.generate(29, (_) => _frame(4000)));
+    fast.observeFrameTimings(List.generate(39, (_) => _frame(4000)));
     expect(fast.lowPower, isFalse);
     fast.observeFrameTimings([_frame(4000)]);
     expect(fast.lowPower, isFalse);
-    fast.observeFrameTimings(List.generate(30, (_) => _frame(40000)));
+    fast.observeFrameTimings(List.generate(40, (_) => _frame(40000)));
     expect(fast.lowPower, isFalse, reason: 'decision is final');
   });
 
@@ -77,5 +78,14 @@ void main() {
       ),
     );
     expect(seen, isTrue);
+  });
+
+  test('a few slow start-up frames do not mark a fast machine low power', () {
+    final policy = MotionPolicy(environment: const {});
+    policy.observeFrameTimings([
+      ...List.generate(6, (_) => _frame(150000)),
+      ...List.generate(40, (_) => _frame(3000)),
+    ]);
+    expect(policy.lowPower, isFalse);
   });
 }

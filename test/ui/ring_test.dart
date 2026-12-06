@@ -1,4 +1,7 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
@@ -151,5 +154,77 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('45'), findsOneWidget);
+  });
+
+  testWidgets('crossing 12 o\'clock pins to the end instead of jumping', (
+    tester,
+  ) async {
+    final seen = <double>[];
+    await tester.pumpWidget(
+      host(
+        RoRing(
+          segments: const [RingSegment(1, RoColors.accent)],
+          dial: RingDial(
+            fraction: .9,
+            onFraction: seen.add,
+            semanticLabel: 'Alan',
+            semanticValue: '58 GB',
+          ),
+        ),
+      ),
+    );
+    final box = tester.getRect(find.byType(RoRing));
+    Offset at(double f) =>
+        box.center +
+        Offset(
+          165 * math.sin(f * 2 * math.pi),
+          -165 * math.cos(f * 2 * math.pi),
+        );
+    final gesture = await tester.startGesture(at(.9));
+    await gesture.moveTo(at(.95));
+    await gesture.moveTo(at(.99));
+    await gesture.moveTo(at(.02));
+    await gesture.moveTo(at(.05));
+    await gesture.up();
+    expect(seen.last, 1.0, reason: 'stays at the end after crossing the top');
+    expect(seen.where((f) => f < .5), isEmpty);
+  });
+
+  testWidgets('the wheel changes the ring, not the page behind it', (
+    tester,
+  ) async {
+    final seen = <double>[];
+    final scroll = ScrollController();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListView(
+            controller: scroll,
+            children: [
+              RoRing(
+                segments: const [RingSegment(1, RoColors.accent)],
+                dial: RingDial(
+                  fraction: .5,
+                  onFraction: seen.add,
+                  semanticLabel: 'Alan',
+                  semanticValue: '45 GB',
+                ),
+              ),
+              const SizedBox(height: 2000),
+            ],
+          ),
+        ),
+      ),
+    );
+    final centre = tester.getCenter(find.byType(RoRing));
+    final pointer = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(pointer.hover(centre));
+    await tester.sendEventToBinding(pointer.scroll(const Offset(0, 40)));
+    await tester.pump();
+    expect(seen, [closeTo(.49, 1e-9)]);
+    expect(scroll.offset, 0);
+    await tester.sendEventToBinding(pointer.scroll(const Offset(40, 0)));
+    await tester.pump();
+    expect(seen, hasLength(1), reason: 'horizontal wheel is ignored');
   });
 }

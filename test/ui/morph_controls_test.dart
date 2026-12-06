@@ -129,4 +129,29 @@ void main() {
     await tester.pump(const Duration(milliseconds: 160));
     expect(tester.hasRunningAnimations, isFalse);
   });
+
+  testWidgets('screen readers can press the morph button', (tester) async {
+    final handle = tester.ensureSemantics();
+    var taps = 0;
+    await tester.pumpWidget(
+      host(RoMorphButton(label: 'Başla', onPressed: () => taps++)),
+    );
+    await tester.pumpAndSettle();
+    final node = tester.getSemantics(find.byType(RoMorphButton));
+    expect(
+      node,
+      matchesSemantics(
+        label: 'Başla',
+        isButton: true,
+        hasEnabledState: true,
+        isEnabled: true,
+        isFocusable: true,
+        hasTapAction: true,
+        hasFocusAction: true,
+      ),
+    );
+    tester.semantics.tap(find.semantics.byLabel('Başla'));
+    expect(taps, 1);
+    handle.dispose();
+  });
 }

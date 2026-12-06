@@ -128,6 +128,7 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
   List<_Arc> _to = const [];
   final FocusNode _focus = FocusNode(debugLabel: 'RoRing');
   bool _dragging = false;
+  double _dragLast = 0;
 
   @override
   void initState() {
@@ -242,6 +243,7 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
         final f = ringFractionAt(details.localPosition, size);
         if (f == null) return;
         _dragging = true;
+        _dragLast = f;
         _focus.requestFocus();
         _emit(f);
       },
@@ -249,7 +251,12 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
         if (!_dragging) return;
         final delta = details.localPosition - size.center(Offset.zero);
         if (delta.distance < 8) return;
-        _emit(_angleFraction(delta));
+        var f = _angleFraction(delta);
+        // A jump of more than half a turn means the drag crossed 12 o'clock:
+        // stay at that end instead of wrapping to the other one.
+        if ((f - _dragLast).abs() > .5) f = _dragLast < .5 ? 0 : 1;
+        _dragLast = f;
+        _emit(f);
       },
       onPanEnd: (_) => _dragging = false,
       onPanCancel: () => _dragging = false,
@@ -257,9 +264,16 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
     );
     ring = Listener(
       onPointerSignal: (event) {
-        if (event is PointerScrollEvent) {
-          _nudge(event.scrollDelta.dy > 0 ? -dial.step : dial.step);
-        }
+        if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
+        // Claim the wheel so a scrollable behind the ring does not move too.
+        GestureBinding.instance.pointerSignalResolver.register(
+          event,
+          (event) => _nudge(
+            (event as PointerScrollEvent).scrollDelta.dy > 0
+                ? -dial.step
+                : dial.step,
+          ),
+        );
       },
       child: ring,
     );
