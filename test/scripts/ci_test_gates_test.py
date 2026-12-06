@@ -107,6 +107,20 @@ class I01GateTests(unittest.TestCase):
         self.assertRegex((ROOT / "ro-installer.spec").read_text(), r"(?m)^BuildRequires:\s+git$")
         self.assertIn("python3 scripts/check-kernel-index-tests.py", (ROOT / "scripts/check-stable.sh").read_text())
 
+    def test_real_font_layout_tests_cannot_skip_in_ci(self):
+        # The 1280x720 no-scroll tests need the system Inter; without it they
+        # skip, so CI installs it and check-stable makes a missing font fail.
+        for path in [".github/workflows/rpm-fedora44.yml", ".github/workflows/release.yml"]:
+            with self.subTest(path=path):
+                source = (ROOT / path).read_text()
+                dependencies = source.split("Install Fedora 44 build dependencies", 1)[1].split("- name:", 1)[0]
+                self.assertRegex(dependencies, r"(?m)^\s+rsms-inter-fonts\s+\\$")
+        self.assertRegex((ROOT / "ro-installer.spec").read_text(), r"(?m)^BuildRequires:\s+rsms-inter-fonts$")
+        self.assertRegex(
+            (ROOT / "scripts/check-stable.sh").read_text(),
+            r"(?m)^\s*run_check \"flutter test\" env RO_REQUIRE_REAL_FONTS=1 flutter test$",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

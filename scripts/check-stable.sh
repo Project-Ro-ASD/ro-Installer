@@ -151,7 +151,8 @@ run_check "CI tools and zero-skip I01 acceptance regressions" \
 
 if command -v flutter >/dev/null 2>&1; then
   run_check "flutter analyze" flutter analyze
-  run_check "flutter test" flutter test
+  # The 1280x720 layout tests need the system Inter; here they never skip.
+  run_check "flutter test" env RO_REQUIRE_REAL_FONTS=1 flutter test
   run_check "I01 real-tool regressions (no skips allowed)" \
     python3 scripts/check-kernel-index-tests.py
 else

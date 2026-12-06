@@ -111,6 +111,7 @@ jobs:
             parted \
             ntfsprogs \
             ntfs-3g-libs \
+            rsms-inter-fonts \
             ripgrep
 
       - name: Install pinned Flutter SDK
