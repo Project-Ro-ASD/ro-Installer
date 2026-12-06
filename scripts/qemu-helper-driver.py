@@ -279,14 +279,16 @@ def choose_ro_bytes(row, choice):
     return size
 
 
-def validate_shrink_request(snapshot, number, partition_guid, ro_bytes, inspection_fingerprint, systems_fingerprint):
+def validate_shrink_request(snapshot, number, partition_guid, ro_bytes, inspection_fingerprint, systems_fingerprint,
+                            file_system):
+    """file_system is the candidate row's own (ntfs, ext4 or btrfs); the helper refuses any other."""
     return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'validate-shrink-plan',
             'disk': require_disk(snapshot['device']['path']),
             'expectedDevice': expected_device(snapshot['device']),
             'tableFingerprint': snapshot['tableFingerprint'],
             'systemsFingerprint': require_fingerprint(systems_fingerprint),
             'shrink': {'number': number, 'roBytes': ro_bytes, 'partitionGuid': partition_guid,
-                       'inspectionFingerprint': require_fingerprint(inspection_fingerprint)}}
+                       'inspectionFingerprint': require_fingerprint(inspection_fingerprint), 'fileSystem': file_system}}
 
 
 def shrink_install_request(plan, systems_fingerprint, ui_language='en', copy_progress=True):
@@ -532,7 +534,8 @@ def run_shrink(args, out, helper, fingerprint):
                 args.shrink_number, row.get('shrinkable'), row.get('reason')))
         try:
             helper(validate_shrink_request(snapshot, args.shrink_number, part['partitionGuid'], 1048576,
-                                           row.get('inspectionFingerprint') or '0' * 64, fingerprint), out)
+                                           row.get('inspectionFingerprint') or '0' * 64, fingerprint,
+                                           row.get('fileSystem')), out)
         except DriverError as error:
             if error.code != 'INVALID_REQUEST':
                 raise
@@ -546,7 +549,7 @@ def run_shrink(args, out, helper, fingerprint):
         raise DriverError('UNEXPECTED_CANDIDATE', 'state %s, expected %s' % (row.get('state'), args.expect_state))
     ro_bytes = choose_ro_bytes(row, args.ro_size)
     validated = helper(validate_shrink_request(snapshot, args.shrink_number, part['partitionGuid'], ro_bytes,
-                                               row.get('inspectionFingerprint'), fingerprint), out)
+                                               row.get('inspectionFingerprint'), fingerprint, row.get('fileSystem')), out)
     plan = validated.get('plan')
     shrunk = plan.get('shrunk') if isinstance(plan, dict) else None
     if not isinstance(shrunk, dict) or plan.get('mode') != 'shrink' or shrunk.get('number') != args.shrink_number:

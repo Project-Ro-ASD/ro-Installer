@@ -35,6 +35,22 @@ String shrinkLabel(ShrinkCandidate candidate) {
   return name == null ? '#${candidate.number}' : '$name #${candidate.number}';
 }
 
+/// The text key for a refusal. A dirty or hibernated Linux has its own wording;
+/// the Windows ones (chkdsk, Fast Startup) are shown for NTFS rows only.
+String shrinkReasonKey(ShrinkCandidate candidate) {
+  final reason = candidate.reason!;
+  final linux =
+      !candidate.isNtfs &&
+      (reason == ShrinkReason.dirty || reason == ShrinkReason.hibernated);
+  return 'shrink_reason_${reason.wire}${linux ? '_linux' : ''}';
+}
+
+/// The file system as shown on a row, e.g. `NTFS`; null when none was read.
+String? shrinkFileSystemLabel(ShrinkCandidate candidate) {
+  final fs = candidate.fileSystem;
+  return fs == null || fs.isEmpty ? null : fs.toUpperCase();
+}
+
 /// The Windows recovery partition type; it must stay where it is.
 const shrinkRecoveryTypeGuid = 'de94bba4-06d1-4d40-a16a-bfd50179d6ac';
 
@@ -77,12 +93,16 @@ List<String> shrinkLayoutLines(
 /// Notes that go with the plan, in the summary and the confirmation.
 List<String> shrinkNoteLines(InstallerState state, ShrinkSelection s) => [
   if (s.candidate.resumable) state.t('shrink_resume_note'),
-  if (shrinkRecoveryFollows(s.plan.snapshot, s.candidate.number))
+  if (s.candidate.isNtfs &&
+      shrinkRecoveryFollows(s.plan.snapshot, s.candidate.number))
     state.t('shrink_recovery_note'),
-  if (s.candidate.system?.kind != 'linux') state.t('shrink_chkdsk_note'),
+  if (s.candidate.isNtfs) state.t('shrink_chkdsk_note'),
+  // Hibernation the probe cannot see (encrypted swap, a swap file it cannot
+  // read): the user confirms no Linux system is hibernated.
+  if (!s.candidate.isNtfs) state.t('shrink_linux_hibernation_check'),
 ];
 
-/// Lists the NTFS partitions, greys out those that cannot be shrunk (with the
+/// Lists the NTFS, ext4 and Btrfs partitions, greys out those that cannot be shrunk (with the
 /// reason and what to do), lets the user size the Ro-ASD share and asks the
 /// helper for the plan of that size.
 class ShrinkPartitionPicker extends StatefulWidget {
@@ -280,7 +300,11 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
     final used = candidate.usedBytes == null
         ? state.t('replace_used_unreadable')
         : state.t('shrink_used', {'used': replaceSize(candidate.usedBytes!)});
-    final detail = [replaceSize(candidate.sizeBytes), used].join(' · ');
+    final detail = [
+      ?shrinkFileSystemLabel(candidate),
+      replaceSize(candidate.sizeBytes),
+      used,
+    ].join(' · ');
     final reason = candidate.reason;
     final color = candidate.selectable ? null : theme.disabledColor;
     return Material(
@@ -332,7 +356,7 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text(
-                          state.t('shrink_reason_${reason.wire}'),
+                          state.t(shrinkReasonKey(candidate)),
                           key: ValueKey('shrink-reason-${candidate.number}'),
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: color,
@@ -424,6 +448,7 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
             'size': replaceSize(keep),
           }),
           if (candidate.resumable) state.t('shrink_resume_note'),
+          if (!candidate.isNtfs) state.t('shrink_linux_hibernation_check'),
         ]),
         const SizedBox(height: 10),
         NebulaSecondaryButton(

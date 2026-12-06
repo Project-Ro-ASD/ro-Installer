@@ -74,7 +74,8 @@ const _schemaJson = r'''
     "bootloader.kernel-install",
     "bootloader.grub-config",
     "cleanup.verify",
-    "partition.ntfsShrink"
+    "partition.ntfsShrink",
+    "partition.linuxShrink"
   ],
   "errors": [
     "UNSUPPORTED_MODE",
@@ -207,7 +208,8 @@ const _schemaJson = r'''
           "bootloader.kernel-install",
           "bootloader.grub-config",
           "cleanup.verify",
-          "partition.ntfsShrink"
+          "partition.ntfsShrink",
+          "partition.linuxShrink"
         ]
       ],
       "status": [
@@ -478,7 +480,8 @@ const _schemaJson = r'''
           "bootloader.kernel-install",
           "bootloader.grub-config",
           "cleanup.verify",
-          "partition.ntfsShrink"
+          "partition.ntfsShrink",
+          "partition.linuxShrink"
         ]
       ],
       "status": [

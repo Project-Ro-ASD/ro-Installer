@@ -256,11 +256,12 @@ Future<int> runPrivilegedBackend(
 
 /// How long the backend waits for the helper's answer to its ready message:
 /// the helper re-reads the table, the detected systems, the candidates and the
-/// ESP before it answers. Replace repeats all of that (up to ~170 s).
+/// ESP before it answers. Replace repeats all of that (up to ~170 s); shrink
+/// also re-reads the partition's facts, up to 130 s for ext4/Btrfs (~290 s).
 Duration backendGateTimeout(String operation) => Duration(
   seconds: switch (operation) {
     'install-replace' => 200,
-    'install-shrink' => 200,
+    'install-shrink' => 320,
     'install-manual' => 45,
     _ => 15,
   },

@@ -68,7 +68,8 @@
     "bootloader.kernel-install",
     "bootloader.grub-config",
     "cleanup.verify",
-    "partition.ntfsShrink"
+    "partition.ntfsShrink",
+    "partition.linuxShrink"
   ],
   "errors": [
     "UNSUPPORTED_MODE",
@@ -201,7 +202,8 @@
           "bootloader.kernel-install",
           "bootloader.grub-config",
           "cleanup.verify",
-          "partition.ntfsShrink"
+          "partition.ntfsShrink",
+          "partition.linuxShrink"
         ]
       ],
       "status": [
@@ -472,7 +474,8 @@
           "bootloader.kernel-install",
           "bootloader.grub-config",
           "cleanup.verify",
-          "partition.ntfsShrink"
+          "partition.ntfsShrink",
+          "partition.linuxShrink"
         ]
       ],
       "status": [

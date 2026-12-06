@@ -239,6 +239,7 @@ print(json.dumps(out))
 class NtfsWriteGuardTests(unittest.TestCase):
     """A fake CLI stands in for the --shrink command; its child plays
     ntfsresize: own session, TERM/HUP/INT/PIPE ignored, ~1.5 s of output."""
+    KIND='ntfs'
     DRIVER=r"""
 import ctypes, importlib.machinery, importlib.util, json, os, subprocess, sys, threading, time
 from types import SimpleNamespace
@@ -246,11 +247,19 @@ ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
 loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
 module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(module)
-mode, done = sys.argv[2], sys.argv[3]
-resize = ('setsid sh -c \'trap "" TERM HUP INT PIPE; i=0; while [ $i -lt 6 ]; do echo tick >&2; sleep 0.25; i=$((i+1)); done; touch "$1"\' resize "$1" & ')
+mode, done, kind = sys.argv[2], sys.argv[3], sys.argv[4]
+# The ext4/Btrfs CLI takes the file system first: the done path is then $2.
+arg = '"$1"' if kind == 'ntfs' else '"$2"'
+resize = ('setsid sh -c \'trap "" TERM HUP INT PIPE; i=0; while [ $i -lt 6 ]; do echo tick >&2; sleep 0.25; i=$((i+1)); done; touch "$1"\' resize ' + arg + ' & ')
 script = resize + ('sleep 0.2; kill -9 $$' if mode == 'cli-killed' else 'wait $!; echo done')
-module.NTFS_WRITE = ('sh', '-c', script, 'cli')
-request = {'op': 'command', 'command': 'sh', 'args': ['-c', script, 'cli', done, 'x', 'y'], 'stdin': None, 'timeoutMs': None}
+if kind == 'ntfs':
+    module.NTFS_WRITE = ('sh', '-c', script, 'cli')
+    args = ['-c', script, 'cli', done, 'x', 'y']
+else:
+    # The NTFS form no longer matches: only the linuxfs rule can protect this write.
+    module.LINUXFS_WRITE = ('sh', '-c', script, 'cli')
+    args = ['-c', script, 'cli', kind, done, 'x', 'y']
+request = {'op': 'command', 'command': 'sh', 'args': args, 'stdin': None, 'timeoutMs': None}
 fake = SimpleNamespace(lease=os.open('/dev/null', os.O_RDONLY), engine=SimpleNamespace(pid=-1), recorder=None)
 out = {}
 def state(pid):
@@ -300,7 +309,7 @@ print(json.dumps(out))
     def run_driver(self,mode):
         with tempfile.TemporaryDirectory() as td:
             done=str(Path(td)/'resized')
-            result=subprocess.run([sys.executable,'-I','-c',self.DRIVER,str(ROOT/'linux/ro-installer-session'),mode,done],
+            result=subprocess.run([sys.executable,'-I','-c',self.DRIVER,str(ROOT/'linux/ro-installer-session'),mode,done,self.KIND],
                 capture_output=True,text=True,timeout=60)
             self.assertEqual(result.returncode,0,result.stderr)
             return json.loads(result.stdout.splitlines()[-1])
@@ -338,18 +347,50 @@ print(json.dumps(out))
 
     def test_write_with_a_timeout_is_refused_before_launch(self):
         report=self.run_driver('timeout-arg')
-        self.assertEqual(report['error'],'NTFS write must run without timeout')
+        self.assertEqual(report['error'],'File system write must run without timeout')
         self.assertFalse(report['launched'])
         self.assertFalse(report['done'])
 
     def test_only_the_exact_shrink_cli_is_the_write(self):
         args=['-I','/usr/libexec/ro_installer_ntfs.py','--shrink','/dev/vda2','1048576','a'*64]
-        self.assertTrue(session.ntfs_write('/usr/bin/python3',args))
-        self.assertFalse(session.ntfs_write('python3',args))
-        self.assertFalse(session.ntfs_write('/usr/bin/python3',args[:-1]))
-        self.assertFalse(session.ntfs_write('/usr/bin/python3',args+['x']))
-        self.assertFalse(session.ntfs_write('/usr/bin/python3',['-I','/usr/libexec/ro_installer_ntfs.py','--check-fd','3','4','5']))
-        self.assertFalse(session.ntfs_write('/usr/sbin/ntfsresize',['-P','--size','1','/dev/vda2']))
+        self.assertTrue(session.shrink_write('/usr/bin/python3',args))
+        self.assertFalse(session.shrink_write('python3',args))
+        self.assertFalse(session.shrink_write('/usr/bin/python3',args[:-1]))
+        self.assertFalse(session.shrink_write('/usr/bin/python3',args+['x']))
+        self.assertFalse(session.shrink_write('/usr/bin/python3',['-I','/usr/libexec/ro_installer_ntfs.py','--check-fd','3','4','5']))
+        self.assertFalse(session.shrink_write('/usr/sbin/ntfsresize',['-P','--size','1','/dev/vda2']))
+        # The NTFS CLI with a file system argument is not the NTFS write.
+        self.assertFalse(session.shrink_write('/usr/bin/python3',['-I','/usr/libexec/ro_installer_ntfs.py','--shrink','ntfs','/dev/vda2','1048576','a'*64]))
+
+    def test_only_the_exact_linuxfs_shrink_cli_is_the_write(self):
+        for fs in ('ext4','btrfs'):
+            args=['-I','/usr/libexec/ro_installer_linuxfs.py','--shrink',fs,'/dev/vda2','1048576','a'*64]
+            self.assertTrue(session.shrink_write('/usr/bin/python3',args),fs)
+            self.assertFalse(session.shrink_write('python3',args))
+            self.assertFalse(session.shrink_write('/usr/bin/python3',args[:-1]))
+            self.assertFalse(session.shrink_write('/usr/bin/python3',args+['x']))
+            self.assertFalse(session.shrink_write('/usr/bin/python3',args[1:]))
+            self.assertFalse(session.shrink_write('/usr/bin/python3',['-I','/usr/libexec/ro_installer_linuxfs.py','--check-dev',fs,'/dev/vda2']))
+        for near in (
+                ['-I','/usr/libexec/ro_installer_linuxfs.py','--shrink','xfs','/dev/vda2','1048576','a'*64],
+                ['-I','/usr/libexec/ro_installer_linuxfs.py','--shrink','ntfs','/dev/vda2','1048576','a'*64],
+                ['-I','/usr/libexec/ro_installer_linuxfs.py','--shrink','EXT4','/dev/vda2','1048576','a'*64],
+                ['-I','/usr/libexec/ro_installer_linuxfs.py','--shrink','/dev/vda2','1048576','a'*64],
+                ['/usr/libexec/ro_installer_linuxfs.py','--shrink','ext4','/dev/vda2','1048576','a'*64,'x'],
+                ['-I','/usr/libexec/ro_installer_ntfs.py','--shrink','ext4','/dev/vda2','1048576','a'*64],
+                ['-I','/tmp/ro_installer_linuxfs.py','--shrink','ext4','/dev/vda2','1048576','a'*64]):
+            self.assertFalse(session.shrink_write('/usr/bin/python3',near),near)
+        self.assertFalse(session.shrink_write('/usr/sbin/resize2fs',['/dev/vda2','2048s']))
+        self.assertFalse(session.shrink_write('/usr/sbin/btrfs',['filesystem','resize','1:1048576','/mnt']))
+
+
+class LinuxFsWriteGuardTests(NtfsWriteGuardTests):
+    """The same never-kill guarantees for the ext4/Btrfs --shrink CLI."""
+    KIND='btrfs'
+
+
+class Ext4WriteGuardTests(NtfsWriteGuardTests):
+    KIND='ext4'
 
 class WriteGuardRaceTests(unittest.TestCase):
     """The main thread's wait_engine prunes (running()) every <=1 s while the

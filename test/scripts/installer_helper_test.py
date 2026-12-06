@@ -852,7 +852,12 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                     if isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
                         process_calls.append(node)
         self.assertEqual(len(process_calls), 6)
-        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "ntfs_args", "systems_args", "replace_args"})
+        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "fact_args", "systems_args", "replace_args"})
+        # The read-only facts engines: NTFS by descriptor, ext4/Btrfs by kernel node; fixed argv prefixes only.
+        fact_args=sorted(ast.unparse(node.args[0]) for node in ast.walk(tree) if isinstance(node,ast.Call)
+                         and isinstance(node.func,ast.Attribute) and node.func.attr=='fact_worker')
+        self.assertEqual(fact_args,['(*LINUXFS_ARGV, fs, path)','(*NTFS_ARGV, str(fd), str(size), str(sector))'])
+        self.assertEqual(helper.LINUXFS_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_linuxfs.py','--check-dev'))
         replace_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='replace_args' for target in node.targets)]
         self.assertEqual([ast.unparse(value) for value in replace_args],['(*REPLACE_ARGV, *args)'])
         self.assertEqual(helper.REPLACE_ARGV,('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py'))
@@ -879,14 +884,10 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
         self.assertEqual(helper.GPT_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_gpt.py','--probe'))
         self.assertEqual(helper.MANUAL_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py'))
         self.assertEqual(helper.NTFS_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--check-fd'))
-        ntfs_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='ntfs_args' for target in node.targets)]
-        self.assertEqual(len(ntfs_args),1)
-        self.assertEqual({ast.unparse(value) for value in ntfs_args}, {
-            '(*NTFS_ARGV, str(fd), str(size), str(sector))',
-        })
-        ntfs_call=next(call for call in process_calls if call.args[0].id=='ntfs_args')
-        keywords={k.arg:ast.unparse(k.value) for k in ntfs_call.keywords}
-        self.assertEqual(keywords['pass_fds'],'(fd, lease)')
+        # One transport for the read-only facts engines (NTFS by descriptor, ext4/Btrfs by kernel node).
+        fact_call=next(call for call in process_calls if call.args[0].id=='fact_args')
+        keywords={k.arg:ast.unparse(k.value) for k in fact_call.keywords}
+        self.assertEqual(keywords['pass_fds'],'fds')
         self.assertEqual(keywords['start_new_session'],'True')
         self.assertEqual(keywords['close_fds'],'True')
 
@@ -927,18 +928,32 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                 ("0755", "0644", "0644", "0644", "root", "bad-shebang"),
                 ("0755", "0644", "0644", "0644", "root", "symlink"),
             ]
-            for release_number, (mode, gpt_mode, manual_mode, ntfs_mode, ntfs_user, ntfs_kind) in enumerate(cases, 1):
+            # The ext4/Btrfs worker gets the same checks as the NTFS one.
+            cases = [(*case, "ntfs") for case in cases] + [
+                ("0755", "0644", "0644", "0666", "root", "normal", "linuxfs"),
+                ("0755", "0644", "0644", "0755", "root", "normal", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "nobody", "normal", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "root", "missing", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "root", "bad-shebang", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "root", "symlink", "linuxfs"),
+            ]
+            for release_number, (mode, gpt_mode, manual_mode, worker_mode, worker_user, worker_kind, worker) in enumerate(cases, 1):
                 release = str(release_number)
-                ntfs_install = f'install -Dm644 %{{_sourcedir}}/ntfs %{{buildroot}}{package.NTFS}'
-                ntfs_listing = f'%attr({ntfs_mode},{ntfs_user},root) {package.NTFS}'
-                if ntfs_kind == 'missing':
-                    ntfs_install = ntfs_listing = ''
-                elif ntfs_kind == 'symlink':
-                    ntfs_install = f'ln -s ro_installer_gpt.py %{{buildroot}}{package.NTFS}'
-                if ntfs_kind == 'bad-shebang':
-                    (top / 'SOURCES/ntfs').write_bytes(b'#!/usr/bin/env python3\n')
-                else:
-                    shutil.copy2(ROOT / 'linux/ro_installer_ntfs.py', top / 'SOURCES/ntfs')
+                installs, listings = {}, {}
+                for name, path in (('ntfs', package.NTFS), ('linuxfs', package.LINUXFS)):
+                    kind, file_mode, user = (worker_kind, worker_mode, worker_user) if name == worker else ('normal', '0644', 'root')
+                    installs[name] = f'install -Dm644 %{{_sourcedir}}/{name} %{{buildroot}}{path}'
+                    listings[name] = f'%attr({file_mode},{user},root) {path}'
+                    if kind == 'missing':
+                        installs[name] = listings[name] = ''
+                    elif kind == 'symlink':
+                        installs[name] = f'ln -s ro_installer_gpt.py %{{buildroot}}{path}'
+                    if kind == 'bad-shebang':
+                        (top / f'SOURCES/{name}').write_bytes(b'#!/usr/bin/env python3\n')
+                    else:
+                        shutil.copy2(ROOT / f'linux/ro_installer_{name}.py', top / f'SOURCES/{name}')
+                ntfs_install, ntfs_listing = installs['ntfs'], listings['ntfs']
+                linuxfs_install, linuxfs_listing = installs['linuxfs'], listings['linuxfs']
                 spec = top / "SPECS/fixture.spec"
                 spec.write_text(f'''Name: helper-payload-fixture
 Version: 1
@@ -955,6 +970,7 @@ install -Dm644 %{{_sourcedir}}/gpt %{{buildroot}}{package.GPT}
 install -Dm644 %{{_sourcedir}}/manual %{{buildroot}}{package.MANUAL}
 install -Dm644 %{{_sourcedir}}/systems %{{buildroot}}{package.SYSTEMS}
 {ntfs_install}
+{linuxfs_install}
 install -Dm644 %{{_sourcedir}}/schema %{{buildroot}}{package.SCHEMA}
 install -Dm755 %{{_sourcedir}}/session %{{buildroot}}{package.SESSION}
 install -Dm755 %{{_sourcedir}}/helper %{{buildroot}}{package.HELPER}
@@ -967,6 +983,7 @@ install -Dm644 %{{_sourcedir}}/policy %{{buildroot}}{package.POLICY}
 %attr({manual_mode},root,root) {package.MANUAL}
 %attr(0644,root,root) {package.SYSTEMS}
 {ntfs_listing}
+{linuxfs_listing}
 %attr(0644,root,root) {package.SCHEMA}
 %attr(0755,root,root) {package.SESSION}
 %attr({mode},root,root) {package.HELPER}

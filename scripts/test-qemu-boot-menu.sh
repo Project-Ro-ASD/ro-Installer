@@ -39,6 +39,18 @@ set -Eeuo pipefail
 #   s6  as s3, ntfsresize done: the guest powers off at the partition-table write (a sfdisk
 #       wrapper in the disposable live overlay); a second live boot reinstalls: the row is
 #       "resumable", the plan is a resume (the CLI answers resized:false) and the install ends
+#   l1  fake Ubuntu: GPT with an ESP (EFI/ubuntu stub), a 58 GiB ext4 root (etc/os-release, 256 MiB of
+#       data) and a bystander partition; "shrink an ext4 partition" on the Ubuntu root: it keeps
+#       start/type/GUID/name and ends where planned, its ext4 has the planned (block group aligned)
+#       size and `e2fsck -fn` is clean, its files are unchanged, every other partition is byte-identical,
+#       Ro-ASD boots and the menu lists Ubuntu
+#   l2  a Btrfs data partition alone on the disk (a new 512 MiB ESP comes first): shrunk, total_bytes
+#       (dump-super) is the planned size, `btrfs check --readonly` is clean, files unchanged
+#   l3  an XFS partition: refused with reason "cannot_shrink", the whole disk byte-identical
+#   l4  an ext4 with needs_recovery set offline (debugfs, in the copy): refused with reason "dirty"
+#       (the journal is never replayed), the whole disk byte-identical
+#   l5  as an ext4 data disk like s6: the guest powers off at the partition-table write, right after
+#       the resize succeeded; a second live boot reinstalls: "resumable", resized:false, install ends
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -51,6 +63,7 @@ set -Eeuo pipefail
 #   RO_KILL_COPY      kill QEMU during the copy (regex: leading GB digits)
 #   RO_SHRINK_SIZE    s1, s3, s4, s5, s6: Ro-ASD share min, max, default or whole GiB
 #   RO_NTFS_GIB       s3, s4, s6: size of the data NTFS partition (default: disk size - 4)
+#   RO_LINUX_GIB      l2..l5: size of the data partition (default: disk size - 4, XFS 8); l1: the Ubuntu root (58)
 #   RO_DISK1_FROM, RO_VARS_FROM  start from an existing disk and variable store (s1, s2, s5: the
 #                     prepared Windows disk, never win.img itself)
 #   RO_TPM_FROM       w1: swtpm state directory to copy (the Windows install's TPM)
@@ -64,10 +77,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5|s1..s6 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5|s1..s6|l1..l5 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5, s1..s6 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5 (see header of this script).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -123,8 +136,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5, s1..s6. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5. Got: ${SCENARIO:-<none>}" ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
 WINHW=0
@@ -152,8 +165,14 @@ case "${SCENARIO}" in
   s5) REPL_N=3; REPL_SYSTEMS=windows; REPL_DRIVER="--shrink-number 3 --ro-size ${RO_SHRINK_SIZE:-min}"; SHRINK_SIZE="${RO_SHRINK_SIZE:-min}"
     RO_KILL_COPY="${RO_KILL_COPY:-2}"; EXPECT_KILL=copy ;;
   s6) REPL_N=1; REPL_DRIVER="--shrink-number 1 --ro-size min"; SHRINK_SIZE=min; EXPECT_KILL=trap ;;
+  # Linux shrink (Faz 3): l1 slot 2 is the Ubuntu root; l3/l4 are refusals and never write.
+  l1) REPL_N=2; REPL_SYSTEMS=any; REPL_DRIVER="--shrink-number 2 --ro-size ${SHRINK_SIZE}" ;;
+  l2) REPL_N=1; REPL_DRIVER="--shrink-number 1 --ro-size ${SHRINK_SIZE}" ;;
+  l3) REPL_DRIVER="--shrink-number 1 --expect-reason cannot_shrink" ;;
+  l4) REPL_DRIVER="--shrink-number 1 --expect-reason dirty" ;;
+  l5) REPL_N=1; REPL_DRIVER="--shrink-number 1 --ro-size min"; SHRINK_SIZE=min; EXPECT_KILL=trap ;;
 esac
-[[ ${SCENARIO} =~ ^s[1-6]$ && ${SHRINK_SIZE} =~ ^(min|max|default|[1-9][0-9]{0,5})$ ]] || [[ ! ${SCENARIO} =~ ^s ]] ||
+[[ ! ${SCENARIO} =~ ^[sl] || ${SHRINK_SIZE} =~ ^(min|max|default|[1-9][0-9]{0,5})$ ]] ||
   fail "RO_SHRINK_SIZE must be min, max, default or whole GiB. Got: ${SHRINK_SIZE}"
 UBUNTU_UUID=6d1f0a52-3b7e-4c9a-8d21-9a4c7e5b1f30
 for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
@@ -210,9 +229,9 @@ DISK1="${RUN_DIR}/disk1.img"
 DISK2="${RUN_DIR}/disk2-windows.img"
 QEMU_PID=""
 FAILURES=0
-# s5 and s6 end a live run on purpose (QEMU killed / guest powered off): which kind.
+# s5, s6 and l5 end a live run on purpose (QEMU killed / guest powered off): which kind.
 EXPECT_KILL="${EXPECT_KILL:-}"
-# s6 boots the live ISO twice; phase 2 is the reinstall.
+# s6 and l5 boot the live ISO twice; phase 2 is the reinstall.
 PHASE=1
 
 cleanup() {
@@ -257,6 +276,9 @@ make_fake_ubuntu() {
   printf 'PRETTY_NAME="Ubuntu 24.04 LTS"\nNAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n' > "${root}/etc/os-release"
   printf 'menuentry "Ubuntu" {\n  linux /boot/vmlinuz root=UUID=%s\n}\n' "${UBUNTU_UUID}" > "${root}/boot/grub/grub.cfg"
   head -c 65536 /dev/urandom > "${root}/boot/vmlinuz"
+  if [[ -n "${UBUNTU_FILLER_MIB:-}" ]]; then
+    mkdir -p "${root}/var"; head -c $((UBUNTU_FILLER_MIB * 1048576)) /dev/urandom > "${root}/var/big.bin"
+  fi
   mkfs_ext4_in "${img}" "${n}" ubuntu-root "${UBUNTU_UUID}" "${root}"
   read -r estart _ < <(part_geom "${img}" "${esp}")
   off="${img}@@$((estart * 512))"
@@ -275,6 +297,64 @@ STUB
     sed -i "s/@UUID@/${UBUNTU_UUID}/; s/@N@/${n}/" "${RUN_DIR}/ubuntu-esp/grub.cfg"
     MTOOLS_SKIP_CHECK=1 mcopy -i "${off}" "${RUN_DIR}/ubuntu-esp/grub.cfg" ::/EFI/ubuntu/
   fi
+}
+
+make_linux_data_disk() {
+  # make_linux_data_disk ext4|btrfs|xfs [needs_recovery]: disk 1 = one Linux data partition and nothing else
+  # (no ESP, no system). Files go in through the file system's own tool (hashes in fs-files.txt); a Btrfs or
+  # XFS volume is made in a scratch file and copied into slot 1. needs_recovery is set offline in the
+  # copy with debugfs (the journal is never replayed by anything).
+  local fs="$1" flag="${2:-}" gib="${RO_LINUX_GIB:-}" scratch="${RUN_DIR}/linux-volume.img" src="${RUN_DIR}/linux-src" start size
+  [[ ${DISK_SIZE} =~ ^[0-9]+G$ ]] || fail "${SCENARIO}: --disk-size must be whole GiB (e.g. 64G). Got: ${DISK_SIZE}"
+  if [[ -z "${gib}" ]]; then gib=$(( ${DISK_SIZE%G} - 4 )); [[ ${fs} != xfs ]] || gib=8; fi
+  for cmd in mkfs.ext4 e2fsck debugfs mkfs.btrfs btrfs mkfs.xfs; do command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found (e2fsprogs, btrfs-progs, xfsprogs)."; done
+  truncate -s "${DISK_SIZE}" "${DISK1}"
+  printf 'label: gpt\nstart=2048, size=%sG, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"\n' "${gib}" |
+    sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+  mkdir -p "${src}"
+  head -c $((256 * 1048576)) /dev/urandom > "${src}/big.bin"
+  cp "${REPO_ROOT}/linux/ro-installer-helper" "${src}/small.txt"
+  local name
+  for name in big.bin small.txt; do
+    printf '%s  /%s\n' "$(sha256sum < "${src}/${name}" | cut -d' ' -f1)" "${name}" >> "${RUN_DIR}/fs-files.txt"
+  done
+  read -r start size < <(part_geom "${DISK1}" 1) || fail "slot 1 not in ${DISK1}"
+  case "${fs}" in
+    ext4) mkfs_ext4_in "${DISK1}" 1 userdata "$(cat /proc/sys/kernel/random/uuid)" "${src}" ;;
+    btrfs)
+      truncate -s "${gib}G" "${scratch}"
+      mkfs.btrfs -q -f -L userdata --rootdir "${src}" "${scratch}" >/dev/null || fail "mkfs.btrfs failed on the scratch volume." ;;
+    xfs)
+      truncate -s "${gib}G" "${scratch}"
+      mkfs.xfs -q -f -L userdata "${scratch}" || fail "mkfs.xfs failed on the scratch volume." ;;
+  esac
+  if [[ -f "${scratch}" ]]; then
+    dd if="${scratch}" of="${DISK1}" bs=4M oflag=seek_bytes seek=$((start * 512)) conv=notrunc,sparse status=none
+    rm -f "${scratch}"
+  fi
+  rm -f "${src}/big.bin"
+  if [[ ${flag} == needs_recovery ]]; then
+    debugfs -w -R 'feature needs_recovery' "${DISK1}?offset=$((start * 512))" >/dev/null 2>&1 || fail "debugfs could not set needs_recovery."
+    debugfs -R 'stats -h' "${DISK1}?offset=$((start * 512))" 2>/dev/null | grep -aq 'needs_recovery' ||
+      fail "needs_recovery is not set in the copy after debugfs."
+  fi
+}
+
+make_l1_disk() {
+  # make_l1_disk: ESP (with EFI/ubuntu), fake Ubuntu ext4 root in slot 2 (big enough to shrink), a bystander in slot 3.
+  local gib="${RO_LINUX_GIB:-58}" start size
+  truncate -s "${DISK_SIZE}" "${DISK1}"
+  printf 'label: gpt\nstart=2048, size=614400, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\nsize=%sG, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="ubuntu-root"\nsize=1G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="bystander"\n' "${gib}" |
+    sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}" || fail "the disk is too small for the ${gib} GiB Ubuntu root (use a larger --disk-size)."
+  MTOOLS_SKIP_CHECK=1 mformat -i "${DISK1}@@1048576" -F -T 614400 -h 64 -s 32 -N 5A1E0003 -v OLDESP ::
+  UBUNTU_FILLER_MIB=256 make_fake_ubuntu "${DISK1}" 2 1 with-cfg
+  local path
+  for path in etc/os-release boot/vmlinuz var/big.bin; do
+    printf '%s  /%s\n' "$(sha256sum < "${RUN_DIR}/ubuntu-src/${path}" | cut -d' ' -f1)" "${path}" >> "${RUN_DIR}/fs-files.txt"
+  done
+  read -r start size < <(part_geom "${DISK1}" 3) || fail "slot 3 not in ${DISK1}"
+  dd if=/dev/urandom of="${DISK1}" bs=1M count=64 oflag=seek_bytes seek=$((start * 512)) conv=notrunc status=none
+  rm -f "${RUN_DIR}/ubuntu-src/var/big.bin"
 }
 
 keys() { python3 "${REPO_ROOT}/linux/qmp_send_keys.py" --socket "${QMP_SOCKET}" "$@"; }
@@ -496,7 +576,7 @@ live_grubenv() {
   # m2/m3 use an existing ESP, which keeps its own name and size.
   [[ ! ${SCENARIO} =~ ^m[23]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat ${RO_ESP_MIB:-[0-9]+}M"
   # The replace scenarios reuse the disk's ESP (any size) except r5, which gets a new one.
-  [[ ! ${SCENARIO} =~ ^(r[124]|s[15])$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
+  [[ ! ${SCENARIO} =~ ^(r[124]|s[15]|l1)$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
   if grep -aqE " ${esp_row}\$" "${out}" &&
       grep -aqE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" &&
       grep -aqE ' RoASD_Root 0fc63daf-8483-4772-8e79-3d69d8477de4 btrfs ' "${out}"; then
@@ -700,9 +780,9 @@ save_driver_serial() {
 
 check_shrink_table() {
   # check_shrink_table done|interrupted: offline, on the disk image, against the driver's SHRINK_PLAN line.
-  # done: N ends where planned, its NTFS volume has the planned size, the new partitions lie in the
-  # freed tail in order; interrupted (s6 after ntfsresize): the table still has the old end while the
-  # NTFS volume is already the planned size. Either way N keeps start/type/GUID/name/attributes and
+  # done: N ends where planned, its file system (NTFS, ext4, Btrfs) has the planned size, the new partitions lie in the
+  # freed tail in order; interrupted (s6/l5 after the resize): the table still has the old end while the
+  # volume is already the planned size. Either way N keeps start/type/GUID/name/attributes and
   # every other partition row is unchanged.
   local mode="$1" line verdict
   verdict="$(python3 - "${mode}" "${DISK1}" "${RUN_DIR}/foreign-parts.json" "${REPL_N}" "${SCENARIO}" "${SHRINK_SIZE}" "${RUN_DIR}" <<'PY'
@@ -730,22 +810,44 @@ out(all(w.get(k) == o.get(k) for k in ('type', 'uuid', 'name', 'attrs')), 'slot 
 want_end = sh['newEndSector'] if mode == 'done' else sh['oldEndSector']
 out(w['start'] + w['size'] - 1 == want_end,
     'slot %s ends at %d (%s)' % (n, want_end, 'the planned new end' if mode == 'done' else 'still the old end'))
-# NTFS volume: boot sector at the start of the partition; the volume ends with its backup sector.
+# The file system's own volume size, read from its on-disk header at the partition start:
+# NTFS boot sector (ends with its backup sector), ext4 superblock (blocks x block size; the rounding unit is
+# one block group), Btrfs superblock (total_bytes; the unit is the sectorsize).
+fs = sh.get('fileSystem')
+want_fs = {'l1': 'ext4', 'l2': 'btrfs', 'l5': 'ext4'}.get(scen, 'ntfs')
+out(fs == want_fs, 'the plan names the file system %s (got %s)' % (want_fs, fs))
+u = lambda b, o, n: int.from_bytes(b[o:o + n], 'little')
+found = None
 with open(img, 'rb') as f:
-    f.seek(w['start'] * 512); boot = f.read(512)
-if boot[3:11] != b'NTFS    ':
-    print('FAIL slot %s has no NTFS boot sector' % n); sys.exit()
-sector, per_cluster = int.from_bytes(boot[11:13], 'little'), boot[13]
-volume = (int.from_bytes(boot[0x28:0x30], 'little') + 1) * sector
-cluster = sector * per_cluster
+    base = w['start'] * 512
+    if fs == 'ntfs':
+        f.seek(base); b = f.read(512)
+        if b[3:11] == b'NTFS    ':
+            sector, cluster = u(b, 11, 2), u(b, 11, 2) * b[13]
+            found = ((u(b, 0x28, 8) + 1) * sector, lambda t: ((t - sector) // cluster) * cluster + sector)
+    elif fs == 'ext4':
+        f.seek(base + 1024); b = f.read(1024)
+        if b[56:58] == b'\x53\xef':
+            bs = 1024 << u(b, 24, 4); group = u(b, 32, 4) * bs
+            blocks = u(b, 4, 4) | ((u(b, 0x150, 4) << 32) if u(b, 0x60, 4) & 0x80 else 0)
+            found = (blocks * bs, lambda t: (t // group) * group)
+    elif fs == 'btrfs':
+        f.seek(base + 65536); b = f.read(4096)
+        if b[0x40:0x48] == b'_BHRfS_M':
+            sectorsize = u(b, 0x90, 4)
+            found = (u(b, 0x70, 8), lambda t: (t // sectorsize) * sectorsize)
+if found is None:
+    print('FAIL slot %s has no %s superblock' % (n, fs)); sys.exit()
+volume, rounded = found
+open(os.path.join(run, 'shrink-fs.txt'), 'w').write('%s\n' % fs)
 if mode == 'done' and sh['resume']:
     try: expect = int(open(os.path.join(run, 'shrink-volume-interrupted.txt')).read())
     except (OSError, ValueError): expect = None
 else:
-    expect = ((sh['targetBytes'] - sector) // cluster) * cluster + sector
+    expect = rounded(sh['targetBytes'])
 if expect is None: print('FAIL no volume size recorded from the interrupted run')
-else: out(volume == expect, 'NTFS volume is %d bytes (expected %d)' % (volume, expect))
-out(volume <= w['size'] * 512, 'the NTFS volume fits its partition')
+else: out(volume == expect, '%s volume is %d bytes (expected %d)' % (fs, volume, expect))
+out(volume <= w['size'] * 512, 'the %s volume fits its partition' % fs)
 open(os.path.join(run, 'shrink-volume-%s.txt' % mode), 'w').write('%d\n' % volume)
 others = lambda t: {k: {x: y for x, y in v.items() if x != 'node'} for k, v in t.items() if k != n and not v.get('name', '').startswith('RoASD_')}
 out(others(old) == others(now), 'every other pre-existing partition row is unchanged')
@@ -765,7 +867,7 @@ if sorted(by) == sorted(need):
     out(all(p['start'] % 2048 == 0 and p['size'] % 2048 == 0 for p in order), 'the new partitions are 1 MiB aligned')
     out(by['RoASD_Boot']['size'] * 512 == 2 * GIB and by['RoASD_Root']['size'] * 512 >= 40 * GIB, 'boot is 2 GiB, root at least 40 GiB')
     if 'RoASD_EFI' in by: out(by['RoASD_EFI']['size'] * 512 == 512 * MIB, 'the new ESP is 512 MiB')
-if scen == 's6': out(sh['resume'] is True, 's6: the second plan is a resume of the interrupted shrink')
+if scen in ('s6', 'l5'): out(sh['resume'] is True, '%s: the second plan is a resume of the interrupted shrink' % scen)
 elif sh['resume']: out(False, '%s: the plan is a resume although nothing was interrupted' % scen)
 if not sh['resume']:
     tail = row['sizeBytes'] - sh['targetBytes']
@@ -796,6 +898,69 @@ check_ntfs_data() {
   line="$(ntfsfix -n "${scratch}" 2>&1 | tr '\n' ' ' | cut -c1-300 || true)"
   record INFO "${SCENARIO}: ntfsfix -n on the shrunk volume: ${line}"
   rm -f "${scratch}"
+}
+
+check_linux_fs() {
+  # check_linux_fs done|interrupted|final: the shrunk ext4 / Btrfs with the host's own tools, on the image FILE only
+  # (ext4 through debugfs/e2fsck at an offset, Btrfs from a scratch copy of the volume; no root, no mount, no
+  # block device): the real tools agree with the planned size, the file system is clean and its files unchanged.
+  local mode="$1" volume fs start size off out rc scratch line hash name vfile
+  vfile="${RUN_DIR}/shrink-volume-$([[ ${mode} == interrupted ]] && echo interrupted || echo done).txt"
+  volume="$(head -n 1 "${vfile}" 2>/dev/null || true)"
+  fs="$(head -n 1 "${RUN_DIR}/shrink-fs.txt" 2>/dev/null || true)"
+  [[ ${volume} =~ ^[0-9]+$ && ${fs} =~ ^(ext4|btrfs)$ ]] || { record FAIL "${SCENARIO}: no recorded volume size or file system for the ${mode} check (shrink-volume-*.txt, shrink-fs.txt)"; return 0; }
+  read -r start size < <(part_geom "${DISK1}" "${REPL_N}") || { record FAIL "${SCENARIO}: slot ${REPL_N} missing"; return 0; }
+  off=$((start * 512))
+  out="${RUN_DIR}/fscheck-${mode}.txt"
+  if [[ ${fs} == ext4 ]]; then
+    rc=0; e2fsck -fn "${DISK1}?offset=${off}" > "${out}" 2>&1 || rc=$?
+    if (( rc == 0 )) && grep -aq 'Pass 5' "${out}"; then record PASS "${SCENARIO} ${mode}: e2fsck -fn is clean on the shrunk ext4"
+    else record FAIL "${SCENARIO} ${mode}: e2fsck -fn exit ${rc} (see fscheck-${mode}.txt)"; fi
+    debugfs -R 'stats -h' "${DISK1}?offset=${off}" > "${RUN_DIR}/fsstats-${mode}.txt" 2>&1 || true
+    local blocks bsize
+    blocks="$(sed -n 's/^Block count: *//p' "${RUN_DIR}/fsstats-${mode}.txt")"
+    bsize="$(sed -n 's/^Block size: *//p' "${RUN_DIR}/fsstats-${mode}.txt")"
+    if [[ ${blocks} =~ ^[0-9]+$ && ${bsize} =~ ^[0-9]+$ ]] && (( blocks * bsize == volume )); then
+      record PASS "${SCENARIO} ${mode}: debugfs reports ${blocks} blocks of ${bsize} = the planned ${volume} bytes"
+    else record FAIL "${SCENARIO} ${mode}: debugfs block count ${blocks:-?} x ${bsize:-?} is not the planned ${volume} bytes (fsstats-${mode}.txt)"; fi
+    if ! grep -aq '^Filesystem features:' "${RUN_DIR}/fsstats-${mode}.txt"; then
+      record FAIL "${SCENARIO} ${mode}: no feature line from debugfs (fsstats-${mode}.txt)"
+    elif grep -a '^Filesystem features:' "${RUN_DIR}/fsstats-${mode}.txt" | grep -aq needs_recovery; then
+      record FAIL "${SCENARIO} ${mode}: needs_recovery is set on the shrunk ext4"
+    else record PASS "${SCENARIO} ${mode}: no needs_recovery on the shrunk ext4"; fi
+    while read -r hash name; do
+      if [[ "$(debugfs -R "cat ${name}" "${DISK1}?offset=${off}" 2>/dev/null | sha256sum | cut -d' ' -f1)" == "${hash}" ]]; then
+        record PASS "${SCENARIO} ${mode}: ${name} is unchanged inside the shrunk ext4"
+      else record FAIL "${SCENARIO} ${mode}: ${name} differs or is unreadable after the shrink"; fi
+    done < "${RUN_DIR}/fs-files.txt"
+    return 0
+  fi
+  scratch="${RUN_DIR}/btrfs-after.img"
+  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip="${off}" count="${volume}" conv=sparse status=none ||
+    { record FAIL "${SCENARIO} ${mode}: the volume could not be copied out of the image"; return 0; }
+  rc=0; btrfs check --readonly "${scratch}" > "${out}" 2>&1 || rc=$?
+  if (( rc == 0 )); then record PASS "${SCENARIO} ${mode}: btrfs check --readonly is clean on the shrunk volume"
+  else record FAIL "${SCENARIO} ${mode}: btrfs check --readonly exit ${rc} (see fscheck-${mode}.txt)"; fi
+  line="$(btrfs inspect-internal dump-super "${scratch}" 2>/dev/null | awk '$1=="total_bytes"{print $2}')"
+  if [[ ${line} == "${volume}" ]]; then record PASS "${SCENARIO} ${mode}: dump-super total_bytes is the planned ${volume}"
+  else record FAIL "${SCENARIO} ${mode}: dump-super total_bytes ${line:-?} is not the planned ${volume}"; fi
+  rm -rf "${RUN_DIR}/btrfs-restore"; mkdir -p "${RUN_DIR}/btrfs-restore"
+  btrfs restore "${scratch}" "${RUN_DIR}/btrfs-restore" >> "${out}" 2>&1 || true
+  while read -r hash name; do
+    if [[ -f "${RUN_DIR}/btrfs-restore${name}" && "$(sha256sum < "${RUN_DIR}/btrfs-restore${name}" | cut -d' ' -f1)" == "${hash}" ]]; then
+      record PASS "${SCENARIO} ${mode}: ${name} is unchanged inside the shrunk Btrfs"
+    else record FAIL "${SCENARIO} ${mode}: ${name} differs or is missing after the shrink (btrfs restore)"; fi
+  done < "${RUN_DIR}/fs-files.txt"
+  rm -rf "${scratch}" "${RUN_DIR}/btrfs-restore"
+}
+
+check_refusal_log() {
+  # check_refusal_log: a refusal scenario proves nothing without the driver's own DESCRIBE_OK line for the expected reason.
+  local reason
+  reason="$(sed -n 's/.*--expect-reason \([a-z_]*\).*/\1/p' <<< "${REPL_DRIVER}")"
+  if [[ -n "${reason}" ]] && grep -aqE "RO_DRIVER DESCRIBE_OK number=[0-9]+ reason=${reason}[[:space:]]*\$" "${RUN_DIR}/driver-qga.log"; then
+    record PASS "${SCENARIO}: the helper refused the partition with reason ${reason} and validation refused it too"
+  else record FAIL "${SCENARIO}: no DESCRIBE_OK line with reason ${reason:-?} in the driver log (driver-qga.log)"; fi
 }
 
 boot_live_and_install() {
@@ -833,9 +998,9 @@ boot_live_and_install() {
     m3) mode='manual --existing-esp 1 --format-esp' ;;
     m2) mode='manual --existing-esp 1'; expect=windows ;;
     r?) mode="replace ${REPL_DRIVER}"; expect=${REPL_SYSTEMS} ;;
-    s?) mode="shrink ${REPL_DRIVER}"; expect=${REPL_SYSTEMS}
-      # The second live boot of s6 must find the interrupted shrink and resume it.
-      [[ ${SCENARIO} != s6 || ${PHASE} != 2 ]] || mode="${mode} --expect-state resumable" ;;
+    [sl]?) mode="shrink ${REPL_DRIVER}"; expect=${REPL_SYSTEMS}
+      # The second live boot of s6 and l5 must find the interrupted shrink and resume it.
+      [[ ! ${SCENARIO} =~ ^(s6|l5)$ || ${PHASE} != 2 ]] || mode="${mode} --expect-state resumable" ;;
   esac
   # The helper refuses to run while any mount with unknown backing storage
   # (the 9p share) exists, so stage everything in tmpfs and unmount first.
@@ -872,12 +1037,12 @@ while :; do
 done
 WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
-  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346])$ && ${PHASE} == 1 ]]; then
+  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125])$ && ${PHASE} == 1 ]]; then
     esp_manifest before || record FAIL "${SCENARIO}: the ESP could not be listed before the install"
   fi
-  if [[ ${SCENARIO} == s6 && ${PHASE} == 1 ]]; then
+  if [[ ${SCENARIO} =~ ^(s6|l5)$ && ${PHASE} == 1 ]]; then
     # A disposable live overlay: the first sfdisk write to a single entry (-N, the shrunk partition's new
-    # end) powers the guest off at once, after the NTFS CLI has already reported success.
+    # end) powers the guest off at once, after the resize CLI has already reported success.
     guest 60 "echo 1 > /proc/sys/kernel/sysrq && mv /usr/sbin/sfdisk /usr/sbin/sfdisk.real &&
       printf '%s\n' '#!/bin/sh' 'case \" \$* \" in *\" -N \"*) echo RO_S6_TRAP > /dev/ttyS0; sync; echo o > /proc/sysrq-trigger; sleep 600;; esac' 'exec /usr/sbin/sfdisk.real \"\$@\"' > /usr/sbin/sfdisk &&
       chmod 755 /usr/sbin/sfdisk && cat /usr/sbin/sfdisk" || fail "could not install the s6 sfdisk trap."
@@ -915,8 +1080,8 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     wait "${QEMU_PID}" 2>/dev/null || true; QEMU_PID=""
     save_driver_serial "phase${PHASE}"
     if [[ ${EXPECT_KILL} == trap ]]; then
-      if grep -aq 'RO_S6_TRAP' "${serial}"; then record PASS "s6: the guest powered off at the partition-table write, right after the NTFS resize"
-      else record FAIL "s6: the VM ended without reaching the sfdisk trap (serial-live.log)"; fi
+      if grep -aq 'RO_S6_TRAP' "${serial}"; then record PASS "${SCENARIO}: the guest powered off at the partition-table write, right after the resize"
+      else record FAIL "${SCENARIO}: the VM ended without reaching the sfdisk trap (serial-live.log)"; fi
       cp -f "${serial}" "${RUN_DIR}/serial-live-phase1.log"
     elif grep -aq 'QEMU killed during copy' "${RESULT}" && grep -aq 'RO_DRIVER copy phase=' "${serial}"; then
       record PASS "s5: QEMU was killed during the copy"
@@ -948,8 +1113,9 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     return 1
   fi
   record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
-  if [[ ${SCENARIO} =~ ^(r3|s2)$ ]]; then
-    # Refused before any write: nothing else to do in the live system.
+  if [[ ${SCENARIO} =~ ^(r3|s2|l3|l4)$ ]]; then
+    # Refused before any write: nothing else to do in the live system (the plan line is not expected either).
+    [[ ${SCENARIO} == r3 ]] || check_refusal_log
     guest 60 "sync" || true
     qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || true
     wait_qemu_exit 180 || fail "Live VM did not power off."
@@ -961,7 +1127,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     check_esp_manifest
     check_replace_install_log
   fi
-  if [[ ${SCENARIO} =~ ^s[1346]$ ]]; then
+  if [[ ${SCENARIO} =~ ^(s[1346]|l[125])$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
     check_shrink_install_log
@@ -1243,6 +1409,10 @@ case "${SCENARIO}" in
       fi
     fi ;;
   s3|s4|s6) make_ntfs_data_disk ;;
+  l1) make_l1_disk ;;
+  l2|l5) make_linux_data_disk "$([[ ${SCENARIO} == l2 ]] && echo btrfs || echo ext4)" ;;
+  l3) make_linux_data_disk xfs; sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
+  l4) make_linux_data_disk ext4 needs_recovery; sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
   r2|r4) truncate -s "${DISK_SIZE}" "${DISK1}"
     printf 'label: gpt\nstart=2048, size=614400, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\nsize=44G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="data"\n' |
       sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
@@ -1298,31 +1468,53 @@ esac
 foreign_hash before
 install_ok=0
 boot_live_and_install && install_ok=1
-[[ ${SCENARIO} =~ ^(t[14]|v1|s6)$ ]] || foreign_hash after-install
+[[ ${SCENARIO} =~ ^(t[14]|v1|s6|l5)$ ]] || foreign_hash after-install
 if (( install_ok )) && [[ ${SCENARIO} =~ ^r[1245]$ ]]; then check_replace_range; fi
-if (( install_ok )) && [[ ${SCENARIO} == s6 ]]; then
+if (( install_ok )) && [[ ${SCENARIO} =~ ^(s6|l5)$ ]]; then
   # Phase 1 ended at the table write; the second live boot reinstalls and must resume.
   foreign_hash after-interrupt
   check_shrink_table interrupted
+  [[ ${SCENARIO} != l5 ]] || check_linux_fs interrupted
   PHASE=2; install_ok=0
   boot_live_and_install && install_ok=1
   foreign_hash after-install
 fi
-if (( install_ok )) && [[ ${SCENARIO} =~ ^s[13456]$ ]]; then check_shrink_table done; fi
+if (( install_ok )) && [[ ${SCENARIO} =~ ^(s[13456]|l[125])$ ]]; then check_shrink_table done; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
+if (( install_ok )) && [[ ${SCENARIO} =~ ^l[125]$ ]]; then check_linux_fs done; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
-    r3|s2)
+    r3|s2|l3|l4)
       # Refused: not one byte of the disk may differ.
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
       cmp -s "${RUN_DIR}/whole-before.txt" "${RUN_DIR}/whole-after.txt" &&
         record PASS "${SCENARIO}: the whole disk is byte-identical after the refusal" ||
         record FAIL "${SCENARIO}: the disk changed although the partition was refused" ;;
-    r2|r5|s3|s4|s6)
+    r2|r5|s3|s4|s6|l2|l5)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
       check_hidden_boot boot1 && power_off ;;
+    l1)
+      # Ubuntu stays: the menu is visible, lists Ro-ASD and the shrunk Ubuntu, and Ro-ASD (the default entry) boots.
+      read_grubenv "after-install" || true
+      live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Ubuntu was kept" ||
+        record PASS "install: no menu_auto_hide (visible policy)"
+      boot_installed boot1
+      if wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then
+        record PASS "boot1: GRUB menu shown on serial"
+        sleep 1; shot menu-boot1
+        menu_entries "${BOOT_SERIAL}" > "${RUN_DIR}/menu-entries-boot1.txt"
+        if grep -aiq 'ubuntu' "${RUN_DIR}/menu-entries-boot1.txt"; then record PASS "boot1: the shrunk Ubuntu is listed in the menu"
+        else record FAIL "boot1: the shrunk Ubuntu is missing from the menu (menu-entries-boot1.txt)"; fi
+        if grep -aqiE 'ro-asd|fedora' "${RUN_DIR}/menu-entries-boot1.txt"; then record PASS "boot1: the menu lists Ro-ASD"
+        else record FAIL "boot1: the menu does not list Ro-ASD (menu-entries-boot1.txt)"; fi
+        keys --combo ret
+      else record FAIL "boot1: menu not shown"; fi
+      wait_booted boot1 && { sleep 45; shot screen-boot1; } || true
+      power_off
+      foreign_hash after-boots
+      check_linux_fs final ;;
     r4)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although the Ubuntu folder was kept" ||

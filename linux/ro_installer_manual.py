@@ -19,6 +19,12 @@ import unicodedata
 
 FILESYSTEM_TIMEOUT = 2
 CANDIDATES_TIMEOUT = 15
+# The shrink probe mounts every Linux candidate and the ESP and reads swap areas on
+# every disk: a larger budget than replace's, so one slow disk does not turn the
+# rest of the list unreadable. Hard limit as for replace: the budget plus the last
+# row's probes (blkid 2 s + 2 s, btrfs 8 s), one swap-area probe and the table reads.
+SHRINK_CANDIDATES_TIMEOUT = 45
+SHRINK_CANDIDATES_HARD_LIMIT = 75
 MAX_LABEL = 24
 # Fixed code points, not categories: Python and Dart know different Unicode
 # versions. lib/models/manual_candidate.dart has the same text; a test compares.
@@ -61,6 +67,8 @@ REPLACE_READABLE = set(REPLACE_MOUNTS) | {'swap'}
 KIND_REASONS = {'crypto_LUKS': 'encrypted', 'BitLocker': 'encrypted', 'LVM2_member': 'lvm', 'linux_raid_member': 'raid'}
 LIVE_MOUNTS = {'/', '/run/initramfs/live', '/run/initramfs/medium', '/run/rootfsbase', '/cdrom', '/run/live/medium'}
 BTRFS_PREFIXES = ((), ('root',), ('@',))
+SNAPSHOT_TRIES = 3
+MAX_SWAPFILES = 8
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('ro_manual_gpt', Path(__file__).with_name('ro_installer_gpt.py'))
 gpt = importlib.util.module_from_spec(spec)
@@ -74,6 +82,18 @@ def ntfs_module():
     module = importlib.util.module_from_spec(loaded)
     loaded.loader.exec_module(module)
     return module
+
+
+def linuxfs_module():
+    loaded = importlib.util.spec_from_file_location('ro_manual_linuxfs', Path(__file__).with_name('ro_installer_linuxfs.py'))
+    module = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(module)
+    return module
+
+
+def suspend_signature(path_or_fd):
+    """True when a swap area (descriptor or path) holds a hibernation image; reads only."""
+    return linuxfs_module().suspend_signature(path_or_fd)
 
 
 def systems_module():
@@ -197,16 +217,21 @@ def opened_partition(snapshot, binding):
     try:
         if partition_descriptor(snapshot, binding, fd) != (path, number):
             raise ValueError('Partition changed before probe')
-        inherited = (fd,)
-        lease = os.environ.get('RO_INSTALLER_LEASE_FD')
-        if lease is not None:
-            lease_fd = int(lease); os.fstat(lease_fd)
-            inherited += (lease_fd,)
-        yield path, fd, inherited
+        yield path, fd, probe_fds(fd)
         if partition_descriptor(snapshot, binding, fd) != (path, number):
             raise ValueError('Partition changed during probe')
     finally:
         os.close(fd)
+
+
+def probe_fds(fd):
+    """Descriptors a probe of `fd` inherits: it and the installation lease, if any."""
+    inherited = (fd,)
+    lease = os.environ.get('RO_INSTALLER_LEASE_FD')
+    if lease is not None:
+        lease_fd = int(lease); os.fstat(lease_fd)
+        inherited += (lease_fd,)
+    return inherited
 
 
 def probe_filesystem(snapshot, binding, *, admission=False):
@@ -445,6 +470,112 @@ def boot_uuid(raw):
     return None
 
 
+def snapshot_prefixes(root):
+    """openSUSE: the root may live in the default subvolume @/.snapshots/N/snapshot; when the top level is
+    mounted, the newest few snapshots are the candidates. Reads names only, no symlink is followed."""
+    try:
+        handle = open_directory(root, '@')
+        try:
+            inner = open_directory(handle, '.snapshots')
+        finally:
+            os.close(handle)
+        try:
+            with os.scandir(inner) as entries:
+                numbers = [int(e.name) for _, e in zip(range(SCAN_LIMIT), entries)
+                           if re.fullmatch('[1-9][0-9]{0,8}', e.name) and e.is_dir(follow_symlinks=False)]
+        finally:
+            os.close(inner)
+    except OSError:
+        return
+    for number in sorted(numbers, reverse=True)[:SNAPSHOT_TRIES]:
+        yield ('@', '.snapshots', str(number), 'snapshot')
+
+
+def tree_prefixes(root, kind):
+    if kind != 'btrfs':
+        yield ()
+        return
+    yield from BTRFS_PREFIXES
+    yield from snapshot_prefixes(root)
+
+
+def release_ids(raw):
+    """Lower-case ID, ID_LIKE tokens (and 'ro-asd' for Ro-ASD's own NAME) of an os-release file."""
+    ids = set()
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        key, separator, value = line.partition('=')
+        value = value.strip().strip('"\'').lower()
+        if separator and key in ('ID', 'ID_LIKE'):
+            ids.update(value.split())
+        elif separator and key in ('NAME', 'PRETTY_NAME') and re.search('ro[- ]?asd', value):
+            ids.add('ro-asd')
+    return ids
+
+
+def open_regular(root, names):
+    """Descriptor of a regular file below `root` (no symlink followed), or None when it is absent."""
+    handle = os.dup(root)
+    try:
+        for name in names[:-1]:
+            child = open_directory(handle, name)
+            os.close(handle); handle = child
+        file_fd = os.open(names[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=handle)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+    finally:
+        os.close(handle)
+    if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+        os.close(file_fd)
+        return None
+    return file_fd
+
+
+def fstab_swapfiles(fstab):
+    """Path components of the swap files an fstab lists (partitions and anything outside the tree excluded)."""
+    found = []
+    for line in fstab.decode('utf-8', errors='replace').splitlines():
+        fields = line.split('#')[0].split()
+        if len(fields) >= 3 and fields[2] == 'swap' and fields[0].startswith('/') and not fields[0].startswith('/dev/'):
+            names = tuple(fields[0].split('/')[1:])
+            found.append(names if names and all(re.fullmatch(r'[^\\/\0]+', n) and n not in ('.', '..') for n in names) else None)
+    return found[:MAX_SWAPFILES]
+
+
+def check_swapfiles(root, kind, prefix, fstab, row):
+    """Set row['swapHibernated'] when a swap file listed in the candidate's fstab carries a suspend signature,
+    row['swapUnknown'] when a listed Btrfs swap file cannot be located (it may live in another subvolume)."""
+    for names in fstab_swapfiles(fstab):
+        if names is None:
+            row['swapUnknown'] = True
+            continue
+        places = [prefix + names]
+        if kind == 'btrfs' and len(names) > 1:
+            places.append(('@swap',) + names[1:])
+        located = False
+        for place in places:
+            try:
+                file_fd = open_regular(root, place)
+            except OSError:
+                row['swapUnknown'] = True
+                located = True
+                break
+            if file_fd is None:
+                continue
+            located = True
+            try:
+                if suspend_signature(file_fd):
+                    row['swapHibernated'] = True
+            except ValueError:
+                pass  # shorter than a swap header: not a swap area
+            finally:
+                os.close(file_fd)
+            break
+        if not located and kind == 'btrfs':
+            row['swapUnknown'] = True
+
+
 def read_tree(target, kind, row, until=None):
     """Used space, system and /boot link of a mounted partition. Reads, never writes."""
     def check():
@@ -458,7 +589,7 @@ def read_tree(target, kind, row, until=None):
         check()
         if has_windows(root):
             row['system'] = {'kind': 'windows', 'name': 'Windows'}
-        for prefix in (BTRFS_PREFIXES if kind == 'btrfs' else ((),)):
+        for prefix in tree_prefixes(root, kind):
             check()
             found = None
             for name in (('etc', 'os-release'), ('usr', 'lib', 'os-release')):
@@ -468,9 +599,14 @@ def read_tree(target, kind, row, until=None):
             check()
             if row['system'] is None and found is not None:
                 row['system'] = {'kind': 'linux', 'name': release_name(found)}
+            if found is not None and 'releaseIds' in row:
+                row['releaseIds'] = release_ids(found)
             if row['linkedBoot'] is None and fstab is not None:
                 row['linkedBoot'] = boot_uuid(fstab)
             if found is not None or fstab is not None:
+                if fstab is not None and 'swapHibernated' in row:
+                    check_swapfiles(root, kind, prefix, fstab, row)
+                    check()
                 break
     finally:
         os.close(root)
@@ -618,10 +754,30 @@ def probe_replace_candidates(path, expected):
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
 
 
-SHRINK_ROW_KEYS = ('number', 'sizeBytes', 'label', 'usedBytes', 'system', 'shrinkable', 'reason', 'state', 'minimumBytes',
-                   'keepFloorBytes', 'roMinBytes', 'roMaxBytes', 'roDefaultBytes', 'inspectionFingerprint')
-SHRINK_REFUSALS = {'hibernated', 'dirty', 'unreadable'}
-PLAN_REASONS = {'Range too small': 'too_small', 'No unused GPT slot': 'no_slot', 'Manual inventory exceeds probe limit': 'no_slot'}
+SHRINK_ROW_KEYS = ('number', 'sizeBytes', 'label', 'usedBytes', 'system', 'fileSystem', 'shrinkable', 'reason', 'state',
+                   'minimumBytes', 'keepFloorBytes', 'roMinBytes', 'roMaxBytes', 'roDefaultBytes', 'inspectionFingerprint')
+# Refusals the file system's own worker may report in place of facts (the engine exits 2 for a mounted
+# partition, which is marked busy before facts are ever needed).
+FACT_REFUSALS = {'ntfs': {'hibernated', 'dirty', 'unreadable'}, 'ext4': {'dirty', 'unreadable', 'multi_device', 'busy_fs'},
+                 'btrfs': {'dirty', 'unreadable', 'multi_device', 'busy_fs'}}
+SHRINK_REFUSALS = set().union(*FACT_REFUSALS.values())
+PLAN_REASONS = {'Range too small': 'too_small', 'No unused GPT slot': 'no_slot', 'Manual inventory exceeds probe limit': 'no_slot',
+                # A volume a half-finished own shrink would have produced is exactly group/sector aligned; anything else
+                # is not ours and is never resumed.
+                'Resumable volume mismatch': 'unreadable'}
+SHRINK_TYPES = (gpt.BASIC_DATA_TYPE, gpt.LINUX_TYPE)
+KEEP_EXTRA_GIB = {'windows': 20, 'linux': 10, None: 1}
+MIB = 1048576
+GIB = 1024 * MIB
+
+
+def keep_floor(minimum, system):
+    """Smallest size the partition may keep: measured minimum + 20 GiB under Windows, + 10 GiB under a Linux
+    system, + 1 GiB for plain data; MiB up. NTFS keeps ro_installer_ntfs.keep_floor's arithmetic."""
+    if type(minimum) is not int or not 0 < minimum <= gpt.MAX_BYTES:
+        raise ValueError('Invalid keep floor input')
+    kind = system.get('kind') if isinstance(system, dict) else None
+    return -(-(minimum + KEEP_EXTRA_GIB.get(kind, 1) * GIB) // MIB) * MIB
 
 
 def shrink_row(part, sector):
@@ -641,8 +797,183 @@ def shrink_plan_reason(snapshot, number, ro_bytes, facts, floor, esp):
     return None, plan
 
 
-def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ntfs, esp):
-    """Fill `row` for one basic-data partition; returns False when it is not NTFS and must not be listed."""
+def esp_fedora_dir(snapshot, esp_number, deadline):
+    """What the reused ESP holds in EFI/fedora: {'present': bool, 'stub': ('fs'|'part', uuid) | None}, or None
+    when the ESP cannot be read. Read-only mount."""
+    part = next((p for p in snapshot['partitions'] if p['number'] == esp_number), None)
+    if part is None or deadline - time.monotonic() < MOUNT_TIMEOUT + READ_BUDGET + UMOUNT_TIMEOUT:
+        return None
+    target = None; attempted = False; code = None
+    try:
+        path, number = partition_descriptor(snapshot, part)
+        target = tempfile.mkdtemp(prefix='ro-replace-esp-', dir=replace_mount_base())
+        fstype, extra = REPLACE_MOUNTS['vfat']
+        attempted = True
+        code, _ = run_tool((MOUNT, '-t', fstype, '-o', MOUNT_COMMON + extra, '--', path, target), MOUNT_TIMEOUT)
+        if code != 0 or not mount_matches(target, number):
+            return None
+        systems = systems_module()
+        fd = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            efi = systems._child_at(fd, 'efi')
+            present = False
+            if efi is not None:
+                handle = os.open(efi, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    present = systems._child_at(handle, systems.RO_ASD_DIR) is not None
+                finally:
+                    os.close(handle)
+        finally:
+            os.close(fd)
+        return {'present': present, 'stub': systems.stub_target(target, systems.RO_ASD_DIR) if present else None}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        if target is not None:
+            release_mount(target, attempted, code)
+
+
+def shares_boot_dir(evidence, fedora_like, identities):
+    """Whether the candidate's own system boots from EFI/fedora on the ESP Ro-ASD would reuse.
+    The stub names the partition GRUB searches (root or /boot): the candidate's file-system UUID, its fstab /boot
+    UUID or its partition GUID. Unprovable evidence counts only for a Fedora-family system (fail safe)."""
+    if evidence is None:
+        return fedora_like
+    if not evidence['present']:
+        return False
+    if evidence['stub'] is None:
+        return fedora_like
+    kind, uuid = evidence['stub']
+    return uuid.lower() in {i.lower() for i in identities[kind] if i}
+
+
+def disk_swap_hibernated(snapshot, swaps, deadline):
+    """True / False: does a swap partition of this disk hold a hibernation image. None: could not be told
+    (fail safe). Active swap and mounted partitions cannot hold one the kernel does not already know."""
+    skipped = (gpt.ESP_TYPE, gpt.MSR_TYPE, gpt.RECOVERY_TYPE)
+    for part in sorted(snapshot['partitions'], key=lambda item: item['number']):
+        if part['typeGuid'] in skipped:
+            continue
+        if time.monotonic() > deadline:
+            return None
+        try:
+            _, number = partition_descriptor(snapshot, part)
+            if number in swaps:
+                continue
+            with opened_partition(snapshot, part) as (_, fd, inherited):
+                try:
+                    fields = blkid_fields(run_probe('signature', fd, inherited))
+                except NoSignature:
+                    continue
+                if fields.get('TYPE') == 'swap' and suspend_signature(fd):
+                    return True
+        except OSError as error:
+            if error.errno != errno.EBUSY:
+                return None
+        except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            return None
+    return False
+
+
+def disk_children(snapshot):
+    """major:minor of this disk's partitions as the kernel lists them."""
+    parent = Path('/sys/dev/block/' + snapshot['device']['majorMinor']).resolve(strict=True)
+    return {(child / 'dev').read_text().strip() for child in parent.iterdir() if (child / 'partition').is_file()}
+
+
+def open_block_device(path):
+    """(read-only descriptor, major:minor) of a block device node, or None when it is not one."""
+    real = os.path.realpath(path)
+    if not re.fullmatch(r'/dev/[A-Za-z0-9_./:-]{1,250}', real) or '/../' in real + '/':
+        raise ValueError('Unexpected device path')
+    fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    if not stat.S_ISBLK(info.st_mode):
+        os.close(fd)
+        return None
+    return fd, f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
+
+
+def other_swap_hibernated(snapshot, swaps, deadline):
+    """Hibernation images in inactive swap areas of every other block device: a system on this disk may resume
+    from a swap partition on another one. True / False, or None when that could not be told (fail safe).
+    Read only: blkid lists swap signatures, each one is re-probed and its header read."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        own = disk_children(snapshot)
+        code, out = run_tool(('/usr/sbin/blkid', '-c', '/dev/null', '-t', 'TYPE=swap', '-o', 'device'),
+                             min(UNIQUE_TIMEOUT, remaining), output=True)
+        if code == 2 and not out:
+            return False
+        if code != 0 or len(out) > 65536:
+            return None
+        paths = out.decode('utf-8').splitlines()
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if len(paths) > 64:
+        return None
+    for path in paths:
+        if time.monotonic() > deadline:
+            return None
+        try:
+            opened = open_block_device(path)
+            if opened is None:
+                continue
+            fd, number = opened
+            try:
+                if number in swaps or number in own:
+                    continue  # active (holds no image) or this disk's (read above)
+                try:
+                    fields = blkid_fields(run_probe('signature', fd, probe_fds(fd)))
+                except NoSignature:
+                    continue
+                if fields.get('TYPE') == 'swap' and suspend_signature(fd):
+                    return True
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            return None
+    return False
+
+
+def swap_partitions_hibernated(snapshot, swaps, deadline):
+    """True when a swap partition on this disk or any other holds a hibernation image; None when either could not
+    be told."""
+    own = disk_swap_hibernated(snapshot, swaps, deadline)
+    if own is not False:
+        return own
+    return other_swap_hibernated(snapshot, swaps, deadline)
+
+
+def read_mounted(snapshot, part, path, device, kind, detail, deadline):
+    """mount_and_read for a shrink row: any failure is 'unreadable', never an aborted probe."""
+    try:
+        return mount_and_read(snapshot, part, path, device, kind, detail, deadline)
+    except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return 'unreadable'
+
+
+def new_detail():
+    return {'system': None, 'linkedBoot': None, 'usedBytes': None, 'releaseIds': set(), 'swapHibernated': False,
+            'swapUnknown': False}
+
+
+def note_swap_files(ctx, number, reason, detail):
+    """Record what a Linux row's read showed about its swap files. A row only counts as checked when its tree
+    was read; probe_shrink_candidates refuses every ext4/Btrfs row when any Linux row was not."""
+    if reason is not None or detail['usedBytes'] is None:
+        return
+    ctx.setdefault('swapRead', set()).add(number)
+    if detail['swapHibernated']:
+        ctx['hibernated'] = True
+    if detail['swapUnknown']:
+        ctx['swapUnknown'] = True
+
+
+def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ctx, esp):
+    """Fill `row` for one candidate partition; returns False when it is not a shrinkable-kind and must not be listed."""
     number = part['number']
     try:
         path, device = partition_descriptor(snapshot, part)
@@ -650,6 +981,8 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
         row['reason'] = 'unreadable'; return True
     if device in live:
         row['reason'] = 'live'; return True
+    if device in swaps:
+        return False
     try:
         with opened_partition(snapshot, part) as (_, fd, inherited):
             signature = {'fileSystem': None, 'fsUuid': None, 'label': None}
@@ -659,33 +992,79 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
         return True
     except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
         row['reason'] = 'unreadable'; return True
-    if kind == 'BitLocker':
+    basic = part['typeGuid'] == gpt.BASIC_DATA_TYPE
+    if kind == 'BitLocker' and basic:
         row['label'] = signature['label']; row['reason'] = 'bitlocker'; return True
-    if kind != 'ntfs':
+    if kind not in ('ntfs', 'ext4', 'btrfs', 'xfs') or kind == 'ntfs' and not basic:
         return False
-    row['label'] = signature['label']
+    row['label'] = signature['label']; row['fileSystem'] = kind
     if reason is not None:
         row['reason'] = reason; return True
+    if kind == 'xfs':
+        row['reason'] = 'cannot_shrink'; return True
+    linux = kind != 'ntfs'
+    def refuse_unread(reason):
+        # A Linux row refused before its full read (dirty, no facts, ...): its swap files are still read
+        # (read-only mount, no journal or log replay) so a hibernated system cannot hide behind its own refusal.
+        if linux:
+            detail = new_detail()
+            note_swap_files(ctx, number, read_mounted(snapshot, part, path, device, kind, detail, deadline), detail)
+        row['reason'] = reason
+        return True
     given = facts_by_number.get(number)
-    if isinstance(given, dict) and set(given) == {'refusal'} and given['refusal'] in SHRINK_REFUSALS:
-        row['reason'] = given['refusal']; return True
+    if isinstance(given, dict) and set(given) == {'refusal'} and given['refusal'] in FACT_REFUSALS[kind]:
+        return refuse_unread(given['refusal'])
     sector = snapshot['logicalSectorBytes']
     try:
         facts = gpt.shrink_facts_for(given, row['sizeBytes'], sector)
+        if gpt.shrink_filesystem(facts) != kind:
+            raise ValueError('Facts of another file system')
     except ValueError:
-        row['reason'] = 'unreadable'; return True
-    detail = {'system': None, 'linkedBoot': None, 'usedBytes': None}
+        return refuse_unread('unreadable')
     resume = facts['state'] == 'resumable'
-    if not resume:
-        # A volume we half-shrank is dirty by our own doing and cannot be mounted; everything else is read mounted.
-        reason = mount_and_read(snapshot, part, path, device, 'ntfs', detail, deadline)
+    if linux:
+        # Hibernation, fail closed and never attributed to a row: any suspend signature in an inactive swap
+        # partition on any disk, or in a swap file of any Linux row read here, refuses every ext4/Btrfs row
+        # (probe_shrink_candidates, after the loop). A hibernated kernel may hold any of them mounted (/, /home,
+        # data). Evidence that cannot be read refuses them as unreadable. Known limit: hibernation we cannot see
+        # (encrypted swap, a swap file on XFS/LUKS/an unreadable file system, swap outside any fstab); the shrink
+        # summary asks the user to make sure no Linux system is hibernated.
+        if 'swap' not in ctx:
+            ctx['swap'] = swap_partitions_hibernated(snapshot, swaps, deadline)
+        if ctx['swap'] is None:
+            row['reason'] = 'unreadable'; return True
+        if ctx['swap']:
+            ctx['hibernated'] = True
+    detail = new_detail()
+    if not resume or linux:
+        # An NTFS volume we half-shrank is dirty by our own doing and is not mounted; everything else is read
+        # mounted (a resumed ext4/Btrfs volume is clean: its swap files are read like any other row's).
+        reason = read_mounted(snapshot, part, path, device, kind, detail, deadline)
+        if linux:
+            note_swap_files(ctx, number, reason, detail)
         if reason is not None or detail['usedBytes'] is None:
             row['reason'] = reason or 'unreadable'; return True
-    windows = resume or (detail['system'] or {}).get('kind') == 'windows'
+        if detail['swapHibernated']:
+            row['reason'] = 'hibernated'; return True
+        if detail['swapUnknown']:
+            row['reason'] = 'unreadable'; return True
+    system = detail['system']
+    if resume:
+        system = {'kind': 'windows'} if not linux else {'kind': 'linux'}  # floor only; a resumed volume is our own work
     row['system'] = detail['system']; row['usedBytes'] = detail['usedBytes']; row['state'] = facts['state']
     row['minimumBytes'] = facts['minimumBytes']
     row['inspectionFingerprint'] = facts['inspectionFingerprint']
-    row['keepFloorBytes'] = floor = ntfs.keep_floor(facts['minimumBytes'], windows)
+    if linux:
+        row['keepFloorBytes'] = floor = keep_floor(facts['minimumBytes'], system)
+    else:
+        row['keepFloorBytes'] = floor = ctx['ntfs'].keep_floor(facts['minimumBytes'], resume or (system or {}).get('kind') == 'windows')
+    if linux and not resume and isinstance(esp, dict):
+        if 'esp' not in ctx:
+            ctx['esp'] = esp_fedora_dir(snapshot, esp['number'], deadline)
+        fedora_like = bool(detail['releaseIds'] & {'fedora', 'ro-asd'})
+        identities = {'fs': (signature['fsUuid'], detail['linkedBoot']), 'part': (part['partitionGuid'],)}
+        if shares_boot_dir(ctx['esp'], fedora_like, identities):
+            row['reason'] = 'shares_boot_dir'; return True
     if resume:
         reason, plan = shrink_plan_reason(snapshot, number, 1, facts, floor, esp)
         if plan is not None:
@@ -697,13 +1076,14 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
     row['roMaxBytes'] = ro_max = max((row['sizeBytes'] - floor) // 1048576 * 1048576, 0)
     if ro_max < ro_min:
         row['reason'] = 'too_small'; return True
-    # roMin and roMax are the extremes the install would accept: ask the plan for both.
+    # roMin and roMax are the extremes the install would accept: ask the plan for both (it applies the
+    # file system's rounding, so roMax stays valid after ext4 group rounding).
     for ro in (ro_min, ro_max):
         reason, _ = shrink_plan_reason(snapshot, number, ro, facts, floor, esp)
         if reason is not None:
             row['reason'] = reason; return True
     try:
-        row['roDefaultBytes'] = ntfs.ro_default(facts['volumeBytes'], row['usedBytes'], ro_min, ro_max)
+        row['roDefaultBytes'] = ctx['ntfs'].ro_default(facts['volumeBytes'], row['usedBytes'], ro_min, ro_max)
     except ValueError:
         # One odd partition (used > volume) must not abort the whole probe.
         row['roDefaultBytes'] = None; row['reason'] = 'unreadable'
@@ -711,28 +1091,42 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
 
 
 def probe_shrink_candidates(path, expected, facts_by_number):
-    """NTFS partitions with whether (and by how much) they can be shrunk. Reads only; `facts_by_number`
-    is the root helper's ntfs inspection (never gathered here)."""
-    deadline = time.monotonic() + CANDIDATES_TIMEOUT
+    """NTFS, ext4 and Btrfs partitions (and XFS ones, refused) with whether and by how much they can be shrunk.
+    Reads only; `facts_by_number` is the root helper's inspection (never gathered here)."""
+    deadline = time.monotonic() + SHRINK_CANDIDATES_TIMEOUT
     snapshot = probe_device(path, expected)
     sector = snapshot['logicalSectorBytes']
-    ntfs = ntfs_module()
+    ctx = {'ntfs': ntfs_module()}
     esps = [p['number'] for p in snapshot['partitions'] if p['typeGuid'] == gpt.ESP_TYPE]
     esp = 'two' if len(esps) > 1 else {'number': esps[0]} if esps else None
     live = swaps = None
     rows = []
     for part in sorted(snapshot['partitions'], key=lambda item: item['number']):
-        if part['typeGuid'] != gpt.BASIC_DATA_TYPE or int(part['attributesHex'], 16) & 1:
+        if part['typeGuid'] not in SHRINK_TYPES or int(part['attributesHex'], 16) & 1:
             continue
         if live is None:
             live, swaps = live_devices(), swap_devices()
         row = shrink_row(part, sector)
         if time.monotonic() > deadline:
             row['reason'] = 'unreadable'
-        elif not read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ntfs, esp):
+        elif not read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ctx, esp):
             continue
-        row['shrinkable'] = row['reason'] is None
         rows.append(row)
+    # Fail closed: hibernation evidence anywhere refuses every ext4/Btrfs row; a swap file that could not be
+    # checked, or a non-NTFS row whose swap files were never read (refused early, mount failed, skipped at the
+    # deadline, file system unknown), makes every one of them unreadable. Not counted: NTFS, BitLocker, XFS
+    # (cannot_shrink; a swap file there is a known limit) and partitions the running live system holds
+    # (live, busy). NTFS rows are not concerned.
+    checked = ctx.get('swapRead', set())
+    for row in rows:
+        if (row['fileSystem'] not in ('ntfs', 'xfs') and row['reason'] not in ('live', 'busy', 'bitlocker')
+                and row['number'] not in checked):
+            ctx['swapUnknown'] = True
+    blanket = 'hibernated' if ctx.get('hibernated') else 'unreadable' if ctx.get('swapUnknown') else None
+    for row in rows:
+        if blanket is not None and row['fileSystem'] in ('ext4', 'btrfs'):
+            row.update(reason=blanket, roMinBytes=None, roMaxBytes=None, roDefaultBytes=None)
+        row['shrinkable'] = row['reason'] is None
     if probe_device(path, expected) != snapshot:
         raise ValueError('GPT changed during candidate probe')
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}

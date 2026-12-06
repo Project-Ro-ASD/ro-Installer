@@ -442,39 +442,87 @@ def replace_intent_choices(value, expected):
 BASIC_DATA_TYPE = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
 SHRINK_FACT_KEYS = {'deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes', 'state', 'inspectionFingerprint'}
 SHRUNK_KEYS = {'number', 'partitionGuid', 'startSector', 'oldEndSector', 'newEndSector', 'targetBytes', 'resume',
-               'roBytes', 'inspectionFingerprint'}
-MAX_CLUSTER_BYTES = 2 * 1048576
+               'roBytes', 'inspectionFingerprint', 'fileSystem'}
+SHRINK_FILESYSTEMS = ('ntfs', 'ext4', 'btrfs')
+# Partition types a shrink may start from: NTFS only as basic data; ext4/Btrfs
+# as Linux filesystem or basic data (some installers tag Linux data that way).
+SHRINK_SOURCE_TYPES = {'ntfs': (BASIC_DATA_TYPE,), 'ext4': (LINUX_TYPE, BASIC_DATA_TYPE), 'btrfs': (LINUX_TYPE, BASIC_DATA_TYPE)}
+# Rounding unit (facts' clusterBytes) bounds, powers of two: the NTFS cluster
+# and Btrfs sectorsize up to 64 KiB; one ext4 block group (blocks per group x
+# block size: 8 MiB for 1 KiB blocks, 128 MiB for 4 KiB blocks) up to 1 GiB.
+SHRINK_UNIT_BOUNDS = {'ntfs': (512, 65536), 'ext4': (8192, 1073741824), 'btrfs': (4096, 65536)}
+
+
+def shrink_filesystem(facts):
+    """The facts' file system; the NTFS worker's facts carry no fileSystem key and are NTFS."""
+    fs = facts.get('fileSystem', 'ntfs') if isinstance(facts, dict) else None
+    if fs not in SHRINK_FILESYSTEMS:
+        raise ValueError('Unsupported file system')
+    return fs
+
+
+def fs_volume_bytes(fs, target, sector, unit):
+    """Volume bytes the file system's resize produces for a partition of `target` bytes
+    (same rules as the NTFS and Linux workers): ntfs ((T-sector)//cluster)*cluster+sector;
+    ext4 (T//group)*group (whole block groups only); btrfs (T//sectorsize)*sectorsize."""
+    if fs == 'ntfs':
+        return ((target - sector) // unit) * unit + sector
+    if fs in ('ext4', 'btrfs'):
+        return (target // unit) * unit
+    raise ValueError('Unsupported file system')
 
 
 def ntfs_volume_bytes(target, sector, cluster):
-    """Volume bytes ntfsresize produces for target T (same rule as the NTFS worker)."""
-    return ((target - sector) // cluster) * cluster + sector
+    """Volume bytes ntfsresize produces for target T (Faz 2 name, kept for its callers)."""
+    return fs_volume_bytes('ntfs', target, sector, cluster)
 
 
 def shrink_facts_for(facts, size, sector):
-    """Shape and geometry of the NTFS worker's shrink_facts for a partition of `size` bytes."""
-    if not isinstance(facts, dict) or set(facts) != SHRINK_FACT_KEYS:
+    """Shape and geometry of a worker's shrink facts for a partition of `size` bytes.
+
+    NTFS facts (no fileSystem key, or 'ntfs'): volume = k*cluster + sector,
+    resumable exactly when at least one cluster short. ext4: volume a whole
+    number of 1 KiB, resumable exactly when at least one block group (its
+    clusterBytes) short. Btrfs: volume a whole number of sectorsize units, resumable exactly when
+    at least one unit short."""
+    if not isinstance(facts, dict) or set(facts) - {'fileSystem'} != SHRINK_FACT_KEYS:
         raise ValueError('Invalid shrink facts')
+    try:
+        fs = shrink_filesystem(facts)
+    except ValueError:
+        raise ValueError('Invalid shrink facts') from None
     device, volume, cluster, minimum = (facts[key] for key in ('deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes'))
+    low, high = SHRINK_UNIT_BOUNDS[fs]
     if (any(type(value) is not int for value in (device, volume, cluster, minimum))
-            or not sector <= cluster <= MAX_CLUSTER_BYTES or cluster & (cluster - 1)
+            or not max(low, sector if fs == 'ntfs' else 512) <= cluster <= high or cluster & (cluster - 1)
             or device != size or not 0 < minimum <= volume <= device
-            or minimum % sector or (volume - sector) % cluster
             or facts['state'] not in ('clean', 'resumable')
-            or (device - volume >= cluster) != (facts['state'] == 'resumable')
             or not isinstance(facts['inspectionFingerprint'], str)
             or not re.fullmatch('[0-9a-f]{64}', facts['inspectionFingerprint'])):
+        raise ValueError('Invalid shrink facts')
+    resumable = facts['state'] == 'resumable'
+    if fs == 'ntfs':
+        bad = minimum % sector or (volume - sector) % cluster or (device - volume >= cluster) != resumable
+    elif fs == 'ext4':
+        bad = volume % 1024 or (device - volume >= cluster) != resumable
+    else:
+        bad = volume % cluster or (device - volume >= cluster) != resumable
+    if bad:
         raise ValueError('Invalid shrink facts')
     return dict(facts)
 
 
 def shrink_plan(snapshot, number, ro_bytes, facts, keep_floor_bytes, esp, esp_bytes_ok):
-    """Shorten NTFS partition `number` (same start, earlier end) and lay out
-    [ESP] -> boot -> root in the freed tail [new end + 1, old end], aligned inward.
+    """Shorten an NTFS, ext4 or Btrfs partition `number` (same start, earlier end)
+    and lay out [ESP] -> boot -> root in the freed tail [new end + 1, old end],
+    aligned inward.
 
-    `facts` is the NTFS worker's shrink_facts for this partition; a 'resumable'
-    volume (already shrunk by an earlier attempt) fixes the retained size at
-    ceil_MiB(volumeBytes) and `ro_bytes` is ignored. ESP rules are replace's."""
+    `facts` is the file system worker's shrink facts for this partition (NTFS
+    facts may omit fileSystem); a 'resumable' volume (already shrunk by an
+    earlier attempt) fixes the retained size at ceil_MiB(volumeBytes) and
+    `ro_bytes` is ignored. The produced volume follows fs_volume_bytes and must
+    fit the shortened partition and hold the file system's minimum. ESP rules
+    are replace's."""
     s = normalize_snapshot(snapshot)
     integer(number, 1, s['entryCount'])
     integer(ro_bytes, 1, MAX_BYTES)
@@ -488,10 +536,12 @@ def shrink_plan(snapshot, number, ro_bytes, facts, keep_floor_bytes, esp, esp_by
     if len(rows) != 1:
         raise ValueError('Shrunk partition missing')
     source = rows[0]
-    # The file-system signature is the candidate probe's; here: a plain basic
-    # data entry (no platform-required bit, as WinRE may carry) with NTFS facts.
-    if source['typeGuid'] != BASIC_DATA_TYPE or int(source['attributesHex'], 16) & 1 or facts is None:
-        raise ValueError('Not NTFS')
+    # The file-system signature is the candidate probe's; here: an entry of a
+    # type that file system may live in, without the platform-required bit (as
+    # WinRE may carry), with that file system's facts.
+    fs = shrink_filesystem(facts)
+    if source['typeGuid'] not in SHRINK_SOURCE_TYPES[fs] or int(source['attributesHex'], 16) & 1:
+        raise ValueError('Unsupported file system')
     sector = s['logicalSectorBytes']; align = 1048576 // sector
     start, old_end = source['startSector'], source['endSector']
     size = (old_end - start + 1) * sector
@@ -511,14 +561,18 @@ def shrink_plan(snapshot, number, ro_bytes, facts, keep_floor_bytes, esp, esp_by
     if resume:
         retained = -(-f['volumeBytes'] // 1048576) * 1048576
         # The partition must end exactly where this volume would come from: never inside it.
-        if retained >= size or ntfs_volume_bytes(retained, sector, cluster) != f['volumeBytes']:
+        if retained >= size or fs_volume_bytes(fs, retained, sector, cluster) != f['volumeBytes']:
             raise ValueError('Resumable volume mismatch')
     else:
         retained = (size - ro_bytes) // 1048576 * 1048576
-        if retained < keep_floor_bytes or ntfs_volume_bytes(retained, sector, cluster) < f['minimumBytes']:
+        if retained < keep_floor_bytes or fs_volume_bytes(fs, retained, sector, cluster) < f['minimumBytes']:
             raise ValueError('Below keep floor')
-    if ntfs_volume_bytes(retained, sector, cluster) > retained or retained % sector:
+    produced = fs_volume_bytes(fs, retained, sector, cluster)
+    if not f['minimumBytes'] <= produced <= retained or retained % sector:
         raise ValueError('Invalid shrink target')
+    if not resume and produced >= f['volumeBytes']:
+        # The rounding unit (an ext4 group of 64 KiB blocks: up to 4 GiB) eats the whole cut: nothing to shrink.
+        raise ValueError('Range too small')
     new_end = start + retained // sector - 1
     tail_start = (new_end + 1 + align - 1) // align * align
     tail_end = (old_end + 1) // align * align - 1
@@ -545,7 +599,7 @@ def shrink_plan(snapshot, number, ro_bytes, facts, keep_floor_bytes, esp, esp_by
     plan['mode'] = 'shrink'
     plan['shrunk'] = {'number': number, 'partitionGuid': source['partitionGuid'], 'startSector': start,
                       'oldEndSector': old_end, 'newEndSector': new_end, 'targetBytes': retained, 'resume': resume,
-                      'roBytes': ro_bytes, 'inspectionFingerprint': f['inspectionFingerprint']}
+                      'roBytes': ro_bytes, 'inspectionFingerprint': f['inspectionFingerprint'], 'fileSystem': fs}
     return plan
 
 
@@ -587,7 +641,7 @@ def shrink_intent_choices(value, expected):
     target = integer(shrunk['targetBytes'], 1048576, MAX_BYTES)
     if target % 1048576 or target % (new_end - start + 1) or target // (new_end - start + 1) not in (512, 4096):
         raise ValueError('Invalid shrink intent')
-    if type(shrunk['resume']) is not bool:
+    if type(shrunk['resume']) is not bool or shrunk['fileSystem'] not in SHRINK_FILESYSTEMS:
         raise ValueError('Invalid shrink intent')
     ro_bytes = integer(shrunk['roBytes'], 1, MAX_BYTES)
     guid(shrunk['partitionGuid'])

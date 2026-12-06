@@ -238,7 +238,9 @@ final class ManualInstallationPlan {
         throw const FormatException('Shrunk partition is not in the snapshot');
       }
       final source = rows.single;
-      if (source.typeGuid != basicDataTypeGuid ||
+      if (!ShrunkPartition.sourceTypes[shrunk.fileSystem]!.contains(
+            source.typeGuid,
+          ) ||
           int.parse(source.attributesHex[15], radix: 16) & 1 != 0 ||
           source.partitionGuid != shrunk.partitionGuid ||
           source.startSector != shrunk.startSector ||

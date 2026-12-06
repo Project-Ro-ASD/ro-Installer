@@ -22,6 +22,14 @@ GptDiskSnapshot snapshotOf(Map<String, dynamic> v) =>
 ShrinkInstallationPlan parse(Map<String, dynamic> v) =>
     ShrinkInstallationPlan.fromHelper(v['plan'], snapshotOf(v));
 
+/// The ext4 or Btrfs plan for partition 2 of the same table.
+Map<String, dynamic> linuxFixture(String fs) => {
+  'snapshot': fixture()['snapshot'],
+  'plan': (fixture()[fs] as Map<String, dynamic>)['plan'],
+};
+
+const linuxTypeGuid = '0fc63daf-8483-4772-8e79-3d69d8477de4';
+
 Map<String, dynamic> row({
   Object? reason,
   bool? shrinkable,
@@ -35,6 +43,12 @@ Map<String, dynamic> row({
     'label': 'Windows é',
     'usedBytes': refused ? null : 30 * gib,
     'system': {'kind': 'windows', 'name': 'Windows 11'},
+    'fileSystem': switch (reason) {
+      'bitlocker' => null,
+      'cannot_shrink' => 'xfs',
+      'multi_device' || 'busy_fs' => 'btrfs',
+      _ => 'ntfs',
+    },
     'shrinkable': shrinkable ?? !refused,
     'reason': reason,
     'state': refused ? null : state,
@@ -66,6 +80,65 @@ void main() {
         [42 * gib, 45 * gib, 43 * gib],
       );
       expect(c.inspectionFingerprint, 'ab' * 32);
+      expect(c.fileSystem, 'ntfs');
+      expect(c.isNtfs, isTrue);
+    });
+    test('ext4 and Btrfs rows are offered like NTFS ones', () {
+      for (final fs in ['ext4', 'btrfs']) {
+        final c = ShrinkCandidate.fromJson(
+          row(
+            changes: {
+              'fileSystem': fs,
+              'system': {'kind': 'linux', 'name': 'Ubuntu 24.04'},
+            },
+          ),
+        );
+        expect(c.selectable, isTrue);
+        expect(c.fileSystem, fs);
+        expect(c.isNtfs, isFalse);
+      }
+      // A busy partition has no signature and no facts.
+      final busy = ShrinkCandidate.fromJson(
+        row(reason: 'busy', changes: {'fileSystem': null}),
+      );
+      expect(busy.fileSystem, isNull);
+      expect(busy.selectable, isFalse);
+    });
+    test('the file system must fit the verdict', () {
+      for (final bad in <Map<String, dynamic>>[
+        (row()..remove('fileSystem')),
+        row(changes: {'fileSystem': 'vfat'}),
+        row(changes: {'fileSystem': 'NTFS'}),
+        row(changes: {'fileSystem': 7}),
+        // Only NTFS, ext4 and Btrfs are offered; XFS is exactly cannot_shrink.
+        row(changes: {'fileSystem': 'xfs'}),
+        row(changes: {'fileSystem': null}),
+        row(reason: 'dirty', changes: {'fileSystem': 'xfs'}),
+        row(reason: 'cannot_shrink', changes: {'fileSystem': 'ntfs'}),
+        row(reason: 'cannot_shrink', changes: {'fileSystem': 'ext4'}),
+        // Multi-device and balance refusals belong to Linux file systems.
+        row(reason: 'multi_device', changes: {'fileSystem': 'ntfs'}),
+        row(reason: 'busy_fs', changes: {'fileSystem': null}),
+        row(reason: 'shares_boot_dir', changes: {'fileSystem': null}),
+        row(reason: 'shares_boot_dir', changes: {'fileSystem': 'xfs'}),
+        // BitLocker hides the file system.
+        row(reason: 'bitlocker', changes: {'fileSystem': 'ntfs'}),
+      ]) {
+        expect(
+          () => ShrinkCandidate.fromJson(bad),
+          throwsFormatException,
+          reason: '$bad',
+        );
+      }
+      // The ESP rule turns any offered file system into shares_boot_dir.
+      for (final fs in ['ntfs', 'ext4', 'btrfs']) {
+        expect(
+          ShrinkCandidate.fromJson(
+            row(reason: 'shares_boot_dir', changes: {'fileSystem': fs}),
+          ).reason,
+          ShrinkReason.sharesBootDir,
+        );
+      }
     });
     test('a resumable row has one size and may lack usage and system', () {
       final c = ShrinkCandidate.fromJson(
@@ -94,6 +167,10 @@ void main() {
         'too_small',
         'no_slot',
         'two_esps',
+        'cannot_shrink',
+        'multi_device',
+        'busy_fs',
+        'shares_boot_dir',
       ];
       expect(ShrinkReason.values.map((r) => r.wire), wire);
       for (final reason in wire) {
@@ -244,6 +321,58 @@ void main() {
         );
       },
     );
+    test('Linux file system entries hold ext4 and Btrfs rows only', () {
+      final linux = copy(fixture());
+      partitionOf(linux, 7)['typeGuid'] = linuxTypeGuid;
+      final table = snapshotOf(linux);
+      Map<String, dynamic> r7(String? fs, {String? reason}) => row(
+        reason: reason,
+        changes: {
+          'number': 7,
+          'sizeBytes': (356515839 - 335544320 + 1) * 512,
+          'fileSystem': fs,
+          'system': null,
+        },
+      );
+      for (final fs in ['ext4', 'btrfs']) {
+        final v = ShrinkCandidates.fromJson(
+          [r2(), r7(fs, reason: 'too_small')],
+          esp,
+          null,
+          table,
+        );
+        expect(v.candidate(7)!.fileSystem, fs);
+      }
+      expect(
+        ShrinkCandidates.fromJson(
+          [r7('xfs', reason: 'cannot_shrink')],
+          esp,
+          null,
+          table,
+        ).candidate(7)!.reason,
+        ShrinkReason.cannotShrink,
+      );
+      expect(
+        ShrinkCandidates.fromJson(
+          [r7(null, reason: 'busy')],
+          esp,
+          null,
+          table,
+        ).candidate(7)!.fileSystem,
+        isNull,
+      );
+      // NTFS and BitLocker live in basic data entries only.
+      for (final bad in [
+        r7('ntfs', reason: 'too_small'),
+        r7(null, reason: 'bitlocker'),
+      ]) {
+        expect(
+          () => ShrinkCandidates.fromJson([bad], esp, null, table),
+          throwsFormatException,
+          reason: '$bad',
+        );
+      }
+    });
     test('the ESP description follows the table', () {
       expect(
         () => ShrinkCandidates.fromJson([r2()], null, null, snapshot),
@@ -296,6 +425,21 @@ void main() {
       );
       expect(plan.json, v['plan']);
     });
+    test('ext4 and Btrfs plans carry their file system', () {
+      expect(parse(fixture()).shrunk.fileSystem, 'ntfs');
+      expect(parse(fixture()).shrunk.isNtfs, isTrue);
+      for (final fs in ['ext4', 'btrfs']) {
+        final v = linuxFixture(fs);
+        final plan = parse(v);
+        expect(plan.shrunk.fileSystem, fs);
+        expect(plan.shrunk.isNtfs, isFalse);
+        expect(plan.json, v['plan']);
+        // A Linux file system entry may be shrunk too.
+        final typed = copy(v);
+        partitionOf(typed, 2)['typeGuid'] = linuxTypeGuid;
+        expect(parse(typed).shrunk.fileSystem, fs);
+      }
+    });
     test('a resumable volume is accepted with its fixed size', () {
       final plan = parse(fixture()['resume'] as Map<String, dynamic>);
       expect(plan.shrunk.resume, isTrue);
@@ -337,6 +481,10 @@ void main() {
           'root reuses N': (p) => p['root']['number'] = 2,
           'boot formatless': (p) => p['boot']['formatOnInstall'] = false,
           'diskSwap': (p) => p['diskSwap'] = true,
+          'no file system': (p) => p['shrunk'].remove('fileSystem'),
+          'xfs': (p) => p['shrunk']['fileSystem'] = 'xfs',
+          'file system case': (p) => p['shrunk']['fileSystem'] = 'NTFS',
+          'file system null': (p) => p['shrunk']['fileSystem'] = null,
         };
         for (final entry in mutations.entries) {
           final v = copy(base);
@@ -362,10 +510,9 @@ void main() {
         () => ShrinkInstallationPlan.fromHelper(v['plan'], snapshotOf(stale)),
         throwsFormatException,
       );
-      // N that is not basic data cannot be shrunk.
+      // NTFS N that is not basic data cannot be shrunk.
       final typed = copy(v);
-      partitionOf(typed, 2)['typeGuid'] =
-          '0fc63daf-8483-4772-8e79-3d69d8477de4';
+      partitionOf(typed, 2)['typeGuid'] = linuxTypeGuid;
       expect(
         () => ShrinkInstallationPlan.fromHelper(v['plan'], snapshotOf(typed)),
         throwsFormatException,
@@ -415,6 +562,13 @@ void main() {
         expect(ApprovedManualPlan.fromJson(plan.json).approval, plan.approval);
       },
     );
+    test('an ext4 or Btrfs approval keeps its file system', () {
+      for (final fs in ['ext4', 'btrfs']) {
+        final plan = ApprovedManualPlan.fromJson(approval(linuxFixture(fs)));
+        expect(plan.shrink!.shrunk.fileSystem, fs);
+        expect(plan.approval['intent'], linuxFixture(fs)['plan']);
+      }
+    });
     test('no ESP: three new slots, three allocated identities', () {
       final v = fixture()['noEsp'] as Map<String, dynamic>;
       final a = approval(v);
@@ -452,6 +606,8 @@ void main() {
         (a) => a['approval']['preservationFingerprint'] = 'C' * 64,
         (a) => a['approval']['intent']['shrunk']['number'] = 7,
         (a) => a['approval']['intent']['mode'] = 'manual',
+        (a) => a['approval']['intent']['shrunk']['fileSystem'] = 'xfs',
+        (a) => a['approval']['intent']['shrunk'].remove('fileSystem'),
       ]) {
         final a = approval(copy(fixture()));
         mutate(a);

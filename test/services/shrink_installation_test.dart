@@ -19,6 +19,7 @@ const rootGuid = '77777777-7777-7777-7777-777777777777';
 final proof = 'c' * 64;
 const node = '/dev/vda2';
 const shrinkScript = '/usr/libexec/ro_installer_ntfs.py';
+const linuxShrinkScript = '/usr/libexec/ro_installer_linuxfs.py';
 
 Map<String, dynamic> copy(Object? v) =>
     jsonDecode(jsonEncode(v)) as Map<String, dynamic>;
@@ -29,9 +30,14 @@ Map<String, dynamic> fixture() =>
     jsonDecode(File('test/fixtures/shrink_plan_v1.json').readAsStringSync())
         as Map<String, dynamic>;
 
-ApprovedManualPlan approval({bool resume = false}) {
+/// [fs] 'ext4' or 'btrfs': the same disk's plan for an ext4/Btrfs partition 2.
+ApprovedManualPlan approval({bool resume = false, String fs = 'ntfs'}) {
   final f = fixture();
-  final v = resume ? f['resume'] as Map<String, dynamic> : f;
+  final v = resume
+      ? f['resume'] as Map<String, dynamic>
+      : fs == 'ntfs'
+      ? f
+      : {'snapshot': f['snapshot'], 'plan': (f[fs] as Map)['plan']};
   return ApprovedManualPlan.fromJson({
     'snapshot': v['snapshot'],
     'approval': {
@@ -68,12 +74,13 @@ Map<String, dynamic> created(ApprovedManualPlan plan, {int? end}) {
 }
 
 class ShrinkGraph extends e.EspGraph {
-  ShrinkGraph({this.resume = false}) {
+  ShrinkGraph({this.resume = false, this.fs = 'ntfs'}) {
     configurePreparedSource(this, disk: '/dev/vda', diskBytes: 274877906944);
     addResponse('uname', ['-m'], stdout: 'x86_64');
   }
   final bool resume;
-  ApprovedManualPlan get approved => approval(resume: resume);
+  final String fs;
+  ApprovedManualPlan get approved => approval(resume: resume, fs: fs);
 
   /// What the shrink CLI prints, its exit code and whether it started.
   String? shrinkOutput;
@@ -92,7 +99,9 @@ class ShrinkGraph extends e.EspGraph {
 
   String defaultShrinkOutput() => jsonEncode({
     'resized': !approved.shrink!.shrunk.resume,
-    'volumeBytes': approved.shrink!.shrunk.targetBytes - 4096 + 512,
+    'volumeBytes': fs == 'ntfs'
+        ? approved.shrink!.shrunk.targetBytes - 4096 + 512
+        : approved.shrink!.shrunk.targetBytes ~/ 4096 * 4096,
   });
 
   @override
@@ -220,8 +229,14 @@ int at(ShrinkGraph g, String prefix) =>
 
 List<String> shrinkArgs(ApprovedManualPlan plan) => [
   '-I',
-  shrinkScript,
-  '--shrink',
+  if (plan.shrink!.shrunk.isNtfs) ...[
+    shrinkScript,
+    '--shrink',
+  ] else ...[
+    linuxShrinkScript,
+    '--shrink',
+    plan.shrink!.shrunk.fileSystem,
+  ],
   node,
   '${plan.shrink!.shrunk.targetBytes}',
   plan.shrink!.shrunk.inspectionFingerprint,
@@ -440,6 +455,189 @@ void main() {
     });
   }
 
+  for (final fs in ['ext4', 'btrfs']) {
+    test(
+      '$fs: the Linux CLI with its file system, no timeout, then N',
+      () async {
+        final g = ShrinkGraph(fs: fs);
+        final plan = g.approved;
+        final logs = <String>[];
+        final runner = service(g);
+        expect(
+          await runner.runInstall(state(g), (_, _) {}, logs.add, isMock: true),
+          true,
+          reason: logs.join('\n'),
+        );
+        expect(g.shrinkCalls, 1);
+        expect(
+          g.wasCalledWith('/usr/bin/python3', [
+            '-I',
+            linuxShrinkScript,
+            '--shrink',
+            fs,
+            node,
+            '${plan.shrink!.shrunk.targetBytes}',
+            plan.shrink!.shrunk.inspectionFingerprint,
+          ]),
+          true,
+        );
+        expect(g.shrinkTimeout, isNull);
+        expect(at(g, '/usr/bin/python3 -I $shrinkScript'), -1);
+        final cli = at(
+          g,
+          '/usr/bin/python3 -I $linuxShrinkScript --shrink $fs',
+        );
+        expect(at(g, 'test -b $node'), lessThan(cli));
+        expect(cli, lessThan(at(g, 'sfdisk -N')));
+        expect(at(g, 'sfdisk -N'), lessThan(at(g, 'sfdisk --append')));
+        expect(g.wasCalledWith('wipefs', ['-a', node]), false);
+        expect(logs.join('\n'), contains('$fs birimi küçültüldü'));
+        expect(runner.lastOutcome!.success, true);
+        empty(g);
+      },
+    );
+
+    // The Linux CLI's own before-write refusals; hibernated is NTFS only.
+    const linuxRefused = {
+      'refusal dirty',
+      'refusal unreadable',
+      'refusal multi_device',
+      'refusal busy_fs',
+      'refusal changed',
+      'refusal trial_failed',
+      'not started',
+      'not a block device',
+    };
+    final linuxCases = <String, void Function(ShrinkGraph)>{
+      for (final reason in [
+        'dirty',
+        'unreadable',
+        'multi_device',
+        'busy_fs',
+        'changed',
+        'trial_failed',
+        'resize_failed',
+        'hibernated',
+        'surprise',
+      ])
+        'refusal $reason': (g) =>
+            g.shrinkOutput = jsonEncode({'refusal': reason}),
+      'exit 2': (g) => g
+        ..shrinkExit = 2
+        ..shrinkOutput = '',
+      'not started': (g) => g
+        ..shrinkStarts = false
+        ..shrinkExit = -1
+        ..shrinkOutput = '',
+      'killed': (g) => g
+        ..shrinkExit = -9
+        ..shrinkOutput = '',
+      'malformed JSON': (g) => g.shrinkOutput = '{"resized":',
+      'not resized on a fresh plan': (g) => g.shrinkOutput = jsonEncode({
+        'resized': false,
+        'volumeBytes': g.approved.shrink!.shrunk.targetBytes,
+      }),
+      'volume larger than the new partition': (g) =>
+          g.shrinkOutput = jsonEncode({
+            'resized': true,
+            'volumeBytes': g.approved.shrink!.shrunk.targetBytes + 4096,
+          }),
+      'not a block device': (g) => g.blockDevice = false,
+    };
+    for (final entry in linuxCases.entries) {
+      test(
+        '$fs ${entry.key}: honest code, no table write, no Windows',
+        () async {
+          final code = linuxRefused.contains(entry.key) ? refused : incomplete;
+          final g = ShrinkGraph(fs: fs);
+          entry.value(g);
+          final logs = <String>[];
+          final runner = service(g);
+          expect(
+            await runner.runInstall(
+              state(g),
+              (_, _) {},
+              logs.add,
+              isMock: true,
+            ),
+            false,
+          );
+          expect(runner.lastOutcome!.primaryFailure, code, reason: entry.key);
+          expect(g.wasCommandCalled('sfdisk'), false);
+          expect(g.commandLog.where((c) => c.command == 'wipefs'), isEmpty);
+          final text = logs.join('\n');
+          expect(
+            text,
+            contains(
+              code == refused
+                  ? '$fs küçültme adımı reddedildi'
+                  : '$fs küçültmesi tamamlanmadı',
+            ),
+            reason: text,
+          );
+          expect(text, isNot(contains('Windows')), reason: text);
+          expect(g.shrinkCalls, entry.key == 'not a block device' ? 0 : 1);
+          empty(g);
+        },
+      );
+    }
+
+    test(
+      '$fs: sfdisk failing on N says the file system, not Windows',
+      () async {
+        final g = ShrinkGraph(fs: fs)..faults.add('resize');
+        final logs = <String>[];
+        final runner = service(g);
+        expect(
+          await runner.runInstall(state(g), (_, _) {}, logs.add, isMock: true),
+          false,
+        );
+        expect(runner.lastOutcome!.primaryFailure, 'SHRINK_TABLE_FAILED');
+        expect(g.order.where((c) => c.startsWith('sfdisk --append')), isEmpty);
+        expect(logs.join('\n'), isNot(contains('Windows')));
+      },
+    );
+  }
+
+  test('the stage texts name Windows only for NTFS', () async {
+    Future<String> failWith(String fs, void Function(ShrinkGraph) setup) async {
+      final g = ShrinkGraph(fs: fs);
+      setup(g);
+      final ctx = StageContext(
+        state: state(g),
+        log: (_) {},
+        onProgress: (_, _) {},
+        commandRunner: g,
+        approvedManualPlan: g.approved,
+        runCmd:
+            (
+              cmd,
+              args,
+              log, {
+              bool isMock = false,
+              List<int> allowedExitCodes = const [0],
+            }) async => true,
+      );
+      final result = await partitionApprovedManual(ctx);
+      expect(result.success, false);
+      return result.message;
+    }
+
+    final setups = <void Function(ShrinkGraph)>[
+      (g) => g.shrinkOutput = '{"refusal":"dirty"}',
+      (g) => g.shrinkOutput = '{"refusal":"resize_failed"}',
+      (g) => g.faults.add('resize'),
+    ];
+    for (final setup in setups) {
+      expect(await failWith('ntfs', setup), contains('Windows'));
+      for (final fs in ['ext4', 'btrfs']) {
+        final text = await failWith(fs, setup);
+        expect(text, isNot(contains('Windows')), reason: text);
+        expect(text, contains('bölüm'), reason: text);
+      }
+    }
+  });
+
   test('the Windows entry of the pre-install scan stays in the menu', () async {
     final g = ShrinkGraph();
     g.addResponse('cat', [
@@ -572,41 +770,50 @@ void main() {
     empty(g);
   });
 
-  test('the resize runs inside the partition.ntfsShrink span', () async {
-    final g = ShrinkGraph();
-    final events = <String>[];
-    final ctx = StageContext(
-      state: state(g),
-      log: (_) {},
-      onProgress: (_, _) {},
-      commandRunner: g,
-      approvedManualPlan: g.approved,
-      observation: InstallObservation(
-        sink: (request) async {
-          final event = request['event'] as Map<String, dynamic>? ?? request;
-          if (event['operationId'] == 'partition.ntfsShrink') {
-            events.add('${event['eventType']} ${event['status']}');
-            g.order.add('SPAN ${event['eventType']}');
-          }
-        },
-      ),
-      runCmd:
-          (
-            cmd,
-            args,
-            log, {
-            bool isMock = false,
-            List<int> allowedExitCodes = const [0],
-          }) async => true,
-    );
-    final result = await partitionApprovedManual(ctx);
-    expect(result.success, true, reason: result.message);
-    expect(events, ['span.start running', 'span.end success']);
-    final cli = at(g, '/usr/bin/python3 -I $shrinkScript --shrink');
-    expect(at(g, 'SPAN span.start'), lessThan(cli));
-    expect(g.order.lastIndexOf('SPAN span.end'), greaterThan(cli));
-    expect(g.order.lastIndexOf('SPAN span.end'), lessThan(at(g, 'sfdisk -N')));
-  });
+  for (final fs in ['ntfs', 'ext4', 'btrfs']) {
+    test('the resize runs inside its file system span ($fs)', () async {
+      final g = ShrinkGraph(fs: fs);
+      final span = fs == 'ntfs'
+          ? 'partition.ntfsShrink'
+          : 'partition.linuxShrink';
+      final script = fs == 'ntfs' ? shrinkScript : linuxShrinkScript;
+      final events = <String>[];
+      final ctx = StageContext(
+        state: state(g),
+        log: (_) {},
+        onProgress: (_, _) {},
+        commandRunner: g,
+        approvedManualPlan: g.approved,
+        observation: InstallObservation(
+          sink: (request) async {
+            final event = request['event'] as Map<String, dynamic>? ?? request;
+            if (event['operationId'] == span) {
+              events.add('${event['eventType']} ${event['status']}');
+              g.order.add('SPAN ${event['eventType']}');
+            }
+          },
+        ),
+        runCmd:
+            (
+              cmd,
+              args,
+              log, {
+              bool isMock = false,
+              List<int> allowedExitCodes = const [0],
+            }) async => true,
+      );
+      final result = await partitionApprovedManual(ctx);
+      expect(result.success, true, reason: result.message);
+      expect(events, ['span.start running', 'span.end success']);
+      final cli = at(g, '/usr/bin/python3 -I $script --shrink');
+      expect(at(g, 'SPAN span.start'), lessThan(cli));
+      expect(g.order.lastIndexOf('SPAN span.end'), greaterThan(cli));
+      expect(
+        g.order.lastIndexOf('SPAN span.end'),
+        lessThan(at(g, 'sfdisk -N')),
+      );
+    });
+  }
 
   test('a missing sfdisk is named before any mutation', () async {
     final g = ShrinkGraph();

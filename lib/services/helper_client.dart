@@ -72,9 +72,29 @@ class HelperClient {
   /// ESP under its own bounds; it gets its own wait, not [readTimeout].
   static const replaceValidationTimeout = Duration(seconds: 150);
 
-  /// describe-shrink-candidates and validate-shrink-plan inspect and mount
-  /// every NTFS volume, each under its own bound.
-  static const shrinkProbeTimeout = Duration(seconds: 150);
+  /// validate-shrink-plan reads the systems, the table, one partition's facts
+  /// (an ext4/Btrfs check may take the helper's full 130 s bound), the row
+  /// (the shrink candidates worker, killed after 75 s) and the ESP, each under
+  /// its own bound.
+  static const shrinkValidationTimeout = Duration(seconds: 345);
+
+  /// describe-shrink-candidates does the same for every partition that may
+  /// hold a shrinkable file system, one after another: a fixed part (with
+  /// the 75 s candidates worker) plus the helper's per-partition bound (130 s
+  /// for ext4/Btrfs, the larger one).
+  static const shrinkDescribeBaseTimeout = Duration(seconds: 215);
+  static const shrinkPerPartitionTimeout = Duration(seconds: 130);
+  static Duration shrinkDescribeTimeout(GptDiskSnapshot snapshot) =>
+      shrinkDescribeBaseTimeout +
+      shrinkPerPartitionTimeout *
+          snapshot.partitions
+              .where(
+                (p) =>
+                    (p.typeGuid == ManualInstallationPlan.basicDataTypeGuid ||
+                        p.typeGuid == ManualInstallationPlan.rootTypeGuid) &&
+                    int.parse(p.attributesHex[15], radix: 16) & 1 == 0,
+              )
+              .length;
   static const executable = '/usr/bin/pkexec';
   static const arguments = [
     '--disable-internal-agent',
@@ -343,7 +363,8 @@ class HelperClient {
     }
   }
 
-  /// Read-only, for display: which NTFS partitions could be shrunk and why not.
+  /// Read-only, for display: which NTFS, ext4 and Btrfs partitions could be
+  /// shrunk and why not.
   Future<ShrinkCandidates> describeShrinkCandidates(
     GptDiskSnapshot snapshot,
   ) async {
@@ -354,7 +375,7 @@ class HelperClient {
       'disk': snapshot.device.path,
       'expectedDevice': snapshot.device.expected,
       'tableFingerprint': snapshot.tableFingerprint,
-    }, readLimit: shrinkProbeTimeout);
+    }, readLimit: shrinkDescribeTimeout(snapshot));
     try {
       if (!exactFields(result, {
         'protocolVersion',
@@ -391,9 +412,11 @@ class HelperClient {
         .where((p) => p.number == candidate.number)
         .firstOrNull;
     final fingerprint = candidate.inspectionFingerprint;
+    final fileSystem = candidate.fileSystem;
     if (protocolVersion != 2 ||
         partition == null ||
         fingerprint == null ||
+        fileSystem == null ||
         !candidate.selectable ||
         roBytes != clampRoBytes(candidate, roBytes) ||
         !DetectedSystems.validFingerprint(systemsFingerprint)) {
@@ -411,8 +434,9 @@ class HelperClient {
         'roBytes': roBytes,
         'partitionGuid': partition.partitionGuid,
         'inspectionFingerprint': fingerprint,
+        'fileSystem': fileSystem,
       },
-    }, readLimit: shrinkProbeTimeout);
+    }, readLimit: shrinkValidationTimeout);
     try {
       if (!exactFields(result, {
         'protocolVersion',
@@ -428,6 +452,7 @@ class HelperClient {
       if (shrunk.number != candidate.number ||
           shrunk.partitionGuid != partition.partitionGuid ||
           shrunk.inspectionFingerprint != fingerprint ||
+          shrunk.fileSystem != fileSystem ||
           shrunk.roBytes != roBytes ||
           shrunk.resume != candidate.resumable ||
           // A resumed volume's tail is the one the row announced.

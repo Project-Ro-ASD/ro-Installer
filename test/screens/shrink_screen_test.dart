@@ -27,8 +27,13 @@ class Probe extends HelperClient {
     this.recovery = false,
     this.resumable = false,
     this.failValidate = false,
+    this.firstRow = const {},
+    this.refused = const {'reason': 'hibernated'},
   }) : super(protocolVersion: 2);
   final bool twoEsps, recovery, resumable, failValidate;
+
+  /// Changes to the first (shrinkable) row, and to the refused second one.
+  final Map<String, dynamic> firstRow, refused;
   final calls = <String>[];
   final sizes = <int>[];
   late final Map<String, dynamic> fixture = () {
@@ -70,7 +75,7 @@ class Probe extends HelperClient {
               'roDefaultBytes': 47 * gib,
             },
           )
-        : h.row();
+        : h.row(changes: firstRow);
     final rows = [
       first,
       if (!twoEsps && !recovery)
@@ -80,7 +85,8 @@ class Probe extends HelperClient {
             'sizeBytes': (356515839 - 335544320 + 1) * 512,
             'label': 'Data',
             'system': null,
-            ..._refused('hibernated'),
+            ..._refused(refused['reason'] as String),
+            ...refused,
           },
         ),
     ];
@@ -224,6 +230,115 @@ void main() {
     expect(state.selectedShrinkPlan, isNull);
   });
 
+  for (final fs in ['ntfs', 'ext4', 'btrfs']) {
+    testWidgets('a $fs row shows its file system', (tester) async {
+      await show(
+        tester,
+        Probe(
+          firstRow: {'fileSystem': fs},
+          refused: {'reason': 'cannot_shrink', 'fileSystem': 'xfs'},
+        ),
+      );
+      expect(find.textContaining('${fs.toUpperCase()} · '), findsOneWidget);
+      expect(find.textContaining('XFS · '), findsOneWidget);
+    });
+  }
+
+  for (final reason in ['cannot_shrink', 'multi_device', 'busy_fs']) {
+    testWidgets('the $reason row says what to do', (tester) async {
+      final state = await show(
+        tester,
+        Probe(
+          refused: {
+            'reason': reason,
+            'fileSystem': reason == 'cannot_shrink' ? 'xfs' : 'btrfs',
+          },
+        ),
+      );
+      expect(find.text(state.t('shrink_reason_$reason')), findsOneWidget);
+      if (reason != 'busy_fs') {
+        expect(state.t('shrink_reason_$reason'), contains('mode'));
+      }
+    });
+  }
+
+  testWidgets('shares_boot_dir is shown on the shrinkable-looking system row', (
+    tester,
+  ) async {
+    final state = await show(
+      tester,
+      Probe(
+        firstRow: {
+          'fileSystem': 'btrfs',
+          'system': {'kind': 'linux', 'name': 'Fedora'},
+          'shrinkable': false,
+          'reason': 'shares_boot_dir',
+          'state': null,
+          'usedBytes': null,
+          'minimumBytes': null,
+          'keepFloorBytes': null,
+          'roMinBytes': null,
+          'roMaxBytes': null,
+          'roDefaultBytes': null,
+          'inspectionFingerprint': null,
+        },
+      ),
+    );
+    expect(find.text(state.t('shrink_reason_shares_boot_dir')), findsOneWidget);
+  });
+
+  for (final fs in ['ntfs', 'ext4', 'btrfs']) {
+    for (final reason in ['dirty', 'hibernated']) {
+      testWidgets('$fs $reason row uses its own wording', (tester) async {
+        final state = await show(
+          tester,
+          Probe(refused: {'reason': reason, 'fileSystem': fs}),
+        );
+        final key = 'shrink_reason_$reason${fs == 'ntfs' ? '' : '_linux'}';
+        final other = 'shrink_reason_$reason${fs == 'ntfs' ? '_linux' : ''}';
+        expect(find.text(state.t(key)), findsOneWidget);
+        expect(find.text(state.t(other)), findsNothing);
+        expect(state.t(key), isNot(key));
+      });
+    }
+  }
+
+  testWidgets('Windows lines stay off a Linux row', (tester) async {
+    final state = await show(
+      tester,
+      Probe(
+        recovery: true,
+        firstRow: {
+          'fileSystem': 'ext4',
+          'system': {'kind': 'linux', 'name': 'Fedora'},
+        },
+      ),
+    );
+    await pick(tester, 2);
+    await prepare(tester);
+    expect(find.byKey(const ValueKey('shrink-summary')), findsOneWidget);
+    expect(find.text(state.t('shrink_chkdsk_note')), findsNothing);
+    expect(find.text(state.t('shrink_recovery_note')), findsNothing);
+    // Hibernation the probe cannot see: the user is asked to make sure.
+    expect(find.text(state.t('shrink_linux_hibernation_check')), findsWidgets);
+  });
+
+  testWidgets('neutral texts name no single system in any language', (
+    tester,
+  ) async {
+    for (final code in ['en', 'tr', 'de', 'es', 'fr']) {
+      for (final key in ['shrink_option', 'shrink_guide']) {
+        final text = catalog.translate(code, key);
+        expect(text.contains('Windows'), isFalse, reason: '$code $key');
+        expect(text.contains('NTFS'), isFalse, reason: '$code $key');
+      }
+    }
+    expect(
+      catalog.translate('tr', 'shrink_option'),
+      'Bir bölümü küçült ve yanına kur',
+    );
+  });
+
   testWidgets('every reason has a text in every language', (tester) async {
     for (final reason in ShrinkReason.values) {
       for (final code in [
@@ -308,6 +423,7 @@ void main() {
     expect(find.byKey(const ValueKey('shrink-summary')), findsOneWidget);
     expect(find.text(state.t('shrink_chkdsk_note')), findsOneWidget);
     expect(find.text(state.t('shrink_recovery_note')), findsNothing);
+    expect(find.text(state.t('shrink_linux_hibernation_check')), findsNothing);
     expect(
       find.text(state.t('replace_layout_boot', {'size': '2.0 GiB'})),
       findsOneWidget,

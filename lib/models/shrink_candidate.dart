@@ -3,6 +3,7 @@ import 'gpt_disk_snapshot.dart';
 import 'manual_candidate.dart';
 import 'manual_installation_plan.dart';
 import 'replace_candidate.dart';
+import 'shrink_installation_plan.dart';
 
 /// Why the helper refuses to shrink a partition.
 enum ShrinkReason {
@@ -14,7 +15,19 @@ enum ShrinkReason {
   live('live'),
   tooSmall('too_small'),
   noSlot('no_slot'),
-  twoEsps('two_esps');
+  twoEsps('two_esps'),
+
+  /// XFS cannot be made smaller.
+  cannotShrink('cannot_shrink'),
+
+  /// A Btrfs file system that spans more than one device.
+  multiDevice('multi_device'),
+
+  /// A Btrfs balance or device replace is paused or running.
+  busyFs('busy_fs'),
+
+  /// The ESP to be reused already holds EFI/fedora.
+  sharesBootDir('shares_boot_dir');
 
   const ShrinkReason(this.wire);
   final String wire;
@@ -30,8 +43,9 @@ enum ShrinkState {
   final String wire;
 }
 
-/// One NTFS partition as the helper describes it. Display and selection only:
-/// the helper decides again, from fresh evidence, when it validates a plan.
+/// One NTFS, ext4, Btrfs or XFS partition as the helper describes it. Display
+/// and selection only: the helper decides again, from fresh evidence, when it
+/// validates a plan.
 final class ShrinkCandidate {
   const ShrinkCandidate._({
     required this.number,
@@ -39,6 +53,7 @@ final class ShrinkCandidate {
     required this.label,
     required this.usedBytes,
     required this.system,
+    required this.fileSystem,
     required this.shrinkable,
     required this.reason,
     required this.state,
@@ -53,6 +68,10 @@ final class ShrinkCandidate {
   final String? label;
   final int? usedBytes;
   final ReplaceSystem? system;
+
+  /// 'ntfs', 'ext4', 'btrfs' or 'xfs'; null when no signature was read (a
+  /// busy partition, BitLocker).
+  final String? fileSystem;
   final bool shrinkable;
   final ShrinkReason? reason;
   final ShrinkState? state;
@@ -70,6 +89,7 @@ final class ShrinkCandidate {
 
   bool get selectable => shrinkable && reason == null;
   bool get resumable => state == ShrinkState.resumable;
+  bool get isNtfs => fileSystem == 'ntfs';
 
   static const fields = {
     'number',
@@ -77,6 +97,7 @@ final class ShrinkCandidate {
     'label',
     'usedBytes',
     'system',
+    'fileSystem',
     'shrinkable',
     'reason',
     'state',
@@ -126,6 +147,21 @@ final class ShrinkCandidate {
         (rawReason != null && reason == null) ||
         shrinkable != (reason == null)) {
       throw const FormatException('Invalid shrink candidate verdict');
+    }
+    // The helper's rules: only NTFS, ext4 and Btrfs are offered; XFS is
+    // exactly cannot_shrink; multi-device and balance refusals are Btrfs/ext4
+    // facts; a BitLocker volume has no readable signature.
+    final fileSystem = value['fileSystem'];
+    final shrinkFs = ShrunkPartition.sourceTypes.containsKey(fileSystem);
+    if ((fileSystem != null && fileSystem != 'xfs' && !shrinkFs) ||
+        (shrinkable && !shrinkFs) ||
+        (fileSystem == 'xfs') != (reason == ShrinkReason.cannotShrink) ||
+        ((reason == ShrinkReason.multiDevice ||
+                reason == ShrinkReason.busyFs) &&
+            (fileSystem != 'ext4' && fileSystem != 'btrfs')) ||
+        (reason == ShrinkReason.sharesBootDir && !shrinkFs) ||
+        (reason == ShrinkReason.bitlocker && fileSystem != null)) {
+      throw const FormatException('Invalid shrink candidate file system');
     }
     final rawState = value['state'];
     final state = rawState == null
@@ -177,6 +213,7 @@ final class ShrinkCandidate {
       label: label as String?,
       usedBytes: used,
       system: system,
+      fileSystem: fileSystem as String?,
       shrinkable: shrinkable,
       reason: reason,
       state: state,
@@ -227,11 +264,13 @@ final class ShrinkCandidates {
     Object? espReason,
     GptDiskSnapshot snapshot,
   ) {
-    // Only basic-data entries without the platform-required bit can be NTFS
-    // volumes we shrink; the helper lists a subset of them, in slot order.
+    // Only basic-data and Linux file system entries without the
+    // platform-required bit can hold a volume we shrink; the helper lists a
+    // subset of them, in slot order, each of a type its file system may use.
     final sources = {
       for (final p in snapshot.partitions)
-        if (p.typeGuid == ManualInstallationPlan.basicDataTypeGuid &&
+        if ((p.typeGuid == ManualInstallationPlan.basicDataTypeGuid ||
+                p.typeGuid == ManualInstallationPlan.rootTypeGuid) &&
             int.parse(p.attributesHex[15], radix: 16) & 1 == 0)
           p.number: p,
     };
@@ -243,8 +282,12 @@ final class ShrinkCandidates {
     for (final item in rows) {
       final row = ShrinkCandidate.fromJson(item);
       final part = sources[row.number];
+      final types = ShrunkPartition.sourceTypes[row.fileSystem];
       if (part == null ||
           row.number <= previous ||
+          (types != null && !types.contains(part.typeGuid)) ||
+          (row.reason == ShrinkReason.bitlocker &&
+              part.typeGuid != ManualInstallationPlan.basicDataTypeGuid) ||
           row.sizeBytes !=
               (part.endSector - part.startSector + 1) *
                   snapshot.logicalSectorBytes) {

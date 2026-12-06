@@ -4,8 +4,9 @@ import 'gpt_disk_snapshot.dart';
 import 'manual_installation_plan.dart';
 import 'standard_storage_layout.dart';
 
-/// The NTFS partition a shrink install shortens: same start, earlier end.
-/// Its tail holds the new layout; its file system is resized by the backend.
+/// The NTFS, ext4 or Btrfs partition a shrink install shortens: same start,
+/// earlier end. Its tail holds the new layout; its file system is resized by
+/// the backend.
 final class ShrunkPartition {
   const ShrunkPartition._(
     this.number,
@@ -17,6 +18,7 @@ final class ShrunkPartition {
     this.resume,
     this.roBytes,
     this.inspectionFingerprint,
+    this.fileSystem,
   );
   final int number, startSector, oldEndSector, newEndSector;
 
@@ -31,6 +33,23 @@ final class ShrunkPartition {
   final int roBytes;
   final String partitionGuid, inspectionFingerprint;
 
+  /// 'ntfs', 'ext4' or 'btrfs': which engine resizes it.
+  final String fileSystem;
+  bool get isNtfs => fileSystem == 'ntfs';
+
+  /// GPT types each file system may be shrunk from (the helper's rule).
+  static const sourceTypes = {
+    'ntfs': {ManualInstallationPlan.basicDataTypeGuid},
+    'ext4': {
+      ManualInstallationPlan.rootTypeGuid,
+      ManualInstallationPlan.basicDataTypeGuid,
+    },
+    'btrfs': {
+      ManualInstallationPlan.rootTypeGuid,
+      ManualInstallationPlan.basicDataTypeGuid,
+    },
+  };
+
   static const fields = {
     'number',
     'partitionGuid',
@@ -41,13 +60,15 @@ final class ShrunkPartition {
     'resume',
     'roBytes',
     'inspectionFingerprint',
+    'fileSystem',
   };
   static final _fingerprint = RegExp(r'^[0-9a-f]{64}$');
 
   factory ShrunkPartition.fromJson(Object? value) {
     if (value is! Map<String, dynamic> ||
         !exactFields(value, fields) ||
-        value['resume'] is! bool) {
+        value['resume'] is! bool ||
+        !sourceTypes.containsKey(value['fileSystem'])) {
       throw const FormatException('Invalid shrunk partition');
     }
     final start = snapshotInteger(
@@ -74,6 +95,7 @@ final class ShrunkPartition {
       value['resume'] as bool,
       snapshotInteger(value['roBytes'], 1, maximumSnapshotBytes),
       fingerprint,
+      value['fileSystem'] as String,
     );
   }
 
@@ -87,10 +109,11 @@ final class ShrunkPartition {
     'resume': resume,
     'roBytes': roBytes,
     'inspectionFingerprint': inspectionFingerprint,
+    'fileSystem': fileSystem,
   };
 }
 
-/// A plan the helper validated: NTFS partition N loses its tail and the freed
+/// A plan the helper validated: partition N loses its tail and the freed
 /// range holds [ESP] -> boot -> root. Nothing here is built from caller input;
 /// it is the helper's answer, re-derived and compared before it is believed.
 final class ShrinkInstallationPlan {

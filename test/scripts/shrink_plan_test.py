@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Shrink-one-NTFS-partition plan: tail layout, floors, resume, 4Kn, slots and preservation; synthetic GPT bytes only."""
+"""Shrink-one-partition plan (NTFS, ext4, Btrfs): tail layout, floors, rounding, resume, 4Kn, slots and
+preservation; synthetic GPT bytes only."""
 import copy
 import json
 import struct
 import unittest
+import unittest.mock
 import zlib
 import installer_helper_test as legacy
 from gpt_probe_test import Image, gpt
@@ -71,7 +73,7 @@ class ShrinkPlanTests(unittest.TestCase):
         self.assertEqual(plan['mode'], 'shrink')
         self.assertEqual(plan['shrunk'], {'number': 2, 'partitionGuid': p['partitionGuid'], 'startSector': 1050624,
             'oldEndSector': 167772159, 'newEndSector': new_end, 'targetBytes': retained, 'resume': False,
-            'roBytes': 50 * GIB, 'inspectionFingerprint': FINGERPRINT})
+            'roBytes': 50 * GIB, 'inspectionFingerprint': FINGERPRINT, 'fileSystem': 'ntfs'})
         self.assertEqual(plan['esp']['source'], 'existing'); self.assertEqual(plan['esp']['number'], 1)
         boot, root = plan['boot'], plan['root']
         self.assertEqual(boot['startSector'], new_end + 1)
@@ -199,14 +201,14 @@ class ShrinkPlanTests(unittest.TestCase):
         plan = plan_for(s)
         self.assertLess(plan['root']['endSector'], 167772159)
         # Shrinking WinRE itself or any non-data partition is refused.
-        with self.assertRaisesRegex(ValueError, '^Not NTFS$'):
+        with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
             plan_for(s, number=4)
-        with self.assertRaisesRegex(ValueError, '^Not NTFS$'):
+        with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
             plan_for(fixture(), number=1)
         s = fixture(); part(s, 2)['attributesHex'] = '0000000000000001'
-        with self.assertRaisesRegex(ValueError, '^Not NTFS$'):
+        with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
             plan_for(s)
-        with self.assertRaisesRegex(ValueError, '^Not NTFS$'):
+        with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
             gpt.shrink_plan(fixture(), 2, 50 * GIB, None, 25 * GIB, {'number': 1}, True)
         for number in (3, 128):
             with self.assertRaisesRegex(ValueError, '^Shrunk partition missing$'):
@@ -395,6 +397,176 @@ class ShrinkIntentTests(unittest.TestCase):
                        lambda v: v['shrunk'].update(number=True), lambda v: v['boot'].update(number=2)):
             value = copy.deepcopy(plan); change(value)
             with self.assertRaises(ValueError):gpt.shrink_slots(value)
+
+
+def linux_facts(s, number, fs, *, unit, minimum=5 * GIB, volume=None, state='clean'):
+    """ext4 (unit = one block group) or Btrfs (unit = sectorsize) facts as the Linux worker reports them."""
+    size = size_of(s, number)
+    return {'fileSystem': fs, 'deviceBytes': size, 'volumeBytes': size if volume is None else volume,
+            'clusterBytes': unit, 'minimumBytes': minimum, 'state': state, 'inspectionFingerprint': FINGERPRINT}
+
+
+def linux_disk(type_guid=gpt.LINUX_TYPE, sector=512):
+    s = fixture() if sector == 512 else Image(sector=4096).snapshot()
+    part(s, 2)['typeGuid'] = type_guid
+    return s
+
+
+def linux_plan(s, fs, *, ro=50 * GIB, floor=25 * GIB, number=2, **kw):
+    esp = {'number': 1} if any(p['typeGuid'] == gpt.ESP_TYPE for p in s['partitions']) else None
+    return gpt.shrink_plan(s, number, ro, linux_facts(s, number, fs, **kw), floor, esp, True)
+
+
+class LinuxShrinkPlanTests(unittest.TestCase):
+    GROUP = 128 * MIB  # 32768 blocks per group x 4 KiB
+
+    def test_fs_volume_bytes_rules(self):
+        self.assertEqual(gpt.fs_volume_bytes('ntfs', 30 * GIB, 512, 4096), rounded(30 * GIB, 512, 4096))
+        self.assertEqual(gpt.fs_volume_bytes('ext4', 30 * GIB + 100 * MIB, 512, self.GROUP), 30 * GIB)
+        self.assertEqual(gpt.fs_volume_bytes('ext4', 30 * GIB + 7 * MIB, 512, 8 * MIB), 30 * GIB)
+        self.assertEqual(gpt.fs_volume_bytes('btrfs', 30 * GIB + MIB, 4096, 65536), 30 * GIB + MIB)
+        with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
+            gpt.fs_volume_bytes('xfs', 30 * GIB, 512, 4096)
+
+    def test_ext4_4k_block_group_rounding(self):
+        s = linux_disk(); p = part(s, 2)
+        ro = 50 * GIB + 100 * MIB  # retained = 81407 - 51300 MiB = 30107 MiB, not a whole group
+        plan = linux_plan(s, 'ext4', unit=self.GROUP, ro=ro)
+        shrunk = plan['shrunk']; target = shrunk['targetBytes']
+        self.assertEqual(shrunk['fileSystem'], 'ext4')
+        self.assertEqual(target, 30107 * MIB)
+        self.assertEqual((shrunk['newEndSector'] - p['startSector'] + 1) * 512, target)
+        produced = gpt.fs_volume_bytes('ext4', target, 512, self.GROUP)
+        self.assertEqual(produced, 235 * self.GROUP)  # 30107 MiB holds 235 whole 128 MiB groups
+        self.assertEqual(produced % self.GROUP, 0)
+        self.assertLessEqual(produced, target)
+        self.assertEqual(plan['boot']['startSector'], shrunk['newEndSector'] + 1)
+        # The minimum is checked against the volume resize2fs will produce, not the partition.
+        with self.assertRaisesRegex(ValueError, '^Below keep floor$'):
+            linux_plan(s, 'ext4', unit=self.GROUP, ro=ro, minimum=produced + MIB, floor=produced + MIB)
+        self.assertEqual(linux_plan(s, 'ext4', unit=self.GROUP, ro=ro, minimum=produced, floor=produced)['shrunk']['targetBytes'], target)
+        # The retained partition still honours the keep floor.
+        with self.assertRaisesRegex(ValueError, '^Below keep floor$'):
+            linux_plan(s, 'ext4', unit=self.GROUP, ro=ro, floor=target + MIB)
+
+    def test_ext4_1k_block_group_and_4kn(self):
+        s = linux_disk(); group = 8 * MIB  # 8192 blocks per group x 1 KiB
+        plan = linux_plan(s, 'ext4', unit=group, ro=50 * GIB + 3 * MIB)
+        target = plan['shrunk']['targetBytes']
+        self.assertEqual(gpt.fs_volume_bytes('ext4', target, 512, group), target // group * group)
+        s = linux_disk(sector=4096)
+        plan = linux_plan(s, 'ext4', unit=self.GROUP, ro=45 * GIB + 5 * MIB, minimum=20 * GIB, floor=30 * GIB)
+        target = plan['shrunk']['targetBytes']
+        self.assertEqual(target % MIB, 0)
+        self.assertLessEqual(gpt.fs_volume_bytes('ext4', target, 4096, self.GROUP), target)
+
+    def test_btrfs_sectorsize_rounding(self):
+        for sector in (512, 4096):
+            for unit in (4096, 16384, 65536):
+                s = linux_disk(sector=sector)
+                plan = linux_plan(s, 'btrfs', unit=unit, ro=45 * GIB + 3 * MIB, minimum=10 * GIB, floor=20 * GIB)
+                target = plan['shrunk']['targetBytes']
+                self.assertEqual(plan['shrunk']['fileSystem'], 'btrfs')
+                self.assertEqual(gpt.fs_volume_bytes('btrfs', target, sector, unit), target)  # MiB targets are whole sectors
+                self.assertEqual(target, (size_of(s, 2) - 45 * GIB - 3 * MIB) // MIB * MIB)
+
+    def test_unit_bounds_per_file_system(self):
+        s = linux_disk()
+        for fs, unit in (('ext4', 2 * GIB), ('ext4', 4096), ('ext4', 96 * MIB), ('btrfs', 2048),
+                         ('btrfs', 131072), ('btrfs', 12288)):
+            with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
+                linux_plan(s, fs, unit=unit)
+        self.assertEqual(linux_plan(s, 'ext4', unit=GIB)['shrunk']['fileSystem'], 'ext4')
+        with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
+            plan_for(fixture(), cluster=131072)  # NTFS clusters stop at 64 KiB, as in the NTFS worker
+        size = size_of(fixture(), 2)
+        for bad in ({'fileSystem': 'xfs'}, {'fileSystem': None}, {'fileSystem': 'NTFS'}):
+            with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
+                gpt.shrink_facts_for({**facts(fixture(), 2), **bad}, size, 512)
+            with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
+                gpt.shrink_plan(fixture(), 2, 50 * GIB, {**facts(fixture(), 2), **bad}, 25 * GIB, {'number': 1}, True)
+        # NTFS facts with or without fileSystem give the same plan.
+        self.assertEqual(gpt.shrink_plan(fixture(), 2, 50 * GIB, {**facts(fixture(), 2), 'fileSystem': 'ntfs'}, 25 * GIB,
+                                         {'number': 1}, True), plan_for(fixture()))
+
+    def test_partition_type_per_file_system(self):
+        for fs, unit in (('ext4', self.GROUP), ('btrfs', 4096)):
+            for type_guid in (gpt.LINUX_TYPE, NTFS):
+                self.assertEqual(linux_plan(linux_disk(type_guid), fs, unit=unit)['shrunk']['fileSystem'], fs)
+            for type_guid in (RECOVERY, gpt.ESP_TYPE):
+                with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
+                    linux_plan(linux_disk(type_guid), fs, unit=unit)
+            s = linux_disk(); part(s, 2)['attributesHex'] = '0000000000000001'
+            with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
+                linux_plan(s, fs, unit=unit)
+        # NTFS is never taken from a Linux filesystem entry.
+        s = linux_disk()
+        for extra in ({}, {'fileSystem': 'ntfs'}):
+            with self.assertRaisesRegex(ValueError, '^Unsupported file system$'):
+                gpt.shrink_plan(s, 2, 50 * GIB, {**facts(s, 2), **extra}, 25 * GIB, {'number': 1}, True)
+
+    def test_state_consistency(self):
+        s = linux_disk(); size = size_of(s, 2)
+        # ext4: the worker's volume is whole blocks; resumable exactly when at least one group short.
+        self.assertEqual(linux_plan(s, 'ext4', unit=self.GROUP, volume=size - 4096)['shrunk']['resume'], False)
+        self.assertEqual(linux_plan(s, 'ext4', unit=self.GROUP, volume=size - self.GROUP + MIB)['shrunk']['resume'], False)
+        for volume, state in ((size - self.GROUP, 'clean'), (size, 'resumable'), (size - 512, 'clean'),
+                              (size - 4096, 'resumable'), (size - self.GROUP + MIB, 'resumable')):
+            with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
+                linux_plan(s, 'ext4', unit=self.GROUP, volume=volume, state=state)
+        # Btrfs: resumable exactly when at least one sectorsize short.
+        for volume, state in ((size - 4096, 'clean'), (size, 'resumable'), (size - 512, 'clean')):
+            with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
+                linux_plan(s, 'btrfs', unit=4096, volume=volume, state=state)
+        with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
+            linux_plan(s, 'btrfs', unit=4096, state='dirty')
+
+    def test_clean_cut_eaten_by_the_rounding_unit_is_too_small(self):
+        # A big ext4 group (64 KiB blocks) can swallow the whole cut: the resize would produce the volume it
+        # already has. Never planned as a shrink. Small role sizes make the edge reachable in this fixture.
+        s = linux_disk(); size = size_of(s, 2)
+        volume = size // GIB * GIB  # 511 MiB short: less than one group, clean
+        with unittest.mock.patch.object(gpt, 'BOOT_BYTES', 64 * MIB), unittest.mock.patch.object(gpt, 'MIN_ROOT_BYTES', 64 * MIB):
+            with self.assertRaisesRegex(ValueError, '^Range too small$'):
+                linux_plan(s, 'ext4', unit=GIB, ro=128 * MIB, volume=volume)
+            # One more MiB of cut than the slack still lands in the same group: refused the same way.
+            with self.assertRaisesRegex(ValueError, '^Range too small$'):
+                linux_plan(s, 'ext4', unit=GIB, ro=511 * MIB, volume=volume)
+        # At real role sizes the same facts shrink by whole groups.
+        plan = linux_plan(s, 'ext4', unit=GIB, volume=volume)
+        self.assertLess(gpt.fs_volume_bytes('ext4', plan['shrunk']['targetBytes'], 512, GIB), volume)
+
+    def test_resume_per_file_system(self):
+        s = linux_disk(); p = part(s, 2)
+        for fs, unit in (('ext4', self.GROUP), ('ext4', 8 * MIB), ('btrfs', 4096), ('btrfs', 65536)):
+            target = 30 * GIB
+            volume = gpt.fs_volume_bytes(fs, target, 512, unit)  # what our earlier resize left behind
+            for ro in (1, 50 * GIB):  # ignored
+                plan = linux_plan(s, fs, unit=unit, ro=ro, volume=volume, state='resumable', floor=29 * GIB)
+                self.assertEqual(plan['shrunk']['targetBytes'], target)
+                self.assertEqual(plan['shrunk']['resume'], True)
+                self.assertEqual(plan['shrunk']['fileSystem'], fs)
+                self.assertEqual(plan['shrunk']['newEndSector'], p['startSector'] + target // 512 - 1)
+            # The GPT never cuts into the file system and never ends past what a resize could have produced.
+            for bad in (volume + 4096, volume - 4096, volume - MIB + 4096):
+                with self.assertRaisesRegex(ValueError, '^(Resumable volume mismatch|Invalid shrink facts)$'):
+                    linux_plan(s, fs, unit=unit, volume=bad, state='resumable', floor=29 * GIB)
+        # An ext4 volume a few blocks short (not our whole-group resize) is not resumed.
+        with self.assertRaisesRegex(ValueError, '^Resumable volume mismatch$'):
+            linux_plan(s, 'ext4', unit=self.GROUP, volume=30 * GIB + 64 * MIB, state='resumable')
+
+    def test_intent_round_trip(self):
+        expected = fixture()['device']
+        for fs, unit in (('ext4', self.GROUP), ('btrfs', 4096)):
+            plan = linux_plan(linux_disk(), fs, unit=unit)
+            self.assertEqual(gpt.shrink_intent_choices(copy.deepcopy(plan), expected),
+                             {'number': 2, 'roBytes': 50 * GIB, 'partitionGuid': part(linux_disk(), 2)['partitionGuid'],
+                              'inspectionFingerprint': FINGERPRINT})
+            for bad in ('xfs', None, 'EXT4'):
+                value = copy.deepcopy(plan); value['shrunk']['fileSystem'] = bad
+                with self.assertRaises(ValueError):gpt.shrink_intent_choices(value, expected)
+            value = copy.deepcopy(plan); value['shrunk'].pop('fileSystem')
+            with self.assertRaises(ValueError):gpt.shrink_intent_choices(value, expected)
 
 
 if __name__ == '__main__':

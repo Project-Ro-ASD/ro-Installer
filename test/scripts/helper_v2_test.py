@@ -289,6 +289,27 @@ class SystemsBindingTests(unittest.TestCase):
                     self.error('DEVICE_CHANGED',helper.handle,request,system)
                     backend.assert_not_called();system.gpt_snapshot.assert_not_called()
                 self.assertEqual(len(system.system_probes),1);self.assertFalse(hasattr(system,'lease_fd'))
+    def test_linux_shrink_binds_the_systems_scan(self):
+        import shrink_install_test as shrink
+        # An ext4 confirmation is refused before any GPT admission when the scan changed.
+        system=shrink.linux_system('ext4');data=shrink.install_request(system,shrink.linux_plan(system,'ext4'))
+        self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).shrink_choices['fileSystem'],'ext4')
+        system.systems=legacy.systems_output([WINDOWS])
+        system.gpt_snapshot=mock.Mock(side_effect=AssertionError('GPT admission before systems binding'))
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock, \
+             mock.patch.object(helper,'run_backend') as backend:
+            lock.return_value.__enter__.return_value.fd=123
+            self.error('DEVICE_CHANGED',helper.handle,helper.parse_request(json.dumps(data).encode(),2),system)
+            backend.assert_not_called();system.gpt_snapshot.assert_not_called()
+        # The old four-key shrink identity (no fileSystem) is not a v2 request any more.
+        request=shrink.validate_request(shrink.linux_system('ext4'),fs='ext4');del request['shrink']['fileSystem']
+        self.error('INVALID_REQUEST',helper.parse_request,json.dumps(request).encode(),2)
+        # describe-shrink-candidates scans systems once, under the lease, without the live medium disks.
+        system=shrink.linux_system('btrfs')
+        with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock') as lock:
+            lock.return_value.__enter__.return_value.fd=123
+            helper.handle(helper.parse_request(json.dumps(shrink.describe_request(system.snapshot)).encode(),2),system)
+        self.assertEqual(system.system_probes,[({'/dev/sda'},123)])
     def test_full_disk_drops_target_disk_systems(self):
         system=legacy.FakeSystem();on_target={**WINDOWS,'disk':'/dev/vda','partitionGuid':'bbbbbbbb-0000-4000-8000-000000000002'}
         system.systems=legacy.systems_output([on_target,WINDOWS])
