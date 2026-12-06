@@ -323,13 +323,17 @@ class _RingPainter extends CustomPainter {
     final centre = size.center(Offset.zero);
     final radius = _radius * scale;
     final rect = Rect.fromCircle(center: centre, radius: radius);
-    canvas.drawCircle(
-      centre,
-      radius,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = _stroke * scale
-        ..color = RoColors.surface,
+    // The track and the slices are drawn as paths, not with drawCircle /
+    // drawArc / drawDRRect: Impeller's GLES backend renders those fast paths
+    // with right-triangle wedges in the corners of the ring's bounding box
+    // (see ring_test.dart, "ring paints no circle or arc primitives").
+    final half = _stroke * scale / 2;
+    canvas.drawPath(
+      Path()
+        ..fillType = PathFillType.evenOdd
+        ..addOval(Rect.fromCircle(center: centre, radius: radius + half))
+        ..addOval(Rect.fromCircle(center: centre, radius: radius - half)),
+      Paint()..color = RoColors.surface,
     );
     final gap = _gap / (2 * math.pi * _radius);
     var start = 0.0;
@@ -354,11 +358,12 @@ class _RingPainter extends CustomPainter {
             TileMode.repeated,
           );
         }
-        canvas.drawArc(
-          rect,
-          -math.pi / 2 + start * 2 * math.pi,
-          length * 2 * math.pi,
-          false,
+        canvas.drawPath(
+          Path()..addArc(
+            rect,
+            -math.pi / 2 + start * 2 * math.pi,
+            length * 2 * math.pi,
+          ),
           paint,
         );
       }

@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
@@ -265,5 +266,87 @@ void main() {
       ),
     );
     expect(tester.binding.hasScheduledFrame, isTrue);
+  });
+
+  // V3: on Impeller (OpenGLES) a stroked drawCircle / drawArc / drawDRRect is
+  // rendered with right-triangle wedges in the four corners of the ring's
+  // bounding box (surface-coloured for the track). The flutter_test engine
+  // (Skia) cannot show that, so pin the cause: the ring is drawn with paths.
+  testWidgets('ring paints no circle or arc primitives', (tester) async {
+    await tester.pumpWidget(
+      host(
+        RoRing(
+          segments: const [
+            RingSegment(1, RoColors.accent),
+            RingSegment(3, RoColors.surface),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final box = tester.renderObject(
+      find.descendant(
+        of: find.byType(RoRing),
+        matching: find.byType(CustomPaint),
+      ),
+    );
+    expect(
+      box,
+      paints
+        ..path()
+        ..path()
+        ..path(),
+    );
+    expect(box, isNot(paints..circle()));
+    expect(box, isNot(paints..arc()));
+    expect(box, isNot(paints..drrect()));
+  });
+
+  testWidgets('ring box corners stay background-coloured', (tester) async {
+    const bg = Color(0xFF0F0E14);
+    final key = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RepaintBoundary(
+          key: key,
+          child: ColoredBox(
+            color: bg,
+            child: Center(
+              child: RoRing(
+                segments: const [
+                  RingSegment(1, RoColors.accent),
+                  RingSegment(11, RoColors.surface),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final box = tester.getRect(find.byType(RoRing));
+    await tester.runAsync(() async {
+      final boundary =
+          key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+      final image = await boundary.toImage();
+      final data = (await image.toByteData())!;
+      int pixel(double x, double y) {
+        final o = (y.floor() * image.width + x.floor()) * 4;
+        return (data.getUint8(o) << 16) |
+            (data.getUint8(o + 1) << 8) |
+            data.getUint8(o + 2);
+      }
+
+      final want = bg.toARGB32() & 0xFFFFFF;
+      for (final p in [
+        box.topLeft + const Offset(4, 4),
+        box.topRight + const Offset(-5, 4),
+        box.bottomLeft + const Offset(4, -5),
+        box.bottomRight + const Offset(-5, -5),
+        box.topLeft + const Offset(16, 16),
+      ]) {
+        expect(pixel(p.dx, p.dy), want, reason: 'corner $p');
+      }
+    });
   });
 }

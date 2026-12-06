@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../motion_policy.dart';
 import '../tokens.dart';
+import 'rehber_scaffold.dart' show RehberDensity;
 
 const Color _hover = Color(0xFF1D1C27);
 const Color _subtle = Color(0xFF8A88A0);
@@ -66,7 +67,10 @@ class _RehberOptionState extends State<RehberOption> {
 
     final tile = AnimatedContainer(
       duration: duration,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      padding: EdgeInsets.symmetric(
+        horizontal: 16,
+        vertical: RehberDensity.compactOf(context) ? 9 : 14,
+      ),
       decoration: BoxDecoration(
         color: background,
         borderRadius: BorderRadius.circular(12),

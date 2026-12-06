@@ -124,7 +124,7 @@ class _LanguageStepState extends State<LanguageStep> {
                 ),
             ],
           ),
-          const SizedBox(height: 22),
+          const RehberGap(),
           RehberSwitchRow(
             label: state.t('motion_reduce'),
             value: MotionScope.reducedOf(context),

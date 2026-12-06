@@ -16,6 +16,7 @@ import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/ui/controls/morph_button.dart';
+import 'real_fonts.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
 
 const gib = 1024 * 1024 * 1024;
@@ -91,7 +92,7 @@ class HeldDiskService extends DiskService {
       hold?.future ?? super.discoverDisks();
 }
 
-FakeCommandRunner twoDisks({bool secondLive = true}) {
+FakeCommandRunner twoDisks({bool secondLive = true, bool third = false}) {
   final runner = FakeCommandRunner();
   runner.addResponseForCommand(
     'lsblk',
@@ -113,6 +114,15 @@ FakeCommandRunner twoDisks({bool secondLive = true}) {
           'rm': secondLive,
           'mountpoints': [null],
         },
+        if (third)
+          {
+            'name': 'vdc',
+            'type': 'disk',
+            'model': 'Second Fixture SSD',
+            'size': 512 * gib,
+            'rm': false,
+            'mountpoints': [null],
+          },
       ],
     }),
   );
@@ -135,8 +145,10 @@ void main() {
     bool rtl = false,
     FakeClient? client,
     bool secondLive = true,
+    bool third = false,
+    double chrome = 0,
   }) async {
-    final runner = twoDisks(secondLive: secondLive);
+    final runner = twoDisks(secondLive: secondLive, third: third);
     CommandRunner.setInstance(runner);
     final state = InstallerState(translations: catalog);
     if (locale != null) state.updateLanguage(locale);
@@ -155,7 +167,15 @@ void main() {
           home: Directionality(
             textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
             child: Scaffold(
-              body: DiskStep(diskService: service, helperClient: fake),
+              // `chrome` stands in for the shell's header and progress bar.
+              body: Column(
+                children: [
+                  SizedBox(height: chrome),
+                  Expanded(
+                    child: DiskStep(diskService: service, helperClient: fake),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -300,4 +320,38 @@ void main() {
     expect(client.freePaths, ['/dev/vda', '/dev/vdb']);
     expect(find.text('166 GB'), findsOneWidget);
   });
+
+  testWidgets('three disks with the answer row and warning fit at 1280x720', (
+    tester,
+  ) async {
+    await loadRealFonts();
+    final client = FakeClient()..systemsValue = windowsSystems();
+    final h = await host(
+      tester,
+      size: const Size(1280, 720),
+      client: client,
+      third: true,
+      chrome: 120,
+    );
+    expect(tester.takeException(), isNull);
+    expect(h.state.selectedDisk, '/dev/vda');
+    expect(find.byKey(const ValueKey('disk-/dev/vdc')), findsOneWidget);
+    expect(find.byKey(const ValueKey('rehber-answer-0')), findsOneWidget);
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(
+        of: find.byKey(const ValueKey('rehber-left')),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    expect(scrollable.position.maxScrollExtent, 0);
+    final view = Offset.zero & const Size(1280, 720);
+    final primary = tester.getRect(
+      find.byKey(const ValueKey('rehber-primary')),
+    );
+    expect(view.expandToInclude(primary), view);
+    final warning = tester.getRect(
+      find.text(h.state.t('welcome_warning_body')),
+    );
+    expect(warning.bottom, lessThanOrEqualTo(720 - 72));
+  }, skip: !realFontsInstalled);
 }

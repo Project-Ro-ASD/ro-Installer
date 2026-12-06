@@ -19,6 +19,28 @@ final class RehberAnswer {
 const double _actionBarHeight = 72;
 const double _underRingHeight = 96;
 
+/// Below this height of the left region the Rehber pieces switch to the
+/// compact density, so a 1280x720 window (about 528 px of left region under
+/// the shell header) still shows a whole question without scrolling.
+const double _compactBelow = 600;
+
+/// How tightly the Rehber pieces are packed. Set by [RehberScaffold] from the
+/// height it has; [RehberOption], [RehberStagger] and the steps' own gaps read
+/// it. The normal values are the prototype's.
+class RehberDensity extends InheritedWidget {
+  const RehberDensity({super.key, required this.compact, required super.child});
+
+  final bool compact;
+
+  /// Whether the nearest scaffold is in compact density (false without one).
+  static bool compactOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<RehberDensity>()?.compact ??
+      false;
+
+  @override
+  bool updateShouldNotify(RehberDensity old) => compact != old.compact;
+}
+
 /// "Question on the left, big ring on the right, fixed action bar below".
 ///
 /// [ring] is scaled to the ring region with a `FittedBox` inside a
@@ -60,8 +82,13 @@ class RehberScaffold extends StatelessWidget {
     final subtitle = this.subtitle;
     final canPrimary = onPrimary != null && !primaryBusy;
 
-    final left = SingleChildScrollView(
-      padding: const EdgeInsetsDirectional.fromSTEB(40, 24, 24, 24),
+    Widget leftOf(bool compact) => SingleChildScrollView(
+      padding: EdgeInsetsDirectional.fromSTEB(
+        40,
+        compact ? 14 : 24,
+        24,
+        compact ? 14 : 24,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -69,17 +96,17 @@ class RehberScaffold extends StatelessWidget {
             if (i > 0) const SizedBox(height: 8),
             _AnswerRow(key: ValueKey('rehber-answer-$i'), answer: answers[i]),
           ],
-          if (answers.isNotEmpty) const SizedBox(height: 22),
+          if (answers.isNotEmpty) SizedBox(height: compact ? 12 : 22),
           _Entrance(
             index: 0,
             child: Text(
               title,
-              style: const TextStyle(
+              style: TextStyle(
                 fontFamily: 'Inter Display',
-                fontFamilyFallback: ['Inter'],
-                fontSize: 38,
+                fontFamilyFallback: const ['Inter'],
+                fontSize: compact ? 30 : 38,
                 fontWeight: FontWeight.w800,
-                letterSpacing: -1.1,
+                letterSpacing: compact ? -0.8 : -1.1,
                 height: 1.1,
                 color: RoColors.text,
               ),
@@ -89,7 +116,7 @@ class RehberScaffold extends StatelessWidget {
             _Entrance(
               index: 1,
               child: Padding(
-                padding: const EdgeInsets.only(top: 8),
+                padding: EdgeInsets.only(top: compact ? 6 : 8),
                 child: Text(
                   subtitle,
                   style: const TextStyle(
@@ -100,7 +127,7 @@ class RehberScaffold extends StatelessWidget {
                 ),
               ),
             ),
-          const SizedBox(height: 22),
+          SizedBox(height: compact ? 14 : 22),
           body,
         ],
       ),
@@ -203,9 +230,17 @@ class RehberScaffold extends StatelessWidget {
                   children: [
                     Expanded(
                       flex: 5,
-                      child: KeyedSubtree(
-                        key: const ValueKey('rehber-left'),
-                        child: left,
+                      child: LayoutBuilder(
+                        builder: (context, c) {
+                          final compact = c.maxHeight < _compactBelow;
+                          return RehberDensity(
+                            compact: compact,
+                            child: KeyedSubtree(
+                              key: const ValueKey('rehber-left'),
+                              child: leftOf(compact),
+                            ),
+                          );
+                        },
                       ),
                     ),
                     Expanded(
@@ -285,21 +320,33 @@ class _AnswerRow extends StatelessWidget {
   }
 }
 
+/// Vertical space between two blocks of a question body (22 / 14 compact).
+class RehberGap extends StatelessWidget {
+  const RehberGap({super.key});
+
+  @override
+  Widget build(BuildContext context) =>
+      SizedBox(height: RehberDensity.compactOf(context) ? 14 : 22);
+}
+
 /// A grid of [children] whose members fade in one after the other.
 class RehberStagger extends StatelessWidget {
   const RehberStagger({
     super.key,
     required this.children,
     this.columns = 1,
-    this.gap = 10,
+    this.gap,
   });
 
   final List<Widget> children;
   final int columns;
-  final double gap;
+
+  /// Space between the cells; null follows the [RehberDensity] (10 / 8).
+  final double? gap;
 
   @override
   Widget build(BuildContext context) {
+    final gap = this.gap ?? (RehberDensity.compactOf(context) ? 8.0 : 10.0);
     final cols = math.max(1, columns);
     final items = [
       for (var i = 0; i < children.length; i++)
