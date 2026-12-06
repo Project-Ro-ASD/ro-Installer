@@ -75,73 +75,82 @@ class RoStageProgress extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 10),
-        SizedBox(
-          height: 12,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final rail = constraints.maxWidth - 2 * inset;
-              return TweenAnimationBuilder<double>(
-                tween: Tween(end: target),
-                duration: duration,
-                curve: RoMotion.enter,
-                builder: (context, value, _) => Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    Positioned(
-                      left: inset,
-                      right: inset,
-                      top: 4,
-                      height: 4,
-                      child: const DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Color(0xFF1C1B25),
-                          borderRadius: BorderRadius.all(Radius.circular(2)),
-                        ),
-                      ),
-                    ),
-                    PositionedDirectional(
-                      start: inset,
-                      top: 4,
-                      height: 4,
-                      width: rail * value,
-                      child: const DecoratedBox(
-                        key: ValueKey('stage-fill'),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.all(Radius.circular(2)),
-                          gradient: LinearGradient(
-                            colors: [
-                              Color(0xFF7C5CFF),
-                              RoColors.accentSoft,
-                              RoColors.accent2,
-                            ],
-                            stops: [0, 0.7, 1],
+        Semantics(
+          label: labels[stage.clamp(0, labels.length - 1)],
+          value: '${(target * 100).round()}%',
+          child: SizedBox(
+            height: 12,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final rail = constraints.maxWidth - 2 * inset;
+                return TweenAnimationBuilder<double>(
+                  tween: Tween(end: target),
+                  duration: duration,
+                  curve: RoMotion.enter,
+                  builder: (context, value, _) => Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Positioned(
+                        left: inset,
+                        right: inset,
+                        top: 4,
+                        height: 4,
+                        child: const DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: Color(0xFF1C1B25),
+                            borderRadius: BorderRadius.all(Radius.circular(2)),
                           ),
                         ),
                       ),
-                    ),
-                    PositionedDirectional(
-                      start: inset + rail * value - 6,
-                      top: 0,
-                      width: 12,
-                      height: 12,
-                      child: const DecoratedBox(
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: Colors.white,
-                          boxShadow: [
-                            BoxShadow(
-                              color: Color(0x409B7BFF),
-                              spreadRadius: 4,
+                      PositionedDirectional(
+                        start: inset,
+                        top: 4,
+                        height: 4,
+                        width: rail * value,
+                        child: const DecoratedBox(
+                          key: ValueKey('stage-fill'),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.all(Radius.circular(2)),
+                            gradient: LinearGradient(
+                              begin: AlignmentDirectional.centerStart,
+                              end: AlignmentDirectional.centerEnd,
+                              colors: [
+                                Color(0xFF7C5CFF),
+                                RoColors.accentSoft,
+                                RoColors.accent2,
+                              ],
+                              stops: [0, 0.7, 1],
                             ),
-                            BoxShadow(color: Color(0xE69B7BFF), blurRadius: 16),
-                          ],
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              );
-            },
+                      PositionedDirectional(
+                        start: inset + rail * value - 6,
+                        top: 0,
+                        width: 12,
+                        height: 12,
+                        child: const DecoratedBox(
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: Colors.white,
+                            boxShadow: [
+                              BoxShadow(
+                                color: Color(0x409B7BFF),
+                                spreadRadius: 4,
+                              ),
+                              BoxShadow(
+                                color: Color(0xE69B7BFF),
+                                blurRadius: 16,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
           ),
         ),
       ],

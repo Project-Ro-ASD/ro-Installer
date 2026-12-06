@@ -227,4 +227,43 @@ void main() {
     await tester.pump();
     expect(seen, hasLength(1), reason: 'horizontal wheel is ignored');
   });
+
+  testWidgets('unchanged segments do not restart the animation', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      host(
+        RoRing(
+          segments: [
+            RingSegment(1, RoColors.accent),
+            RingSegment(2, RoColors.free),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      host(
+        RoRing(
+          segments: [
+            RingSegment(1, RoColors.accent),
+            RingSegment(2, RoColors.free),
+          ],
+        ),
+      ),
+    );
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    await tester.pumpWidget(
+      host(
+        RoRing(
+          segments: [
+            RingSegment(1.5, RoColors.accent),
+            RingSegment(2, RoColors.free),
+          ],
+        ),
+      ),
+    );
+    expect(tester.binding.hasScheduledFrame, isTrue);
+  });
 }

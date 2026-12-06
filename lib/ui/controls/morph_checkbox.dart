@@ -7,31 +7,49 @@ import '../tokens.dart';
 
 /// A checkbox whose square morphs into a circle when ticked; the tick draws
 /// itself and a ring pings once. The whole row is the hit target.
-class RoMorphCheckbox extends StatelessWidget {
+class RoMorphCheckbox extends StatefulWidget {
   const RoMorphCheckbox({
     super.key,
     required this.value,
     required this.onChanged,
     required this.label,
+    this.enabled = true,
   });
 
   final bool value;
   final ValueChanged<bool> onChanged;
   final String label;
 
+  /// When false the row ignores taps and keys and is drawn faint.
+  final bool enabled;
+
+  @override
+  State<RoMorphCheckbox> createState() => _RoMorphCheckboxState();
+}
+
+class _RoMorphCheckboxState extends State<RoMorphCheckbox> {
+  bool _focused = false;
+
   @override
   Widget build(BuildContext context) {
+    final value = widget.value;
+    final enabled = widget.enabled;
     final reduced = MotionScope.reducedOf(context);
     final morph = reduced ? RoMotion.reduced : RoMotion.morph;
-    void toggle() => onChanged(!value);
+    void toggle() => widget.onChanged(!value);
+    final accent = enabled ? RoColors.accent : RoColors.faint;
     return Semantics(
       container: true,
       checked: value,
-      enabled: true,
-      label: label,
-      onTap: toggle,
+      enabled: enabled,
+      label: widget.label,
+      onTap: enabled ? toggle : null,
       child: FocusableActionDetector(
-        mouseCursor: SystemMouseCursors.click,
+        enabled: enabled,
+        mouseCursor: enabled
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
+        onShowFocusHighlight: (v) => setState(() => _focused = v),
         actions: {
           ActivateIntent: CallbackAction<ActivateIntent>(
             onInvoke: (_) {
@@ -43,7 +61,7 @@ class RoMorphCheckbox extends StatelessWidget {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           excludeFromSemantics: true,
-          onTap: toggle,
+          onTap: enabled ? toggle : null,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -54,6 +72,16 @@ class RoMorphCheckbox extends StatelessWidget {
                   alignment: Alignment.center,
                   clipBehavior: Clip.none,
                   children: [
+                    if (_focused && enabled)
+                      Container(
+                        key: const ValueKey('morph-checkbox-focus'),
+                        width: 26,
+                        height: 26,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(value ? 13 : 9),
+                          border: Border.all(color: RoColors.accent2, width: 2),
+                        ),
+                      ),
                     if (value && !reduced) const _Ping(),
                     AnimatedScale(
                       duration: morph,
@@ -65,10 +93,10 @@ class RoMorphCheckbox extends StatelessWidget {
                         width: 20,
                         height: 20,
                         decoration: BoxDecoration(
-                          color: value ? RoColors.accent : Colors.transparent,
+                          color: value ? accent : Colors.transparent,
                           borderRadius: BorderRadius.circular(value ? 10 : 6),
                           border: Border.all(
-                            color: value ? RoColors.accent : RoColors.faint,
+                            color: value ? accent : RoColors.faint,
                             width: 2,
                           ),
                         ),
@@ -92,11 +120,15 @@ class RoMorphCheckbox extends StatelessWidget {
               Flexible(
                 child: ExcludeSemantics(
                   child: Text(
-                    label,
+                    widget.label,
                     style: TextStyle(
                       fontSize: 14,
                       height: 1.45,
-                      color: value ? RoColors.text : RoColors.muted,
+                      color: !enabled
+                          ? RoColors.faint
+                          : value
+                          ? RoColors.text
+                          : RoColors.muted,
                     ),
                   ),
                 ),

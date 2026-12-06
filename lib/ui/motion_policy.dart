@@ -34,6 +34,10 @@ class MotionPolicy extends ChangeNotifier {
   /// True once the first frames rasterised slowly; never flips back.
   bool get lowPower => _lowPower;
 
+  /// Reduced for a reason the user cannot switch off here (environment flag
+  /// or slow rendering), as opposed to [userReduced].
+  bool get systemReduced => _envReduced || _lowPower;
+
   bool get reduced => _envReduced || _userReduced || _lowPower;
 
   void observeFrameTimings(List<FrameTiming> timings) {

@@ -121,4 +121,64 @@ void main() {
     expect(second, greaterThan(first));
     expect(last, closeTo(600 - 2 * RoStageProgress.inset, 1));
   });
+
+  const five = ['Dil', 'Disk', 'Özet', 'Kurulum', 'Tamam'];
+
+  testWidgets('rail reports stage and percent to screen readers', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    await tester.pumpWidget(
+      MotionScope(
+        policy: MotionPolicy(environment: const {}),
+        child: const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 600,
+              child: RoStageProgress(stage: 1, within: .5, labels: five),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final rail = find.byWidgetPredicate(
+      (w) => w is Semantics && w.properties.value == '38%',
+    );
+    expect(rail, findsOneWidget);
+    final data = tester.getSemantics(rail).getSemanticsData();
+    expect(data.label, 'Disk');
+    expect(data.value, '38%');
+    handle.dispose();
+  });
+
+  testWidgets('fill gradient starts at the reading start in RTL', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MotionScope(
+        policy: MotionPolicy(environment: const {}),
+        child: const MaterialApp(
+          home: Directionality(
+            textDirection: TextDirection.rtl,
+            child: Scaffold(
+              body: SizedBox(
+                width: 600,
+                child: RoStageProgress(stage: 1, within: .5, labels: five),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final box = tester.widget<DecoratedBox>(
+      find.byKey(const ValueKey('stage-fill')),
+    );
+    final gradient = (box.decoration as BoxDecoration).gradient!;
+    expect(
+      (gradient as LinearGradient).begin,
+      AlignmentDirectional.centerStart,
+    );
+  });
 }

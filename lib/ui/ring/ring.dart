@@ -121,6 +121,19 @@ List<_Arc> _normalise(List<RingSegment> segments) {
   ];
 }
 
+bool _sameArcs(List<_Arc> a, List<_Arc> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if ((a[i].length - b[i].length).abs() > 1e-9 ||
+        a[i].color != b[i].color ||
+        a[i].emphasized != b[i].emphasized ||
+        a[i].hatched != b[i].hatched) {
+      return false;
+    }
+  }
+  return true;
+}
+
 class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(vsync: this)
     ..addListener(() => setState(() {}));
@@ -147,8 +160,10 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
   @override
   void didUpdateWidget(RoRing old) {
     super.didUpdateWidget(old);
+    final next = _normalise(widget.segments);
+    if (_sameArcs(next, _to)) return;
     _from = _current();
-    _to = _normalise(widget.segments);
+    _to = next;
     _animate();
   }
 

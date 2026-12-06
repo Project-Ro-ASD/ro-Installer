@@ -53,6 +53,7 @@ class _RoMorphButtonState extends State<RoMorphButton> {
     final label = Text(
       widget.label,
       maxLines: 1,
+      overflow: TextOverflow.ellipsis,
       style: const TextStyle(
         color: RoColors.base,
         fontWeight: FontWeight.w800,
@@ -64,7 +65,7 @@ class _RoMorphButtonState extends State<RoMorphButton> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          label,
+          Flexible(child: label),
           if (icon != null) ...[
             const SizedBox(width: 10),
             Icon(icon, size: 20, color: RoColors.base),
