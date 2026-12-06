@@ -3,13 +3,14 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import unittest
 from unittest import mock
 import replace_candidates_test as rc
-from replace_candidates_test import Fake, blkid, disk, worker, ESP, LINUX, NTFS, MSR, GIB, MIB, ZERO, EXT4
+from replace_candidates_test import BTRFS_SUPER, Fake, blkid, disk, worker, ESP, LINUX, NTFS, MSR, GIB, MIB, ZERO, EXT4
 
-KEYS = {'number', 'sizeBytes', 'label', 'usedBytes', 'system', 'shrinkable', 'reason', 'state', 'minimumBytes',
+KEYS = {'number', 'sizeBytes', 'label', 'usedBytes', 'system', 'fileSystem', 'shrinkable', 'reason', 'state', 'minimumBytes',
         'keepFloorBytes', 'roMinBytes', 'roMaxBytes', 'roDefaultBytes', 'inspectionFingerprint'}
 NTFS_SIG = {'signature': blkid('ntfs')}
 WINDOWS_TREE = {'WINDOWS/System32/config/SYSTEM': b'x'}
@@ -51,7 +52,8 @@ class ShrinkCandidateTests(unittest.TestCase):
         specs = {1: EXT4, 2: EXT4, 3: dict(NTFS_SIG, tree=WINDOWS_TREE), 4: EXT4, 5: {'signature': blkid('vfat')},
                  6: {'signature': None}}
         fake = probe(s, specs, {3: clean()})
-        self.assertEqual(list(fake.by), [3])
+        self.assertEqual(list(fake.by), [3, 4])  # the ext4 partition is listed now; without facts it is unreadable
+        self.assertEqual((fake.by[3]['fileSystem'], fake.by[4]['fileSystem'], fake.by[4]['reason']), ('ntfs', 'ext4', 'unreadable'))
         self.assertEqual(set(fake.result), {'tableFingerprint', 'candidates'})
         self.assertEqual(set(fake.by[3]), KEYS)
         self.assertEqual(fake.leftover, [])
@@ -62,7 +64,7 @@ class ShrinkCandidateTests(unittest.TestCase):
         row = fake.by[2]
         volume = clean()['volumeBytes']
         self.assertEqual(row, {
-            'number': 2, 'sizeBytes': BIG, 'label': 'OS', 'usedBytes': USED, 'system': {'kind': 'windows', 'name': 'Windows'},
+            'number': 2, 'sizeBytes': BIG, 'label': 'OS', 'usedBytes': USED, 'system': {'kind': 'windows', 'name': 'Windows'}, 'fileSystem': 'ntfs',
             'shrinkable': True, 'reason': None, 'state': 'clean', 'minimumBytes': 30 * GIB, 'keepFloorBytes': 50 * GIB,
             'roMinBytes': 42 * GIB, 'roMaxBytes': BIG - 50 * GIB, 'roDefaultBytes': (volume - USED) // 2 // MIB * MIB,
             'inspectionFingerprint': FP})
@@ -152,11 +154,11 @@ class ShrinkCandidateTests(unittest.TestCase):
     def test_no_slot_when_the_table_is_full(self):
         parts = [(n, LINUX, GIB, ZERO) for n in range(1, 31)]
         s = disk(*parts, (31, NTFS, BIG, ZERO))
-        fake = probe(s, {**{n: EXT4 for n in range(1, 31)}, 31: NTFS_SIG}, {31: clean()})
+        fake = probe(s, {**{n: {'signature': blkid('vfat')} for n in range(1, 31)}, 31: NTFS_SIG}, {31: clean()})
         self.assertEqual(list(fake.by), [31])
         self.assertEqual(fake.by[31]['reason'], 'no_slot')
         ok = disk(*[(n, LINUX, GIB, ZERO) for n in range(1, 29)], (29, NTFS, BIG, ZERO))
-        self.assertIsNone(probe(ok, {**{n: EXT4 for n in range(1, 29)}, 29: NTFS_SIG}, {29: clean()}).by[29]['reason'])
+        self.assertIsNone(probe(ok, {**{n: {'signature': blkid('vfat')} for n in range(1, 29)}, 29: NTFS_SIG}, {29: clean()}).by[29]['reason'])
 
     def test_agrees_with_the_plan_at_both_ends(self):
         s = esp_disk((2, NTFS, BIG, ZERO))
@@ -191,6 +193,260 @@ class ShrinkCandidateTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(worker.main(), 2)
             p.assert_not_called()
+
+
+# ---- ext4 and Btrfs ----------------------------------------------------------------------------
+SUSPENDED = b'S1SUSPEND'
+FS_UUID = rc.UUID
+OTHER_UUID = '11111111-2222-4333-8444-555555555555'
+UBUNTU = {'etc/os-release': b'ID=ubuntu\nPRETTY_NAME="Ubuntu 24.04"\n', 'etc/fstab': b'# fstab\n'}
+FEDORA = {'etc/os-release': b'ID=fedora\nPRETTY_NAME="Fedora Linux 44"\n', 'etc/fstab': b'# fstab\n'}
+STUB = ('search --no-floppy --root-dev-only --fs-uuid --set=dev %s\nset prefix=($dev)/grub2\n\nexport $prefix\n'
+        'configfile $prefix/grub.cfg\n')
+ESP_EMPTY = {'tree': {}}
+
+
+def esp_with(stub=None, loader=True, folder='fedora'):
+    tree = {}
+    if loader:
+        tree['EFI/%s/shimx64.efi' % folder] = b'x'
+    if stub is not None:
+        tree['EFI/%s/grub.cfg' % folder] = stub.encode()
+    return {'tree': tree}
+
+
+def lfacts(fs, size=BIG, minimum=20 * GIB, **kw):
+    unit = 128 * MIB if fs == 'ext4' else 4096
+    return dict({'fileSystem': fs, 'deviceBytes': size, 'volumeBytes': size, 'clusterBytes': unit, 'minimumBytes': minimum,
+                 'state': 'clean', 'inspectionFingerprint': FP}, **kw)
+
+
+class PartFd(int):
+    """A partition descriptor of the fake (never a real fd)."""
+
+
+class SwapFake(Fake):
+    @contextlib.contextmanager
+    def opened(self, snapshot, binding):
+        with super().opened(snapshot, binding) as (path, n, inherited):
+            yield path, PartFd(n), inherited
+
+
+def fake_suspend(specs):
+    def check(fd):
+        if isinstance(fd, PartFd):
+            return bool(specs[int(fd)].get('suspend'))
+        return os.pread(fd, 16, 0).startswith(SUSPENDED)
+    return check
+
+
+def lprobe(snapshot, specs, facts, **setup):
+    fake = SwapFake(snapshot, specs)
+    for key, value in setup.items():
+        setattr(fake, key, value)
+    run = lambda path, expected: worker.probe_shrink_candidates(path, expected, facts)
+    with mock.patch.object(worker, 'probe_replace_candidates', run), \
+         mock.patch.object(worker, 'suspend_signature', fake_suspend(specs)):
+        result = fake.run()
+    fake.result = result
+    fake.by = {r['number']: r for r in result['candidates']}
+    return fake
+
+
+def ext4(tree=None, **kw):
+    return dict({'signature': blkid('ext4'), 'tree': tree if tree is not None else {}}, **kw)
+
+
+def btrfs(tree=None, **kw):
+    return dict({'signature': blkid('btrfs'), 'tree': tree if tree is not None else {}}, **kw)
+
+
+class LinuxShrinkCandidateTests(unittest.TestCase):
+    def test_floors_by_system_kind_and_exact_agreement_with_the_plan(self):
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, BIG, ZERO), (5, LINUX, BIG, ZERO))
+        specs = {1: ESP_EMPTY, 2: ext4(UBUNTU), 3: ext4(), 4: btrfs(UBUNTU), 5: btrfs()}
+        facts = {2: lfacts('ext4'), 3: lfacts('ext4'), 4: lfacts('btrfs'), 5: lfacts('btrfs')}
+        fake = lprobe(s, specs, facts)
+        snapshot = rc.Fake(s, {}).snapshot
+        for n, extra, fs in ((2, 30, 'ext4'), (3, 21, 'ext4'), (4, 30, 'btrfs'), (5, 21, 'btrfs')):
+            row = fake.by[n]
+            self.assertEqual((row['fileSystem'], row['shrinkable'], row['reason'], row['state']), (fs, True, None, 'clean'))
+            self.assertEqual((row['minimumBytes'], row['keepFloorBytes']), (20 * GIB, extra * GIB))
+            self.assertEqual((row['roMinBytes'], row['roMaxBytes']), (42 * GIB, BIG - extra * GIB))
+            self.assertEqual(set(row), KEYS)
+            self.assertEqual(row['system'] is not None, extra == 30)
+            for ro in (row['roMinBytes'], row['roMaxBytes']):
+                plan = worker.gpt.shrink_plan(snapshot, n, ro, facts[n], row['keepFloorBytes'], {'number': 1}, True)
+                self.assertGreaterEqual(plan['shrunk']['targetBytes'], row['keepFloorBytes'])
+        self.assertEqual(fake.leftover, [])
+
+    def test_ext4_group_rounding_keeps_the_maximum_valid(self):
+        size = BIG + 100 * MIB  # not a whole number of 128 MiB groups: the produced volume rounds down
+        s = esp_disk((2, LINUX, size, ZERO))
+        facts = {2: lfacts('ext4', size=size, volumeBytes=size // (128 * MIB) * (128 * MIB))}
+        row = lprobe(s, {1: ESP_EMPTY, 2: ext4(UBUNTU)}, facts).by[2]
+        self.assertEqual((row['reason'], row['roMaxBytes']), (None, (size - 30 * GIB) // MIB * MIB))
+
+    def test_windows_ntfs_and_ubuntu_ext4_rows_are_independent(self):
+        s = esp_disk((2, NTFS, BIG, ZERO), (3, LINUX, BIG, ZERO))
+        specs = {1: ESP_EMPTY, 2: dict(NTFS_SIG, tree=WINDOWS_TREE), 3: ext4(UBUNTU)}
+        fake = lprobe(s, specs, {2: clean(), 3: lfacts('ext4')})
+        self.assertEqual((fake.by[2]['fileSystem'], fake.by[2]['keepFloorBytes']), ('ntfs', 50 * GIB))
+        self.assertEqual((fake.by[3]['fileSystem'], fake.by[3]['keepFloorBytes']), ('ext4', 30 * GIB))
+        self.assertTrue(fake.by[2]['shrinkable'] and fake.by[3]['shrinkable'])
+
+    def test_xfs_is_listed_as_cannot_shrink_without_facts_or_mount(self):
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        fake = lprobe(s, {1: ESP_EMPTY, 2: {'signature': blkid('xfs'), 'label': b'XF'}}, {})
+        row = fake.by[2]
+        self.assertEqual((row['fileSystem'], row['reason'], row['shrinkable'], row['label']), ('xfs', 'cannot_shrink', False, 'XF'))
+        self.assertEqual([a for a in fake.log if a[0] == worker.MOUNT], [])
+        self.assertEqual((row['minimumBytes'], row['roMaxBytes'], row['inspectionFingerprint']), (None, None, None))
+
+    def test_unlisted_linux_partitions(self):
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, BIG, ZERO), (5, LINUX, BIG, ZERO))
+        specs = {1: ESP_EMPTY, 2: {'signature': blkid('swap', 'other')}, 3: {'signature': blkid('crypto_LUKS', 'crypto')},
+                 4: {'signature': blkid('ntfs')}, 5: {'signature': blkid('ext3')}}
+        self.assertEqual(lprobe(s, specs, {}).by, {})
+
+    def test_mounted_ext4_is_busy_and_never_asks_for_facts(self):
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO))
+        fake = lprobe(s, {1: ESP_EMPTY, 2: {'busy': True}, 3: ext4(UBUNTU)}, {}, live={'252:3'})
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'busy', 3: 'live'})
+        self.assertEqual([a for a in fake.log if a[0] == worker.MOUNT], [])
+
+    def test_engine_refusals_and_mismatched_facts(self):
+        s = esp_disk(*[(n, LINUX, BIG, ZERO) for n in range(2, 9)])
+        specs = {1: ESP_EMPTY, 2: ext4(), 3: ext4(), 4: btrfs(), 5: btrfs(), 6: ext4(), 7: btrfs(),
+                 8: btrfs(btrfs=BTRFS_SUPER.replace(b'num_devices\t\t\t1', b'num_devices\t\t\t2'))}
+        facts = {2: {'refusal': 'dirty'}, 3: {'refusal': 'busy_fs'}, 4: {'refusal': 'busy_fs'}, 5: {'refusal': 'multi_device'},
+                 6: lfacts('btrfs'), 7: clean(), 8: lfacts('btrfs')}
+        fake = lprobe(s, specs, facts)
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()},
+                         {2: 'dirty', 3: 'busy_fs', 4: 'busy_fs', 5: 'multi_device', 6: 'unreadable', 7: 'unreadable', 8: 'multi_device'})
+        bad = lprobe(esp_disk((2, LINUX, BIG, ZERO)), {1: ESP_EMPTY, 2: ext4()}, {2: {'refusal': 'hibernated'}})
+        self.assertEqual(bad.by[2]['reason'], 'unreadable')  # ntfs-only refusal does not apply
+
+    def test_swap_partition_with_a_suspend_signature_refuses_every_linux_candidate(self):
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, 8 * GIB, ZERO), (5, NTFS, BIG, ZERO))
+        swap = {'signature': blkid('swap', 'other'), 'suspend': True}
+        specs = {1: ESP_EMPTY, 2: ext4(UBUNTU), 3: btrfs(), 4: swap, 5: dict(NTFS_SIG, tree=WINDOWS_TREE)}
+        facts = {2: lfacts('ext4'), 3: lfacts('btrfs'), 5: clean()}
+        fake = lprobe(s, specs, facts)
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated', 5: None})
+        plain = lprobe(s, {**specs, 4: dict(swap, suspend=False)}, facts)
+        self.assertEqual({n: r['reason'] for n, r in plain.by.items()}, {2: None, 3: None, 5: None})
+        active = lprobe(s, specs, facts, swaps={'252:4'})
+        self.assertEqual(active.by[2]['reason'], None)  # a swap the kernel is using holds no image
+
+    def test_unreadable_swap_probe_fails_safe(self):
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, 8 * GIB, ZERO))
+        specs = {1: ESP_EMPTY, 2: ext4(UBUNTU), 3: {'signature': b'garbage'}}
+        fake = lprobe(s, specs, {2: lfacts('ext4')})
+        self.assertEqual(fake.by[2]['reason'], 'unreadable')
+
+    def test_swap_file_in_fstab_with_a_suspend_signature(self):
+        fstab = b'UUID=x / ext4 defaults 0 1\n/swap.img none swap sw 0 0\n'
+        tree = {'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': fstab, 'swap.img': SUSPENDED + b'\0' * 100}
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        fake = lprobe(s, {1: ESP_EMPTY, 2: ext4(tree)}, {2: lfacts('ext4')})
+        self.assertEqual(fake.by[2]['reason'], 'hibernated')
+        tree['swap.img'] = b'SWAPSPACE2'
+        self.assertIsNone(lprobe(s, {1: ESP_EMPTY, 2: ext4(tree)}, {2: lfacts('ext4')}).by[2]['reason'])
+        del tree['swap.img']  # ext4: a listed file that is not there holds nothing
+        self.assertIsNone(lprobe(s, {1: ESP_EMPTY, 2: ext4(tree)}, {2: lfacts('ext4')}).by[2]['reason'])
+
+    def test_btrfs_swap_file_in_the_swap_subvolume(self):
+        fstab = b'UUID=x /swap btrfs subvol=@swap 0 0\n/swap/swapfile none swap defaults 0 0\n'
+        base = {'etc/os-release': b'ID=arch\nNAME="Arch Linux"\n', 'etc/fstab': fstab}
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        hib = dict(base, **{'@swap/swapfile': SUSPENDED + b'\0' * 100})
+        self.assertEqual(lprobe(s, {1: ESP_EMPTY, 2: btrfs(hib)}, {2: lfacts('btrfs')}).by[2]['reason'], 'hibernated')
+        ok = dict(base, **{'@swap/swapfile': b'SWAPSPACE2'})
+        self.assertIsNone(lprobe(s, {1: ESP_EMPTY, 2: btrfs(ok)}, {2: lfacts('btrfs')}).by[2]['reason'])
+        # The swap file's subvolume is not visible in this mount: it cannot be checked, so the row fails safe.
+        self.assertEqual(lprobe(s, {1: ESP_EMPTY, 2: btrfs(base)}, {2: lfacts('btrfs')}).by[2]['reason'], 'unreadable')
+
+    def test_shares_boot_dir_when_the_stub_names_the_candidate(self):
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        fake = lprobe(s, {1: esp_with(STUB % FS_UUID), 2: ext4(FEDORA)}, {2: lfacts('ext4')})
+        self.assertEqual((fake.by[2]['reason'], fake.by[2]['shrinkable']), ('shares_boot_dir', False))
+        # Not a Fedora system, but the stub names it (it is the /boot of one): still refused.
+        data = lprobe(s, {1: esp_with(STUB % FS_UUID), 2: ext4()}, {2: lfacts('ext4')})
+        self.assertEqual(data.by[2]['reason'], 'shares_boot_dir')
+        # The stub names this partition by its /boot link in the candidate's fstab.
+        boot = dict(FEDORA, **{'etc/fstab': b'UUID=%s /boot ext4 defaults 1 2\n' % OTHER_UUID.encode()})
+        linked = lprobe(s, {1: esp_with(STUB % OTHER_UUID), 2: btrfs(boot)}, {2: lfacts('btrfs')})
+        self.assertEqual(linked.by[2]['reason'], 'shares_boot_dir')
+        part = 'search --no-floppy --part-uuid --set=dev %s\nset prefix=($dev)/grub2\nconfigfile $prefix/grub.cfg\n'
+        guid = lprobe(s, {1: esp_with(part % '00000002-0000-4000-8000-000000000000'), 2: ext4()}, {2: lfacts('ext4')})
+        self.assertEqual(guid.by[2]['reason'], 'shares_boot_dir')
+
+    def test_other_boot_folders_and_other_owners_are_fine(self):
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        for esp in (ESP_EMPTY, esp_with(folder='ubuntu', stub=STUB % FS_UUID), esp_with(STUB % OTHER_UUID)):
+            row = lprobe(s, {1: esp, 2: ext4(UBUNTU)}, {2: lfacts('ext4')}).by[2]
+            self.assertEqual((row['reason'], row['shrinkable']), (None, True))
+        # EFI/fedora owned by another partition: a Fedora candidate that does not use it is not refused.
+        self.assertIsNone(lprobe(s, {1: esp_with(STUB % OTHER_UUID), 2: ext4(FEDORA)}, {2: lfacts('ext4')}).by[2]['reason'])
+        # No ESP yet: Ro-ASD makes its own, nothing is shared.
+        self.assertIsNone(lprobe(disk((2, LINUX, BIG, ZERO)), {2: ext4(FEDORA)}, {2: lfacts('ext4')}).by[2]['reason'])
+
+    def test_unprovable_stub_refuses_only_fedora_family(self):
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        for stub in (None, 'configfile /nonsense\n'):
+            esp = esp_with(stub)
+            self.assertEqual(lprobe(s, {1: esp, 2: ext4(FEDORA)}, {2: lfacts('ext4')}).by[2]['reason'], 'shares_boot_dir')
+            roasd = {'etc/os-release': b'ID=ro-asd\nNAME="Ro-ASD"\n'}
+            self.assertEqual(lprobe(s, {1: esp, 2: btrfs(roasd)}, {2: lfacts('btrfs')}).by[2]['reason'], 'shares_boot_dir')
+            self.assertIsNone(lprobe(s, {1: esp, 2: ext4(UBUNTU)}, {2: lfacts('ext4')}).by[2]['reason'])
+            self.assertIsNone(lprobe(s, {1: esp, 2: ext4()}, {2: lfacts('ext4')}).by[2]['reason'])
+
+    def test_unreadable_esp_refuses_only_fedora_family(self):
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        esp = dict(ESP_EMPTY, mount_error='mount: wrong fs type')
+        self.assertEqual(lprobe(s, {1: esp, 2: ext4(FEDORA)}, {2: lfacts('ext4')}).by[2]['reason'], 'shares_boot_dir')
+        self.assertIsNone(lprobe(s, {1: esp, 2: ext4(UBUNTU)}, {2: lfacts('ext4')}).by[2]['reason'])
+
+    def test_opensuse_root_in_the_default_subvolume_is_a_linux_system(self):
+        suse = {'@/.snapshots/12/snapshot/etc/os-release': b'ID="opensuse-tumbleweed"\nPRETTY_NAME="openSUSE Tumbleweed"\n',
+                '@/.snapshots/12/snapshot/etc/fstab': b'# x\n', '@/.snapshots/3/snapshot/etc/os-release': b'ID=old\n'}
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        row = lprobe(s, {1: ESP_EMPTY, 2: btrfs(suse)}, {2: lfacts('btrfs')}).by[2]
+        self.assertEqual(row['system'], {'kind': 'linux', 'name': 'openSUSE Tumbleweed'})
+        self.assertEqual((row['keepFloorBytes'], row['reason']), (30 * GIB, None))
+        plain = {'etc/os-release': b'ID="opensuse-tumbleweed"\nPRETTY_NAME="openSUSE Tumbleweed"\n'}
+        self.assertEqual(lprobe(s, {1: ESP_EMPTY, 2: btrfs(plain)}, {2: lfacts('btrfs')}).by[2]['keepFloorBytes'], 30 * GIB)
+
+    def test_resumable_linux_volumes(self):
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, BIG, ZERO), (5, LINUX, BIG, ZERO))
+        specs = {1: ESP_EMPTY, 2: ext4(), 3: ext4(), 4: btrfs(), 5: btrfs()}
+        vol = 100 * GIB  # a whole number of 128 MiB groups and MiB
+        facts = {2: lfacts('ext4', volumeBytes=vol, state='resumable'),
+                 3: lfacts('ext4', volumeBytes=vol - 4096, state='resumable'),  # not what our own shrink produces
+                 4: lfacts('btrfs', volumeBytes=vol, state='resumable'),
+                 5: lfacts('btrfs', volumeBytes=vol - 2048, state='resumable')}  # not sector aligned
+        fake = lprobe(s, specs, facts)
+        for n in (2, 4):
+            row = fake.by[n]
+            self.assertEqual((row['state'], row['shrinkable'], row['reason']), ('resumable', True, None))
+            self.assertEqual((row['roMinBytes'], row['roMaxBytes'], row['roDefaultBytes']), (BIG - vol,) * 3)
+        self.assertEqual((fake.by[3]['reason'], fake.by[5]['reason']), ('unreadable', 'unreadable'))
+        self.assertEqual([a for a in fake.log if a[0] == worker.MOUNT and a[2] in ('ext4', 'btrfs')], [])
+
+    def test_linux_too_small_uses_the_linux_floor(self):
+        size = 51 * GIB  # floor 30 GiB leaves 21 GiB < 42 GiB
+        s = esp_disk((2, LINUX, size, ZERO))
+        row = lprobe(s, {1: ESP_EMPTY, 2: ext4(UBUNTU)}, {2: lfacts('ext4', size=size, volumeBytes=size)}).by[2]
+        self.assertEqual((row['reason'], row['roMaxBytes']), ('too_small', size - 30 * GIB))
+
+    def test_probe_only_mounts_read_only(self):
+        s = esp_disk((2, LINUX, BIG, ZERO))
+        fake = lprobe(s, {1: ESP_EMPTY, 2: ext4(UBUNTU)}, {2: lfacts('ext4')})
+        mounts = [a for a in fake.log if a[0] == worker.MOUNT]
+        self.assertEqual(len(mounts), 2)
+        for argv in mounts:
+            self.assertEqual(argv[4].split(',')[0], 'ro')
 
 
 if __name__ == '__main__':
