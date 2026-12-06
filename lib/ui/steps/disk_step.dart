@@ -210,7 +210,9 @@ class _DiskQuestionView extends StatelessWidget {
                 onTap: disk['isLive'] == true
                     ? null
                     : () {
-                        if (!flow.isConfirming) state.selectDisk(disk);
+                        if (flow.isConfirming) return;
+                        state.selectDisk(disk);
+                        flow.loadLayout('${disk['name']}');
                       },
               ),
           ],
@@ -378,7 +380,8 @@ class _DiskQuestionView extends StatelessWidget {
           ),
         ),
       );
-    } else if (entry?.status == LayoutStatus.loading) {
+    } else if ((entry == null && selected.isNotEmpty) ||
+        entry?.status == LayoutStatus.loading) {
       underRing = Text(
         state.t('layout_loading'),
         style: const TextStyle(fontSize: 13, color: _subtle),

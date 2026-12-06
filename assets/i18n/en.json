@@ -598,7 +598,7 @@
   "disk_q_none": "No disk to install on was found.",
   "disk_q_refresh": "Rescan disks",
   "disk_row_systems": "{systems} installed",
-  "disk_row_live": "The drive running the installer, cannot be selected",
+  "disk_row_live": "The drive running the installer cannot be selected",
   "layout_efi": "EFI",
   "layout_windows": "Windows and data",
   "layout_windows_system": "Windows system partitions",

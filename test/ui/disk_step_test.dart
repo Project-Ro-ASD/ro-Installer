@@ -53,6 +53,8 @@ class FakeClient extends HelperClient {
   DetectedSystems systemsValue = emptySystems();
   int systemsCalls = 0;
   int freeCalls = 0;
+  final freeByDisk = <String, GptDiskSnapshot>{};
+  final freePaths = <String>[];
   HelperException? freeError;
   final GptDiskSnapshot freeValue = GptDiskSnapshot.fromJson(snapshotJson());
   final identity = DeviceIdentity(
@@ -74,6 +76,8 @@ class FakeClient extends HelperClient {
   @override
   Future<GptDiskSnapshot> probeFreeSpace(String disk) {
     freeCalls++;
+    freePaths.add(disk);
+    if (freeByDisk[disk] != null) return Future.value(freeByDisk[disk]);
     if (freeError != null) return Future.error(freeError!);
     return Future.value(freeValue);
   }
@@ -87,7 +91,7 @@ class HeldDiskService extends DiskService {
       hold?.future ?? super.discoverDisks();
 }
 
-FakeCommandRunner twoDisks() {
+FakeCommandRunner twoDisks({bool secondLive = true}) {
   final runner = FakeCommandRunner();
   runner.addResponseForCommand(
     'lsblk',
@@ -102,11 +106,11 @@ FakeCommandRunner twoDisks() {
           'mountpoints': [null],
         },
         {
-          'name': 'sdb',
+          'name': secondLive ? 'sdb' : 'vdb',
           'type': 'disk',
           'model': 'Stick',
-          'size': 16 * gib,
-          'rm': true,
+          'size': secondLive ? 16 * gib : 256 * gib,
+          'rm': secondLive,
           'mountpoints': [null],
         },
       ],
@@ -130,8 +134,9 @@ void main() {
     String? locale,
     bool rtl = false,
     FakeClient? client,
+    bool secondLive = true,
   }) async {
-    final runner = twoDisks();
+    final runner = twoDisks(secondLive: secondLive);
     CommandRunner.setInstance(runner);
     final state = InstallerState(translations: catalog);
     if (locale != null) state.updateLanguage(locale);
@@ -268,5 +273,31 @@ void main() {
     expect(rect.bottom, lessThanOrEqualTo(720));
     expect(rect.right, lessThanOrEqualTo(1280));
     expect(h.state.selectedDisk, '/dev/vda');
+  });
+
+  testWidgets('picking another disk loads and shows its own layout', (
+    tester,
+  ) async {
+    final empty = snapshotJson()
+      ..['partitions'] = <dynamic>[]
+      ..['device'] = {
+        ...(snapshotJson()['device'] as Map<String, dynamic>),
+        'path': '/dev/vdb',
+      };
+    final client = FakeClient();
+    client.freeByDisk['/dev/vdb'] = GptDiskSnapshot.fromJson(empty);
+    final h = await host(tester, client: client, secondLive: false);
+    expect(client.freePaths, ['/dev/vda']);
+    expect(find.text('166 GB'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('disk-/dev/vdb')));
+    await tester.pumpAndSettle();
+    expect(h.state.selectedDisk, '/dev/vdb');
+    expect(client.freePaths, ['/dev/vda', '/dev/vdb']);
+    expect(find.text('166 GB'), findsNothing);
+    expect(find.text(h.state.t('layout_free')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('disk-/dev/vda')));
+    await tester.pumpAndSettle();
+    expect(client.freePaths, ['/dev/vda', '/dev/vdb']);
+    expect(find.text('166 GB'), findsOneWidget);
   });
 }
