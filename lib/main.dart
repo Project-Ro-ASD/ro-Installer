@@ -10,6 +10,8 @@ import 'services/install_service.dart';
 import 'theme/app_theme.dart';
 import 'state/installer_state.dart';
 import 'widgets/installer_layout.dart';
+import 'ui/motion_policy.dart';
+import 'package:flutter/scheduler.dart';
 import 'screens/welcome_screen.dart';
 import 'screens/disk_selection_screen.dart';
 import 'screens/installing_screen.dart';
@@ -88,10 +90,15 @@ void main() async {
     exit(exitCode);
   }
 
+  final motion = MotionPolicy(environment: Platform.environment);
+  SchedulerBinding.instance.addTimingsCallback(motion.observeFrameTimings);
   runApp(
-    ChangeNotifierProvider(
-      create: (_) => InstallerState(translations: translationCatalog),
-      child: const RoInstallerApp(),
+    MotionScope(
+      policy: motion,
+      child: ChangeNotifierProvider(
+        create: (_) => InstallerState(translations: translationCatalog),
+        child: const RoInstallerApp(),
+      ),
     ),
   );
 }

@@ -3,8 +3,6 @@ import 'package:provider/provider.dart';
 
 import '../services/disk_service.dart';
 import '../services/helper_client.dart';
-import '../services/helper_protocol.dart';
-import '../models/approved_full_disk_plan.dart';
 import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
 import '../models/manual_installation_plan.dart';
@@ -15,6 +13,8 @@ import '../widgets/helper_error_text.dart';
 import '../widgets/manual_plan_editor.dart';
 import '../widgets/replace_partition_picker.dart';
 import '../widgets/shrink_partition_picker.dart';
+import '../ui/flow/approval.dart';
+import '../ui/flow/disk_flow_controller.dart';
 
 class DiskSelectionScreen extends StatefulWidget {
   const DiskSelectionScreen({super.key, this.diskService, this.helperClient});
@@ -26,110 +26,43 @@ class DiskSelectionScreen extends StatefulWidget {
 }
 
 class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
-  List<Map<String, dynamic>> _disks = <Map<String, dynamic>>[];
-  bool _isLoading = true;
-  bool _isConfirming = false;
-  DiskDiscoveryResult? _discovery;
-  bool _scanningFree = false;
-  bool _freeLimit = false;
-  List<FreeSpaceInstallationPlan> _freePlans = [];
-  int? _freeRevision;
-  ReplaceSelection? _replace;
-  ShrinkSelection? _shrink;
+  late final DiskFlowController _flow;
 
-  // The one scan the user sees; its fingerprint is what gets confirmed.
-  DetectedSystems? _systems;
-  bool _systemsLoading = false;
-  bool _systemsFailed = false;
-  int _systemsToken = 0;
+  @override
+  void initState() {
+    super.initState();
+    _flow = DiskFlowController(
+      state: Provider.of<InstallerState>(context, listen: false),
+      helperClient: widget.helperClient,
+      diskService: widget.diskService,
+    )..addListener(_onFlow);
+    _flow.loadDisks();
+  }
 
-  Future<void> _probeSystems(InstallerState state) async {
-    final token = ++_systemsToken;
-    state.confirmedSystemsFingerprint = null;
-    // A replace plan was validated against the scan being replaced.
-    if (state.partitionMethod == 'replace') {
-      state.clearConfirmation();
-      _replace = null;
-    }
-    if (state.partitionMethod == 'shrink') {
-      state.clearConfirmation();
-      _shrink = null;
-    }
-    setState(() {
-      _systems = null;
-      _systemsFailed = false;
-      _systemsLoading = true;
-    });
-    DetectedSystems? scan;
-    var failed = false;
-    try {
-      scan = await (widget.helperClient ?? HelperClient(protocolVersion: 2))
-          .probeSystems();
-    } on HelperException {
-      failed = true;
-    }
-    if (!mounted || token != _systemsToken) return;
-    setState(() {
-      _systems = scan;
-      _systemsFailed = failed;
-      _systemsLoading = false;
-    });
+  void _onFlow() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _flow
+      ..removeListener(_onFlow)
+      ..dispose();
+    super.dispose();
   }
 
   Future<void> _scanFreeSpace(InstallerState state) async {
-    if (_scanningFree ||
-        _isConfirming ||
-        state.partitionMethod != 'free_space' ||
-        state.selectedDisk.isEmpty) {
-      return;
-    }
-    final path = state.selectedDisk;
-    final revision = state.diskSelectionRevision;
-    setState(() {
-      _scanningFree = true;
-      _freePlans = [];
-      _freeLimit = false;
-      _freeRevision = null;
-    });
-    try {
-      final snapshot =
-          await (widget.helperClient ?? HelperClient(protocolVersion: 2))
-              .probeFreeSpace(path);
-      if (!mounted ||
-          state.diskSelectionRevision != revision ||
-          state.selectedDisk != path ||
-          state.partitionMethod != 'free_space') {
-        return;
-      }
-      final candidates = <FreeSpaceInstallationPlan>[];
-      if (snapshot.partitions.length <= 30) {
-        for (final extent in snapshot.freeExtents) {
-          try {
-            candidates.add(FreeSpaceInstallationPlan.build(snapshot, extent));
-          } on FormatException {
-            /* Not a deployable gap. */
-          }
-        }
-      }
-      if (candidates.isNotEmpty) state.selectFreeSpacePlan(candidates.first);
-      setState(() {
-        _freePlans = candidates;
-        _freeLimit = snapshot.partitions.length > 30;
-        _freeRevision = state.diskSelectionRevision;
-      });
-    } on HelperException catch (error) {
-      if (mounted && state.diskSelectionRevision == revision) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('${state.t('helper_error')} (${error.code})')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _scanningFree = false);
+    final error = await _flow.scanFreeSpace();
+    if (error != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${state.t('helper_error')} (${error.code})')),
+      );
     }
   }
 
   Widget _freeControls(InstallerState state) {
-    final current = _freeRevision == state.diskSelectionRevision;
+    final flow = _flow;
+    final current = flow.freeRevision == state.diskSelectionRevision;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -138,28 +71,32 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
         const SizedBox(height: 12),
         NebulaSecondaryButton(
           label: state.t(
-            _scanningFree ? 'disk_free_space_loading' : 'disk_free_space_probe',
+            flow.scanningFree
+                ? 'disk_free_space_loading'
+                : 'disk_free_space_probe',
           ),
           icon: Icons.search_rounded,
-          onPressed: _scanningFree || _isConfirming
+          onPressed: flow.scanningFree || flow.isConfirming
               ? null
               : () => _scanFreeSpace(state),
         ),
-        if (current && _freePlans.isEmpty)
+        if (current && flow.freePlans.isEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 12),
             child: Text(
               state.t(
-                _freeLimit ? 'disk_free_space_limit' : 'disk_free_space_empty',
+                flow.freeLimit
+                    ? 'disk_free_space_limit'
+                    : 'disk_free_space_empty',
               ),
             ),
           ),
-        if (current && _freePlans.isNotEmpty)
+        if (current && flow.freePlans.isNotEmpty)
           DropdownButton<FreeSpaceInstallationPlan>(
             key: const ValueKey('free-space-extent'),
             isExpanded: true,
             value: state.selectedFreeSpacePlan,
-            items: _freePlans.map((plan) {
+            items: flow.freePlans.map((plan) {
               final sector = plan.snapshot.logicalSectorBytes;
               final extent = plan.selectedExtent;
               final size =
@@ -178,228 +115,175 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
               );
             }).toList(),
             onChanged: (plan) {
-              if (plan != null &&
-                  !_isConfirming &&
-                  state.selectFreeSpacePlan(plan)) {
-                setState(() => _freeRevision = state.diskSelectionRevision);
-              }
+              if (plan != null) flow.selectFreePlan(plan);
             },
           ),
       ],
     );
   }
 
-  Future<void> _confirmFreeSpace(
-    InstallerState state,
-    DetectedSystems scan,
-  ) async {
-    final plan = state.selectedFreeSpacePlan;
-    if (plan == null ||
-        _isConfirming ||
-        _scanningFree ||
-        _freeRevision != state.diskSelectionRevision) {
-      return;
-    }
-    final revision = state.diskSelectionRevision;
-    setState(() => _isConfirming = true);
-    final size =
-        ((plan.selectedExtent.endSector - plan.selectedExtent.startSector + 1) *
-                plan.snapshot.logicalSectorBytes /
-                (1024 * 1024 * 1024))
-            .toStringAsFixed(1);
-    final confirmed = await _showDecisionDialog(
-      accent: const Color(0xFF6BE7B1),
-      icon: Icons.add_to_photos_rounded,
-      title: state.t('disk_free_space_confirm_title'),
-      message: state.t('disk_free_space_confirm_body', {
-        'disk': plan.snapshot.device.path,
-        'size': '$size GiB',
-        'efi': '512 MiB FAT32',
-      }),
-      confirmLabel: state.t('disk_free_space_confirm_action'),
-      cancelLabel: state.t('cancel'),
-    );
+  Future<void> _confirmAndContinue(InstallerState state) async {
+    final result = await _flow.confirm((request) => _promptFor(state, request));
     if (!mounted) return;
-    setState(() => _isConfirming = false);
-    if (confirmed == true &&
-        identical(scan, _systems) &&
-        state.confirmFreeSpacePlan(plan, revision)) {
-      state.confirmedSystemsFingerprint = scan.fingerprint;
-      state.nextStep();
+    switch (result.outcome) {
+      case ConfirmOutcome.notReady
+          when state.selectedDisk.isEmpty || state.selectedDiskDetails == null:
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(state.t('disk_missing_target')),
+            backgroundColor: Colors.orange,
+          ),
+        );
+      case ConfirmOutcome.failed when result.error != null:
+        final error = result.error!;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              state.partitionMethod == 'manual'
+                  ? helperErrorText(state, error)
+                  : '${state.t('helper_error')} (${error.code})',
+            ),
+          ),
+        );
+      default:
+        break;
     }
   }
 
-  Future<void> _confirmManual(
-    InstallerState state,
-    DetectedSystems scan,
-  ) async {
-    final plan = state.selectedManualPlan;
-    if (plan == null || _isConfirming) return;
-    final revision = state.diskSelectionRevision;
-    setState(() => _isConfirming = true);
-    try {
-      await (widget.helperClient ?? HelperClient(protocolVersion: 2))
-          .validateManualPlan(plan);
-      if (!mounted ||
-          revision != state.diskSelectionRevision ||
-          !identical(plan, state.selectedManualPlan)) {
-        return;
-      }
-      String describe(ManualPartitionBinding part) {
-        final bytes =
-            (part.endSector - part.startSector + 1) *
-            plan.snapshot.logicalSectorBytes;
-        final start =
-            part.startSector * plan.snapshot.logicalSectorBytes / 1048576;
-        final end =
-            (part.endSector + 1) * plan.snapshot.logicalSectorBytes / 1048576;
-        return '${part.target} · ${(bytes / 1048576).toStringAsFixed(0)} MiB (${start.round()}–${end.round()} MiB) · '
-            // Nothing is erased where a new partition is made.
-            '${part.isNew ? state.t('manual_new') : '${state.t('manual_existing')} · ${state.t(part.formatOnInstall ? 'manual_erase' : 'manual_reuse')}'}';
-      }
+  /// The decision dialog for each approval request (texts unchanged).
+  Future<bool> _promptFor(InstallerState state, ApprovalRequest request) async {
+    switch (request) {
+      case LiveTargetNotice():
+        await _showDecisionDialog(
+          accent: Colors.redAccent,
+          icon: Icons.warning_amber_rounded,
+          title: state.t('disk_live_target_title'),
+          message: state.t('disk_live_target_body'),
+          confirmLabel: state.t('ok'),
+          cancelLabel: state.t('cancel'),
+          showCancel: false,
+        );
+        return false;
+      case FullDiskApproval(
+        :final identity,
+        :final isSafe,
+        :final erasedSystems,
+      ):
+        final selectedPath = state.selectedDisk;
+        final disk =
+            '$selectedPath (${(identity.size / (1024 * 1024 * 1024)).toStringAsFixed(1)} GiB)';
+        return await _showDecisionDialog(
+              accent: isSafe ? const Color(0xFF6BE7B1) : Colors.redAccent,
+              icon: isSafe
+                  ? Icons.science_rounded
+                  : Icons.delete_forever_rounded,
+              title: isSafe
+                  ? state.t('disk_safe_confirm_title')
+                  : state.t('disk_danger_confirm_title'),
+              message:
+                  '${isSafe ? state.t('disk_safe_confirm_body', {'disk': disk}) : state.t('disk_danger_confirm_body', {'disk': disk})}\n\n${state.t('disk_full_plan_summary')}',
+              confirmLabel: isSafe
+                  ? state.t('disk_safe_confirm_action')
+                  : state.t('disk_danger_confirm_action'),
+              cancelLabel: state.t('cancel'),
+              extra: _ErasedSystemsList(state: state, systems: erasedSystems),
+            ) ==
+            true;
+      case FreeSpaceApproval(:final plan):
+        final size =
+            ((plan.selectedExtent.endSector -
+                        plan.selectedExtent.startSector +
+                        1) *
+                    plan.snapshot.logicalSectorBytes /
+                    (1024 * 1024 * 1024))
+                .toStringAsFixed(1);
+        return await _showDecisionDialog(
+              accent: const Color(0xFF6BE7B1),
+              icon: Icons.add_to_photos_rounded,
+              title: state.t('disk_free_space_confirm_title'),
+              message: state.t('disk_free_space_confirm_body', {
+                'disk': plan.snapshot.device.path,
+                'size': '$size GiB',
+                'efi': '512 MiB FAT32',
+              }),
+              confirmLabel: state.t('disk_free_space_confirm_action'),
+              cancelLabel: state.t('cancel'),
+            ) ==
+            true;
+      case ManualApproval(:final plan):
+        String describe(ManualPartitionBinding part) {
+          final bytes =
+              (part.endSector - part.startSector + 1) *
+              plan.snapshot.logicalSectorBytes;
+          final start =
+              part.startSector * plan.snapshot.logicalSectorBytes / 1048576;
+          final end =
+              (part.endSector + 1) * plan.snapshot.logicalSectorBytes / 1048576;
+          return '${part.target} · ${(bytes / 1048576).toStringAsFixed(0)} MiB (${start.round()}–${end.round()} MiB) · '
+              // Nothing is erased where a new partition is made.
+              '${part.isNew ? state.t('manual_new') : '${state.t('manual_existing')} · ${state.t(part.formatOnInstall ? 'manual_erase' : 'manual_reuse')}'}';
+        }
 
-      final accepted = await _showDecisionDialog(
-        accent: Colors.orangeAccent,
-        icon: Icons.tune_rounded,
-        title: state.t('manual_confirm'),
-        message:
-            '${plan.snapshot.device.path}\nEFI: ${describe(plan.esp)}\n'
-            '/boot: ${describe(plan.boot)}\nRoot: ${describe(plan.root)}\n\n'
-            '${manualPlanWarnings(plan).map(state.t).join('\n')}',
-        confirmLabel: state.t(
-          plan.parts.any((p) => !p.isNew && p.formatOnInstall)
-              ? 'manual_install'
-              : 'manual_install_new',
-        ),
-        cancelLabel: state.t('cancel'),
-      );
-      if (mounted &&
-          accepted == true &&
-          identical(scan, _systems) &&
-          state.confirmManualPlan(plan, revision)) {
-        state.confirmedSystemsFingerprint = scan.fingerprint;
-        state.nextStep();
-      }
-    } on HelperException catch (error) {
-      if (mounted && revision == state.diskSelectionRevision) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(helperErrorText(state, error))));
-      }
-    } finally {
-      if (mounted) setState(() => _isConfirming = false);
-    }
-  }
-
-  /// The picked plan, ticked, and not blocked by a Fedora folder we may not take.
-  bool _replaceReady(InstallerState state) {
-    final selection = _replace;
-    return selection != null &&
-        identical(selection.plan, state.selectedReplacePlan) &&
-        selection.acknowledged &&
-        !replaceFedoraTaken(selection.plan);
-  }
-
-  Future<void> _confirmReplace(
-    InstallerState state,
-    DetectedSystems scan,
-  ) async {
-    final selection = _replace;
-    final plan = state.selectedReplacePlan;
-    if (selection == null ||
-        plan == null ||
-        !identical(selection.plan, plan) ||
-        !_replaceReady(state) ||
-        _isConfirming) {
-      return;
-    }
-    final revision = state.diskSelectionRevision;
-    setState(() => _isConfirming = true);
-    final candidate = selection.candidate;
-    final message = [
-      state.t('replace_confirm_body', {
-        'disk': plan.snapshot.device.path,
-        'label': replaceLabel(candidate),
-        'size': replaceSize(candidate.sizeBytes),
-      }),
-      replaceLayoutLines(state, plan).join('\n'),
-      ...replaceSystemWarnings(state, candidate),
-      ...replaceNoteLines(state, selection),
-      replaceLeftoverLines(state, plan).join('\n'),
-    ].where((part) => part.isNotEmpty).join('\n\n');
-    final accepted = await _showDecisionDialog(
-      accent: Colors.redAccent,
-      icon: Icons.swap_horiz_rounded,
-      title: state.t('replace_confirm_title'),
-      message: message,
-      confirmLabel: state.t('replace_install'),
-      cancelLabel: state.t('cancel'),
-    );
-    if (!mounted) return;
-    setState(() => _isConfirming = false);
-    if (accepted == true &&
-        identical(scan, _systems) &&
-        _replaceReady(state) &&
-        identical(_replace?.plan, plan) &&
-        state.confirmReplacePlan(plan, revision)) {
-      state.confirmedSystemsFingerprint = scan.fingerprint;
-      state.nextStep();
-    }
-  }
-
-  /// The picked plan, for the size the user chose, with the backup ticked.
-  bool _shrinkReady(InstallerState state) {
-    final selection = _shrink;
-    return selection != null &&
-        identical(selection.plan, state.selectedShrinkPlan) &&
-        selection.acknowledged;
-  }
-
-  Future<void> _confirmShrink(
-    InstallerState state,
-    DetectedSystems scan,
-  ) async {
-    final selection = _shrink;
-    final plan = state.selectedShrinkPlan;
-    if (selection == null ||
-        plan == null ||
-        !identical(selection.plan, plan) ||
-        !_shrinkReady(state) ||
-        _isConfirming) {
-      return;
-    }
-    final revision = state.diskSelectionRevision;
-    setState(() => _isConfirming = true);
-    final candidate = selection.candidate;
-    final label = shrinkLabel(candidate);
-    final message = [
-      state.t('shrink_confirm_body', {
-        'disk': plan.snapshot.device.path,
-        'label': label,
-        'size': replaceSize(candidate.sizeBytes),
-        'keep': replaceSize(plan.shrunk.targetBytes),
-        'ro': replaceSize(selection.roBytes),
-      }),
-      shrinkLayoutLines(state, plan).join('\n'),
-      ...shrinkNoteLines(state, selection),
-    ].where((part) => part.isNotEmpty).join('\n\n');
-    final accepted = await _showDecisionDialog(
-      accent: Colors.redAccent,
-      icon: Icons.compress_rounded,
-      title: state.t('shrink_confirm_title'),
-      message: message,
-      confirmLabel: state.t('shrink_install'),
-      cancelLabel: state.t('cancel'),
-    );
-    if (!mounted) return;
-    setState(() => _isConfirming = false);
-    if (accepted == true &&
-        identical(scan, _systems) &&
-        _shrinkReady(state) &&
-        identical(_shrink?.plan, plan) &&
-        state.confirmShrinkPlan(plan, revision)) {
-      state.confirmedSystemsFingerprint = scan.fingerprint;
-      state.nextStep();
+        return await _showDecisionDialog(
+              accent: Colors.orangeAccent,
+              icon: Icons.tune_rounded,
+              title: state.t('manual_confirm'),
+              message:
+                  '${plan.snapshot.device.path}\nEFI: ${describe(plan.esp)}\n'
+                  '/boot: ${describe(plan.boot)}\nRoot: ${describe(plan.root)}\n\n'
+                  '${manualPlanWarnings(plan).map(state.t).join('\n')}',
+              confirmLabel: state.t(
+                plan.parts.any((p) => !p.isNew && p.formatOnInstall)
+                    ? 'manual_install'
+                    : 'manual_install_new',
+              ),
+              cancelLabel: state.t('cancel'),
+            ) ==
+            true;
+      case ReplaceApproval(:final selection, :final plan):
+        final candidate = selection.candidate;
+        final message = [
+          state.t('replace_confirm_body', {
+            'disk': plan.snapshot.device.path,
+            'label': replaceLabel(candidate),
+            'size': replaceSize(candidate.sizeBytes),
+          }),
+          replaceLayoutLines(state, plan).join('\n'),
+          ...replaceSystemWarnings(state, candidate),
+          ...replaceNoteLines(state, selection),
+          replaceLeftoverLines(state, plan).join('\n'),
+        ].where((part) => part.isNotEmpty).join('\n\n');
+        return await _showDecisionDialog(
+              accent: Colors.redAccent,
+              icon: Icons.swap_horiz_rounded,
+              title: state.t('replace_confirm_title'),
+              message: message,
+              confirmLabel: state.t('replace_install'),
+              cancelLabel: state.t('cancel'),
+            ) ==
+            true;
+      case ShrinkApproval(:final selection, :final plan):
+        final candidate = selection.candidate;
+        final message = [
+          state.t('shrink_confirm_body', {
+            'disk': plan.snapshot.device.path,
+            'label': shrinkLabel(candidate),
+            'size': replaceSize(candidate.sizeBytes),
+            'keep': replaceSize(plan.shrunk.targetBytes),
+            'ro': replaceSize(selection.roBytes),
+          }),
+          shrinkLayoutLines(state, plan).join('\n'),
+          ...shrinkNoteLines(state, selection),
+        ].where((part) => part.isNotEmpty).join('\n\n');
+        return await _showDecisionDialog(
+              accent: Colors.redAccent,
+              icon: Icons.compress_rounded,
+              title: state.t('shrink_confirm_title'),
+              message: message,
+              confirmLabel: state.t('shrink_install'),
+              cancelLabel: state.t('cancel'),
+            ) ==
+            true;
     }
   }
 
@@ -486,161 +370,10 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
   }
 
   @override
-  void initState() {
-    super.initState();
-    _loadDisks();
-  }
-
-  Future<void> _loadDisks() async {
-    setState(() => _isLoading = true);
-    final discovery = await (widget.diskService ?? DiskService.instance)
-        .discoverDisks();
-    final diskList = discovery.disks;
-
-    if (!mounted) {
-      return;
-    }
-
-    final state = Provider.of<InstallerState>(context, listen: false);
-
-    state.clearDiskSelection();
-    setState(() {
-      _discovery = discovery;
-      _disks = diskList.map((disk) => Map<String, dynamic>.from(disk)).toList();
-
-      if (_disks.isNotEmpty && state.selectedDisk.isEmpty) {
-        final safeDisks = _disks
-            .where((disk) => disk['isLive'] != true)
-            .toList();
-        if (safeDisks.isNotEmpty) {
-          state.selectDisk(safeDisks.first);
-        }
-      }
-
-      _isLoading = false;
-    });
-    if (discovery.succeeded && diskList.isNotEmpty) {
-      await _probeSystems(state);
-    }
-  }
-
-  Future<void> _confirmAndContinue(InstallerState state) async {
-    if (state.selectedDisk.isEmpty || state.selectedDiskDetails == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(state.t('disk_missing_target')),
-          backgroundColor: Colors.orange,
-        ),
-      );
-      return;
-    }
-
-    final scan = _systems;
-    if (_isConfirming ||
-        _isLoading ||
-        _systemsLoading ||
-        scan == null ||
-        _discovery?.succeeded != true) {
-      return;
-    }
-    final selectedPath = state.selectedDisk;
-    final isLive = state.selectedDiskDetails!['isLive'] == true;
-    final isSafe = state.selectedDiskDetails!['isSafe'] == true;
-    final partitionMethod = state.partitionMethod;
-
-    if (isLive) {
-      await _showDecisionDialog(
-        accent: Colors.redAccent,
-        icon: Icons.warning_amber_rounded,
-        title: state.t('disk_live_target_title'),
-        message: state.t('disk_live_target_body'),
-        confirmLabel: state.t('ok'),
-        cancelLabel: state.t('cancel'),
-        showCancel: false,
-      );
-      return;
-    }
-
-    if (partitionMethod == 'manual') {
-      await _confirmManual(state, scan);
-      return;
-    }
-    if (partitionMethod == 'free_space') {
-      await _confirmFreeSpace(state, scan);
-      return;
-    }
-    if (partitionMethod == 'replace') {
-      await _confirmReplace(state, scan);
-      return;
-    }
-    if (partitionMethod == 'shrink') {
-      await _confirmShrink(state, scan);
-      return;
-    }
-    if (partitionMethod != 'full') {
-      return;
-    }
-
-    setState(() => _isConfirming = true);
-    state.clearConfirmation();
-    final revision = state.diskSelectionRevision;
-    DeviceIdentity identity;
-    try {
-      identity = await (widget.helperClient ?? HelperClient.instance).probe(
-        selectedPath,
-      );
-    } on HelperException catch (error) {
-      if (!mounted) return;
-      setState(() => _isConfirming = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${state.t('helper_error')} (${error.code})')),
-      );
-      return;
-    }
-    if (!mounted) return;
-    final plan = ApprovedFullDiskPlan(identity);
-    if (state.diskSelectionRevision != revision ||
-        !plan.matchesState({
-          'selectedDisk': state.selectedDisk,
-          'partitionMethod': state.partitionMethod,
-          'fileSystem': state.fileSystem,
-        })) {
-      setState(() => _isConfirming = false);
-      return;
-    }
-
-    final confirmed = await _showDecisionDialog(
-      accent: isSafe ? const Color(0xFF6BE7B1) : Colors.redAccent,
-      icon: isSafe ? Icons.science_rounded : Icons.delete_forever_rounded,
-      title: isSafe
-          ? state.t('disk_safe_confirm_title')
-          : state.t('disk_danger_confirm_title'),
-      message:
-          '${isSafe ? state.t('disk_safe_confirm_body', {'disk': '$selectedPath (${(identity.size / (1024 * 1024 * 1024)).toStringAsFixed(1)} GiB)'}) : state.t('disk_danger_confirm_body', {'disk': '$selectedPath (${(identity.size / (1024 * 1024 * 1024)).toStringAsFixed(1)} GiB)'})}\n\n${state.t('disk_full_plan_summary')}',
-      confirmLabel: isSafe
-          ? state.t('disk_safe_confirm_action')
-          : state.t('disk_danger_confirm_action'),
-      cancelLabel: state.t('cancel'),
-      extra: _ErasedSystemsList(
-        state: state,
-        systems: _erasedSystems(scan, state),
-      ),
-    );
-
-    if (mounted) setState(() => _isConfirming = false);
-    if (confirmed == true &&
-        mounted &&
-        identical(scan, _systems) &&
-        state.confirmPlan(plan, revision)) {
-      state.confirmedSystemsFingerprint = scan.fingerprint;
-      state.nextStep();
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
     final state = Provider.of<InstallerState>(context);
     final theme = Theme.of(context);
+    final flow = _flow;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -650,13 +383,15 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
         final diskPanel = _DiskInventoryPanel(
           compact: compact,
           dense: denseDesktop,
-          isLoading: _isLoading,
-          disks: _disks,
+          isLoading: flow.isLoading,
+          disks: flow.disks,
           selectedDisk: state.selectedDisk,
-          discovery: _discovery,
-          onRefresh: _isLoading || _isConfirming ? null : _loadDisks,
+          discovery: flow.discovery,
+          onRefresh: flow.isLoading || flow.isConfirming
+              ? null
+              : flow.loadDisks,
           onSelect: (disk) {
-            if (!_isConfirming) state.selectDisk(disk);
+            if (!flow.isConfirming) state.selectDisk(disk);
           },
         );
         final strategyPanel = _InstallationPlanPanel(
@@ -670,7 +405,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                   state: state,
                   helper:
                       widget.helperClient ?? HelperClient(protocolVersion: 2),
-                  enabled: !_isConfirming,
+                  enabled: !flow.isConfirming,
                 )
               : state.partitionMethod == 'replace'
               ? ReplacePartitionPicker(
@@ -678,12 +413,12 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                   state: state,
                   helper:
                       widget.helperClient ?? HelperClient(protocolVersion: 2),
-                  systemsFingerprint: _systemsLoading
+                  systemsFingerprint: flow.systemsLoading
                       ? null
-                      : _systems?.fingerprint,
-                  selection: _replace,
-                  onSelection: (value) => setState(() => _replace = value),
-                  enabled: !_isConfirming,
+                      : flow.systems?.fingerprint,
+                  selection: flow.replace,
+                  onSelection: (value) => flow.replace = value,
+                  enabled: !flow.isConfirming,
                 )
               : state.partitionMethod == 'shrink'
               ? ShrinkPartitionPicker(
@@ -691,27 +426,27 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                   state: state,
                   helper:
                       widget.helperClient ?? HelperClient(protocolVersion: 2),
-                  systemsFingerprint: _systemsLoading
+                  systemsFingerprint: flow.systemsLoading
                       ? null
-                      : _systems?.fingerprint,
-                  selection: _shrink,
-                  onSelection: (value) => setState(() => _shrink = value),
-                  enabled: !_isConfirming,
+                      : flow.systems?.fingerprint,
+                  selection: flow.shrink,
+                  onSelection: (value) => flow.shrink = value,
+                  enabled: !flow.isConfirming,
                 )
               : null,
         );
 
         final systemsCard = _DetectedSystemsCard(
           state: state,
-          scan: _systems,
-          loading: _systemsLoading,
-          failed: _systemsFailed,
-          onRescan: _isConfirming || _systemsLoading
+          scan: flow.systems,
+          loading: flow.systemsLoading,
+          failed: flow.systemsFailed,
+          onRescan: flow.isConfirming || flow.systemsLoading
               ? null
-              : () => _probeSystems(state),
+              : flow.probeSystems,
         );
         final showSystems =
-            _systemsLoading || _systemsFailed || _systems != null;
+            flow.systemsLoading || flow.systemsFailed || flow.systems != null;
         final compactControls = Column(
           children: [
             strategyPanel,
@@ -803,25 +538,9 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                 NebulaPrimaryButton(
                   label: state.t('next'),
                   icon: Icons.arrow_forward_rounded,
-                  onPressed:
-                      _isLoading ||
-                          _systemsLoading ||
-                          _systems == null ||
-                          _scanningFree ||
-                          (state.partitionMethod == 'manual' &&
-                              state.selectedManualPlan == null) ||
-                          (state.partitionMethod == 'free_space' &&
-                              state.selectedFreeSpacePlan == null) ||
-                          (state.partitionMethod == 'replace' &&
-                              (state.selectedReplacePlan == null ||
-                                  !_replaceReady(state))) ||
-                          (state.partitionMethod == 'shrink' &&
-                              (state.selectedShrinkPlan == null ||
-                                  !_shrinkReady(state))) ||
-                          _isConfirming ||
-                          _discovery?.succeeded != true
-                      ? null
-                      : () => _confirmAndContinue(state),
+                  onPressed: flow.canContinue
+                      ? () => _confirmAndContinue(state)
+                      : null,
                 ),
               ],
             ),

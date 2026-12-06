@@ -1,0 +1,387 @@
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../motion_policy.dart';
+import '../tokens.dart';
+
+/// One slice of the ring, sized by [value] relative to the other slices.
+final class RingSegment {
+  const RingSegment(
+    this.value,
+    this.color, {
+    this.emphasized = false,
+    this.hatched = false,
+  });
+  final double value;
+  final Color color;
+  final bool emphasized;
+
+  /// Drawn as red diagonal stripes: this part will be erased.
+  final bool hatched;
+}
+
+/// Makes the ring a control: a knob at [fraction] (0..1, clockwise from 12
+/// o'clock) that drag, tap, wheel and keyboard move.
+final class RingDial {
+  const RingDial({
+    required this.fraction,
+    required this.onFraction,
+    required this.semanticLabel,
+    required this.semanticValue,
+    this.step = 1 / 100,
+    this.bigStep = 1 / 10,
+    this.semanticIncreasedValue,
+    this.semanticDecreasedValue,
+  });
+  final double fraction;
+  final ValueChanged<double> onFraction;
+  final String semanticLabel;
+  final String semanticValue;
+  final double step;
+  final double bigStep;
+
+  /// What the value becomes after one step up/down (screen readers need
+  /// both); defaults to [semanticValue].
+  final String? semanticIncreasedValue;
+  final String? semanticDecreasedValue;
+}
+
+// Geometry in units of a 420 px ring (from the approved prototype).
+const double _unit = 420;
+const double _radius = 165;
+const double _stroke = 50;
+const double _strokeEmphasized = 62;
+const double _bandInner = 110;
+const double _bandOuter = 215;
+const double _gap = 5;
+const double _knob = 14;
+
+/// The fraction (0..1, clockwise from 12 o'clock) under [local], or null when
+/// [local] is not on the ring's band.
+@visibleForTesting
+double? ringFractionAt(Offset local, Size size) {
+  final scale = size.shortestSide / _unit;
+  final delta = local - size.center(Offset.zero);
+  final distance = delta.distance;
+  if (distance < _bandInner * scale || distance > _bandOuter * scale) {
+    return null;
+  }
+  return _angleFraction(delta);
+}
+
+double _angleFraction(Offset delta) {
+  var angle = math.atan2(delta.dx, -delta.dy);
+  if (angle < 0) angle += 2 * math.pi;
+  return angle / (2 * math.pi);
+}
+
+class RoRing extends StatefulWidget {
+  const RoRing({
+    super.key,
+    required this.segments,
+    this.center,
+    this.dial,
+    this.diameter = 420,
+  });
+
+  final List<RingSegment> segments;
+  final Widget? center;
+  final RingDial? dial;
+  final double diameter;
+
+  @override
+  State<RoRing> createState() => _RoRingState();
+}
+
+class _Arc {
+  const _Arc(this.length, this.color, this.emphasized, this.hatched);
+  final double length; // fraction of the full circle
+  final Color color;
+  final bool emphasized;
+  final bool hatched;
+
+  static _Arc lerp(_Arc a, _Arc b, double t) => _Arc(
+    ui.lerpDouble(a.length, b.length, t)!,
+    Color.lerp(a.color, b.color, t)!,
+    t < .5 ? a.emphasized : b.emphasized,
+    t < .5 ? a.hatched : b.hatched,
+  );
+}
+
+List<_Arc> _normalise(List<RingSegment> segments) {
+  final total = segments.fold<double>(0, (s, x) => s + math.max(0, x.value));
+  if (total <= 0) return const [];
+  return [
+    for (final s in segments)
+      _Arc(math.max(0, s.value) / total, s.color, s.emphasized, s.hatched),
+  ];
+}
+
+class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(vsync: this)
+    ..addListener(() => setState(() {}));
+  List<_Arc> _from = const [];
+  List<_Arc> _to = const [];
+  final FocusNode _focus = FocusNode(debugLabel: 'RoRing');
+  bool _dragging = false;
+  double _dragLast = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _to = _normalise(widget.segments);
+    _from = [for (final a in _to) _Arc(0, a.color, a.emphasized, a.hatched)];
+    _focus.addListener(() => setState(() {}));
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_controller.value == 0 && !_controller.isAnimating) _animate();
+  }
+
+  @override
+  void didUpdateWidget(RoRing old) {
+    super.didUpdateWidget(old);
+    _from = _current();
+    _to = _normalise(widget.segments);
+    _animate();
+  }
+
+  void _animate() {
+    final reduced = MotionScope.reducedOf(context);
+    if (_dragging) {
+      _controller.value = 1;
+      return;
+    }
+    _controller.duration = reduced ? RoMotion.reduced : RoMotion.ring;
+    _controller.forward(from: 0);
+  }
+
+  List<_Arc> _current() {
+    final t = RoMotion.enter.transform(_controller.value);
+    final n = math.max(_from.length, _to.length);
+    _Arc at(List<_Arc> list, int i, _Arc other) =>
+        i < list.length ? list[i] : _Arc(0, other.color, false, false);
+    const blank = _Arc(0, Colors.transparent, false, false);
+    return [
+      for (var i = 0; i < n; i++)
+        _Arc.lerp(
+          at(_from, i, i < _to.length ? _to[i] : blank),
+          at(_to, i, i < _from.length ? _from[i] : blank),
+          t,
+        ),
+    ];
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _emit(double fraction) =>
+      widget.dial?.onFraction(fraction.clamp(0.0, 1.0));
+
+  void _nudge(double by) {
+    final dial = widget.dial;
+    if (dial != null) _emit(dial.fraction + by);
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    final dial = widget.dial;
+    if (dial == null || event is KeyUpEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowUp) {
+      _nudge(dial.step);
+    } else if (key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowDown) {
+      _nudge(-dial.step);
+    } else if (key == LogicalKeyboardKey.pageUp) {
+      _nudge(dial.bigStep);
+    } else if (key == LogicalKeyboardKey.pageDown) {
+      _nudge(-dial.bigStep);
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = Size.square(widget.diameter);
+    Widget ring = CustomPaint(
+      size: size,
+      painter: _RingPainter(
+        arcs: _current(),
+        knob: widget.dial?.fraction,
+        focused: _focus.hasFocus,
+      ),
+      child: SizedBox.fromSize(
+        size: size,
+        child: Center(child: widget.center),
+      ),
+    );
+    final dial = widget.dial;
+    if (dial == null) return ring;
+
+    ring = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      // The slider semantics below carry increase/decrease instead.
+      excludeFromSemantics: true,
+      onTapUp: (details) {
+        final f = ringFractionAt(details.localPosition, size);
+        if (f != null) _emit(f);
+      },
+      onPanStart: (details) {
+        final f = ringFractionAt(details.localPosition, size);
+        if (f == null) return;
+        _dragging = true;
+        _dragLast = f;
+        _focus.requestFocus();
+        _emit(f);
+      },
+      onPanUpdate: (details) {
+        if (!_dragging) return;
+        final delta = details.localPosition - size.center(Offset.zero);
+        if (delta.distance < 8) return;
+        var f = _angleFraction(delta);
+        // A jump of more than half a turn means the drag crossed 12 o'clock:
+        // stay at that end instead of wrapping to the other one.
+        if ((f - _dragLast).abs() > .5) f = _dragLast < .5 ? 0 : 1;
+        _dragLast = f;
+        _emit(f);
+      },
+      onPanEnd: (_) => _dragging = false,
+      onPanCancel: () => _dragging = false,
+      child: ring,
+    );
+    ring = Listener(
+      onPointerSignal: (event) {
+        if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
+        // Claim the wheel so a scrollable behind the ring does not move too.
+        GestureBinding.instance.pointerSignalResolver.register(
+          event,
+          (event) => _nudge(
+            (event as PointerScrollEvent).scrollDelta.dy > 0
+                ? -dial.step
+                : dial.step,
+          ),
+        );
+      },
+      child: ring,
+    );
+    return Semantics(
+      key: const ValueKey('ro-ring-dial'),
+      slider: true,
+      label: dial.semanticLabel,
+      value: dial.semanticValue,
+      increasedValue: dial.semanticIncreasedValue ?? dial.semanticValue,
+      decreasedValue: dial.semanticDecreasedValue ?? dial.semanticValue,
+      onIncrease: () => _nudge(dial.step),
+      onDecrease: () => _nudge(-dial.step),
+      child: Focus(
+        focusNode: _focus,
+        onKeyEvent: _onKey,
+        child: MouseRegion(cursor: SystemMouseCursors.grab, child: ring),
+      ),
+    );
+  }
+}
+
+class _RingPainter extends CustomPainter {
+  _RingPainter({required this.arcs, required this.knob, required this.focused});
+
+  final List<_Arc> arcs;
+  final double? knob;
+  final bool focused;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scale = size.shortestSide / _unit;
+    final centre = size.center(Offset.zero);
+    final radius = _radius * scale;
+    final rect = Rect.fromCircle(center: centre, radius: radius);
+    canvas.drawCircle(
+      centre,
+      radius,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = _stroke * scale
+        ..color = RoColors.surface,
+    );
+    final gap = _gap / (2 * math.pi * _radius);
+    var start = 0.0;
+    for (final arc in arcs) {
+      final length = arc.length > gap ? arc.length - gap : arc.length * .5;
+      if (length > 0.0005) {
+        final paint = Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = (arc.emphasized ? _strokeEmphasized : _stroke) * scale
+          ..color = arc.color;
+        if (arc.hatched) {
+          paint.shader = ui.Gradient.linear(
+            Offset.zero,
+            Offset(7 * scale, 7 * scale),
+            const [
+              Color(0x8CFF7A6B),
+              Color(0x8CFF7A6B),
+              Color(0xFF3A1F24),
+              Color(0xFF3A1F24),
+            ],
+            const [0, .4, .4, 1],
+            TileMode.repeated,
+          );
+        }
+        canvas.drawArc(
+          rect,
+          -math.pi / 2 + start * 2 * math.pi,
+          length * 2 * math.pi,
+          false,
+          paint,
+        );
+      }
+      start += arc.length;
+    }
+    final k = knob;
+    if (k != null) {
+      final angle = k * 2 * math.pi;
+      final at = centre + Offset(math.sin(angle), -math.cos(angle)) * radius;
+      if (focused) {
+        canvas.drawCircle(
+          at,
+          (_knob + 7) * scale,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 3 * scale
+            ..color = RoColors.accent2,
+        );
+      }
+      canvas.drawCircle(
+        at + Offset(0, 2 * scale),
+        _knob * scale,
+        Paint()
+          ..color = Colors.black54
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4 * scale),
+      );
+      canvas.drawCircle(at, _knob * scale, Paint()..color = Colors.white);
+      canvas.drawCircle(
+        at,
+        _knob * scale,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 4 * scale
+          ..color = RoColors.accent,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_RingPainter old) => true;
+}
