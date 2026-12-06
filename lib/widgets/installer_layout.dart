@@ -95,7 +95,11 @@ class InstallerLayout extends StatelessWidget {
           padding: EdgeInsets.fromLTRB(pad.left, 6, pad.right, 0),
           child: RoStageProgress(
             stage: stageFor(state),
-            within: 0.5,
+            within:
+                StageWithinScope.maybeOf(
+                  context,
+                )?.of(state.steps[state.currentStep]) ??
+                0.5,
             labels: [
               for (final key in const [
                 'stage_language',

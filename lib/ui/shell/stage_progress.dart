@@ -17,6 +17,37 @@ int stageFor(InstallerState state) {
   }
 }
 
+/// How far the user is inside each stage (0..1), reported by the step
+/// screens so the stage rail can advance between stage boundaries.
+class StageWithin extends ChangeNotifier {
+  final Map<String, double> _values = {};
+
+  double of(String step) => _values[step] ?? 0.5;
+
+  void report(String step, double within) {
+    final value = within.clamp(0.0, 1.0).toDouble();
+    if (value == of(step)) return;
+    _values[step] = value;
+    notifyListeners();
+  }
+}
+
+class StageWithinScope extends InheritedNotifier<StageWithin> {
+  const StageWithinScope({
+    super.key,
+    required StageWithin within,
+    required super.child,
+  }) : super(notifier: within);
+
+  /// Depends on the scope: rebuilds when a value changes.
+  static StageWithin? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<StageWithinScope>()?.notifier;
+
+  /// No dependency; for callbacks and post-frame reports.
+  static StageWithin? read(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<StageWithinScope>()?.notifier;
+}
+
 /// The top bar's stage rail: five labels, a gradient fill with a glowing
 /// head that also advances inside the current stage ([within] 0..1).
 class RoStageProgress extends StatelessWidget {
