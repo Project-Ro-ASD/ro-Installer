@@ -580,5 +580,16 @@
   "shrink_plan_button": "このサイズで準備",
   "shrink_confirm_title": "縮小してインストール",
   "shrink_confirm_body": "{disk} 上の {label} ({size}) を {keep} に縮小します。空いた {ro} に Ro-ASD をインストールします。{label} 上のファイルは保持されます。",
-  "shrink_install": "縮小してインストール"
+  "shrink_install": "縮小してインストール",
+  "lang_q_title": "こんにちは！どの言語で進めますか？",
+  "lang_q_sub": "インストーラーと Ro-ASD はこの言語で開きます。",
+  "lang_ring_count": "{count} 言語に対応しています",
+  "lang_ring_hint": "リングを回して選ぶこともできます",
+  "motion_reduce": "動きを減らす",
+  "motion_reduce_forced": "システム設定によりオンになっています",
+  "rehber_start": "開始",
+  "rehber_continue": "続ける",
+  "rehber_back": "前の質問",
+  "rehber_answer_language": "言語",
+  "rehber_answer_disk": "ディスク"
 }

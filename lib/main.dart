@@ -13,7 +13,7 @@ import 'widgets/installer_layout.dart';
 import 'ui/motion_policy.dart';
 import 'ui/shell/stage_progress.dart';
 import 'package:flutter/scheduler.dart';
-import 'screens/welcome_screen.dart';
+import 'ui/steps/language_step.dart';
 import 'screens/disk_selection_screen.dart';
 import 'screens/installing_screen.dart';
 
@@ -163,7 +163,7 @@ class MainScreenWrapper extends StatelessWidget {
 
     switch (stepName) {
       case "Welcome":
-        currentScreen = const WelcomeScreen();
+        currentScreen = const LanguageStep();
         break;
       case "Disk":
         currentScreen = const DiskSelectionScreen();

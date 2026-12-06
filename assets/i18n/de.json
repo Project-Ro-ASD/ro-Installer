@@ -580,5 +580,16 @@
   "shrink_plan_button": "Größe vorbereiten",
   "shrink_confirm_title": "Verkleinern und installieren",
   "shrink_confirm_body": "{label} ({size}) auf {disk} wird auf {keep} verkleinert. Ro-ASD wird in den freigewordenen {ro} installiert. Die Dateien auf {label} bleiben erhalten.",
-  "shrink_install": "Verkleinern und installieren"
+  "shrink_install": "Verkleinern und installieren",
+  "lang_q_title": "Hallo! In welcher Sprache machen wir weiter?",
+  "lang_q_sub": "Installer und Ro-ASD starten in dieser Sprache.",
+  "lang_ring_count": "{count} Sprachen werden unterstützt",
+  "lang_ring_hint": "Du kannst auch am Ring drehen, um zu wählen",
+  "motion_reduce": "Bewegungen reduzieren",
+  "motion_reduce_forced": "Aktiv wegen einer Systemeinstellung",
+  "rehber_start": "Los geht's",
+  "rehber_continue": "Weiter",
+  "rehber_back": "Vorherige Frage",
+  "rehber_answer_language": "Sprache",
+  "rehber_answer_disk": "Datenträger"
 }

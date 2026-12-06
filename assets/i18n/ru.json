@@ -580,5 +580,16 @@
   "shrink_plan_button": "Подготовить размер",
   "shrink_confirm_title": "Уменьшить и установить",
   "shrink_confirm_body": "{label} ({size}) на {disk} будет уменьшен до {keep}. Ro-ASD будет установлена в освободившиеся {ro}. Файлы на {label} сохраняются.",
-  "shrink_install": "Уменьшить и установить"
+  "shrink_install": "Уменьшить и установить",
+  "lang_q_title": "Привет! На каком языке продолжим?",
+  "lang_q_sub": "Установщик и Ro-ASD откроются на этом языке.",
+  "lang_ring_count": "Поддерживается языков: {count}",
+  "lang_ring_hint": "Выбрать можно и вращением кольца",
+  "motion_reduce": "Уменьшить анимацию",
+  "motion_reduce_forced": "Включено из-за системной настройки",
+  "rehber_start": "Начать",
+  "rehber_continue": "Продолжить",
+  "rehber_back": "Предыдущий вопрос",
+  "rehber_answer_language": "Язык",
+  "rehber_answer_disk": "Диск"
 }

@@ -580,5 +580,16 @@
   "shrink_plan_button": "Bu boyutu hazırla",
   "shrink_confirm_title": "Küçült ve kur",
   "shrink_confirm_body": "{label} ({size}), {disk} üzerinde {keep} boyutuna küçültülecek. Ro-ASD açılan {ro} alana kurulacak. {label} üzerindeki dosyalar korunur.",
-  "shrink_install": "Küçült ve kur"
+  "shrink_install": "Küçült ve kur",
+  "lang_q_title": "Merhaba! Hangi dilde devam edelim?",
+  "lang_q_sub": "Kurulum ve Ro-ASD bu dille açılır.",
+  "lang_ring_count": "{count} dil destekleniyor",
+  "lang_ring_hint": "Halkayı çevirerek de seçebilirsin",
+  "motion_reduce": "Hareketleri azalt",
+  "motion_reduce_forced": "Sistem ayarı nedeniyle açık",
+  "rehber_start": "Başla",
+  "rehber_continue": "Devam",
+  "rehber_back": "Önceki soru",
+  "rehber_answer_language": "Dil",
+  "rehber_answer_disk": "Disk"
 }

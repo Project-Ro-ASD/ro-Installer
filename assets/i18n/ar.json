@@ -580,5 +580,16 @@
   "shrink_plan_button": "تجهيز هذا الحجم",
   "shrink_confirm_title": "تصغير وتثبيت",
   "shrink_confirm_body": "سيتم تصغير {label} ({size}) على {disk} إلى {keep}. سيُثبَّت Ro-ASD في {ro} المحررة. تبقى الملفات على {label}.",
-  "shrink_install": "تصغير وتثبيت"
+  "shrink_install": "تصغير وتثبيت",
+  "lang_q_title": "مرحباً! بأي لغة نتابع؟",
+  "lang_q_sub": "سيُفتح المثبّت وRo-ASD بهذه اللغة.",
+  "lang_ring_count": "اللغات المدعومة: {count}",
+  "lang_ring_hint": "يمكنك الاختيار أيضاً بتدوير الحلقة",
+  "motion_reduce": "تقليل الحركة",
+  "motion_reduce_forced": "مفعّل بسبب إعداد النظام",
+  "rehber_start": "ابدأ",
+  "rehber_continue": "متابعة",
+  "rehber_back": "السؤال السابق",
+  "rehber_answer_language": "اللغة",
+  "rehber_answer_disk": "القرص"
 }
