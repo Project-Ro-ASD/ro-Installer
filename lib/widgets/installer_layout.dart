@@ -124,14 +124,17 @@ class InstallerLayout extends StatelessWidget {
                   duration: duration,
                   switchInCurve: RoMotion.enter,
                   switchOutCurve: Curves.easeIn,
-                  transitionBuilder: (child, animation) => FadeTransition(
-                    opacity: animation,
-                    child: SlideTransition(
-                      position: Tween(
-                        begin: const Offset(0, 0.02),
-                        end: Offset.zero,
-                      ).animate(animation),
-                      child: child,
+                  transitionBuilder: (child, animation) => IgnoreWhileLeaving(
+                    animation: animation,
+                    child: FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween(
+                          begin: const Offset(0, 0.02),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
                     ),
                   ),
                   child: KeyedSubtree(

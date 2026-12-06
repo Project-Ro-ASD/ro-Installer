@@ -83,3 +83,28 @@ class MotionScope extends InheritedNotifier<MotionPolicy> {
   static Duration durationOf(BuildContext context, Duration normal) =>
       reducedOf(context) ? RoMotion.reduced : normal;
 }
+
+/// For an `AnimatedSwitcher` transition: the child that is leaving still
+/// shows while it fades out, but takes no pointer events.
+class IgnoreWhileLeaving extends StatelessWidget {
+  const IgnoreWhileLeaving({
+    super.key,
+    required this.animation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: animation,
+    child: child,
+    builder: (context, child) => IgnorePointer(
+      ignoring:
+          animation.status == AnimationStatus.reverse ||
+          animation.status == AnimationStatus.dismissed,
+      child: child,
+    ),
+  );
+}

@@ -64,6 +64,10 @@ class _RehberOptionState extends State<RehberOption> {
     final subtitle = widget.subtitle;
     final leading = widget.leading;
     final footer = widget.footer;
+    // Disabled: the title, icon and radio dim; the reason (subtitle,
+    // footer) stays readable.
+    Widget dim(Widget child) =>
+        enabled ? child : Opacity(opacity: .42, child: child);
 
     final tile = AnimatedContainer(
       duration: duration,
@@ -86,18 +90,20 @@ class _RehberOptionState extends State<RehberOption> {
       ),
       child: Row(
         children: [
-          if (leading != null) ...[leading, const SizedBox(width: 14)],
+          if (leading != null) ...[dim(leading), const SizedBox(width: 14)],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  widget.title,
-                  style: const TextStyle(
-                    fontSize: 15,
-                    color: RoColors.text,
-                    fontWeight: FontWeight.w600,
+                dim(
+                  Text(
+                    widget.title,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      color: RoColors.text,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
                 if (subtitle != null)
@@ -117,9 +123,35 @@ class _RehberOptionState extends State<RehberOption> {
             ),
           ),
           const SizedBox(width: 14),
-          _Radio(selected: selected, duration: duration),
+          dim(_Radio(selected: selected, duration: duration)),
         ],
       ),
+    );
+
+    // Keyboard focus: a ring outside the tile, also on the selected one
+    // (whose accent border alone looks the same focused or not).
+    final ringed = Stack(
+      fit: StackFit.passthrough,
+      clipBehavior: Clip.none,
+      children: [
+        tile,
+        if (_focused)
+          Positioned(
+            left: -4,
+            top: -4,
+            right: -4,
+            bottom: -4,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                key: const ValueKey('rehber-option-focus'),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(15),
+                  border: Border.all(color: RoColors.accent2, width: 2),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
 
     return Semantics(
@@ -132,24 +164,21 @@ class _RehberOptionState extends State<RehberOption> {
       hint: widget.semanticHint,
       onTap: widget.onTap,
       child: ExcludeSemantics(
-        child: Opacity(
-          opacity: enabled ? 1 : .42,
-          child: Focus(
-            canRequestFocus: enabled,
-            skipTraversal: !enabled,
-            onFocusChange: (f) => setState(() => _focused = f),
-            onKeyEvent: (_, event) => _spaceActivates(event, widget.onTap),
-            child: MouseRegion(
-              cursor: enabled
-                  ? SystemMouseCursors.click
-                  : SystemMouseCursors.basic,
-              onEnter: (_) => setState(() => _hovered = true),
-              onExit: (_) => setState(() => _hovered = false),
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: widget.onTap,
-                child: tile,
-              ),
+        child: Focus(
+          canRequestFocus: enabled,
+          skipTraversal: !enabled,
+          onFocusChange: (f) => setState(() => _focused = f),
+          onKeyEvent: (_, event) => _spaceActivates(event, widget.onTap),
+          child: MouseRegion(
+            cursor: enabled
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.basic,
+            onEnter: (_) => setState(() => _hovered = true),
+            onExit: (_) => setState(() => _hovered = false),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onTap,
+              child: ringed,
             ),
           ),
         ),
@@ -221,6 +250,8 @@ class _RehberSwitchRowState extends State<RehberSwitchRow> {
     final enabled = widget.onChanged != null;
     final on = widget.value;
     final note = widget.note;
+    Widget dim(Widget child) =>
+        enabled ? child : Opacity(opacity: .42, child: child);
     final colorDuration = MotionScope.durationOf(
       context,
       const Duration(milliseconds: 300),
@@ -268,27 +299,26 @@ class _RehberSwitchRowState extends State<RehberSwitchRow> {
       label: [widget.label, ?note].join(', '),
       onTap: enabled ? _toggle : null,
       child: ExcludeSemantics(
-        child: Opacity(
-          opacity: enabled ? 1 : .42,
-          child: Focus(
-            canRequestFocus: enabled,
-            skipTraversal: !enabled,
-            onFocusChange: (f) => setState(() => _focused = f),
-            onKeyEvent: (_, e) => _spaceActivates(e, enabled ? _toggle : null),
-            child: MouseRegion(
-              cursor: enabled
-                  ? SystemMouseCursors.click
-                  : SystemMouseCursors.basic,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: enabled ? _toggle : null,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
+        child: Focus(
+          canRequestFocus: enabled,
+          skipTraversal: !enabled,
+          onFocusChange: (f) => setState(() => _focused = f),
+          onKeyEvent: (_, e) => _spaceActivates(e, enabled ? _toggle : null),
+          child: MouseRegion(
+            cursor: enabled
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.basic,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: enabled ? _toggle : null,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        dim(
                           Text(
                             widget.label,
                             style: const TextStyle(
@@ -297,24 +327,25 @@ class _RehberSwitchRowState extends State<RehberSwitchRow> {
                               fontWeight: FontWeight.w600,
                             ),
                           ),
-                          if (note != null)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 2),
-                              child: Text(
-                                note,
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  color: RoColors.faint,
-                                ),
+                        ),
+                        // Why it is off: readable (>= 4.5:1), not dimmed.
+                        if (note != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text(
+                              note,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: _subtle,
                               ),
                             ),
-                        ],
-                      ),
+                          ),
+                      ],
                     ),
-                    const SizedBox(width: 14),
-                    track,
-                  ],
-                ),
+                  ),
+                  const SizedBox(width: 14),
+                  dim(track),
+                ],
               ),
             ),
           ),

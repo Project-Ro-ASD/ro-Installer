@@ -45,4 +45,60 @@ void main() {
     await tester.pump();
     expect(events, ['f']);
   });
+
+  // M5: like the track and slices, the knob and its focus ring are paths
+  // (Impeller's GLES circle fast path draws wedges in the box corners).
+  testWidgets('a focused dial paints no circle or arc primitives', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      host(
+        RoRing(
+          segments: const [
+            RingSegment(1, RoColors.accent),
+            RingSegment(3, RoColors.surface),
+          ],
+          dial: RingDial(
+            fraction: .25,
+            onFraction: (_) {},
+            semanticLabel: 'Dil',
+            semanticValue: 'Türkçe',
+          ),
+        ),
+      ),
+    );
+    tester
+        .widget<Focus>(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('ro-ring-dial')),
+                matching: find.byType(Focus),
+              )
+              .first,
+        )
+        .focusNode!
+        .requestFocus();
+    await tester.pumpAndSettle();
+    final box = tester.renderObject(
+      find.descendant(
+        of: find.byType(RoRing),
+        matching: find.byType(CustomPaint),
+      ),
+    );
+    expect(box, isNot(paints..circle()));
+    expect(box, isNot(paints..arc()));
+    expect(box, isNot(paints..drrect()));
+    // Track, two slices, focus ring, shadow, knob, knob border.
+    expect(
+      box,
+      paints
+        ..path()
+        ..path()
+        ..path()
+        ..path()
+        ..path()
+        ..path()
+        ..path(),
+    );
+  });
 }

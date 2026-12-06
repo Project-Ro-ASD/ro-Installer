@@ -17,6 +17,13 @@ import '../tokens.dart';
 
 enum _DiskQuestion { disk, method }
 
+/// The name a disk is shown under: its model, or the device path.
+@visibleForTesting
+String diskTitle(Map<String, dynamic> disk) {
+  final model = disk['model'];
+  return model is String && model.trim().isNotEmpty ? model : '${disk['name']}';
+}
+
 /// Question 2: which disk. The partitioning method that follows keeps the
 /// old disk page (without its inventory), driven by the same flow controller.
 class DiskStep extends StatefulWidget {
@@ -106,8 +113,10 @@ class _DiskStepState extends State<DiskStep> {
       duration: MotionScope.durationOf(context, RoMotion.step),
       switchInCurve: RoMotion.enter,
       switchOutCurve: Curves.easeIn,
-      transitionBuilder: (child, animation) =>
-          FadeTransition(opacity: animation, child: child),
+      transitionBuilder: (child, animation) => IgnoreWhileLeaving(
+        animation: animation,
+        child: FadeTransition(opacity: animation, child: child),
+      ),
       child: child,
     );
   }
@@ -201,7 +210,7 @@ class _DiskQuestionView extends StatelessWidget {
                   size: 24,
                   color: RoColors.accentSoft,
                 ),
-                title: '${disk['model'] ?? disk['name']}',
+                title: diskTitle(disk),
                 subtitle: _subtitle(disk),
                 footer: disk['isHostOS'] == true && disk['isLive'] != true
                     ? Text(
@@ -300,8 +309,9 @@ class _DiskQuestionView extends StatelessWidget {
     final entry = selected.isEmpty ? null : flow.layoutOf(selected);
     final layout = entry?.status == LayoutStatus.ready ? entry!.layout : null;
 
+    // No layout yet (or none to show): the bare track, not "free space".
     final segments = layout == null
-        ? const [RingSegment(1, RoColors.free)]
+        ? const [RingSegment(1, RoColors.surface)]
         : [
             for (final s in layout.slices)
               RingSegment(s.bytes.toDouble(), layoutColor(s.kind)),
@@ -333,7 +343,7 @@ class _DiskQuestionView extends StatelessWidget {
                   FittedBox(
                     fit: BoxFit.scaleDown,
                     child: Text(
-                      '${details['model'] ?? details['name']}',
+                      diskTitle(details),
                       style: const TextStyle(
                         fontSize: 14,
                         color: RoColors.muted,

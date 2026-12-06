@@ -388,31 +388,29 @@ class _RingPainter extends CustomPainter {
     if (k != null) {
       final angle = k * 2 * math.pi;
       final at = centre + Offset(math.sin(angle), -math.cos(angle)) * radius;
+      // Paths here too, like the track (no drawCircle fast path).
+      Path disc(Offset c, double r) =>
+          Path()..addOval(Rect.fromCircle(center: c, radius: r));
+      Path band(Offset c, double r, double width) => Path()
+        ..fillType = PathFillType.evenOdd
+        ..addOval(Rect.fromCircle(center: c, radius: r + width / 2))
+        ..addOval(Rect.fromCircle(center: c, radius: r - width / 2));
       if (focused) {
-        canvas.drawCircle(
-          at,
-          (_knob + 7) * scale,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 3 * scale
-            ..color = RoColors.accent2,
+        canvas.drawPath(
+          band(at, (_knob + 7) * scale, 3 * scale),
+          Paint()..color = RoColors.accent2,
         );
       }
-      canvas.drawCircle(
-        at + Offset(0, 2 * scale),
-        _knob * scale,
+      canvas.drawPath(
+        disc(at + Offset(0, 2 * scale), _knob * scale),
         Paint()
           ..color = Colors.black54
           ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4 * scale),
       );
-      canvas.drawCircle(at, _knob * scale, Paint()..color = Colors.white);
-      canvas.drawCircle(
-        at,
-        _knob * scale,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 4 * scale
-          ..color = RoColors.accent,
+      canvas.drawPath(disc(at, _knob * scale), Paint()..color = Colors.white);
+      canvas.drawPath(
+        band(at, _knob * scale, 4 * scale),
+        Paint()..color = RoColors.accent,
       );
     }
   }
