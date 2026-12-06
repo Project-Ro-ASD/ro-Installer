@@ -236,6 +236,208 @@ print(json.dumps(out))
         self.assertEqual(report['live'],[])
         self.assertTrue(report['orphan_gone'])
 
+class NtfsWriteGuardTests(unittest.TestCase):
+    """A fake CLI stands in for the --shrink command; its child plays
+    ntfsresize: own session, TERM/HUP/INT/PIPE ignored, ~1.5 s of output."""
+    DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, subprocess, sys, threading, time
+from types import SimpleNamespace
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+mode, done = sys.argv[2], sys.argv[3]
+resize = ('setsid sh -c \'trap "" TERM HUP INT PIPE; i=0; while [ $i -lt 6 ]; do echo tick >&2; sleep 0.25; i=$((i+1)); done; touch "$1"\' resize "$1" & ')
+script = resize + ('sleep 0.2; kill -9 $$' if mode == 'cli-killed' else 'wait $!; echo done')
+module.NTFS_WRITE = ('sh', '-c', script, 'cli')
+request = {'op': 'command', 'command': 'sh', 'args': ['-c', script, 'cli', done, 'x', 'y'], 'stdin': None, 'timeoutMs': None}
+fake = SimpleNamespace(lease=os.open('/dev/null', os.O_RDONLY), engine=SimpleNamespace(pid=-1), recorder=None)
+out = {}
+def state(pid):
+    try:return open(f'/proc/{pid}/stat').read().rpartition(')')[2].split()[0]
+    except OSError:return None
+if mode in ('engine-lost', 'cli-killed'):
+    emitted = []
+    def emit(value):
+        emitted.append(value)
+        if mode == 'engine-lost' and 'stream' in value:raise OSError('engine socket gone')
+    try:module.Supervisor.command(fake, request, emit)
+    except RuntimeError as error:out['error'] = str(error)
+    out['done_at_return'] = os.path.exists(done)
+    out['emitted'] = [e for e in emitted if 'stream' not in e]
+elif mode == 'timeout-arg':
+    try:module.Supervisor.command(fake, dict(request, timeoutMs=1000), lambda _:None)
+    except RuntimeError as error:out['error'] = str(error)
+    time.sleep(.3)
+    out['launched'] = bool(module.descendants(os.getpid()))
+else:
+    engine = module.track(subprocess.Popen(['sleep', '30']))
+    sup = SimpleNamespace(gate=SimpleNamespace(BACKEND_TIMEOUT=0.3), engine=engine)
+    fake.engine = engine  # the command's own sweep spares the engine
+    worker = threading.Thread(target=module.Supervisor.command, args=(fake, request, lambda _:None))
+    worker.start()
+    while not module.WRITES.running():time.sleep(.01)
+    terminate = threading.Event()
+    if mode == 'terminate':terminate.set()
+    started = time.monotonic()
+    out['status'] = module.Supervisor.wait_engine(sup, terminate)
+    out['waited'] = time.monotonic() - started
+    out['done_at_watchdog'] = os.path.exists(done)
+    # run()'s finally: the write ends by itself, then everything else goes.
+    module.WRITES.wait()
+    out['done_before_sweep'] = os.path.exists(done)
+    out['engine_alive_before_sweep'] = engine.poll() is None
+    module.kill_owned_children(exclude=())
+    engine.wait()
+    worker.join()
+    module.untrack(engine)
+time.sleep(.2)
+out['live'] = [p for p in module.descendants(os.getpid()) if state(p) not in (None, 'Z')]
+out['done'] = os.path.exists(done)
+print(json.dumps(out))
+"""
+
+    def run_driver(self,mode):
+        with tempfile.TemporaryDirectory() as td:
+            done=str(Path(td)/'resized')
+            result=subprocess.run([sys.executable,'-I','-c',self.DRIVER,str(ROOT/'linux/ro-installer-session'),mode,done],
+                capture_output=True,text=True,timeout=60)
+            self.assertEqual(result.returncode,0,result.stderr)
+            return json.loads(result.stdout.splitlines()[-1])
+
+    def test_engine_socket_loss_never_kills_the_write(self):
+        report=self.run_driver('engine-lost')
+        # The command only returns after the resize finished on its own.
+        self.assertTrue(report['done_at_return'])
+        self.assertEqual(report['error'],'command transport lost')
+        self.assertEqual(report['live'],[])
+
+    def test_cli_death_leaves_the_resize_running_until_it_ends(self):
+        report=self.run_driver('cli-killed')
+        self.assertTrue(report['done_at_return'])
+        self.assertEqual(report['emitted'],[{'started':True,'exitCode':-125}])
+        self.assertEqual(report['live'],[])
+
+    def test_watchdog_pauses_during_the_write_then_sweeps(self):
+        report=self.run_driver('watchdog')
+        self.assertIsNone(report['status'])
+        # 0.3 s watchdog, ~1.5 s write: it fired only after the write ended.
+        self.assertTrue(report['done_at_watchdog'])
+        self.assertGreater(report['waited'],1.2)
+        self.assertTrue(report['engine_alive_before_sweep'])
+        self.assertEqual(report['live'],[])
+
+    def test_helper_stop_waits_for_the_write_before_the_sweep(self):
+        report=self.run_driver('terminate')
+        self.assertIsNone(report['status'])
+        self.assertLess(report['waited'],.5)
+        self.assertFalse(report['done_at_watchdog'])
+        self.assertTrue(report['done_before_sweep'])
+        self.assertTrue(report['done'])
+        self.assertEqual(report['live'],[])
+
+    def test_write_with_a_timeout_is_refused_before_launch(self):
+        report=self.run_driver('timeout-arg')
+        self.assertEqual(report['error'],'NTFS write must run without timeout')
+        self.assertFalse(report['launched'])
+        self.assertFalse(report['done'])
+
+    def test_only_the_exact_shrink_cli_is_the_write(self):
+        args=['-I','/usr/libexec/ro_installer_ntfs.py','--shrink','/dev/vda2','1048576','a'*64]
+        self.assertTrue(session.ntfs_write('/usr/bin/python3',args))
+        self.assertFalse(session.ntfs_write('python3',args))
+        self.assertFalse(session.ntfs_write('/usr/bin/python3',args[:-1]))
+        self.assertFalse(session.ntfs_write('/usr/bin/python3',args+['x']))
+        self.assertFalse(session.ntfs_write('/usr/bin/python3',['-I','/usr/libexec/ro_installer_ntfs.py','--check-fd','3','4','5']))
+        self.assertFalse(session.ntfs_write('/usr/sbin/ntfsresize',['-P','--size','1','/dev/vda2']))
+
+class WriteGuardRaceTests(unittest.TestCase):
+    """The main thread's wait_engine prunes (running()) every <=1 s while the
+    command thread waits in wait_processes(): one closing a pidfd must never
+    break the other's select, and the session must keep supervising."""
+
+    def setUp(self):
+        self.guard=session.WriteGuard()
+        self.children=[]
+
+    def tearDown(self):
+        for child in self.children:
+            if child.poll() is None:child.kill()
+            child.wait()
+
+    def spawn(self,seconds):
+        child=subprocess.Popen(['sleep',str(seconds)])
+        self.children.append(child)
+        self.guard._add(child.pid)
+        return child
+
+    def test_prune_closing_a_pidfd_mid_select_keeps_waiting(self):
+        short,long=self.spawn(.1),self.spawn(1.0)
+        real=session.select.select
+        raced=[]
+        def racing_select(r,w,x,timeout=None):
+            if timeout and not raced:
+                # Between wait_processes' copy and its select, the short write
+                # ends and the other thread's running() prunes its pidfd.
+                raced.append(True)
+                short.wait()
+                other=threading.Thread(target=self.guard.running)
+                other.start();other.join()
+                self.assertNotIn(short.pid,self.guard.fds)
+            return real(r,w,x,timeout)
+        with mock.patch.object(session.select,'select',racing_select):
+            self.guard.wait_processes()
+        self.assertTrue(raced)
+        self.assertIsNotNone(long.poll())  # returned only after the last write ended
+        self.assertEqual(self.guard.fds,{})
+
+    def test_select_errors_never_end_the_final_wait_early(self):
+        child=self.spawn(.6)
+        real=session.select.select
+        failures=[0]
+        def failing_select(*args):
+            if failures[0]<6:
+                failures[0]+=1
+                raise OSError(9,'Bad file descriptor')
+            return real(*args)
+        with mock.patch.object(session.select,'select',failing_select):
+            self.guard.wait()
+        self.assertEqual(failures[0],6)
+        self.assertIsNotNone(child.poll())
+
+    def test_concurrent_prune_and_wait_under_load(self):
+        # Many writes ending at staggered times; one thread polls running()
+        # in a tight loop like wait_engine, another waits like the command.
+        children=[self.spawn(.02*i) for i in range(1,40)]
+        errors=[]
+        stop=threading.Event()
+        def poller():
+            while not stop.is_set():
+                try:self.guard.running()
+                except Exception as error:errors.append(error)
+        threads=[threading.Thread(target=poller) for _ in range(3)]
+        for thread in threads:thread.start()
+        try:self.guard.wait_processes()
+        except Exception as error:errors.append(error)
+        stop.set()
+        for thread in threads:thread.join()
+        self.assertEqual(errors,[])
+        self.assertTrue(all(child.poll() is not None for child in children))
+
+    def test_watchdog_never_fires_while_the_write_state_is_unreadable(self):
+        engine=subprocess.Popen(['sleep','30'])
+        self.children.append(engine)
+        started=time.monotonic()
+        def running():
+            if time.monotonic()-started<.8:raise OSError(9,'Bad file descriptor')
+            return False
+        sup=SimpleNamespace(gate=SimpleNamespace(BACKEND_TIMEOUT=.3),engine=engine)
+        with mock.patch.object(session.WRITES,'running',running):
+            status=session.Supervisor.wait_engine(sup,threading.Event())
+        self.assertIsNone(status)
+        self.assertGreater(time.monotonic()-started,.8)
+
+
 class TransportLeaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

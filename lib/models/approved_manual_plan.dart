@@ -3,6 +3,7 @@ import 'approved_full_disk_plan.dart';
 import 'gpt_disk_snapshot.dart';
 import 'manual_installation_plan.dart';
 import 'replace_installation_plan.dart';
+import 'shrink_installation_plan.dart';
 
 /// Private helper-to-backend facts, not a public approval or command API.
 final class ApprovedManualPlan {
@@ -11,12 +12,19 @@ final class ApprovedManualPlan {
     Map<String, String> ids,
     this.preservationFingerprint, [
     this.replace,
+    this.shrink,
+    this.shrinkDevice,
   ]) : allocationGuids = Map.unmodifiable(ids);
   final ManualInstallationPlan plan;
 
   /// Set when the approval is a replace-one-partition plan: `plan` is then its
   /// layout and the replaced entry, content and leftovers are carried here.
   final ReplaceInstallationPlan? replace;
+
+  /// Set when the approval is a shrink-one-NTFS-partition plan. `plan` is then
+  /// its layout; [shrinkDevice] is the kernel node of the shrunk partition.
+  final ShrinkInstallationPlan? shrink;
+  final String? shrinkDevice;
   final Map<String, String> allocationGuids;
   final String preservationFingerprint;
 
@@ -27,20 +35,44 @@ final class ApprovedManualPlan {
       throw const FormatException('Invalid private manual approval');
     }
     final approval = value['approval'] as Map<String, dynamic>;
+    final rawIntent = approval['intent'];
+    final isShrink =
+        rawIntent is Map<String, dynamic> && rawIntent['mode'] == 'shrink';
     if (!exactFields(approval, {
           'intent',
           'allocationGuids',
           'preservationFingerprint',
+          if (isShrink) 'shrinkDevice',
         }) ||
-        approval['intent'] is! Map<String, dynamic> ||
+        rawIntent is! Map<String, dynamic> ||
         approval['allocationGuids'] is! Map<String, dynamic>) {
       throw const FormatException('Invalid manual ownership');
     }
-    final intent = approval['intent'] as Map<String, dynamic>;
+    final intent = rawIntent;
     final snapshot = GptDiskSnapshot.fromJson(value['snapshot']);
     ReplaceInstallationPlan? replace;
+    ShrinkInstallationPlan? shrink;
+    String? shrinkDevice;
     final ManualInstallationPlan plan;
-    if (intent['mode'] == 'replace') {
+    if (isShrink) {
+      shrink = ShrinkInstallationPlan.fromHelper(intent, snapshot);
+      plan = shrink.manual;
+      if (!samePlanValue(shrink.json, intent)) {
+        throw const FormatException('Shrink intent mismatch');
+      }
+      final node = approval['shrinkDevice'];
+      final disk = snapshot.device.path;
+      final slot =
+          '$disk${RegExp(r'[0-9]$').hasMatch(disk) ? 'p' : ''}'
+          '${shrink.shrunkNumber}';
+      // The helper resolved the kernel node; it must be this disk's entry N.
+      if (node is! String ||
+          !DeviceIdentity.pathPattern.hasMatch(node) ||
+          node != slot) {
+        throw const FormatException('Invalid shrunk partition device');
+      }
+      shrinkDevice = node;
+    } else if (intent['mode'] == 'replace') {
       replace = ReplaceInstallationPlan.fromHelper(intent, snapshot);
       plan = replace.manual;
       if (!samePlanValue(replace.json, intent)) {
@@ -81,7 +113,14 @@ final class ApprovedManualPlan {
     if (proof is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(proof)) {
       throw const FormatException('Invalid manual preservation proof');
     }
-    final result = ApprovedManualPlan._(plan, ids, proof, replace);
+    final result = ApprovedManualPlan._(
+      plan,
+      ids,
+      proof,
+      replace,
+      shrink,
+      shrinkDevice,
+    );
     if (!samePlanValue(result.approval, approval)) {
       throw const FormatException('Noncanonical manual ownership');
     }
@@ -94,9 +133,10 @@ final class ApprovedManualPlan {
       if (part.isNew) part.number,
   ]);
   Map<String, dynamic> get approval => {
-    'intent': replace?.json ?? plan.intentJson,
+    'intent': replace?.json ?? shrink?.json ?? plan.intentJson,
     'allocationGuids': Map<String, String>.of(allocationGuids),
     'preservationFingerprint': preservationFingerprint,
+    'shrinkDevice': ?shrinkDevice,
   };
   Map<String, dynamic> get json => {
     'snapshot': plan.snapshot.json,
@@ -104,7 +144,12 @@ final class ApprovedManualPlan {
   };
   bool matchesState(Map<String, dynamic> state) =>
       state['selectedDisk'] == plan.snapshot.device.path &&
-      state['partitionMethod'] == (replace == null ? 'manual' : 'replace') &&
+      state['partitionMethod'] ==
+          (shrink != null
+              ? 'shrink'
+              : replace == null
+              ? 'manual'
+              : 'replace') &&
       state['fileSystem'] == 'btrfs' &&
       samePlanValue(state['_approvedManualPlan'], json);
 
@@ -128,7 +173,11 @@ final class ApprovedManualPlan {
     for (final old in plan.snapshot.partitions) {
       if (old.number == plan.replaced?.number) continue; // Now the root.
       final rows = current.partitions.where((p) => p.number == old.number);
-      if (rows.length != 1 || !samePlanValue(rows.single.json, old.json)) {
+      // A shrunk entry differs from its old self in its end sector only.
+      final expected = old.number == shrink?.shrunkNumber
+          ? {...old.json, 'endSector': shrink!.shrunk.newEndSector}
+          : old.json;
+      if (rows.length != 1 || !samePlanValue(rows.single.json, expected)) {
         throw const FormatException('Existing GPT entry changed');
       }
     }

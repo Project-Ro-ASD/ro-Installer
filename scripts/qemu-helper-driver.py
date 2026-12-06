@@ -247,6 +247,55 @@ def replace_install_request(plan, systems_fingerprint, ui_language='en', copy_pr
     return request
 
 
+def describe_shrink_request(snapshot):
+    return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'describe-shrink-candidates',
+            'disk': require_disk(snapshot['device']['path']),
+            'expectedDevice': expected_device(snapshot['device']),
+            'tableFingerprint': snapshot['tableFingerprint']}
+
+
+def shrink_row(snapshot, candidates, number):
+    """The candidate row of partition NUMBER; it must be in the snapshot as well."""
+    rows = [row for row in candidates or () if isinstance(row, dict) and row.get('number') == number]
+    parts = [part for part in snapshot['partitions'] if part['number'] == number]
+    if len(rows) != 1 or len(parts) != 1:
+        raise DriverError('INVALID_REQUEST', 'partition %d is not in the shrink candidate list' % number)
+    return rows[0], parts[0]
+
+
+def choose_ro_bytes(row, choice):
+    """The Ro-ASD share: the row's own min / max / default, or a whole number of GiB inside the bounds."""
+    bounds = {key: row.get(key) for key in ('roMinBytes', 'roMaxBytes', 'roDefaultBytes')}
+    if any(type(value) is not int for value in bounds.values()):
+        raise DriverError('NOT_SHRINKABLE', 'row has no size bounds')
+    named = {'min': 'roMinBytes', 'max': 'roMaxBytes', 'default': 'roDefaultBytes'}
+    if choice in named:
+        return bounds[named[choice]]
+    if not re.fullmatch(r'[1-9][0-9]{0,5}', str(choice)):
+        raise DriverError('INVALID_REQUEST', '--ro-size min|max|default|GiB')
+    size = int(choice) * 1024 ** 3
+    if not bounds['roMinBytes'] <= size <= bounds['roMaxBytes']:
+        raise DriverError('INVALID_REQUEST', 'ro size outside the offered range')
+    return size
+
+
+def validate_shrink_request(snapshot, number, partition_guid, ro_bytes, inspection_fingerprint, systems_fingerprint):
+    return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'validate-shrink-plan',
+            'disk': require_disk(snapshot['device']['path']),
+            'expectedDevice': expected_device(snapshot['device']),
+            'tableFingerprint': snapshot['tableFingerprint'],
+            'systemsFingerprint': require_fingerprint(systems_fingerprint),
+            'shrink': {'number': number, 'roBytes': ro_bytes, 'partitionGuid': partition_guid,
+                       'inspectionFingerprint': require_fingerprint(inspection_fingerprint)}}
+
+
+def shrink_install_request(plan, systems_fingerprint, ui_language='en', copy_progress=True):
+    """confirmedPlan is the validated plan exactly as the helper answered it."""
+    request = free_space_install_request(plan, systems_fingerprint, ui_language, copy_progress)
+    request['operation'] = 'install-shrink'
+    return request
+
+
 def parse_expect_leftovers(items):
     result = {}
     for item in items or ():
@@ -314,7 +363,8 @@ def decode_line(raw):
 
 def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
     """One helper process per request, as HelperClient._call."""
-    installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual', 'install-replace')
+    installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual', 'install-replace',
+                                      'install-shrink')
     process = spawn(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}, close_fds=True)
     process.stdin.write((json.dumps(request, separators=(',', ':')) + '\n').encode())
@@ -367,6 +417,8 @@ def run(args, out, helper=call):
     out.line('SYSTEMS_OK count=%d labels=%s fingerprint=%s' % (len(systems['systems']), labels, fingerprint))
     if args.mode == 'replace':
         return run_replace(args, out, helper, fingerprint)
+    if args.mode == 'shrink':
+        return run_shrink(args, out, helper, fingerprint)
     if args.mode == 'full':
         probed = helper(probe_disk_request(args.disk), out)
         identity = device_identity(probed.get('device'), args.disk)
@@ -458,11 +510,69 @@ def run_replace(args, out, helper, fingerprint):
     out.line('INSTALL_OK operation=%s' % request['operation'])
 
 
+def run_shrink(args, out, helper, fingerprint):
+    """Shrink one NTFS partition the way the GUI does: describe, choose a size, validate, install.
+
+    --expect-reason R grades a refusal without any write (row says R, validation refuses).
+    --expect-state S requires the offered row to be clean / resumable."""
+    if args.shrink_number < 1:
+        raise DriverError('INVALID_REQUEST', '--shrink-number')
+    snapshot = helper(probe_free_space_request(args.disk), out).get('snapshot')
+    if not isinstance(snapshot, dict):
+        raise DriverError('PROTOCOL_ERROR', 'snapshot')
+    device_identity(snapshot.get('device'), args.disk)
+    described = helper(describe_shrink_request(snapshot), out)
+    row, part = shrink_row(snapshot, described.get('candidates'), args.shrink_number)
+    out.line('SHRINK_CANDIDATES %s' % json.dumps({'candidates': described.get('candidates'), 'esp': described.get('esp'),
+                                                  'espReason': described.get('espReason')},
+                                                 sort_keys=True, separators=(',', ':')))
+    if args.expect_reason:
+        if row.get('shrinkable') is not False or row.get('reason') != args.expect_reason:
+            raise DriverError('UNEXPECTED_CANDIDATE', 'partition %d shrinkable=%s reason=%s' % (
+                args.shrink_number, row.get('shrinkable'), row.get('reason')))
+        try:
+            helper(validate_shrink_request(snapshot, args.shrink_number, part['partitionGuid'], 1048576,
+                                           row.get('inspectionFingerprint') or '0' * 64, fingerprint), out)
+        except DriverError as error:
+            if error.code != 'INVALID_REQUEST':
+                raise
+        else:
+            raise DriverError('UNEXPECTED_CANDIDATE', 'validation accepted a refused partition')
+        out.line('DESCRIBE_OK number=%d reason=%s' % (args.shrink_number, args.expect_reason))
+        return
+    if row.get('shrinkable') is not True:
+        raise DriverError('NOT_SHRINKABLE', 'partition %d reason=%s' % (args.shrink_number, row.get('reason')))
+    if args.expect_state and row.get('state') != args.expect_state:
+        raise DriverError('UNEXPECTED_CANDIDATE', 'state %s, expected %s' % (row.get('state'), args.expect_state))
+    ro_bytes = choose_ro_bytes(row, args.ro_size)
+    validated = helper(validate_shrink_request(snapshot, args.shrink_number, part['partitionGuid'], ro_bytes,
+                                               row.get('inspectionFingerprint'), fingerprint), out)
+    plan = validated.get('plan')
+    shrunk = plan.get('shrunk') if isinstance(plan, dict) else None
+    if not isinstance(shrunk, dict) or plan.get('mode') != 'shrink' or shrunk.get('number') != args.shrink_number:
+        raise DriverError('PROTOCOL_ERROR', 'shrink plan')
+    out.line('SHRINK_PLAN %s' % json.dumps({'shrunk': shrunk, 'esp': plan.get('esp'), 'boot': plan.get('boot'),
+                                            'root': plan.get('root'), 'row': {k: row.get(k) for k in (
+                                                'sizeBytes', 'usedBytes', 'minimumBytes', 'keepFloorBytes',
+                                                'roMinBytes', 'roMaxBytes', 'roDefaultBytes', 'state')}},
+                                           sort_keys=True, separators=(',', ':')))
+    request = shrink_install_request(plan, fingerprint, args.ui_language)
+    out.line('INSTALL_START operation=%s disk=%s' % (request['operation'], args.disk))
+    result = helper(request, out)
+    if result.get('installed') is not True:
+        raise DriverError('PROTOCOL_ERROR', 'installed flag')
+    out.line('INSTALL_OK operation=%s' % request['operation'])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--mode', choices=('full', 'free-space', 'manual', 'replace'), required=True)
+    parser.add_argument('--mode', choices=('full', 'free-space', 'manual', 'replace', 'shrink'), required=True)
     parser.add_argument('--replace-number', type=int, default=0, help='replace mode: GPT slot of the partition')
-    parser.add_argument('--expect-reason', default='', help='replace mode: expect this refusal, write nothing')
+    parser.add_argument('--expect-reason', default='', help='replace/shrink mode: expect this refusal, write nothing')
+    parser.add_argument('--shrink-number', type=int, default=0, help='shrink mode: GPT slot of the NTFS partition')
+    parser.add_argument('--ro-size', default='default', help='shrink mode: min, max, default or whole GiB for Ro-ASD')
+    parser.add_argument('--expect-state', choices=('clean', 'resumable'), default='',
+                        help='shrink mode: the offered row must be in this state')
     parser.add_argument('--expect-leftover', action='append', default=[], metavar='NAME=ACTION',
                         help='replace mode: exact leftover folder actions the helper must plan')
     parser.add_argument('--existing-esp', type=int, default=0)

@@ -212,6 +212,7 @@ class InstallPreflight {
         return bytes <= diskBytes ? bytes : null;
       case 'manual':
       case 'replace':
+      case 'shrink':
         final plan = ctx.approvedManualPlan?.plan;
         if (plan == null) return null;
         final bytes =
@@ -235,6 +236,7 @@ class InstallPreflight {
             plan.snapshot.logicalSectorBytes;
       case 'manual':
       case 'replace':
+      case 'shrink':
         final plan = ctx.approvedManualPlan?.plan;
         if (plan == null) return null;
         final bytes =

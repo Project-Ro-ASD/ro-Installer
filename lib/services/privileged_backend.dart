@@ -49,6 +49,7 @@ Future<int> runPrivilegedBackend(
     final isFree = request['operation'] == 'install-free-space';
     final isManual = request['operation'] == 'install-manual';
     final isReplace = request['operation'] == 'install-replace';
+    final isShrink = request['operation'] == 'install-shrink';
     if (!exactFields(request, {
           'protocolVersion',
           'operation',
@@ -59,7 +60,7 @@ Future<int> runPrivilegedBackend(
           if (request.containsKey('uiLanguage')) 'uiLanguage',
           if (request.containsKey('includeCopyProgress')) 'includeCopyProgress',
           if (request.containsKey('confirmedPlan')) 'confirmedPlan',
-          if (isFree || isManual || isReplace) 'sourceSnapshot',
+          if (isFree || isManual || isReplace || isShrink) 'sourceSnapshot',
         }) ||
         request['protocolVersion'] is! int ||
         request['protocolVersion'] != 1 ||
@@ -68,6 +69,7 @@ Future<int> runPrivilegedBackend(
           'install-free-space',
           'install-manual',
           'install-replace',
+          'install-shrink',
         ].contains(request['operation']) ||
         (request.containsKey('includeCopyProgress') &&
             request['includeCopyProgress'] != true) ||
@@ -109,7 +111,7 @@ Future<int> runPrivilegedBackend(
         !samePlanValue(freePlan.plan.snapshot.device.json, identity.json)) {
       throw const FormatException('Free-space identity mismatch');
     }
-    final manualPlan = isManual || isReplace
+    final manualPlan = isManual || isReplace || isShrink
         ? ApprovedManualPlan.fromJson({
             'snapshot': request['sourceSnapshot'],
             'approval': request['confirmedPlan'],
@@ -120,13 +122,16 @@ Future<int> runPrivilegedBackend(
       throw const FormatException('Manual identity mismatch');
     }
     // One operation never accepts the other's approval.
-    if (manualPlan != null && (manualPlan.replace != null) != isReplace) {
+    if (manualPlan != null &&
+        ((manualPlan.replace != null) != isReplace ||
+            (manualPlan.shrink != null) != isShrink)) {
       throw const FormatException('Approval does not match the operation');
     }
     final plan =
         !isFree &&
             !isManual &&
             !isReplace &&
+            !isShrink &&
             request.containsKey('confirmedPlan')
         ? ApprovedFullDiskPlan.fromJson(request['confirmedPlan'])
         : null;
@@ -137,7 +142,9 @@ Future<int> runPrivilegedBackend(
     // chroots, boot arguments or environment overrides cross this boundary.
     final state = <String, dynamic>{
       'selectedDisk': identity.path,
-      'partitionMethod': isReplace
+      'partitionMethod': isShrink
+          ? 'shrink'
+          : isReplace
           ? 'replace'
           : isManual
           ? 'manual'
@@ -253,6 +260,7 @@ Future<int> runPrivilegedBackend(
 Duration backendGateTimeout(String operation) => Duration(
   seconds: switch (operation) {
     'install-replace' => 200,
+    'install-shrink' => 200,
     'install-manual' => 45,
     _ => 15,
   },

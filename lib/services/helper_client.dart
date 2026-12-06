@@ -1,10 +1,9 @@
-import '../models/ntfs_shrink_assessment.dart';
-import '../models/prepared_ntfs_shrink.dart';
-import '../models/ntfs_shrink_installation_plan.dart';
 import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import '../models/replace_candidate.dart';
 import '../models/replace_installation_plan.dart';
+import '../models/shrink_candidate.dart';
+import '../models/shrink_installation_plan.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -62,17 +61,20 @@ class HelperClient {
   HelperClient({
     HelperProcessStarter? start,
     this.readTimeout = const Duration(minutes: 2),
-    this.preparationTimeout = const Duration(minutes: 7),
     this.protocolVersion = 1,
   }) : _start = start ?? _startNative;
   static final instance = HelperClient();
   final HelperProcessStarter _start;
   final int protocolVersion;
-  final Duration readTimeout, preparationTimeout;
+  final Duration readTimeout;
 
   /// validate-replace-plan mounts and reads the replaced partition and the
   /// ESP under its own bounds; it gets its own wait, not [readTimeout].
   static const replaceValidationTimeout = Duration(seconds: 150);
+
+  /// describe-shrink-candidates and validate-shrink-plan inspect and mount
+  /// every NTFS volume, each under its own bound.
+  static const shrinkProbeTimeout = Duration(seconds: 150);
   static const executable = '/usr/bin/pkexec';
   static const arguments = [
     '--disable-internal-agent',
@@ -341,74 +343,76 @@ class HelperClient {
     }
   }
 
-  Future<NtfsShrinkAssessment> assessNtfsShrink({
-    required GptDiskSnapshot snapshot,
-    required int sourceNumber,
-    required int espNumber,
-    required int rootBytes,
-  }) async {
+  /// Read-only, for display: which NTFS partitions could be shrunk and why not.
+  Future<ShrinkCandidates> describeShrinkCandidates(
+    GptDiskSnapshot snapshot,
+  ) async {
     if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
-    try {
-      // A structural check only; the helper must independently inspect NTFS.
-      NtfsShrinkInstallationPlan.build(
-        snapshot: snapshot,
-        sourceNumber: sourceNumber,
-        espNumber: espNumber,
-        rootBytes: rootBytes,
-        minimumFilesystemBytes: 1,
-      );
-    } on FormatException {
-      throw const HelperException('INVALID_REQUEST');
-    }
     final result = await _call({
       'protocolVersion': 2,
-      'operation': 'assess-ntfs-shrink',
+      'operation': 'describe-shrink-candidates',
       'disk': snapshot.device.path,
       'expectedDevice': snapshot.device.expected,
       'tableFingerprint': snapshot.tableFingerprint,
-      'sourceNumber': sourceNumber,
-      'espNumber': espNumber,
-      'rootBytes': rootBytes,
-    });
+    }, readLimit: shrinkProbeTimeout);
     try {
       if (!exactFields(result, {
         'protocolVersion',
         'type',
         'operation',
         'ok',
-        'plan',
-        'inspection',
+        'candidates',
+        'esp',
+        'espReason',
       })) {
-        throw const FormatException('Invalid assessment result');
+        throw const FormatException();
       }
-      return NtfsShrinkAssessment.fromJson(
-        {'plan': result['plan'], 'inspection': result['inspection']},
-        snapshot: snapshot,
-        sourceNumber: sourceNumber,
-        espNumber: espNumber,
-        rootBytes: rootBytes,
+      return ShrinkCandidates.fromJson(
+        result['candidates'],
+        result['esp'],
+        result['espReason'],
+        snapshot,
       );
     } on FormatException {
       throw const HelperException('PROTOCOL_ERROR');
     }
   }
 
-  Future<PreparedNtfsShrink> prepareNtfsShrink(
-    NtfsShrinkAssessment assessment,
-  ) async {
-    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
-    final plan = assessment.plan;
+  /// The helper builds the plan for [candidate] with [roBytes] for Ro-ASD from
+  /// fresh evidence; the answer is believed only if it is the canonical plan
+  /// for that very partition, volume state and size.
+  Future<ShrinkInstallationPlan> validateShrinkPlan(
+    GptDiskSnapshot snapshot,
+    ShrinkCandidate candidate,
+    int roBytes, {
+    required String systemsFingerprint,
+  }) async {
+    final partition = snapshot.partitions
+        .where((p) => p.number == candidate.number)
+        .firstOrNull;
+    final fingerprint = candidate.inspectionFingerprint;
+    if (protocolVersion != 2 ||
+        partition == null ||
+        fingerprint == null ||
+        !candidate.selectable ||
+        roBytes != clampRoBytes(candidate, roBytes) ||
+        !DetectedSystems.validFingerprint(systemsFingerprint)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
     final result = await _call({
       'protocolVersion': 2,
-      'operation': 'prepare-ntfs-shrink',
-      'disk': plan.snapshot.device.path,
-      'expectedDevice': plan.snapshot.device.expected,
-      'tableFingerprint': plan.snapshot.tableFingerprint,
-      'sourceNumber': plan.source.number,
-      'espNumber': plan.esp.number,
-      'rootBytes': plan.rootBytes,
-      'inspectionFingerprint': assessment.inspectionFingerprint,
-    }, readLimit: preparationTimeout);
+      'operation': 'validate-shrink-plan',
+      'disk': snapshot.device.path,
+      'expectedDevice': snapshot.device.expected,
+      'tableFingerprint': snapshot.tableFingerprint,
+      'systemsFingerprint': systemsFingerprint,
+      'shrink': {
+        'number': candidate.number,
+        'roBytes': roBytes,
+        'partitionGuid': partition.partitionGuid,
+        'inspectionFingerprint': fingerprint,
+      },
+    }, readLimit: shrinkProbeTimeout);
     try {
       if (!exactFields(result, {
         'protocolVersion',
@@ -416,16 +420,23 @@ class HelperClient {
         'operation',
         'ok',
         'plan',
-        'inspection',
-        'preparation',
       })) {
-        throw const FormatException('Invalid preparation response');
+        throw const FormatException();
       }
-      return PreparedNtfsShrink.fromJson({
-        'plan': result['plan'],
-        'inspection': result['inspection'],
-        'preparation': result['preparation'],
-      }, expected: assessment);
+      final plan = ShrinkInstallationPlan.fromHelper(result['plan'], snapshot);
+      final shrunk = plan.shrunk;
+      if (shrunk.number != candidate.number ||
+          shrunk.partitionGuid != partition.partitionGuid ||
+          shrunk.inspectionFingerprint != fingerprint ||
+          shrunk.roBytes != roBytes ||
+          shrunk.resume != candidate.resumable ||
+          // A resumed volume's tail is the one the row announced.
+          (shrunk.resume &&
+              candidate.sizeBytes - shrunk.targetBytes !=
+                  candidate.roMinBytes)) {
+        throw const FormatException('Plan is for another partition');
+      }
+      return plan;
     } on FormatException {
       throw const HelperException('PROTOCOL_ERROR');
     }
@@ -489,6 +500,47 @@ class HelperClient {
       {
         'protocolVersion': 2,
         'operation': 'install-replace',
+        'disk': plan.snapshot.device.path,
+        'expectedDevice': plan.snapshot.device.expected,
+        'confirmDestructive': true,
+        'confirmedPlan': plan.json,
+        'confirmedSystemsFingerprint': systemsFingerprint,
+        'uiLanguage': ?uiLanguage,
+        if (onCopyProgress != null) 'includeCopyProgress': true,
+      },
+      onProgress: onProgress,
+      onCopyProgress: onCopyProgress,
+      onReport: onReport,
+    );
+    if (!exactFields(result, {
+          'protocolVersion',
+          'type',
+          'operation',
+          'ok',
+          'installed',
+        }) ||
+        result['installed'] != true) {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
+  Future<void> installShrink(
+    ShrinkInstallationPlan plan,
+    void Function(double, String) onProgress, {
+    String? uiLanguage,
+    void Function(CopyProgress)? onCopyProgress,
+    void Function(SessionReport?, String)? onReport,
+    required String systemsFingerprint,
+  }) async {
+    if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        uiLanguage != null && !installerUiLanguages.contains(uiLanguage)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call(
+      {
+        'protocolVersion': 2,
+        'operation': 'install-shrink',
         'disk': plan.snapshot.device.path,
         'expectedDevice': plan.snapshot.device.expected,
         'confirmDestructive': true,
@@ -617,6 +669,7 @@ class HelperClient {
       'install-free-space',
       'install-manual',
       'install-replace',
+      'install-shrink',
     ].contains(request['operation']);
     var reportSeen = false;
     var currentStage = 0;

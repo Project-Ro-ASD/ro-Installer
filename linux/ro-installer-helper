@@ -43,9 +43,10 @@ STAGE_KEYS = (
     "install_stage_post_validation", "install_stage_cleanup",
 )
 OPERATIONS = frozenset({"audit-live", "probe-disk", "install-full-disk"})
-V2_READ_OPERATIONS = frozenset({'probe-systems','probe-free-space','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink','describe-replace-candidates','validate-replace-plan'})
-V2_INSTALL_OPERATIONS = frozenset({'install-free-space','install-manual','install-replace'})
-INSTALL_OPERATIONS = ('install-full-disk','install-free-space','install-manual','install-replace')
+V2_READ_OPERATIONS = frozenset({'probe-systems','probe-free-space','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','describe-replace-candidates','validate-replace-plan',
+                                'describe-shrink-candidates','validate-shrink-plan'})
+V2_INSTALL_OPERATIONS = frozenset({'install-free-space','install-manual','install-replace','install-shrink'})
+INSTALL_OPERATIONS = ('install-full-disk','install-free-space','install-manual','install-replace','install-shrink')
 GPT_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_gpt.py','--probe')
 MANUAL_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py')
 SYSTEMS_ARGV = ('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_systems.py','--probe')
@@ -60,11 +61,18 @@ REPLACE_REASONS = frozenset({'esp','msr','recovery','required','busy','live','en
 REPLACE_FILESYSTEMS = frozenset({'ext4','xfs','btrfs','ntfs','vfat','swap'})
 REPLACE_PLAN_ERRORS = frozenset({'Range too small','No unused GPT slot','Not replaceable type','Ambiguous ESP',
                                  'Insufficient ESP space','Replaced partition missing','Manual inventory exceeds probe limit'})
+SHRINK_ROW_KEYS = frozenset({'number','sizeBytes','label','usedBytes','system','shrinkable','reason','state','minimumBytes',
+                             'keepFloorBytes','roMinBytes','roMaxBytes','roDefaultBytes','inspectionFingerprint'})
+SHRINK_REASONS = frozenset({'bitlocker','hibernated','dirty','unreadable','busy','live','too_small','no_slot','two_esps'})
+NTFS_REFUSALS = frozenset({'hibernated','dirty','unreadable'})
+# Constant shrink_plan texts a user may see; anything else is 'Invalid shrink allocation.'
+SHRINK_PLAN_ERRORS = frozenset({'Range too small','No unused GPT slot','Ambiguous ESP','ESP not on this disk','Insufficient ESP space',
+                                'Shrunk partition missing','Not NTFS','Below keep floor','Resumable volume mismatch','Invalid shrink facts',
+                                'Invalid keep floor','Invalid shrink target','Manual inventory exceeds probe limit'})
+PARTITION_NODE = re.compile('/dev/[A-Za-z0-9_-]{1,128}')
 LEFTOVER_ACTIONS = frozenset({'delete','hide','keep'})
 MAX_LEFTOVERS = 16
 NTFS_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--check-fd')
-NTFS_PREPARE_ARGV = (*NTFS_ARGV[:-1], '--prepare-fd')
-NTFS_PREPARE_TIMEOUT = 370
 NTFS_TIMEOUT = 100
 GPT_TIMEOUT = 30
 INSTALLER_UI_LANGUAGES = frozenset({
@@ -80,7 +88,7 @@ EXIT_CODES = {
     "INVALID_REQUEST": 2, "REQUEST_TOO_LARGE": 2, "REQUEST_TIMEOUT": 2,
     "ROOT_REQUIRED": 3, "DEVICE_NOT_FOUND": 4, "NOT_BLOCK_DEVICE": 4,
     "UNSAFE_DEVICE": 4, "AMBIGUOUS_TOPOLOGY": 4, "DEVICE_CHANGED": 4,
-    "UNSUPPORTED_PLATFORM": 4, "NTFS_TOOLS_UNSUPPORTED": 4, "BUSY": 5, "UNSAFE_LOCK": 5,
+    "UNSUPPORTED_PLATFORM": 4, "BUSY": 5, "UNSAFE_LOCK": 5,
     "SYSTEM_ERROR": 7, "INSTALL_FAILED": 8, "BACKEND_ERROR": 9,
 }
 
@@ -131,12 +139,11 @@ class Request:
     selected_extent: dict | None = None
     source_snapshot: dict | None = None
     manual_choices: dict | None = None
-    ntfs_choices: dict | None = None
-    inspection_fingerprint: str | None = None
     systems_fingerprint: str | None = None
     retained_systems: list | None = None
     boot_menu: str | None = None
     replace_choices: dict | None = None
+    shrink_choices: dict | None = None
 
 
 def full_disk_plan(device):
@@ -164,6 +171,17 @@ def replace_identity(value):
     gpt_module().integer(value['number'], 1, 4096); gpt_module().guid(value['partitionGuid'])
     if value['fsUuid'] is not None and (not isinstance(value['fsUuid'], str) or not FS_UUID.fullmatch(value['fsUuid'])):
         raise ValueError('Invalid replaced file system')
+    return dict(value)
+
+
+def shrink_identity(value):
+    """The NTFS partition the user picked, the Ro-ASD size and the facts it was shown with."""
+    if not isinstance(value, dict) or set(value) != {'number','roBytes','partitionGuid','inspectionFingerprint'}:
+        raise ValueError('Invalid shrunk partition')
+    gpt_module().integer(value['number'], 1, 4096); gpt_module().integer(value['roBytes'], 1, gpt_module().MAX_BYTES)
+    gpt_module().guid(value['partitionGuid'])
+    if not isinstance(value['inspectionFingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', value['inspectionFingerprint']):
+        raise ValueError('Invalid NTFS fingerprint')
     return dict(value)
 
 
@@ -230,9 +248,10 @@ def parse_request(raw, version=1):
         allowed.update({'expectedDevice','tableFingerprint'})
     if operation == 'validate-replace-plan':
         allowed.update({'expectedDevice','tableFingerprint','systemsFingerprint','replace'})
-    if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
-        allowed.update({'expectedDevice','tableFingerprint','sourceNumber','espNumber','rootBytes'})
-    if operation == 'prepare-ntfs-shrink':allowed.add('inspectionFingerprint')
+    if operation == 'describe-shrink-candidates':
+        allowed.update({'expectedDevice','tableFingerprint'})
+    if operation == 'validate-shrink-plan':
+        allowed.update({'expectedDevice','tableFingerprint','systemsFingerprint','shrink'})
     if operation in INSTALL_OPERATIONS:
         allowed.update({"confirmDestructive", "expectedDevice"})
         if operation=='install-full-disk':allowed.update({'partitionMethod','fileSystem'})
@@ -266,8 +285,8 @@ def parse_request(raw, version=1):
         if (data["partitionMethod"] != "full" or data["fileSystem"] != "btrfs"
                 or data["confirmDestructive"] is not True):
             fail("INVALID_REQUEST", "Only explicitly confirmed full/Btrfs installation is supported.")
-    if operation in (*INSTALL_OPERATIONS,'validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink',
-                     'describe-replace-candidates','validate-replace-plan'):
+    if operation in (*INSTALL_OPERATIONS,'validate-free-space-plan','validate-manual-plan','describe-manual-candidates',
+                     'describe-replace-candidates','validate-replace-plan','describe-shrink-candidates','validate-shrink-plan'):
         expected = data["expectedDevice"]
         if (not isinstance(expected, dict)
                 or set(expected) != {"majorMinor", "size", "diskSequence"}
@@ -282,7 +301,13 @@ def parse_request(raw, version=1):
     plan = None
     choices = None
     replace_choices = None
-    if operation=='install-replace':
+    shrink_choices = None
+    if operation=='install-shrink':
+        if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit shrink confirmation required.')
+        plan=data['confirmedPlan']
+        try:shrink_choices=shrink_identity(gpt_module().shrink_intent_choices(plan,{'path':disk,**expected}))
+        except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Invalid shrink plan.')
+    elif operation=='install-replace':
         if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit replace confirmation required.')
         plan=data['confirmedPlan']
         try:replace_choices=replace_confirmation(plan,{'path':disk,**expected})
@@ -333,34 +358,22 @@ def parse_request(raw, version=1):
                 raise ValueError()
         except (ValueError, TypeError, KeyError):
             fail('INVALID_REQUEST', 'Invalid manual role choices.')
-    if operation in ('describe-manual-candidates','describe-replace-candidates','validate-replace-plan'):
+    if operation in ('describe-manual-candidates','describe-replace-candidates','validate-replace-plan',
+                     'describe-shrink-candidates','validate-shrink-plan'):
         fingerprint = data['tableFingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
             fail('INVALID_REQUEST', 'Invalid source fingerprint.')
-    if operation == 'validate-replace-plan':
+    if operation in ('validate-replace-plan','validate-shrink-plan'):
         systems_fingerprint = data['systemsFingerprint']
         if not isinstance(systems_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', systems_fingerprint):
             fail('INVALID_REQUEST', 'Invalid detected systems confirmation.')
+    if operation == 'validate-replace-plan':
         try:replace_choices = replace_identity(data['replace'])
         except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid replaced partition.')
-    ntfs_choices = observed_fingerprint = None
-    if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
-        fingerprint = data['tableFingerprint']
-        if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
-            fail('INVALID_REQUEST', 'Invalid source fingerprint.')
-        try:
-            ntfs_choices = {
-                'sourceNumber': gpt_module().integer(data['sourceNumber'], 1, 4096),
-                'espNumber': gpt_module().integer(data['espNumber'], 1, 4096),
-                'rootBytes': gpt_module().integer(data['rootBytes'], 40 * 1024**3, 9007199254740991),
-            }
-        except (ValueError, TypeError, KeyError):
-            fail('INVALID_REQUEST', 'Invalid NTFS geometry selection.')
-    if operation == 'prepare-ntfs-shrink':
-        observed_fingerprint = data['inspectionFingerprint']
-        if not isinstance(observed_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', observed_fingerprint):
-            fail('INVALID_REQUEST','Invalid NTFS inspection fingerprint.')
-    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, ntfs_choices=ntfs_choices, inspection_fingerprint=observed_fingerprint, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices)
+    if operation == 'validate-shrink-plan':
+        try:shrink_choices = shrink_identity(data['shrink'])
+        except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid shrunk partition.')
+    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices, shrink_choices=shrink_choices)
 
 
 def gpt_module():
@@ -372,6 +385,13 @@ def gpt_module():
 
 def manual_module():
     loader = importlib.machinery.SourceFileLoader('ro_helper_manual', str(Path(__file__).with_name('ro_installer_manual.py')))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec); loader.exec_module(module)
+    return module
+
+
+def ntfs_module():
+    loader = importlib.machinery.SourceFileLoader('ro_helper_ntfs', str(Path(__file__).with_name('ro_installer_ntfs.py')))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec); loader.exec_module(module)
     return module
@@ -476,7 +496,8 @@ def systems_scan(system):
 
 def retained_systems(scan, mode, target_disk, plan=None):
     if mode == 'full':return [dict(row) for row in scan['systems'] if row['disk'] != target_disk]
-    if mode in ('free_space', 'manual'):return [dict(row) for row in scan['systems']]
+    # A shrink only adds Ro-ASD's own folder to the ESP: every scanned system stays (Windows included).
+    if mode in ('free_space', 'manual', 'shrink'):return [dict(row) for row in scan['systems']]
     if mode == 'replace':
         # A deleted or hidden folder on the reused ESP never reaches the menu.
         esp = plan['esp']
@@ -606,71 +627,90 @@ def normalize_replace_evidence(value, snapshot, request):
     return json.loads(json.dumps(value))
 
 
-def normalize_ntfs_inspection(value, snapshot, source):
-    fields = {'schemaVersion', 'deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes', 'inspectionFingerprint'}
-    if not isinstance(value, dict) or set(value) != fields or type(value['schemaVersion']) is not int or value['schemaVersion'] != 1:
-        raise ValueError('Invalid NTFS inspection')
-    size = (source['endSector'] - source['startSector'] + 1) * snapshot['logicalSectorBytes']
+def normalize_ntfs_facts(value, snapshot, source):
+    """The --check-fd answer for one partition: its shrink facts, or a known refusal."""
+    if isinstance(value, dict) and set(value) == {'refusal'}:
+        if value['refusal'] not in NTFS_REFUSALS:
+            raise ValueError('Invalid NTFS refusal')
+        return {'refusal': value['refusal']}
     sector = snapshot['logicalSectorBytes']
-    if (type(value['deviceBytes']) is not int or value['deviceBytes'] != size or size > 8 * 1024**4
-            or type(value['clusterBytes']) is not int or not sector <= value['clusterBytes'] <= 65536
-            or value['clusterBytes'] & (value['clusterBytes'] - 1)
-            or type(value['volumeBytes']) is not int or not sector <= value['volumeBytes'] <= size
-            or size - value['volumeBytes'] >= value['clusterBytes']
-            or (value['volumeBytes'] - sector) % value['clusterBytes']
-            or type(value['minimumBytes']) is not int or not 0 < value['minimumBytes'] <= value['volumeBytes']
-            or value['minimumBytes'] % sector
-            or not isinstance(value['inspectionFingerprint'], str)
-            or not re.fullmatch('[0-9a-f]{64}', value['inspectionFingerprint'])):
+    size = (source['endSector'] - source['startSector'] + 1) * sector
+    facts = gpt_module().shrink_facts_for(value, size, sector)
+    if size > 8 * 1024**4 or facts['clusterBytes'] > 65536:
         raise ValueError('Invalid NTFS inspection geometry')
-    return dict(value)
+    return facts
 
 
-def ntfs_module():
-    loader = importlib.machinery.SourceFileLoader('ro_helper_ntfs', str(Path(__file__).with_name('ro_installer_ntfs.py')))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec); loader.exec_module(module)
-    return module
-
-
-def normalize_ntfs_preparation(value, snapshot, source, target, fingerprint):
-    if not isinstance(value, dict) or set(value) != {'inspection','preparation'}:
-        raise ValueError('Invalid NTFS preparation evidence')
-    inspection = normalize_ntfs_inspection(value['inspection'], snapshot, source)
-    prepared = value['preparation']
-    if (not isinstance(prepared, dict) or set(prepared) != {'schemaVersion','deviceBytes','targetBytes',
-            'inspectionFingerprint','toolchain','preparationFingerprint'}
-            or type(prepared['schemaVersion']) is not int or prepared['schemaVersion'] != 1
-            or type(prepared['deviceBytes']) is not int or prepared['deviceBytes'] != inspection['deviceBytes']
-            or type(prepared['targetBytes']) is not int or prepared['targetBytes'] != target
-            or type(target) is not int or target % 1048576 or not 40*1024**3 <= target < inspection['deviceBytes']
-            or target < inspection['minimumBytes'] + 1024**3
-            or inspection['inspectionFingerprint'] != fingerprint or prepared['inspectionFingerprint'] != fingerprint
-            or not isinstance(prepared['preparationFingerprint'], str)
-            or not re.fullmatch('[0-9a-f]{64}', prepared['preparationFingerprint'])):
-        raise ValueError('NTFS preparation does not bind the source and target')
-    tools = prepared['toolchain']
-    if (not isinstance(tools, dict) or set(tools) != {'version','epoch','release','arch'}
-            or type(tools['epoch']) is not int):
-        raise ValueError('Invalid NTFS toolchain evidence')
-    version = f"ntfsresize v{tools['version']} (libntfs-3g)\n".encode()
-    packages = ''.join(f"{name}|{tools['epoch']}|{tools['version']}|{tools['release']}|{tools['arch']}\n"
-                       for name in ('ntfsprogs','ntfs-3g-libs')).encode()
-    if not same_plan_value(ntfs_module().qualify_resize_toolchain(version, packages), tools):
-        raise ValueError('Noncanonical NTFS toolchain evidence')
-    return {'inspection':inspection, 'preparation':{**prepared, 'toolchain':dict(tools)}}
-
-
-def normalize_ntfs_prepared_plan(value, proposal, fingerprint):
-    if not isinstance(value, dict) or set(value) != {'plan','inspection','preparation'}:
-        raise ValueError('Invalid NTFS prepared plan')
+def shrink_sources(snapshot):
+    """Partitions an NTFS shrink may start from: basic data entries without the platform-required bit."""
     module = gpt_module()
-    preliminary = module.ntfs_shrink_plan({**proposal,'minimumFilesystemBytes':1})
-    evidence = normalize_ntfs_preparation({'inspection':value['inspection'],'preparation':value['preparation']},
-        proposal['snapshot'], preliminary['source'], preliminary['source']['retainedBytes'], fingerprint)
-    computed = module.ntfs_shrink_plan({**proposal,'minimumFilesystemBytes':evidence['inspection']['minimumBytes']})
-    if not same_plan_value(value['plan'], computed):raise ValueError('NTFS prepared geometry mismatch')
-    return {'plan':computed, **evidence}
+    return [p for p in sorted(snapshot['partitions'], key=lambda p: p['number'])
+            if p['typeGuid'] == module.BASIC_DATA_TYPE and not int(p['attributesHex'], 16) & 1]
+
+
+def check_shrinkable_row(row, snapshot, facts, esps):
+    """A shrinkable row must be exactly what the plan rules give for the facts the helper measured."""
+    module = gpt_module(); ntfs = ntfs_module(); mib = 1048576
+    if len(esps) > 1 or not isinstance(facts, dict) or 'refusal' in facts:
+        raise ValueError('Shrinkable row without facts')
+    esp = {'number': esps[0]} if esps else None
+    number = row['number']; size = row['sizeBytes']
+    resume = facts['state'] == 'resumable'
+    windows = resume or row['system'] is not None and row['system']['kind'] == 'windows'
+    floor = ntfs.keep_floor(facts['minimumBytes'], windows)
+    if (row['state'] != facts['state'] or row['minimumBytes'] != facts['minimumBytes']
+            or row['inspectionFingerprint'] != facts['inspectionFingerprint'] or row['keepFloorBytes'] != floor):
+        raise ValueError('Shrink row does not match its facts')
+    if resume:
+        tail = size - module.shrink_plan(snapshot, number, 1, facts, floor, esp, True)['shrunk']['targetBytes']
+        if not row['roMinBytes'] == row['roMaxBytes'] == row['roDefaultBytes'] == tail:
+            raise ValueError('Resumable row bounds')
+        return
+    low = module.BOOT_BYTES + module.MIN_ROOT_BYTES + (0 if esp is not None else module.ESP_BYTES)
+    high = (size - floor) // mib * mib
+    default = row['roDefaultBytes']
+    if (row['usedBytes'] is None or row['roMinBytes'] != low or row['roMaxBytes'] != high
+            or default is None or not low <= default <= high or default % mib):
+        raise ValueError('Shrink row bounds')
+    for ro in (low, high):
+        module.shrink_plan(snapshot, number, ro, facts, floor, esp, True)
+
+
+def normalize_shrink_candidates(value, snapshot, facts_by_number):
+    """Worker rows are untrusted: exact shapes, only NTFS-capable entries in slot order,
+    and a shrinkable row only with the facts the helper itself measured."""
+    module = gpt_module(); characters = manual_module().LABEL_CHARACTERS
+    label = re.compile('[' + characters + ']{1,24}'); name = re.compile('[' + characters + ']{1,64}')
+    if not isinstance(value, dict) or set(value) != {'tableFingerprint','candidates'} or not isinstance(value['candidates'], list):
+        raise ValueError('Invalid shrink candidates')
+    sources = {p['number']: p for p in shrink_sources(snapshot)}
+    numbers = [row.get('number') if isinstance(row, dict) else None for row in value['candidates']]
+    if any(type(n) is not int or n not in sources for n in numbers) or numbers != sorted(set(numbers)):
+        raise ValueError('Shrink candidates do not match the table')
+    esps = [p['number'] for p in snapshot['partitions'] if p['typeGuid'] == module.ESP_TYPE]
+    text = lambda item, pattern: item is None or isinstance(item, str) and pattern.fullmatch(item) is not None
+    count = lambda item: item is None or type(item) is int and 0 <= item <= module.MAX_BYTES
+    result = []
+    for row in value['candidates']:
+        if set(row) != SHRINK_ROW_KEYS:
+            raise ValueError('Invalid shrink candidate')
+        part = sources[row['number']]; system = row['system']; reason = row['reason']
+        size = (part['endSector'] - part['startSector'] + 1) * snapshot['logicalSectorBytes']
+        if (type(row['sizeBytes']) is not int or row['sizeBytes'] != size or not text(row['label'], label)
+                or not all(count(row[key]) for key in ('usedBytes','minimumBytes','keepFloorBytes','roMinBytes','roMaxBytes','roDefaultBytes'))
+                or system is not None and (not isinstance(system, dict) or set(system) != {'kind','name'}
+                                           or system['kind'] not in ('windows','linux') or not isinstance(system['name'], str)
+                                           or not name.fullmatch(system['name']))
+                or row['state'] not in (None, 'clean', 'resumable')
+                or row['inspectionFingerprint'] is not None and (not isinstance(row['inspectionFingerprint'], str)
+                                                                 or not re.fullmatch('[0-9a-f]{64}', row['inspectionFingerprint']))
+                or type(row['shrinkable']) is not bool or reason is not None and reason not in SHRINK_REASONS
+                or row['shrinkable'] != (reason is None)):
+            raise ValueError('Invalid shrink candidate')
+        if row['shrinkable']:
+            check_shrinkable_row(row, snapshot, facts_by_number.get(row['number']), esps)
+        result.append(dict(row, system=None if system is None else dict(system)))
+    return result
 
 
 def refuse_live_target(system, disk):
@@ -716,6 +756,11 @@ def replace_esp_choice(snapshot):
 
 def describe_replace(system, device, snapshot):
     rows = replace_rows(system, device, snapshot)
+    return {'candidates':rows, **esp_summary(system, device, snapshot)}
+
+
+def esp_summary(system, device, snapshot):
+    """The disk's only ESP with its measured budget (None when unreadable), or why there is none to reuse."""
     esp, reason = replace_esp_choice(snapshot)
     found = None
     if esp is not None:
@@ -726,7 +771,7 @@ def describe_replace(system, device, snapshot):
         except HelperError as error:
             if error.code == 'DEVICE_CHANGED':raise  # An unreadable ESP only has no budget to show.
         found = {'number':esp['number'],'sizeBytes':(esp['endSector']-esp['startSector']+1)*snapshot['logicalSectorBytes'],'budget':budget}
-    return {'candidates':rows,'esp':found,'espReason':reason}
+    return {'esp':found,'espReason':reason}
 
 
 def replace_plan_for(request, system, device, snapshot, scan):
@@ -800,6 +845,92 @@ def replace_admission(request, system, device, scan, confirmed):
     proof = system.gpt_snapshot(device, layout_slots=gpt_module().replace_slots(plan))
     if not same_plan_value(proof['snapshot'], snapshot):fail('DEVICE_CHANGED', 'GPT changed during replace admission.')
     return snapshot, plan, proof
+
+
+def ntfs_facts(system, snapshot, source):
+    value = system.inspect_ntfs(snapshot, source)
+    try:return normalize_ntfs_facts(value, snapshot, source)
+    except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid NTFS inspection.')
+
+
+def shrink_rows(system, device, snapshot, facts):
+    described = system.shrink_candidates(device, facts)
+    try:
+        if not isinstance(described, dict) or set(described) != {'tableFingerprint','candidates'}:raise ValueError()
+        changed = described['tableFingerprint'] != snapshot['tableFingerprint']
+        rows = None if changed else normalize_shrink_candidates(described, snapshot, facts)
+    except (ValueError, TypeError, KeyError):
+        fail('AMBIGUOUS_TOPOLOGY', 'Invalid shrink candidates.')
+    if changed:fail('DEVICE_CHANGED', 'Partition table changed during candidate probe.')
+    return rows
+
+
+def describe_shrink(system, device, snapshot):
+    """Facts for every NTFS-capable entry (root, held descriptor), then the read-only row probe."""
+    facts = {}
+    for part in shrink_sources(snapshot):
+        try:facts[part['number']] = ntfs_facts(system, snapshot, part)
+        except HelperError as error:
+            # One partition that cannot be inspected (busy, not NTFS-readable) shows as such; the rest stay.
+            if error.code not in ('AMBIGUOUS_TOPOLOGY', 'SYSTEM_ERROR'):raise
+    rows = shrink_rows(system, device, snapshot, facts)
+    return {'candidates':rows, **esp_summary(system, device, snapshot)}
+
+
+def shrink_plan_for(request, system, device, snapshot):
+    """The validated shrink plan from fresh facts and a fresh row; every input is re-read here."""
+    gpt = gpt_module(); wanted = request.shrink_choices; number = wanted['number']
+    part = next((item for item in shrink_sources(snapshot) if item['number'] == number), None)
+    if part is None:fail('INVALID_REQUEST', 'Partition is not shrinkable.')
+    if part['partitionGuid'] != wanted['partitionGuid']:fail('DEVICE_CHANGED', 'Shrunk partition changed since selection.')
+    esp, reason = replace_esp_choice(snapshot)
+    if reason is not None:fail('INVALID_REQUEST', 'Ambiguous ESP')
+    facts = ntfs_facts(system, snapshot, part)
+    if 'refusal' in facts:fail('INVALID_REQUEST', 'Partition is not shrinkable.')
+    if facts['inspectionFingerprint'] != wanted['inspectionFingerprint']:
+        fail('DEVICE_CHANGED', 'NTFS volume changed since selection.')
+    row = next((item for item in shrink_rows(system, device, snapshot, {number: facts}) if item['number'] == number), None)
+    if row is None or not row['shrinkable']:fail('INVALID_REQUEST', 'Partition is not shrinkable.')
+    space = True
+    if esp is not None:
+        budget = replace_evidence(system, device, snapshot, {'replaced':None,'esp':esp['number'],'directories':[]})['esp']
+        space = budget['availableBytes'] >= budget['requiredBytes']
+    try:
+        return gpt.shrink_plan(snapshot, number, wanted['roBytes'], facts, row['keepFloorBytes'],
+                               None if esp is None else {'number':esp['number']}, space)
+    except ValueError as error:
+        fail('INVALID_REQUEST', str(error) if str(error) in SHRINK_PLAN_ERRORS else 'Invalid shrink allocation.')
+    except (TypeError, KeyError):
+        fail('INVALID_REQUEST', 'Invalid shrink allocation.')
+
+
+def shrink_admission(request, system, device, confirmed):
+    """Fresh table, facts, plan and layout proof under the lease; the plan must be the confirmed one.
+    A volume shrunk since confirmation (resume: True) is a different plan: DEVICE_CHANGED."""
+    snapshot = system.gpt_snapshot(device)
+    try:snapshot = gpt_module().normalize_snapshot(snapshot, device.public())
+    except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid GPT snapshot.')
+    plan = shrink_plan_for(request, system, device, snapshot)
+    if not same_plan_value(plan, confirmed):fail('DEVICE_CHANGED', 'Shrink plan changed since confirmation.')
+    number = plan['shrunk']['number']
+    proof = system.gpt_snapshot(device, layout_slots=gpt_module().shrink_slots(plan), shrunk=number)
+    if not same_plan_value(proof['snapshot'], snapshot):fail('DEVICE_CHANGED', 'GPT changed during shrink admission.')
+    # The kernel node of N (never a by-* link) for the backend's ntfsresize; no descriptor stays open.
+    try:node = system.partition_node(snapshot, next(p for p in snapshot['partitions'] if p['number'] == number))
+    except (OSError, ValueError, TypeError, KeyError, StopIteration):fail('AMBIGUOUS_TOPOLOGY', 'Shrunk partition node is unresolved.')
+    if not isinstance(node, str) or not PARTITION_NODE.fullmatch(node) or not node.startswith(device.path) or node == device.path:
+        fail('AMBIGUOUS_TOPOLOGY', 'Shrunk partition node is unresolved.')
+    return snapshot, plan, proof, node
+
+
+def allocation_guids(snapshot, intent):
+    used = {p['partitionGuid'] for p in snapshot['partitions']} | {snapshot['diskGuid']}; ids = {}
+    for role in gpt_module().ROLES:
+        if intent[role]['source'] == 'create':
+            value = str(uuid.uuid4())
+            if value in used:fail('SYSTEM_ERROR', 'Partition identity allocation failed.')
+            ids[role] = value; used.add(value)
+    return ids
 
 
 def read_request(fd):
@@ -929,14 +1060,11 @@ class System:
             except subprocess.TimeoutExpired:pass
             process.stdout.close(); process.stderr.close()
 
-    def gpt_snapshot(self, device, preserve_slots=None, manual_roles=None, layout_slots=None, admit_manual=False, ntfs_layout=None, candidates=False):
-        if sum(value is not None for value in (preserve_slots,manual_roles,layout_slots,ntfs_layout)) + candidates > 1:
+    def gpt_snapshot(self, device, preserve_slots=None, manual_roles=None, layout_slots=None, admit_manual=False, candidates=False, shrunk=None):
+        if sum(value is not None for value in (preserve_slots,manual_roles,layout_slots)) + candidates > 1:
             fail('INVALID_REQUEST','Conflicting probe modes.')
-        if ntfs_layout is not None:
-            try:ntfs_layout=gpt_module().normalize_ntfs_layout(ntfs_layout)
-            except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Invalid NTFS preservation slots.')
+        if shrunk is not None and layout_slots is None:fail('INVALID_REQUEST','Conflicting probe modes.')
         gpt_args=(*GPT_ARGV,device.path,json.dumps(device.public(),separators=(',',':')))
-        if ntfs_layout is not None:gpt_args+=('--ntfs-layout',json.dumps(ntfs_layout,separators=(',',':')))
         if preserve_slots is not None:gpt_args+=('--preserve-slots',json.dumps(preserve_slots))
         if manual_roles is not None:
             if preserve_slots is not None:fail('INVALID_REQUEST','Conflicting probe modes.')
@@ -947,6 +1075,7 @@ class System:
         if layout_slots is not None:
             if preserve_slots is not None or manual_roles is not None:fail('INVALID_REQUEST','Conflicting probe modes.')
             gpt_args=(*MANUAL_ARGV,'--layout',device.path,json.dumps(device.public(),separators=(',',':')),json.dumps(layout_slots,separators=(',',':')))
+            if shrunk is not None:gpt_args+=(str(shrunk),)
         if candidates:
             gpt_args=(*MANUAL_ARGV,'--candidates',device.path,json.dumps(device.public(),separators=(',',':')))
         child_env=CHILD_ENV
@@ -979,7 +1108,7 @@ class System:
                     computed=gpt_module().manual_plan(snapshot,manual_roles)
                     if not same_plan_value(computed,value['plan']):raise ValueError()
                     return {'snapshot':snapshot,'plan':computed}
-                if preserve_slots is None and layout_slots is None and ntfs_layout is None:return gpt_module().normalize_snapshot(value,device.public())
+                if preserve_slots is None and layout_slots is None:return gpt_module().normalize_snapshot(value,device.public())
                 if (not isinstance(value,dict) or set(value)!={'snapshot','preservationFingerprint'} or not isinstance(value['preservationFingerprint'],str)
                         or not re.fullmatch('[0-9a-f]{64}',value['preservationFingerprint'])):raise ValueError()
                 return {'snapshot':gpt_module().normalize_snapshot(value['snapshot'],device.public()),'preservationFingerprint':value['preservationFingerprint']}
@@ -1038,6 +1167,14 @@ class System:
     def replace_candidates(self, device):
         public = json.dumps(device.public(), separators=(',',':'))
         return self.replace_worker(('--replace-candidates', device.path, public), manual_module().REPLACE_CANDIDATES_HARD_LIMIT)
+
+    def shrink_candidates(self, device, facts):
+        public = json.dumps(device.public(), separators=(',',':'))
+        encoded = json.dumps({str(number): facts[number] for number in sorted(facts)}, separators=(',',':'))
+        return self.replace_worker(('--shrink-candidates', device.path, public, encoded), manual_module().REPLACE_CANDIDATES_HARD_LIMIT)
+
+    def partition_node(self, snapshot, source):
+        return manual_module().partition_descriptor(snapshot, source)[0]
 
     def replace_evidence(self, device, request):
         public = json.dumps(device.public(), separators=(',',':'))
@@ -1100,10 +1237,7 @@ class System:
     def platform_supported(self):
         return platform.machine() == "x86_64" and Path("/sys/firmware/efi").is_dir()
 
-    def prepare_ntfs(self, snapshot, source, target, fingerprint):
-        return self.inspect_ntfs(snapshot, source, target_bytes=target, inspection_fingerprint=fingerprint)
-
-    def inspect_ntfs(self, snapshot, source, *, target_bytes=None, inspection_fingerprint=None):
+    def inspect_ntfs(self, snapshot, source):
         """Bind the private reader to one observed partition under the lease."""
         worker = manual_module()
         fd = None
@@ -1114,39 +1248,28 @@ class System:
                     or struct.unpack('=I', fcntl.ioctl(fd, 0x1268, bytes(4)))[0] != snapshot['logicalSectorBytes']):
                 raise ValueError('Source partition changed')
             size = (source['endSector'] - source['startSector'] + 1) * snapshot['logicalSectorBytes']
-            value = (self.ntfs_worker(fd, size, snapshot['logicalSectorBytes']) if target_bytes is None else
-                self.ntfs_worker(fd, size, snapshot['logicalSectorBytes'], target_bytes=target_bytes,
-                                 inspection_fingerprint=inspection_fingerprint))
+            value = self.ntfs_worker(fd, size, snapshot['logicalSectorBytes'])
             if (worker.partition_descriptor(snapshot, source, fd) != (path, number)
                     or struct.unpack('=I', fcntl.ioctl(fd, 0x1268, bytes(4)))[0] != snapshot['logicalSectorBytes']):
                 raise ValueError('Source partition changed')
-            return (normalize_ntfs_inspection(value, snapshot, source) if target_bytes is None else
-                normalize_ntfs_preparation(value, snapshot, source, target_bytes, inspection_fingerprint))
+            return normalize_ntfs_facts(value, snapshot, source)
         except (OSError, ValueError, TypeError, KeyError):
             fail('AMBIGUOUS_TOPOLOGY', 'NTFS source could not be safely inspected.')
         finally:
             if fd is not None: os.close(fd)
 
-    def ntfs_worker(self, fd, size, sector, *, target_bytes=None, inspection_fingerprint=None):
+    def ntfs_worker(self, fd, size, sector):
         lease = getattr(self, 'lease_fd', None)
         if type(lease) is not int or lease < 3 or lease == fd or not stat.S_ISREG(os.fstat(lease).st_mode):
             fail('UNSAFE_LOCK', 'NTFS inspection requires the installation lease.')
-        preparing = target_bytes is not None
-        if preparing:
-            if (type(target_bytes) is not int or not 40*1024**3 <= target_bytes < size or target_bytes % 1048576
-                    or not isinstance(inspection_fingerprint,str) or not re.fullmatch('[0-9a-f]{64}',inspection_fingerprint)):
-                fail('INVALID_REQUEST','Invalid exact NTFS preparation target.')
-            ntfs_args = (*NTFS_PREPARE_ARGV,str(fd),str(size),str(sector),str(target_bytes),inspection_fingerprint)
-        else:
-            if inspection_fingerprint is not None:fail('INVALID_REQUEST','Unexpected NTFS fingerprint.')
-            ntfs_args = (*NTFS_ARGV, str(fd), str(size), str(sector))
+        ntfs_args = (*NTFS_ARGV, str(fd), str(size), str(sector))
         process = None
         try:
             process = subprocess.Popen(ntfs_args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 close_fds=True, pass_fds=(fd, lease), env={**CHILD_ENV, 'RO_INSTALLER_LEASE_FD': str(lease)},
                 start_new_session=True)
             streams = [process.stdout, process.stderr]; output = bytearray(); total = 0
-            deadline = time.monotonic() + (NTFS_PREPARE_TIMEOUT if preparing else NTFS_TIMEOUT)
+            deadline = time.monotonic() + NTFS_TIMEOUT
             while streams:
                 remaining = deadline - time.monotonic()
                 ready = select.select(streams, [], [], max(0, remaining))[0]
@@ -1167,12 +1290,6 @@ class System:
                     fail('SYSTEM_ERROR', 'NTFS inspection exceeded its deadline.')
                 time.sleep(0.01)
             if status.si_code != os.CLD_EXITED or status.si_status != 0:
-                if preparing and status.si_code == os.CLD_EXITED and status.si_status == 2:
-                    try:
-                        refusal = json.loads(output,object_pairs_hook=unique_object,parse_constant=lambda _: None)
-                    except (ValueError,TypeError,UnicodeError,HelperError): refusal = None
-                    if same_plan_value(refusal,{'error':'NTFS_TOOLS_UNSUPPORTED'}):
-                        fail('NTFS_TOOLS_UNSUPPORTED','Matching NTFS tools version 2026.9.28 or newer are required.')
                 fail('AMBIGUOUS_TOPOLOGY', 'NTFS metadata could not be verified.')
             try:
                 return json.loads(output, object_pairs_hook=unique_object,
@@ -1505,6 +1622,31 @@ def stop_backend_group(process):
         pass
 
 
+def ntfs_write_running():
+    """The session marks a running NTFS write (ntfsresize) in its directory."""
+    try:return any(Path(LOCK_DIRECTORY).glob('session-*/ntfs-write'))
+    except OSError:return False
+
+
+def stop_authorized_backend(process):
+    """After authorization the session is asked to stop (SIGTERM): it ends the
+    engine, waits for a running NTFS write to finish by itself, sweeps the
+    rest and exits. It is waited for without a deadline; SIGKILL would leave
+    the write unsupervised."""
+    if process.poll() is None:
+        try:os.kill(process.pid, signal.SIGTERM)
+        except ProcessLookupError:pass
+        # Drain (and drop) its output meanwhile, so it never blocks on a pipe.
+        open_streams = [s for s in (process.stdout, process.stderr) if s is not None and not s.closed]
+        while process.poll() is None:
+            ready = select.select(open_streams, [], [], .5)[0] if open_streams else time.sleep(.5)
+            for stream in ready or ():
+                try:data = os.read(stream.fileno(), 65536)
+                except OSError:data = b''
+                if not data:open_streams.remove(stream)
+        process.wait()
+
+
 def backend_payload(request, confirmed):
     payload={"protocolVersion":1,"operation":request.operation,"disk":confirmed.path,"expectedDevice":request.expected_device}
     if request.ui_language is not None:payload['uiLanguage']=request.ui_language
@@ -1541,15 +1683,27 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     copy_bytes = 0
     current_stage = 0
     failure = None
+    # Sticky: once the session marked an NTFS write during this run, stopping
+    # is SIGTERM-and-wait (the write is never killed). Runs that never wrote
+    # NTFS (full, free-space, manual, replace, shrink before the write) keep
+    # the plain group SIGKILL, so a D-state child cannot hang the GUI.
+    write_seen = False
     streams = [process.stdout, process.stderr]
     pending = bytearray()
     total = stderr_bytes = messages = 0
-    deadline = time.monotonic() + BACKEND_TIMEOUT
+    deadline = last = time.monotonic()
+    deadline += BACKEND_TIMEOUT
     try:
         process.stdin.write(encoded)
         process.stdin.flush()
         while streams:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            # The watchdog pauses while the session reports an NTFS write.
+            if authorized and ntfs_write_running():
+                write_seen = True
+                deadline += now - last
+            last = now
+            remaining = deadline - now
             ready = select.select(streams, [], [], max(0, min(remaining, 1)))[0]
             if remaining <= 0:
                 failure = HelperError("BACKEND_ERROR", "Privileged backend exceeded the installation deadline.")
@@ -1610,6 +1764,15 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                                 if (not same_plan_value(snapshot,request.source_snapshot)
                                         or proof['preservationFingerprint']!=approval['preservationFingerprint']):
                                     fail('DEVICE_CHANGED','Replace plan changed before mutation.')
+                            elif request.operation=='install-shrink':
+                                approval=request.confirmed_plan
+                                refuse_live_target(system,request.disk)
+                                scan=admitted_systems(request,system)
+                                snapshot,_,proof,node=shrink_admission(request,system,confirmed,approval['intent'])
+                                if (not same_plan_value(snapshot,request.source_snapshot)
+                                        or proof['preservationFingerprint']!=approval['preservationFingerprint']
+                                        or node!=approval['shrinkDevice']):
+                                    fail('DEVICE_CHANGED','Shrink plan changed before mutation.')
                             elif request.operation=='install-free-space':
                                 approval=request.confirmed_plan;intent=approval['intent'];slots=[intent[role]['number'] for role in gpt_module().ROLES]
                                 fresh=system.gpt_snapshot(confirmed,preserve_slots=slots)
@@ -1645,8 +1808,11 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
             # drain without forwarding and retain the lock until engine exit.
             if failure is not None and not authorized:
                 break
-        if failure is not None and not authorized or time.monotonic() >= deadline:
+        if failure is not None and not authorized:
             stop_backend_group(process)
+        elif time.monotonic() >= deadline:
+            write_seen = write_seen or authorized and ntfs_write_running()
+            stop_authorized_backend(process) if write_seen else stop_backend_group(process)
         status = process.wait(timeout=max(1, deadline - time.monotonic()))
         if failure is not None:
             raise failure
@@ -1660,6 +1826,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     finally:
         # A crashed engine must not leave a formatting/copy grandchild running
         # after the installation lock is released. Success has no live children.
+        if authorized and (write_seen or ntfs_write_running()):stop_authorized_backend(process)
         stop_backend_group(process)
         process.wait()
         for stream in (process.stdin, process.stdout, process.stderr):
@@ -1684,9 +1851,9 @@ def handle(request, system, emit=lambda _: None):
             try:
                 if request.operation=='probe-systems':return systems_scan(system)
                 scan=None
-                if request.operation in ('describe-replace-candidates','validate-replace-plan'):
+                if request.operation in ('describe-replace-candidates','validate-replace-plan','describe-shrink-candidates','validate-shrink-plan'):
                     refuse_live_target(system,request.disk)
-                    if request.operation=='validate-replace-plan':scan=admitted_systems(request,system)
+                    if request.operation in ('validate-replace-plan','validate-shrink-plan'):scan=admitted_systems(request,system)
                 before=validate_device(system,request.disk)
                 if request.expected_device is not None and before.public()!={'path':request.disk,**request.expected_device}:
                     fail('DEVICE_CHANGED','Target no longer matches the selected device.')
@@ -1696,10 +1863,14 @@ def handle(request, system, emit=lambda _: None):
                 except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid GPT snapshot.')
                 if request.operation=='probe-free-space':return {'snapshot':snapshot}
                 if snapshot['tableFingerprint']!=request.table_fingerprint:fail('DEVICE_CHANGED','Partition table changed since selection.')
-                if request.operation in ('describe-replace-candidates','validate-replace-plan'):
-                    if request.operation=='describe-replace-candidates':
-                        result=describe_replace(system,before,snapshot)
+                if request.operation in ('describe-replace-candidates','validate-replace-plan','describe-shrink-candidates','validate-shrink-plan'):
+                    if request.operation in ('describe-replace-candidates','describe-shrink-candidates'):
+                        describe=describe_replace if request.operation=='describe-replace-candidates' else describe_shrink
+                        result=describe(system,before,snapshot)
                         message='Candidate description exceeds the protocol limit.'
+                    elif request.operation=='validate-shrink-plan':
+                        result={'plan':shrink_plan_for(request,system,before,snapshot)}
+                        message='Shrink plan exceeds the protocol limit.'
                     else:
                         result={'plan':replace_plan_for(request,system,before,snapshot,scan)}
                         message='Replace plan exceeds the protocol limit.'
@@ -1717,36 +1888,6 @@ def handle(request, system, emit=lambda _: None):
                     except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid candidate description.')
                     if changed or validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during candidate probe.')
                     return {'candidates':rows}
-                if request.operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
-                    proposal = {'schemaVersion': 1, 'snapshot': snapshot, **request.ntfs_choices}
-                    try:
-                        # Structural rejection before expensive filesystem inspection.
-                        preliminary = gpt_module().ntfs_shrink_plan({**proposal, 'minimumFilesystemBytes': 1})
-                    except (ValueError, TypeError, KeyError):
-                        fail('INVALID_REQUEST', 'Unsupported NTFS shrink geometry.')
-                    preparation = None
-                    if request.operation == 'prepare-ntfs-shrink':
-                        preparation = system.prepare_ntfs(snapshot, preliminary['source'],
-                            preliminary['source']['retainedBytes'], request.inspection_fingerprint)
-                        try:
-                            preparation = normalize_ntfs_preparation(preparation, snapshot, preliminary['source'],
-                                preliminary['source']['retainedBytes'], request.inspection_fingerprint)
-                        except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid NTFS target preparation evidence.')
-                        inspection = preparation['inspection']
-                    else: inspection = system.inspect_ntfs(snapshot, preliminary['source'])
-                    try:
-                        inspection = normalize_ntfs_inspection(inspection, snapshot, preliminary['source'])
-                        computed = gpt_module().ntfs_shrink_plan({**proposal, 'minimumFilesystemBytes': inspection['minimumBytes']})
-                    except (ValueError, TypeError, KeyError):
-                        fail('AMBIGUOUS_TOPOLOGY', 'NTFS source has insufficient verified capacity.')
-                    fresh = system.gpt_snapshot(before)
-                    if not same_plan_value(snapshot, fresh) or validate_device(system, request.disk) != before:
-                        fail('DEVICE_CHANGED', 'Device changed during NTFS assessment.')
-                    if preparation is not None:
-                        try:return normalize_ntfs_prepared_plan({'plan':computed,'inspection':inspection,
-                            'preparation':preparation['preparation']}, proposal, request.inspection_fingerprint)
-                        except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid prepared NTFS plan.')
-                    return {'plan': computed, 'inspection': inspection}
                 if request.operation == 'validate-manual-plan':
                     esp=request.manual_choices['esp']
                     if esp['source']=='existing' and esp['formatOnInstall'] is True:
@@ -1812,6 +1953,23 @@ def handle(request, system, emit=lambda _: None):
                 effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during replace admission.')
                 return run_backend(bind_retained(effective,scan,'replace'),before,system,emit,lock_fd=lock.fd)
+            finally:del system.lease_fd
+    if request.operation=='install-shrink':
+        if request.protocol_version!=2:fail('INVALID_REQUEST','Shrink installation requires helper v2.')
+        if not system.platform_supported():fail('UNSUPPORTED_PLATFORM','Installation requires x86_64 UEFI.')
+        with InstallerLock() as lock:
+            system.lease_fd=lock.fd
+            try:
+                refuse_live_target(system,request.disk)
+                scan=admitted_systems(request,system)
+                before=validate_device(system,request.disk)
+                if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
+                initial,intent,proof,node=shrink_admission(request,system,before,request.confirmed_plan)
+                approval={'intent':intent,'allocationGuids':allocation_guids(initial,intent),
+                          'preservationFingerprint':proof['preservationFingerprint'],'shrinkDevice':node}
+                effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
+                if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during shrink admission.')
+                return run_backend(bind_retained(effective,scan,'shrink'),before,system,emit,lock_fd=lock.fd)
             finally:del system.lease_fd
     if request.operation=='install-free-space':
         if request.protocol_version!=2:fail('INVALID_REQUEST','Free-space installation requires helper v2.')
@@ -1898,9 +2056,6 @@ def main():
             nonlocal output_available
             if output_available:
                 output_available=emit_message(message,version,sys.stdout.fileno())
-        if request.operation == 'prepare-ntfs-shrink':
-            def interrupt(*_):raise KeyboardInterrupt()
-            for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,interrupt)
         if request.operation in INSTALL_OPERATIONS:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)

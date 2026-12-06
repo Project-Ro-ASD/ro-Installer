@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -29,9 +30,6 @@ BACKEND = ('/usr/libexec/ro-installer-backend', '--privileged-backend-v1')
 AUTO = ('/usr/bin/ro-installer',)
 SESSION_ENV = 'RO_INSTALLER_SESSION_SOCKET'
 ROOT_ENV = {'PATH':'/usr/sbin:/usr/bin','LC_ALL':'C','HOME':'/root'}
-NTFS_WORKER = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs_transaction.py','--execute')
-NTFS_OPERATION_TIMEOUT = 2 * 60 * 60 + 15 * 60
-NTFS_SESSION_TIMEOUT = 3 * 60 * 60
 AUTO_ENV = ('RO_INSTALLER_AUTO_PROFILE','RO_INSTALLER_VM_TEST_MODE',
             'RO_INSTALLER_EXTRA_KERNEL_ARGS','RO_INSTALLER_AUTO_REBOOT','DISPLAY','WAYLAND_DISPLAY',
             'XAUTHORITY','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS',
@@ -254,13 +252,129 @@ def reap_exited_orphans(exclude=()):
                 except OSError:pass
 
 
+# The one NTFS write: exactly the --shrink CLI the engine asks for. Never a
+# process name: the CLI and everything it starts are tracked by pidfd.
+NTFS_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_ntfs.py', '--shrink')
+
+
+def ntfs_write(command, args):
+    return len(args) == len(NTFS_WRITE) + 2 and (command, *args[:len(NTFS_WRITE) - 1]) == NTFS_WRITE
+
+
+class WriteGuard:
+    """Processes of a running NTFS write (the CLI and its descendants, such as
+    ntfsresize in its own session). No supervisor path signals them: timeouts,
+    engine death and a lost engine socket wait until they end by themselves.
+    While one runs, `marker` exists so the helper pauses its watchdog too."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fds = {}  # pid -> pidfd; a held pidfd never matches a reused PID.
+        self.active = 0
+        self.marker = None
+
+    def _add(self, pid):
+        try:fd = os.pidfd_open(pid)
+        except (ProcessLookupError, OSError):return
+        with self.lock:
+            if pid in self.fds:os.close(fd)
+            else:self.fds[pid] = fd
+
+    def _prune(self):
+        # Select and close under the lock: another thread (wait_engine's
+        # running(), the command thread's protected()/wait_processes()) never
+        # sees a pidfd closed or reused under its own select.
+        with self.lock:
+            if not self.fds:return
+            try:done = select.select(list(self.fds.values()), [], [], 0)[0]
+            except (OSError, ValueError):return
+            for pid, fd in list(self.fds.items()):
+                if fd in done:
+                    del self.fds[pid];os.close(fd)
+
+    def start(self, process):
+        with self.lock:
+            self.active += 1
+            if self.active == 1 and self.marker is not None:
+                try:os.close(os.open(self.marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+                except OSError:pass
+        self._add(process.pid)
+        done = threading.Event()
+        def follow():
+            # Children are recorded while the CLI lives, so an early CLI death
+            # still leaves its ntfsresize protected after reparenting to us.
+            while not done.is_set():
+                for pid in descendants(process.pid):self._add(pid)
+                done.wait(.02)
+        thread = threading.Thread(target=follow, daemon=True)
+        thread.start()
+        return done, thread
+
+    def finish(self, follower):
+        done, thread = follower
+        done.set();thread.join()
+        try:self.wait_processes()
+        finally:
+            with self.lock:
+                self.active -= 1
+                if self.active == 0 and self.marker is not None:
+                    try:os.unlink(self.marker)
+                    except OSError:pass
+
+    def protected(self):
+        self._prune()
+        with self.lock:
+            return set(self.fds)
+
+    def running(self):
+        with self.lock:
+            active = self.active
+        return active > 0 or bool(self.protected())
+
+    def wait_processes(self):
+        """Until every recorded write process has exited. No timeout. The
+        long select runs on private duplicates, so a concurrent _prune closing
+        the originals cannot break it; any select error only means: look again."""
+        while True:
+            self._prune()
+            with self.lock:
+                fds = []
+                try:
+                    for fd in self.fds.values():fds.append(os.dup(fd))
+                except OSError:pass
+                empty = not self.fds
+            try:
+                if empty:return
+                if fds:
+                    try:select.select(fds, [], [], .5)
+                    except (OSError, ValueError):time.sleep(.05)
+                else:time.sleep(.05)
+            finally:
+                for fd in fds:os.close(fd)
+
+    def wait(self):
+        """Until no write command is active and its processes are gone. Never
+        raises: the caller ends the session only after this returns."""
+        while True:
+            try:
+                if not self.running():return
+                self.wait_processes()
+            except Exception:
+                pass
+            time.sleep(.05)
+
+
+WRITES = WriteGuard()
+
+
 def kill_owned_children(exclude=(),reap=True):
     # pidfds avoid signalling a reused PID. Only this supervisor's descendants.
     # reap=False is for the final sweep, which runs while client threads may
     # still hold untracked Popens: it only kills, the later waitpid loop reaps.
+    # A running NTFS write is never signalled (WriteGuard); callers wait first.
     killed=False
     if reap:reap_exited_orphans(exclude)
-    for pid in descendants(os.getpid()) - set(exclude):
+    for pid in descendants(os.getpid()) - set(exclude) - WRITES.protected():
         try:
             fd = os.pidfd_open(pid)
             try:
@@ -326,14 +440,12 @@ class Supervisor:
         self.socket = socket.socket(socket.AF_UNIX)
         self.path = directory + '/commands.sock'
         self.socket.bind(self.path)
+        WRITES.marker = directory + '/ntfs-write'
         self.socket.listen(8)
         self.socket.settimeout(.2)
         self.stop = threading.Event()
         self.threads = []
         self.serial = threading.Lock()
-        self.storage_condition = threading.Condition()
-        self.storage_active = self.storage_failed = self.ntfs_attempted = False
-        self.storage_accepting = True
         self.engine = None
         self.expected = None
         self.system = gate.System()
@@ -410,8 +522,6 @@ class Supervisor:
                     elif op == 'idle' and set(request) == {'op'}:
                         reap_exited_orphans((self.engine.pid,))
                         emit({'idle':descendants(os.getpid()) == {self.engine.pid}})
-                    elif op == 'ntfs-transaction' and set(request) == {'op','approvedPlan'}:
-                        self.ntfs_transaction(request['approvedPlan'], emit)
                     elif op == 'command':
                         self.command(request, emit)
                     else:
@@ -423,111 +533,6 @@ class Supervisor:
                     pass
             finally:
                 stream.close()
-
-    def ntfs_transaction(self, approved_plan, emit):
-        """Drain a dedicated storage worker even if its engine/socket disappears."""
-        spec = importlib.util.spec_from_file_location('ro_session_ntfs',
-            Path(__file__).with_name('ro_installer_ntfs_commit.py'))
-        core = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(core)
-        process, threads, output = None, [], bytearray()
-        errors, cleanup_errors = threading.Event(), threading.Event()
-        result = core.ntfs_unknown_outcome(started=False)
-        measured = time.monotonic()
-        deadline, code, leaked = measured + NTFS_OPERATION_TIMEOUT, -1, False
-        with self.storage_condition:
-            if self.stop.is_set() or not self.storage_accepting or self.ntfs_attempted or self.storage_failed:
-                self.storage_failed = True
-                raise RuntimeError('storage session cannot start')
-            self.ntfs_attempted = self.storage_active = True
-        try:
-            approved = core.gpt.normalize_ntfs_approval(approved_plan)
-            device = approved['proposal']['snapshot']['device']
-            if (self.expected is None or self.expected.public() != device
-                    or self.gate.validate_device(self.system, device['path']) != self.expected):
-                raise RuntimeError('storage target changed')
-            encoded = json.dumps({'namespace':self.namespace,'parentNamespace':self.before,
-                'approvedPlan':approved}, separators=(',',':')).encode()
-            if len(encoded) > 16384: raise RuntimeError('storage frame limit')
-            process = track(subprocess.Popen(NTFS_WORKER, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, close_fds=True, pass_fds=(self.lease,), env=ROOT_ENV,
-                start_new_session=True))
-            def read(pipe, capture):
-                try:
-                    while chunk := os.read(pipe.fileno(), 4096):
-                        if not capture or len(output) + len(chunk) > 8192:
-                            errors.set()  # Drain, never log diagnostics or cancel a writer.
-                        else: output.extend(chunk)
-                except OSError: errors.set()
-                finally:
-                    try: pipe.close()
-                    except OSError: cleanup_errors.set()
-            def write():
-                try:
-                    process.stdin.write(encoded)
-                    process.stdin.flush()
-                except OSError: errors.set()
-                finally:
-                    try: process.stdin.close()
-                    except OSError: cleanup_errors.set()
-            threads = [threading.Thread(target=read,args=(process.stdout,True)),
-                       threading.Thread(target=read,args=(process.stderr,False)),threading.Thread(target=write)]
-            for thread in threads: thread.start()
-        except Exception:
-            errors.set()
-            if process is not None and (len(threads) < 3 or threads[-1].ident is None):
-                # No stdin writer started: EOF lets the fixed worker refuse its
-                # empty/incomplete frame without waiting out the write budget.
-                try: process.stdin.close()
-                except OSError: cleanup_errors.set()
-        finally:
-            if process is not None:
-                try:
-                    interrupted = False
-                    while True:
-                        try:
-                            code = process.wait(timeout=None if interrupted else max(.01, deadline-time.monotonic()))
-                            if interrupted: code = -124
-                            break
-                        except subprocess.TimeoutExpired:
-                            interrupted = True
-                            errors.set()
-                            try: process.kill()
-                            except OSError: cleanup_errors.set()
-                        except OSError:
-                            cleanup_errors.set()
-                            if time.monotonic() >= deadline:
-                                interrupted = True
-                                try: process.kill()
-                                except OSError: pass
-                            time.sleep(.01)
-                    untrack(process)
-                    leaked = kill_owned_children(exclude=(self.engine.pid,))
-                    if leaked: errors.set()
-                    for thread in threads:
-                        if thread.ident is not None: thread.join()
-                    for stream in (process.stdin,process.stdout,process.stderr):
-                        if not stream.closed: stream.close()
-                    if not errors.is_set() and not cleanup_errors.is_set():
-                        value = json.loads(bytes(output).decode('utf-8'),object_pairs_hook=self.gate.unique_object,
-                            parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite terminal')))
-                        result = core.normalize_ntfs_outcome(value, approved, code)
-                    else: result = core.ntfs_unknown_outcome(cleanup_failed=leaked or cleanup_errors.is_set())
-                except Exception:
-                    result = core.ntfs_unknown_outcome(cleanup_failed=leaked or cleanup_errors.is_set())
-            with self.storage_condition:
-                self.storage_failed = self.storage_failed or errors.is_set() or result['status'] != 'success'
-                self.storage_active = False
-                self.storage_condition.notify_all()
-            try: emit({'result':result})
-            except Exception:
-                errors.set()
-                with self.storage_condition: self.storage_failed = True
-            record_event(self.recorder,'command.end',operation='unclassified',
-                status='failed' if self.storage_failed else 'success',
-                duration=min(86400000,max(0,int((time.monotonic()-measured)*1000))),
-                code=code if not errors.is_set() and not cleanup_errors.is_set() else -126,
-                error='COMMAND_FAILED' if self.storage_failed else None)
 
     def command(self, request, emit):
         if set(request) != {'op','command','args','stdin','timeoutMs'}:
@@ -541,6 +546,10 @@ class Supervisor:
         if command in ('mount','umount'):
             if not args:raise RuntimeError('missing mount target')
             verify_mount_target(args[-1])
+        write = ntfs_write(command, args)
+        # The NTFS write runs to completion: no timeout and no stdin, ever.
+        if write and (request['timeoutMs'] is not None or request['stdin'] is not None):
+            raise RuntimeError('NTFS write must run without timeout')
         measured=time.monotonic_ns()
         try:
             process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None else subprocess.DEVNULL,
@@ -550,14 +559,25 @@ class Supervisor:
             record_event(self.recorder,'command.end',operation='unclassified',status='failed',duration=0,code=-1,error='COMMAND_FAILED')
             emit({'started':False,'exitCode':-1})
             return
+        follower = WRITES.start(process) if write else None
         errors = []
         def pump(pipe, name):
+            lost = False
             try:
                 while data := pipe.readline(16384):
-                    emit({'stream':name,'data':data})
+                    if lost:continue
+                    try:emit({'stream':name,'data':data})
+                    except OSError as error:
+                        errors.append(error)
+                        if not write:
+                            process.kill()
+                            return
+                        # The engine is gone, the write is not: keep draining
+                        # so ntfsresize never meets a closed pipe.
+                        lost = True
             except OSError as error:
                 errors.append(error)
-                process.kill()
+                if not write:process.kill()
             finally:
                 pipe.close()
         pumps=[threading.Thread(target=pump,args=(process.stdout,'stdout')),
@@ -573,6 +593,10 @@ class Supervisor:
                 process.kill()
                 process.wait()
                 status=-124
+            if write:
+                # A CLI that died early may leave ntfsresize running.
+                if WRITES.protected():status=-125
+                WRITES.wait_processes()
             if kill_owned_children(exclude=(self.engine.pid,)):
                 status=-125
             for thread in pumps:thread.join()
@@ -585,11 +609,28 @@ class Supervisor:
             emit({'started':True,'exitCode':status})
         finally:
             if process.poll() is None:
-                process.kill()
+                if not write:process.kill()
                 process.wait()
+            if write:WRITES.finish(follower)
             untrack(process)
             kill_owned_children(exclude=(self.engine.pid,))
             for thread in pumps:thread.join()
+
+    def wait_engine(self, terminate):
+        """Engine status, or None on the watchdog or the helper's stop. The
+        watchdog pauses while an NTFS write runs."""
+        deadline = last = time.monotonic()
+        deadline += self.gate.BACKEND_TIMEOUT
+        while not terminate.is_set():
+            now = time.monotonic()
+            try:busy = WRITES.running()
+            except Exception:busy = True  # fail safe: never fire on a write
+            if busy:deadline += now - last
+            last = now
+            if now >= deadline:return None
+            try:return self.engine.wait(timeout=max(.01, min(1, deadline - now)))
+            except subprocess.TimeoutExpired:pass
+        return None
 
     def run(self, argv, env):
         # Starts after namespace/private propagation; no engine-controlled env/argv from GUI.
@@ -598,34 +639,25 @@ class Supervisor:
         record_event(self.recorder,'span.start',operation='engine',duration=0)
         server=threading.Thread(target=self.serve)
         server.start()
-        measured=time.monotonic()
         status,leaked=9,False
+        # The helper stops an authorized install with SIGTERM (never SIGKILL)
+        # so a running NTFS write is waited for before the sweep.
+        terminate=threading.Event()
+        previous=None
+        if threading.current_thread() is threading.main_thread():
+            previous=signal.signal(signal.SIGTERM,lambda *_:terminate.set())
         try:
-            try:
-                status=self.engine.wait(timeout=self.gate.BACKEND_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                with self.storage_condition:
-                    extended=self.ntfs_attempted
-                    if not extended:
-                        self.storage_accepting=False
-                        self.stop.set()
-                if extended:
-                    try: status=self.engine.wait(timeout=max(.01,NTFS_SESSION_TIMEOUT-(time.monotonic()-measured)))
-                    except subprocess.TimeoutExpired:
-                        self.engine.kill();self.engine.wait();status=9
-                else:
-                    self.engine.kill();self.engine.wait();status=9
-            with self.storage_condition:
-                leaked=self.storage_active
-            leaked=leaked or bool(live_descendants(self.serial))
-        finally:
-            with self.storage_condition:
-                self.storage_accepting=False
+            status=self.wait_engine(terminate)
+            if status is None:
                 self.stop.set()
+                self.engine.kill();self.engine.wait();status=9
+            leaked=bool(live_descendants(self.serial))
+        finally:
+            self.stop.set()
             self.socket.close()
             server.join()
-            with self.storage_condition:
-                while self.storage_active: self.storage_condition.wait()
+            # A running NTFS write ends by itself, then the rest is swept.
+            WRITES.wait()
             # No reaping here: client threads may still own untracked Popens.
             # Not taking self.serial avoids waiting on a running command, which
             # this sweep must kill; the waitpid loop below reaps after the join.
@@ -634,7 +666,8 @@ class Supervisor:
             while True:
                 try:os.waitpid(-1,0)
                 except ChildProcessError:break
-        return 9 if leaked or self.storage_failed else status
+            if previous is not None:signal.signal(signal.SIGTERM,previous)
+        return 9 if leaked else status
 
 
 def main():

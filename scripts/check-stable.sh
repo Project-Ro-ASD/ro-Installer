@@ -106,28 +106,6 @@ run_check "read-only scan for other operating systems" \
   python3 -B test/scripts/systems_probe_test.py
 run_check "read-only GPT worker and helper admission" \
   python3 -B test/scripts/gpt_probe_test.py
-run_check "read-only NTFS GPT proof transport, binding and leased child cleanup" \
-  python3 -B test/scripts/ntfs_gpt_probe_test.py
-run_check "restricted NTFS GPT preservation and exact final geometry" \
-  python3 -B test/scripts/ntfs_gpt_preservation_test.py
-run_check "private NTFS GPT commit ordering and partial-failure handling" \
-  python3 -B test/scripts/ntfs_gpt_commit_test.py
-run_check "pure NTFS GPT update patches and independent normal-file parsing" \
-  python3 -B test/scripts/ntfs_gpt_update_plan_test.py
-run_check "private NTFS worker frame, inherited lease and session boundaries" \
-  python3 -B test/scripts/ntfs_private_worker_test.py
-run_check "private NTFS terminal outcome and conservative failure parity" \
-  python3 -B test/scripts/ntfs_outcome_test.py
-run_check "NTFS storage drain after engine or private transport loss" \
-  python3 -B test/scripts/ntfs_session_bridge_test.py
-run_check "NTFS source ownership, kernel reread and refreshed filesystem checks" \
-  python3 -B test/scripts/ntfs_kernel_transition_test.py
-run_check "NTFS preparation/native/post-state/GPT transaction failure boundaries" \
-  python3 -B test/scripts/ntfs_transaction_test.py
-run_check "canonical private NTFS approval and exact created-layout parity" \
-  python3 -B test/scripts/ntfs_approval_test.py
-run_check "cross-language NTFS shrink geometry and free-space preference" \
-  python3 -B test/scripts/ntfs_shrink_plan_test.py
 run_check "manual installation admission and read-only filesystem checks" \
   python3 -B test/scripts/manual_install_test.py
 run_check "identity-bound NTFS assessment and leased child cleanup" \
@@ -136,18 +114,10 @@ run_check "native NTFS MFT mirror mismatch refusal without repair" \
   python3 -B test/scripts/ntfs_mirror_regression_test.py
 run_check "post-resize NTFS boot geometry and read-only allocation checks" \
   python3 -B test/scripts/ntfs_postresize_test.py
-run_check "native NTFS descriptor binding and fail-closed adapter" \
-  python3 -B test/scripts/ntfs_bound_io_test.py
-run_check "private NTFS native writer lifecycle on owned regular fixtures" \
-  python3 -B test/scripts/ntfs_native_runner_test.py
-run_check "qualified NTFS target preparation and read-only dry run" \
-  python3 -B test/scripts/ntfs_target_preparation_test.py
-run_check "read-only NTFS preparation API, DTO parity and graceful cancellation" \
-  python3 -B test/scripts/ntfs_preparation_api_test.py
-run_check "minimal NTFS confirmation and fresh observed intent parity" \
-  python3 -B test/scripts/ntfs_confirmation_test.py
 run_check "read-only NTFS metadata and regular-file integrity" \
   python3 -B test/scripts/ntfs_readonly_test.py
+run_check "NTFS shrink engine: facts, resume, trial, write and floors" \
+  python3 -B test/scripts/ntfs_shrink_engine_test.py
 run_check "bounded EFI source budget and descriptor identity" \
   python3 -B test/scripts/esp_budget_test.py
 run_check "manual partition ownership and variable-slot preservation" \
@@ -158,10 +128,16 @@ run_check "create-only free-space admission and metadata preservation" \
   python3 -B test/scripts/free_space_install_test.py
 run_check "replace-one-partition plan, slots and ESP choice" \
   python3 -B test/scripts/replace_plan_test.py
+run_check "NTFS shrink plan, tail layout, resume and preservation" \
+  python3 -B test/scripts/shrink_plan_test.py
 run_check "replace-one-partition candidates and reasons" \
   python3 -B test/scripts/replace_candidates_test.py
+run_check "NTFS shrink candidates, floors and reasons" \
+  python3 -B test/scripts/shrink_candidates_test.py
 run_check "replace-one-partition helper operations and ESP evidence" \
   python3 -B test/scripts/replace_install_test.py
+run_check "NTFS shrink helper operations, admission and ready gate" \
+  python3 -B test/scripts/shrink_install_test.py
 run_check "P0-04 generated schema is current" \
   python3 scripts/generate-observability-schema.py --check
 

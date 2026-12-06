@@ -69,6 +69,13 @@ probe_device = gpt.probe_device
 manual_plan = gpt.manual_plan
 
 
+def ntfs_module():
+    loaded = importlib.util.spec_from_file_location('ro_manual_ntfs', Path(__file__).with_name('ro_installer_ntfs.py'))
+    module = importlib.util.module_from_spec(loaded)
+    loaded.loader.exec_module(module)
+    return module
+
+
 def systems_module():
     loaded = importlib.util.spec_from_file_location('ro_manual_systems', Path(__file__).with_name('ro_installer_systems.py'))
     module = importlib.util.module_from_spec(loaded)
@@ -611,6 +618,126 @@ def probe_replace_candidates(path, expected):
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
 
 
+SHRINK_ROW_KEYS = ('number', 'sizeBytes', 'label', 'usedBytes', 'system', 'shrinkable', 'reason', 'state', 'minimumBytes',
+                   'keepFloorBytes', 'roMinBytes', 'roMaxBytes', 'roDefaultBytes', 'inspectionFingerprint')
+SHRINK_REFUSALS = {'hibernated', 'dirty', 'unreadable'}
+PLAN_REASONS = {'Range too small': 'too_small', 'No unused GPT slot': 'no_slot', 'Manual inventory exceeds probe limit': 'no_slot'}
+
+
+def shrink_row(part, sector):
+    row = dict.fromkeys(SHRINK_ROW_KEYS)
+    row.update(number=part['number'], sizeBytes=(part['endSector'] - part['startSector'] + 1) * sector, shrinkable=False)
+    return row
+
+
+def shrink_plan_reason(snapshot, number, ro_bytes, facts, floor, esp):
+    """None, or why the plan for this size is refused. The same gpt.shrink_plan the install rebuilds."""
+    if esp == 'two':
+        return 'two_esps', None
+    try:
+        plan = gpt.shrink_plan(snapshot, number, ro_bytes, facts, floor, esp, True)
+    except ValueError as error:
+        return PLAN_REASONS.get(str(error), 'unreadable'), None
+    return None, plan
+
+
+def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ntfs, esp):
+    """Fill `row` for one basic-data partition; returns False when it is not NTFS and must not be listed."""
+    number = part['number']
+    try:
+        path, device = partition_descriptor(snapshot, part)
+    except (OSError, ValueError):
+        row['reason'] = 'unreadable'; return True
+    if device in live:
+        row['reason'] = 'live'; return True
+    try:
+        with opened_partition(snapshot, part) as (_, fd, inherited):
+            signature = {'fileSystem': None, 'fsUuid': None, 'label': None}
+            reason, kind = read_signature(fd, inherited, signature)
+    except OSError as error:
+        row['reason'] = 'busy' if error.errno == errno.EBUSY else 'unreadable'
+        return True
+    except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        row['reason'] = 'unreadable'; return True
+    if kind == 'BitLocker':
+        row['label'] = signature['label']; row['reason'] = 'bitlocker'; return True
+    if kind != 'ntfs':
+        return False
+    row['label'] = signature['label']
+    if reason is not None:
+        row['reason'] = reason; return True
+    given = facts_by_number.get(number)
+    if isinstance(given, dict) and set(given) == {'refusal'} and given['refusal'] in SHRINK_REFUSALS:
+        row['reason'] = given['refusal']; return True
+    sector = snapshot['logicalSectorBytes']
+    try:
+        facts = gpt.shrink_facts_for(given, row['sizeBytes'], sector)
+    except ValueError:
+        row['reason'] = 'unreadable'; return True
+    detail = {'system': None, 'linkedBoot': None, 'usedBytes': None}
+    resume = facts['state'] == 'resumable'
+    if not resume:
+        # A volume we half-shrank is dirty by our own doing and cannot be mounted; everything else is read mounted.
+        reason = mount_and_read(snapshot, part, path, device, 'ntfs', detail, deadline)
+        if reason is not None or detail['usedBytes'] is None:
+            row['reason'] = reason or 'unreadable'; return True
+    windows = resume or (detail['system'] or {}).get('kind') == 'windows'
+    row['system'] = detail['system']; row['usedBytes'] = detail['usedBytes']; row['state'] = facts['state']
+    row['minimumBytes'] = facts['minimumBytes']
+    row['inspectionFingerprint'] = facts['inspectionFingerprint']
+    row['keepFloorBytes'] = floor = ntfs.keep_floor(facts['minimumBytes'], windows)
+    if resume:
+        reason, plan = shrink_plan_reason(snapshot, number, 1, facts, floor, esp)
+        if plan is not None:
+            tail = row['sizeBytes'] - plan['shrunk']['targetBytes']
+            row['roMinBytes'] = row['roMaxBytes'] = row['roDefaultBytes'] = tail
+        row['reason'] = reason
+        return True
+    row['roMinBytes'] = ro_min = gpt.BOOT_BYTES + gpt.MIN_ROOT_BYTES + (0 if esp is not None else gpt.ESP_BYTES)
+    row['roMaxBytes'] = ro_max = max((row['sizeBytes'] - floor) // 1048576 * 1048576, 0)
+    if ro_max < ro_min:
+        row['reason'] = 'too_small'; return True
+    # roMin and roMax are the extremes the install would accept: ask the plan for both.
+    for ro in (ro_min, ro_max):
+        reason, _ = shrink_plan_reason(snapshot, number, ro, facts, floor, esp)
+        if reason is not None:
+            row['reason'] = reason; return True
+    try:
+        row['roDefaultBytes'] = ntfs.ro_default(facts['volumeBytes'], row['usedBytes'], ro_min, ro_max)
+    except ValueError:
+        # One odd partition (used > volume) must not abort the whole probe.
+        row['roDefaultBytes'] = None; row['reason'] = 'unreadable'
+    return True
+
+
+def probe_shrink_candidates(path, expected, facts_by_number):
+    """NTFS partitions with whether (and by how much) they can be shrunk. Reads only; `facts_by_number`
+    is the root helper's ntfs inspection (never gathered here)."""
+    deadline = time.monotonic() + CANDIDATES_TIMEOUT
+    snapshot = probe_device(path, expected)
+    sector = snapshot['logicalSectorBytes']
+    ntfs = ntfs_module()
+    esps = [p['number'] for p in snapshot['partitions'] if p['typeGuid'] == gpt.ESP_TYPE]
+    esp = 'two' if len(esps) > 1 else {'number': esps[0]} if esps else None
+    live = swaps = None
+    rows = []
+    for part in sorted(snapshot['partitions'], key=lambda item: item['number']):
+        if part['typeGuid'] != gpt.BASIC_DATA_TYPE or int(part['attributesHex'], 16) & 1:
+            continue
+        if live is None:
+            live, swaps = live_devices(), swap_devices()
+        row = shrink_row(part, sector)
+        if time.monotonic() > deadline:
+            row['reason'] = 'unreadable'
+        elif not read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ntfs, esp):
+            continue
+        row['shrinkable'] = row['reason'] is None
+        rows.append(row)
+    if probe_device(path, expected) != snapshot:
+        raise ValueError('GPT changed during candidate probe')
+    return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
+
+
 def devices_with(tag, value):
     """Every block device whose `tag` is `value`, probed directly (no blkid cache).
     [] when there is none; None when the search itself failed."""
@@ -765,12 +892,17 @@ def probe_manual(path, expected, choices, *, admission=False):
     return {'snapshot': snapshot, 'plan': plan}
 
 
-def probe_layout(path, expected, slots):
-    if (not isinstance(slots,list) or len(slots)>len(gpt.ROLES)
+def probe_layout(path, expected, slots, *, shrunk=None):
+    """Preservation proof of everything but `slots`; with `shrunk`, that slot (one of
+    them) is masked only in its endSector, so a fourth slot is allowed."""
+    if (shrunk is not None and (type(shrunk) is not int or not 1<=shrunk<=4096)
+            or not isinstance(slots,list) or len(slots)>len(gpt.ROLES)+(shrunk is not None)
             or any(type(n) is not int or not 1<=n<=4096 for n in slots)
-            or len(set(slots))!=len(slots)):
+            or len(set(slots))!=len(slots) or shrunk is not None and shrunk not in slots):
         raise ValueError('Invalid owned GPT slots')
-    return gpt.probe_device(path,expected,preserve_slots=slots)
+    if shrunk is None:
+        return gpt.probe_device(path,expected,preserve_slots=slots)
+    return gpt.probe_device(path,expected,preserve_slots=slots,shrunk=shrunk)
 
 
 def mount_id(fd):
@@ -877,6 +1009,19 @@ def esp_budget(fd, device):
     return {**result, 'availableBytes': available, 'sufficient': available >= result['requiredBytes']}
 
 
+def shrink_facts_argument(raw):
+    """{"<partition number>": facts or {"refusal": ...}} -> {int: value}; anything else is refused."""
+    value = json.loads(raw)
+    if not isinstance(value, dict) or len(value) > 4096:
+        raise ValueError('Invalid facts')
+    result = {}
+    for key, item in value.items():
+        if not re.fullmatch('[1-9][0-9]{0,3}', key) or not isinstance(item, dict):
+            raise ValueError('Invalid facts')
+        result[int(key)] = item
+    return result
+
+
 def main():
     try:
         if os.geteuid() != 0:
@@ -891,12 +1036,18 @@ def main():
             result=probe_candidates(sys.argv[2],json.loads(sys.argv[3]))
         elif len(sys.argv)==4 and sys.argv[1]=='--replace-candidates':
             result=probe_replace_candidates(sys.argv[2],json.loads(sys.argv[3]))
+        elif len(sys.argv)==5 and sys.argv[1]=='--shrink-candidates':
+            result=probe_shrink_candidates(sys.argv[2],json.loads(sys.argv[3]),shrink_facts_argument(sys.argv[4]))
         elif len(sys.argv)==5 and sys.argv[1]=='--replace-evidence':
             result=probe_replace_evidence(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
         elif len(sys.argv)==4 and sys.argv[1]=='--efi-budget':
             result=mounted_esp_budget(sys.argv[2],sys.argv[3])
-        elif len(sys.argv)==5 and sys.argv[1]=='--layout':
-            result=probe_layout(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
+        elif len(sys.argv) in (5,6) and sys.argv[1]=='--layout':
+            shrunk=None
+            if len(sys.argv)==6:
+                if not re.fullmatch('[1-9][0-9]{0,3}',sys.argv[5]) or int(sys.argv[5])>4096:return 2
+                shrunk=int(sys.argv[5])
+            result=probe_layout(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),shrunk=shrunk)
         elif len(sys.argv)==4:
             result=probe_manual(sys.argv[1],json.loads(sys.argv[2]),json.loads(sys.argv[3]))
         else:

@@ -5,7 +5,6 @@ import 'dart:io';
 import '../models/approved_free_space_plan.dart';
 import '../models/approved_manual_plan.dart';
 import 'install_stages/leftover_cleanup.dart';
-import '../models/approved_ntfs_shrink_plan.dart';
 import '../models/standard_storage_layout.dart';
 import 'command_runner.dart';
 import 'session_command_runner.dart';
@@ -114,39 +113,22 @@ class MountRecord {
   }
 }
 
-/// A private tagged owner keeps NTFS and manual approvals distinct while sharing
-/// the same protected ESP mount and cleanup implementation.
+/// A private owner of the approved manual plan whose reused ESP is mounted
+/// read-only for inspection and later protected-mounted.
 final class _EspReuseApproval {
-  const _EspReuseApproval.forManual(ApprovedManualPlan plan)
-    : manual = plan,
-      ntfs = null;
-  const _EspReuseApproval.forNtfs(ApprovedNtfsShrinkPlan plan)
-    : ntfs = plan,
-      manual = null;
-  final ApprovedManualPlan? manual;
-  final ApprovedNtfsShrinkPlan? ntfs;
-  bool get isNtfs => ntfs != null;
-  String get disk =>
-      manual?.plan.snapshot.device.path ?? ntfs!.plan.snapshot.device.path;
-  String get target {
-    if (manual != null) {
-      return manual!.plan.esp.target;
-    }
-    return '$disk${RegExp(r'[0-9]$').hasMatch(disk) ? 'p' : ''}${ntfs!.plan.esp.number}';
-  }
+  const _EspReuseApproval.forManual(ApprovedManualPlan plan) : manual = plan;
+  final ApprovedManualPlan manual;
+  String get disk => manual.plan.snapshot.device.path;
+  String get target => manual.plan.esp.target;
 
   bool matchesManual(ApprovedManualPlan value) =>
-      manual != null && samePlanValue(manual!.json, value.json);
-  bool matchesNtfs(ApprovedNtfsShrinkPlan value) =>
-      ntfs != null && samePlanValue(ntfs!.json, value.json);
+      samePlanValue(manual.json, value.json);
 }
 
 abstract class MountSession {
   /// Selects partitions 1/2/3 of the validated disk. Without this or a bound
   /// layout no target partition can be mounted.
   void useFullDiskLayout();
-  void bindCreatedNtfsLayout(CreatedNtfsLayout layout);
-  Future<bool> inspectNtfsEspReuse(ApprovedNtfsShrinkPlan plan);
   void bindCreatedManualLayout(CreatedManualLayout layout);
   Future<bool> mountReadOnlyEspProbe(ApprovedManualPlan plan);
   Future<bool> inspectEspReuse(ApprovedManualPlan plan);
@@ -198,11 +180,9 @@ class VerifiedMountSession implements MountSession {
   String? _namespace, _disk;
   CreatedFreeSpaceLayout? _freeLayout;
   CreatedManualLayout? _manualLayout;
-  CreatedNtfsLayout? _ntfsLayout;
-  bool _fullDisk = false, _ntfsInspectionStarted = false;
+  bool _fullDisk = false;
   _EspReuseApproval? _espProbe, _espInspected;
-  bool get _reusesEsp =>
-      _manualLayout?.reusesEsp == true || _ntfsLayout != null;
+  bool get _reusesEsp => _manualLayout?.reusesEsp == true;
   bool _espProtected = false, _preparingEsp = false;
   LeftoverCleanup? _leftoverCleanup;
   bool _espSpaceShort = false;
@@ -257,9 +237,6 @@ class VerifiedMountSession implements MountSession {
 
   @override
   Future<void> validateTarget(String disk, {bool commit = false}) async {
-    if (_ntfsInspectionStarted && disk != _disk) {
-      throw StateError('NTFS target cannot change during ownership admission');
-    }
     await assertEmpty();
     final value = await control({
       'op': 'validate-target',
@@ -279,18 +256,13 @@ class VerifiedMountSession implements MountSession {
 
   /// All three are null until a layout is bound.
   String? get _espPart =>
-      _ntfsLayout?.espPath ??
       _manualLayout?.espPath ??
       _freeLayout?.espPath ??
       _fullPart(1);
 
-  /// Also null for the NTFS layout, which has no separate /boot (and no
-  /// install op).
-  String? get _bootPart => _ntfsLayout != null
-      ? null
-      : _manualLayout?.bootPath ?? _freeLayout?.bootPath ?? _fullPart(2);
+  String? get _bootPart =>
+      _manualLayout?.bootPath ?? _freeLayout?.bootPath ?? _fullPart(2);
   String? get _rootPart =>
-      _ntfsLayout?.rootPath ??
       _manualLayout?.rootPath ??
       _freeLayout?.rootPath ??
       _fullPart(3);
@@ -303,7 +275,7 @@ class VerifiedMountSession implements MountSession {
     (m) => m.target == bootTarget && m.type == 'ext4' && m.root == '/',
   );
   bool get _espParentMounted =>
-      _rootMounted && (_ntfsLayout != null || _bootMounted);
+      _rootMounted && _bootMounted;
 
   @override
   void useFullDiskLayout() {
@@ -315,8 +287,6 @@ class VerifiedMountSession implements MountSession {
         _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
-        _ntfsLayout != null ||
-        _ntfsInspectionStarted ||
         _espProbe != null ||
         _espInspected != null) {
       throw StateError('Cannot select the full-disk layout');
@@ -334,8 +304,6 @@ class VerifiedMountSession implements MountSession {
         _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
-        _ntfsLayout != null ||
-        _ntfsInspectionStarted ||
         _espProbe != null ||
         _espInspected != null) {
       throw StateError('Cannot bind an unverified storage layout');
@@ -353,8 +321,6 @@ class VerifiedMountSession implements MountSession {
         _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
-        _ntfsLayout != null ||
-        _ntfsInspectionStarted ||
         _espProbe != null) {
       throw StateError('Cannot bind an unverified manual layout');
     }
@@ -364,24 +330,6 @@ class VerifiedMountSession implements MountSession {
       throw StateError('Reusable ESP preflight is missing or stale');
     }
     _manualLayout = layout;
-  }
-
-  @override
-  void bindCreatedNtfsLayout(CreatedNtfsLayout layout) {
-    if (!_verified ||
-        _attempted ||
-        _unsafe ||
-        _owned.isNotEmpty ||
-        _disk != layout.snapshot.device.path ||
-        _fullDisk ||
-        _freeLayout != null ||
-        _manualLayout != null ||
-        _ntfsLayout != null ||
-        _espProbe != null ||
-        _espInspected?.matchesNtfs(layout.approved) != true) {
-      throw StateError('Missing or stale NTFS ESP ownership');
-    }
-    _ntfsLayout = layout;
   }
 
   Future<bool> _checked(String command, List<String> args) async {
@@ -407,9 +355,6 @@ class VerifiedMountSession implements MountSession {
         _espProbe != null ||
         _manualLayout != null ||
         _freeLayout != null ||
-        _ntfsLayout != null ||
-        (_ntfsInspectionStarted && !plan.isNtfs) ||
-        _espInspected?.isNtfs == true ||
         _disk != plan.disk) {
       return false;
     }
@@ -499,27 +444,6 @@ class VerifiedMountSession implements MountSession {
       return false;
     }
     return _inspectEspReuse(_EspReuseApproval.forManual(plan));
-  }
-
-  @override
-  Future<bool> inspectNtfsEspReuse(ApprovedNtfsShrinkPlan plan) async {
-    if (!_verified ||
-        _attempted ||
-        _unsafe ||
-        _fullDisk ||
-        _ntfsInspectionStarted ||
-        _owned.isNotEmpty ||
-        _disk != plan.plan.snapshot.device.path ||
-        _freeLayout != null ||
-        _manualLayout != null ||
-        _ntfsLayout != null ||
-        _espProbe != null ||
-        _espInspected != null) {
-      return false;
-    }
-    // Failed preflight must never reopen the legacy full-disk mount fallback.
-    _ntfsInspectionStarted = true;
-    return _inspectEspReuse(_EspReuseApproval.forNtfs(plan));
   }
 
   Future<bool> _inspectEspReuse(_EspReuseApproval plan) async {
@@ -816,9 +740,6 @@ class VerifiedMountSession implements MountSession {
         _owned.values.any(
           (m) => m.target == espStageTarget && m.type == 'vfat',
         );
-    if (_ntfsInspectionStarted && _ntfsLayout == null && !probe) {
-      return false; // Never route a pending NTFS approval through full root2.
-    }
     if (!bind &&
         !tmp &&
         !root &&
@@ -1029,11 +950,6 @@ class VerifiedMountSession implements MountSession {
 class SimulatedMountSession implements MountSession {
   @override
   void useFullDiskLayout() {}
-  @override
-  void bindCreatedNtfsLayout(CreatedNtfsLayout layout) =>
-      throw StateError('NTFS targets require verified storage ownership');
-  @override
-  Future<bool> inspectNtfsEspReuse(ApprovedNtfsShrinkPlan plan) async => false;
   @override
   void bindCreatedManualLayout(CreatedManualLayout layout) {}
   @override

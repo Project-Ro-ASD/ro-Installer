@@ -216,12 +216,14 @@ raise SystemExit(result)
                       pass_fds=(fd,),capture_output=True,timeout=20)
                 finally:os.close(fd)
                 self.assertEqual(result.stderr,b'')
+                # Native/tool failures become one fixed refusal line; no detail leaks.
+                self.assertEqual(result.returncode,0)
+                self.assertLessEqual(len(result.stdout),1024)
                 if corrupt:
-                    self.assertEqual(result.returncode,2);self.assertEqual(result.stdout,b'')
+                    self.assertEqual(result.stdout,b'{"refusal":"unreadable"}\n')
                 else:
-                    self.assertEqual(result.returncode,0)
                     self.assertEqual(json.loads(result.stdout)['deviceBytes'],SIZE)
-                    self.assertLessEqual(len(result.stdout),1024)
+                    self.assertEqual(json.loads(result.stdout)['state'],'clean')
                 self.assertEqual(digest(path),before)
 
     def test_resource_caps_never_relax_inherited_stricter_limits(self):

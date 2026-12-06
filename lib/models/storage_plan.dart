@@ -101,7 +101,6 @@ class StoragePlanBuilder {
 
     final operations = switch (mode) {
       'full' => _fullDiskOperations(targetDisk),
-      'alongside' => _alongsideOperations(state, targetDisk),
       'free_space' => throw const StoragePlanException(
         'Verified FreeSpaceInstallationPlan required.',
       ),
@@ -157,44 +156,6 @@ class StoragePlanBuilder {
       destructive: true,
     ),
   ];
-
-  static List<StoragePlanOperation> _alongsideOperations(
-    Map<String, dynamic> state,
-    String targetDisk,
-  ) {
-    final existingEfi = (state['existingEfiPartition'] ?? '').toString();
-    final operations = <StoragePlanOperation>[
-      StoragePlanOperation(
-        type: 'use_existing_efi',
-        target: existingEfi.isEmpty ? '<pending-existing-efi>' : existingEfi,
-      ),
-    ];
-    final shrinkCandidate = (state['shrinkCandidatePartition'] ?? '')
-        .toString();
-    if (shrinkCandidate.isNotEmpty) {
-      operations.add(
-        StoragePlanOperation(
-          type: 'shrink_source_partition',
-          target: shrinkCandidate,
-          destructive: true,
-          details: {'sourceFs': (state['shrinkCandidateFs'] ?? '').toString()},
-        ),
-      );
-    }
-    operations.addAll([
-      StoragePlanOperation(
-        type: 'create_swap',
-        target: targetDisk,
-        destructive: true,
-      ),
-      StoragePlanOperation(
-        type: 'create_btrfs_root',
-        target: targetDisk,
-        destructive: true,
-      ),
-    ]);
-    return operations;
-  }
 
   static String _planId(String mode, String targetDisk) {
     final safeDisk = targetDisk.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');

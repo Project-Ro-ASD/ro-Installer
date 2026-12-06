@@ -25,8 +25,22 @@ set -Eeuo pipefail
 #   r3  LUKS partition: refused with reason "encrypted", the whole disk unchanged
 #   r4  Ubuntu with an embedded GRUB (EFI/ubuntu without grub.cfg): folder kept, still in the menu
 #   r5  disk without an ESP and one ext4 partition: a new ESP comes first in the range
+#   s1  Windows disk with a grown C: (scripts/qemu-prepare-windows.sh): "shrink an NTFS
+#       partition" on C: -> Ro-ASD in the freed tail; C: keeps start/type/GUID/name/attributes
+#       and ends where planned, its NTFS volume is the planned size, every other partition is
+#       byte-identical, Ro-ASD boots first and the menu lists Windows; real Windows boots LAST
+#       (chkdsk once is expected). Run it with and without --secure-boot (RO_VARS_FROM=win.fd).
+#   s2  the same disk with a hiberfil.sys that carries an active header (written offline into the
+#       copy): refused with reason "hibernated", the whole disk byte-identical
+#   s3  a data NTFS volume alone on the disk (no ESP): shrunk, a new 512 MiB ESP comes first
+#   s4  as s3, the Ro-ASD share at the slider's end: RO_SHRINK_SIZE=min or max (default min)
+#   s5  as s1 (needs RO_VARS_FROM and --secure-boot like the r1sb lane); QEMU is killed during
+#       the copy (RO_KILL_COPY, default 2 = after 2 GB): Windows must still start
+#   s6  as s3, ntfsresize done: the guest powers off at the partition-table write (a sfdisk
+#       wrapper in the disposable live overlay); a second live boot reinstalls: the row is
+#       "resumable", the plan is a resume (the CLI answers resized:false) and the install ends
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
-# r scenarios the replaced slot is left out and the ESP files are compared one by one).
+# r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
 #   RO_RUN_TAG        name added to the run directory
 #   RO_KEEP_UNBOOTED  keep a copy of the installed disk before its first boot
@@ -35,7 +49,10 @@ set -Eeuo pipefail
 #   RO_SREL           put loader/entries.srel (type1) on the pre-made ESP
 #   RO_NTFS           NTFS image written into the fake Windows data partition
 #   RO_KILL_COPY      kill QEMU during the copy (regex: leading GB digits)
-#   RO_DISK1_FROM, RO_VARS_FROM  start from an existing disk and variable store
+#   RO_SHRINK_SIZE    s1, s3, s4, s5, s6: Ro-ASD share min, max, default or whole GiB
+#   RO_NTFS_GIB       s3, s4, s6: size of the data NTFS partition (default: disk size - 4)
+#   RO_DISK1_FROM, RO_VARS_FROM  start from an existing disk and variable store (s1, s2, s5: the
+#                     prepared Windows disk, never win.img itself)
 #   RO_TPM_FROM       w1: swtpm state directory to copy (the Windows install's TPM)
 # Layout graded: ESP, 2 GiB ext4 /boot (RoASD_Boot), Btrfs root; the grubenv is
 # a plain 1024-byte file on /boot.
@@ -47,10 +64,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5|s1..s6 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5, s1..s6 (see header of this script).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -106,12 +123,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5, s1..s6. Got: ${SCENARIO:-<none>}" ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
 WINHW=0
-[[ ${SCENARIO} =~ ^(w1|r1)$ ]] && WINHW=1
+[[ ${SCENARIO} =~ ^(w1|r1|s1|s2|s5)$ ]] && WINHW=1
 # Replace scenarios: the partition slot that is replaced, the expected leftover
 # folder actions and the systems the live probe must find.
 REPL_N=""
@@ -124,6 +141,20 @@ case "${SCENARIO}" in
   r4) REPL_N=2; REPL_SYSTEMS=any; REPL_DRIVER="--replace-number 2 --expect-leftover ubuntu=keep" ;;
   r5) REPL_N=1; REPL_DRIVER="--replace-number 1" ;;
 esac
+# Shrink scenarios reuse the same three variables: the shrunk slot, the driver arguments
+# and the systems the live probe must find. s5 kills QEMU during the copy by default.
+SHRINK_SIZE="${RO_SHRINK_SIZE:-default}"
+case "${SCENARIO}" in
+  s1) REPL_N=3; REPL_SYSTEMS=windows; REPL_DRIVER="--shrink-number 3 --ro-size ${SHRINK_SIZE}" ;;
+  s2) REPL_SYSTEMS=windows; REPL_DRIVER="--shrink-number 3 --expect-reason hibernated" ;;
+  s3) REPL_N=1; REPL_DRIVER="--shrink-number 1 --ro-size ${SHRINK_SIZE}" ;;
+  s4) REPL_N=1; REPL_DRIVER="--shrink-number 1 --ro-size ${RO_SHRINK_SIZE:-min}"; SHRINK_SIZE="${RO_SHRINK_SIZE:-min}" ;;
+  s5) REPL_N=3; REPL_SYSTEMS=windows; REPL_DRIVER="--shrink-number 3 --ro-size ${RO_SHRINK_SIZE:-min}"; SHRINK_SIZE="${RO_SHRINK_SIZE:-min}"
+    RO_KILL_COPY="${RO_KILL_COPY:-2}"; EXPECT_KILL=copy ;;
+  s6) REPL_N=1; REPL_DRIVER="--shrink-number 1 --ro-size min"; SHRINK_SIZE=min; EXPECT_KILL=trap ;;
+esac
+[[ ${SCENARIO} =~ ^s[1-6]$ && ${SHRINK_SIZE} =~ ^(min|max|default|[1-9][0-9]{0,5})$ ]] || [[ ! ${SCENARIO} =~ ^s ]] ||
+  fail "RO_SHRINK_SIZE must be min, max, default or whole GiB. Got: ${SHRINK_SIZE}"
 UBUNTU_UUID=6d1f0a52-3b7e-4c9a-8d21-9a4c7e5b1f30
 for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
   [[ "${!numeric}" =~ ^[0-9]+$ ]] || fail "${numeric} must be numeric. Got: ${!numeric}"
@@ -179,6 +210,10 @@ DISK1="${RUN_DIR}/disk1.img"
 DISK2="${RUN_DIR}/disk2-windows.img"
 QEMU_PID=""
 FAILURES=0
+# s5 and s6 end a live run on purpose (QEMU killed / guest powered off): which kind.
+EXPECT_KILL="${EXPECT_KILL:-}"
+# s6 boots the live ISO twice; phase 2 is the reinstall.
+PHASE=1
 
 cleanup() {
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -461,7 +496,7 @@ live_grubenv() {
   # m2/m3 use an existing ESP, which keeps its own name and size.
   [[ ! ${SCENARIO} =~ ^m[23]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat ${RO_ESP_MIB:-[0-9]+}M"
   # The replace scenarios reuse the disk's ESP (any size) except r5, which gets a new one.
-  [[ ! ${SCENARIO} =~ ^r[124]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
+  [[ ! ${SCENARIO} =~ ^(r[124]|s[15])$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
   if grep -aqE " ${esp_row}\$" "${out}" &&
       grep -aqE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" &&
       grep -aqE ' RoASD_Root 0fc63daf-8483-4772-8e79-3d69d8477de4 btrfs ' "${out}"; then
@@ -605,6 +640,164 @@ PY
   done <<< "${verdict}"
 }
 
+make_ntfs_data_disk() {
+  # make_ntfs_data_disk: disk 1 = one NTFS data partition and nothing else (no ESP, no system).
+  # The volume is made in a scratch file (mkntfs cannot work at an offset), gets a few files
+  # through ntfscp (their hashes are kept in ntfs-files.txt) and is copied into slot 1.
+  local gib="${RO_NTFS_GIB:-}" scratch="${RUN_DIR}/ntfs-volume.img" src="${RUN_DIR}/ntfs-src"
+  [[ ${DISK_SIZE} =~ ^[0-9]+G$ ]] || fail "${SCENARIO}: --disk-size must be whole GiB (e.g. 64G). Got: ${DISK_SIZE}"
+  [[ -n "${gib}" ]] || gib=$(( ${DISK_SIZE%G} - 4 ))
+  for cmd in mkntfs ntfscp ntfscat; do command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found (ntfsprogs)."; done
+  truncate -s "${DISK_SIZE}" "${DISK1}"
+  printf 'label: gpt\nstart=2048, size=%sG, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Basic data partition"\n' "${gib}" |
+    sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+  mkdir -p "${src}"
+  head -c $((300 * 1024 * 1024)) /dev/urandom > "${src}/big.bin"
+  cp "${REPO_ROOT}/linux/ro-installer-helper" "${src}/small.txt"
+  truncate -s "${gib}G" "${scratch}"
+  mkntfs -F -Q -q -L datavol "${scratch}" >/dev/null 2>&1 || fail "mkntfs failed on the scratch volume."
+  local name
+  for name in big.bin small.txt; do
+    ntfscp "${scratch}" "${src}/${name}" "/${name}" >/dev/null 2>&1 || fail "ntfscp could not write ${name}."
+    printf '%s  /%s\n' "$(sha256sum < "${src}/${name}" | cut -d' ' -f1)" "${name}" >> "${RUN_DIR}/ntfs-files.txt"
+  done
+  dd if="${scratch}" of="${DISK1}" bs=4M oflag=seek_bytes seek=1048576 conv=notrunc,sparse status=none
+  rm -f "${scratch}" "${src}/big.bin"
+}
+
+patch_hiberfil() {
+  # patch_hiberfil IMAGE N: put a hiberfil.sys with an active header (HIBR page) into the NTFS in slot N.
+  # The volume goes out into a scratch file, ntfscp writes the file, the slot is cleared and written back.
+  local img="$1" n="$2" scratch="${RUN_DIR}/c-volume.img" start size
+  for cmd in ntfscp fallocate; do command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."; done
+  read -r start size < <(part_geom "${img}" "${n}") || fail "slot ${n} not in ${img}"
+  python3 -c "import sys; sys.stdout.buffer.write(b'HIBR' + bytes(1048572))" > "${RUN_DIR}/hiberfil.bin"
+  dd if="${img}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
+  ntfscp "${scratch}" "${RUN_DIR}/hiberfil.bin" /hiberfil.sys >/dev/null 2>&1 || fail "ntfscp could not write hiberfil.sys (is C: clean? prepare it with scripts/qemu-prepare-windows.sh)."
+  fallocate --punch-hole --offset $((start * 512)) --length $((size * 512)) "${img}"
+  dd if="${scratch}" of="${img}" bs=4M oflag=seek_bytes seek=$((start * 512)) conv=notrunc,sparse status=none
+  rm -f "${scratch}" "${RUN_DIR}/hiberfil.bin"
+}
+
+check_windows_c_size() {
+  # check_windows_c_size IMAGE N: the shrink scenarios need room for Ro-ASD next to what Windows keeps.
+  local img="$1" n="$2" start size
+  read -r start size < <(part_geom "${img}" "${n}") || fail "slot ${n} not in ${img}"
+  (( size * 512 >= 80 * 1024 ** 3 )) ||
+    fail "${SCENARIO}: C: (slot ${n}) is $((size * 512 / 1073741824)) GiB; prepare the disk first: scripts/qemu-prepare-windows.sh prepare outputs/vm/win OUTDIR"
+}
+
+check_shrink_install_log() {
+  # The driver's own plan line: what the helper intended for the shrunk partition and the layout.
+  if grep -aq 'RO_DRIVER SHRINK_PLAN' "${RUN_DIR}/driver-qga.log"; then record PASS "${SCENARIO}: the helper's shrink plan was validated"
+  else record FAIL "${SCENARIO}: no SHRINK_PLAN line in the driver log"; fi
+}
+
+save_driver_serial() {
+  # save_driver_serial LABEL: the driver's lines as the serial console saw them (a killed run has no QGA output).
+  grep -ao 'RO_DRIVER .*' "${RUN_DIR}/serial-live.log" 2>/dev/null | tr -d '\r' > "${RUN_DIR}/driver-serial-$1.log" || true
+}
+
+check_shrink_table() {
+  # check_shrink_table done|interrupted: offline, on the disk image, against the driver's SHRINK_PLAN line.
+  # done: N ends where planned, its NTFS volume has the planned size, the new partitions lie in the
+  # freed tail in order; interrupted (s6 after ntfsresize): the table still has the old end while the
+  # NTFS volume is already the planned size. Either way N keeps start/type/GUID/name/attributes and
+  # every other partition row is unchanged.
+  local mode="$1" line verdict
+  verdict="$(python3 - "${mode}" "${DISK1}" "${RUN_DIR}/foreign-parts.json" "${REPL_N}" "${SCENARIO}" "${SHRINK_SIZE}" "${RUN_DIR}" <<'PY'
+import glob, json, os, re, subprocess, sys
+mode, img, keep, n, scen, choice, run = sys.argv[1:]
+MIB, GIB = 1 << 20, 1 << 30
+rows = lambda raw: {p['node'].rsplit('img', 1)[1]: p for p in json.loads(raw)['partitiontable']['partitions']} if raw else {}
+now = rows(subprocess.run(['sfdisk', '-J', img], capture_output=True, text=True).stdout)
+old = {p['node'].rsplit('img', 1)[1]: p for p in json.load(open(keep))}
+plan = None
+for path in sorted(glob.glob(os.path.join(run, 'driver-serial-*.log'))) + [os.path.join(run, 'driver-qga.log')]:
+    if os.path.exists(path):
+        for line in open(path, errors='replace'):
+            m = re.search(r'SHRINK_PLAN (\{.*\})\s*$', line)
+            if m:
+                try: plan = json.loads(m.group(1))
+                except ValueError: pass
+if plan is None or n not in old or n not in now:
+    print('FAIL no SHRINK_PLAN line or slot %s missing (driver-*.log, foreign-parts.json)' % n); sys.exit()
+sh, row = plan['shrunk'], plan['row']
+out = lambda ok, msg: print(('PASS ' if ok else 'FAIL ') + msg)
+o, w = old[n], now[n]
+out(w['start'] == o['start'] == sh['startSector'], 'slot %s keeps its start sector' % n)
+out(all(w.get(k) == o.get(k) for k in ('type', 'uuid', 'name', 'attrs')), 'slot %s keeps type, GUID, name and attributes' % n)
+want_end = sh['newEndSector'] if mode == 'done' else sh['oldEndSector']
+out(w['start'] + w['size'] - 1 == want_end,
+    'slot %s ends at %d (%s)' % (n, want_end, 'the planned new end' if mode == 'done' else 'still the old end'))
+# NTFS volume: boot sector at the start of the partition; the volume ends with its backup sector.
+with open(img, 'rb') as f:
+    f.seek(w['start'] * 512); boot = f.read(512)
+if boot[3:11] != b'NTFS    ':
+    print('FAIL slot %s has no NTFS boot sector' % n); sys.exit()
+sector, per_cluster = int.from_bytes(boot[11:13], 'little'), boot[13]
+volume = (int.from_bytes(boot[0x28:0x30], 'little') + 1) * sector
+cluster = sector * per_cluster
+if mode == 'done' and sh['resume']:
+    try: expect = int(open(os.path.join(run, 'shrink-volume-interrupted.txt')).read())
+    except (OSError, ValueError): expect = None
+else:
+    expect = ((sh['targetBytes'] - sector) // cluster) * cluster + sector
+if expect is None: print('FAIL no volume size recorded from the interrupted run')
+else: out(volume == expect, 'NTFS volume is %d bytes (expected %d)' % (volume, expect))
+out(volume <= w['size'] * 512, 'the NTFS volume fits its partition')
+open(os.path.join(run, 'shrink-volume-%s.txt' % mode), 'w').write('%d\n' % volume)
+others = lambda t: {k: {x: y for x, y in v.items() if x != 'node'} for k, v in t.items() if k != n and not v.get('name', '').startswith('RoASD_')}
+out(others(old) == others(now), 'every other pre-existing partition row is unchanged')
+new = {k: v for k, v in now.items() if v.get('name', '').startswith('RoASD_')}
+if mode == 'interrupted':
+    out(not new and len(now) == len(old), 'no Ro-ASD partition exists yet (the table write did not happen)')
+    sys.exit()
+by = {v['name']: v for v in new.values()}
+had_esp = any(v['type'].upper() == 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' for v in old.values())
+need = ('RoASD_Boot', 'RoASD_Root') + (() if had_esp else ('RoASD_EFI',))
+out(sorted(by) == sorted(need) and len(now) == len(old) + len(need), 'the new partitions are %s (a new ESP only when the disk had none)' % ', '.join(sorted(need)))
+if sorted(by) == sorted(need):
+    order = [by[k] for k in ('RoASD_EFI', 'RoASD_Boot', 'RoASD_Root') if k in by]
+    lo, hi = sh['newEndSector'] + 1, sh['oldEndSector']
+    out(all(lo <= p['start'] and p['start'] + p['size'] - 1 <= hi for p in order), 'the new partitions lie inside the freed tail')
+    out([p['start'] for p in order] == sorted(p['start'] for p in order), 'order in the tail is ESP, boot, root')
+    out(all(p['start'] % 2048 == 0 and p['size'] % 2048 == 0 for p in order), 'the new partitions are 1 MiB aligned')
+    out(by['RoASD_Boot']['size'] * 512 == 2 * GIB and by['RoASD_Root']['size'] * 512 >= 40 * GIB, 'boot is 2 GiB, root at least 40 GiB')
+    if 'RoASD_EFI' in by: out(by['RoASD_EFI']['size'] * 512 == 512 * MIB, 'the new ESP is 512 MiB')
+if scen == 's6': out(sh['resume'] is True, 's6: the second plan is a resume of the interrupted shrink')
+elif sh['resume']: out(False, '%s: the plan is a resume although nothing was interrupted' % scen)
+if not sh['resume']:
+    tail = row['sizeBytes'] - sh['targetBytes']
+    if choice == 'min': out(row['roMinBytes'] <= tail < row['roMinBytes'] + MIB, 'slider minimum: freed %d bytes, minimum %d' % (tail, row['roMinBytes']))
+    elif choice == 'max': out(sh['targetBytes'] == row['keepFloorBytes'], 'slider maximum: C: keeps exactly its keep floor (%d bytes)' % row['keepFloorBytes'])
+    elif choice == 'default': out(tail >= row['roDefaultBytes'], 'default share: freed %d bytes, default %d' % (tail, row['roDefaultBytes']))
+out(sh['targetBytes'] >= row['keepFloorBytes'] or sh['resume'], 'C: keeps at least its keep floor')
+PY
+)" || { record FAIL "${SCENARIO}: the shrink table check could not run"; return 0; }
+  while IFS= read -r line; do
+    case "${line}" in PASS*) record PASS "${line#PASS }" ;; *) record FAIL "${line#FAIL }" ;; esac
+  done <<< "${verdict}"
+}
+
+check_ntfs_data() {
+  # check_ntfs_data: the files written into the data volume are still readable and equal after the shrink
+  # (the volume goes out into a scratch file at its new size; no root, no mount).
+  local scratch="${RUN_DIR}/ntfs-after.img" start size volume line hash name
+  read -r start size < <(part_geom "${DISK1}" 1) || { record FAIL "${SCENARIO}: slot 1 missing"; return 0; }
+  volume="$(head -n 1 "${RUN_DIR}/shrink-volume-done.txt" 2>/dev/null || true)"
+  [[ ${volume} =~ ^[0-9]+$ ]] || { record FAIL "${SCENARIO}: no NTFS volume size recorded"; return 0; }
+  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count="${volume}" conv=sparse status=none
+  while read -r hash name; do
+    if [[ "$(ntfscat -f "${scratch}" "${name}" 2>/dev/null | sha256sum | cut -d' ' -f1)" == "${hash}" ]]; then
+      record PASS "${SCENARIO}: ${name} is unchanged inside the shrunk NTFS volume"
+    else record FAIL "${SCENARIO}: ${name} differs or is unreadable after the shrink"; fi
+  done < "${RUN_DIR}/ntfs-files.txt"
+  line="$(ntfsfix -n "${scratch}" 2>&1 | tr '\n' ' ' | cut -c1-300 || true)"
+  record INFO "${SCENARIO}: ntfsfix -n on the shrunk volume: ${line}"
+  rm -f "${scratch}"
+}
+
 boot_live_and_install() {
   local serial="${RUN_DIR}/serial-live.log"
   info "Booting live ISO (SELinux permissive for the confined guest agent)."
@@ -640,6 +833,9 @@ boot_live_and_install() {
     m3) mode='manual --existing-esp 1 --format-esp' ;;
     m2) mode='manual --existing-esp 1'; expect=windows ;;
     r?) mode="replace ${REPL_DRIVER}"; expect=${REPL_SYSTEMS} ;;
+    s?) mode="shrink ${REPL_DRIVER}"; expect=${REPL_SYSTEMS}
+      # The second live boot of s6 must find the interrupted shrink and resume it.
+      [[ ${SCENARIO} != s6 || ${PHASE} != 2 ]] || mode="${mode} --expect-state resumable" ;;
   esac
   # The helper refuses to run while any mount with unknown backing storage
   # (the 9p share) exists, so stage everything in tmpfs and unmount first.
@@ -676,8 +872,15 @@ while :; do
 done
 WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
-  if [[ ${SCENARIO} =~ ^r[1-5]$ ]]; then
+  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346])$ && ${PHASE} == 1 ]]; then
     esp_manifest before || record FAIL "${SCENARIO}: the ESP could not be listed before the install"
+  fi
+  if [[ ${SCENARIO} == s6 && ${PHASE} == 1 ]]; then
+    # A disposable live overlay: the first sfdisk write to a single entry (-N, the shrunk partition's new
+    # end) powers the guest off at once, after the NTFS CLI has already reported success.
+    guest 60 "echo 1 > /proc/sys/kernel/sysrq && mv /usr/sbin/sfdisk /usr/sbin/sfdisk.real &&
+      printf '%s\n' '#!/bin/sh' 'case \" \$* \" in *\" -N \"*) echo RO_S6_TRAP > /dev/ttyS0; sync; echo o > /proc/sysrq-trigger; sleep 600;; esac' 'exec /usr/sbin/sfdisk.real \"\$@\"' > /usr/sbin/sfdisk &&
+      chmod 755 /usr/sbin/sfdisk && cat /usr/sbin/sfdisk" || fail "could not install the s6 sfdisk trap."
   fi
   if [[ ${SCENARIO} == r1 ]]; then
     # The fake Ubuntu's firmware entry, made from inside the live VM like a real install would.
@@ -707,6 +910,24 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     umount ${HOST_MOUNT}" || true
   record INFO "report selinuxRelabel: $(grep -rhaoE '"selinuxRelabel": ?"?[A-Za-z]+"?' "${RUN_DIR}/guest-records" | sort | uniq -c | tr '\n' ' ')"
   grep -a '^RO_DRIVER' "${QGA_LOG}" > "${RUN_DIR}/driver-qga.log" || true
+  if [[ -n "${EXPECT_KILL}" ]] && ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+    # s5: QEMU was killed during the copy; s6 phase 1: the guest powered itself off at the table write.
+    wait "${QEMU_PID}" 2>/dev/null || true; QEMU_PID=""
+    save_driver_serial "phase${PHASE}"
+    if [[ ${EXPECT_KILL} == trap ]]; then
+      if grep -aq 'RO_S6_TRAP' "${serial}"; then record PASS "s6: the guest powered off at the partition-table write, right after the NTFS resize"
+      else record FAIL "s6: the VM ended without reaching the sfdisk trap (serial-live.log)"; fi
+      cp -f "${serial}" "${RUN_DIR}/serial-live-phase1.log"
+    elif grep -aq 'QEMU killed during copy' "${RESULT}" && grep -aq 'RO_DRIVER copy phase=' "${serial}"; then
+      record PASS "s5: QEMU was killed during the copy"
+    else record FAIL "s5: the VM ended without the planned kill during the copy (result.txt, serial-live.log)"; fi
+    return 0
+  fi
+  if [[ ${EXPECT_KILL} == copy ]]; then
+    # The install ran to the end (or failed some other way): nothing was interrupted, so s5 proves nothing.
+    record FAIL "s5: QEMU was not killed during the copy (RO_KILL_COPY=${RO_KILL_COPY} never matched); the scenario is void"
+    return 1
+  fi
   if [[ ${status} -eq 0 ]]; then
     record PASS "install: $(grep -aE 'INSTALL_OK|DESCRIBE_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
   elif grep -aq 'progress stage=9' "${RUN_DIR}/driver-qga.log" &&
@@ -727,7 +948,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     return 1
   fi
   record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
-  if [[ ${SCENARIO} == r3 ]]; then
+  if [[ ${SCENARIO} =~ ^(r3|s2)$ ]]; then
     # Refused before any write: nothing else to do in the live system.
     guest 60 "sync" || true
     qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || true
@@ -739,6 +960,12 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
     check_replace_install_log
+  fi
+  if [[ ${SCENARIO} =~ ^s[1346]$ ]]; then
+    esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
+    check_esp_manifest
+    check_shrink_install_log
+    save_driver_serial "phase${PHASE}"
   fi
   if [[ ${SCENARIO} == r1 ]]; then
     nvram_probe after || record FAIL "r1: efibootmgr -v failed after the install"
@@ -896,8 +1123,8 @@ check_windows_entry() {
     record FAIL "${label}: no \"Windows\" entry in the menu text"
   fi
   shot "menu-${label}"
-  if [[ ${SCENARIO} == r1 ]]; then
-    # The replaced Ubuntu was proven a leftover: only Windows may stay in the menu.
+  if [[ ${SCENARIO} =~ ^(r1|s1)$ ]]; then
+    # The replaced Ubuntu was proven a leftover (s1 never had one): only Windows may stay in the menu.
     menu_entries "${BOOT_SERIAL}" > "${RUN_DIR}/menu-entries-${label}.txt"
     if ! grep -aq 'Windows' "${RUN_DIR}/menu-entries-${label}.txt"; then record FAIL "${label}: the menu entry block does not list Windows (menu-entries-${label}.txt)"
     elif grep -aiq 'ubuntu' "${RUN_DIR}/menu-entries-${label}.txt"; then record FAIL "${label}: the menu still lists Ubuntu"
@@ -908,7 +1135,8 @@ check_windows_entry() {
   keys --combo ret
   if (( WINHW )); then
     # Signed by Microsoft: it must start with Secure Boot on as well.
-    if wait_serial "${BOOT_SERIAL}" 'RO_WINDOWS_UP' 420; then
+    # After a shrink Windows runs chkdsk on the resized volume first.
+    if wait_serial "${BOOT_SERIAL}" 'RO_WINDOWS_UP' $([[ ${SCENARIO} =~ ^s ]] && echo 1200 || echo 420); then
       record PASS "${label}: the \"Windows\" entry started the real Windows (RO_WINDOWS_UP on COM1)"
     else
       record FAIL "${label}: real Windows did not report RO_WINDOWS_UP after its menu entry"
@@ -992,7 +1220,7 @@ info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
 record INFO "scenario=${SCENARIO} secure_boot=${SECURE_BOOT} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cp -f "${OVMF_VARS}" "${VARS}"
 case "${SCENARIO}" in
-  w1|r1) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "${SCENARIO} needs RO_DISK1_FROM (an installed Windows disk)."
+  w1|r1|s1|s2|s5) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "${SCENARIO} needs RO_DISK1_FROM (an installed Windows disk)."
     cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; chmod u+w "${DISK1}"
     [[ -z "${RO_VARS_FROM:-}" ]] || cp -f "${RO_VARS_FROM}" "${VARS}"
     [[ -z "${RO_TPM_FROM:-}" ]] || cp -r "${RO_TPM_FROM}" "${RUN_DIR}/tpm"; chmod -R u+w "${RUN_DIR}/tpm"
@@ -1001,7 +1229,20 @@ case "${SCENARIO}" in
       printf 'size=44G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="ubuntu-root"\n' |
         sfdisk --quiet --append --no-reread --no-tell-kernel "${DISK1}" || fail "no room for the fake Ubuntu partition (grow the copy)."
       make_fake_ubuntu "${DISK1}" 5 1 with-cfg
+    fi
+    if [[ ${SCENARIO} =~ ^s ]]; then
+      # The prepared disk (scripts/qemu-prepare-windows.sh), never the original win.img.
+      check_windows_c_size "${DISK1}" 3
+      [[ ${SCENARIO} != s5 || -n "${RO_VARS_FROM:-}" ]] ||
+        fail "s5 needs RO_VARS_FROM (the Windows variable store) so that the firmware starts Windows."
+      [[ ${SCENARIO} != s5 || ${SECURE_BOOT} == 1 ]] ||
+        fail "s5 is the Secure Boot lane: pass --secure-boot together with RO_VARS_FROM (win.fd)."
+      if [[ ${SCENARIO} == s2 ]]; then
+        patch_hiberfil "${DISK1}" 3
+        sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt"
+      fi
     fi ;;
+  s3|s4|s6) make_ntfs_data_disk ;;
   r2|r4) truncate -s "${DISK_SIZE}" "${DISK1}"
     printf 'label: gpt\nstart=2048, size=614400, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\nsize=44G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="data"\n' |
       sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
@@ -1057,17 +1298,27 @@ esac
 foreign_hash before
 install_ok=0
 boot_live_and_install && install_ok=1
-[[ ${SCENARIO} =~ ^(t[14]|v1)$ ]] || foreign_hash after-install
+[[ ${SCENARIO} =~ ^(t[14]|v1|s6)$ ]] || foreign_hash after-install
 if (( install_ok )) && [[ ${SCENARIO} =~ ^r[1245]$ ]]; then check_replace_range; fi
+if (( install_ok )) && [[ ${SCENARIO} == s6 ]]; then
+  # Phase 1 ended at the table write; the second live boot reinstalls and must resume.
+  foreign_hash after-interrupt
+  check_shrink_table interrupted
+  PHASE=2; install_ok=0
+  boot_live_and_install && install_ok=1
+  foreign_hash after-install
+fi
+if (( install_ok )) && [[ ${SCENARIO} =~ ^s[13456]$ ]]; then check_shrink_table done; fi
+if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
-    r3)
+    r3|s2)
       # Refused: not one byte of the disk may differ.
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
       cmp -s "${RUN_DIR}/whole-before.txt" "${RUN_DIR}/whole-after.txt" &&
-        record PASS "r3: the whole disk is byte-identical after the refusal" ||
-        record FAIL "r3: the disk changed although the partition was refused" ;;
-    r2|r5)
+        record PASS "${SCENARIO}: the whole disk is byte-identical after the refusal" ||
+        record FAIL "${SCENARIO}: the disk changed although the partition was refused" ;;
+    r2|r5|s3|s4|s6)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
@@ -1104,7 +1355,16 @@ if (( install_ok )); then
         record PASS "boot1: GRUB menu shown on serial" || record FAIL "boot1: menu not shown"
       wait_booted boot1 || true
       power_off ;;
-    t2|t3|m2|w1|r1)
+    s5)
+      # Windows first and alone: Ro-ASD was never finished, the disk must still start Windows.
+      boot_installed boot1
+      if wait_serial "${BOOT_SERIAL}" 'RO_WINDOWS_UP' 1200; then
+        record PASS "boot1: real Windows started after the interrupted install (RO_WINDOWS_UP on COM1)"
+      else record FAIL "boot1: real Windows did not report RO_WINDOWS_UP after the interrupted install"; fi
+      shot windows-boot1
+      qmp quit >/dev/null 2>&1 || true
+      wait_qemu_exit 30 || true ;;
+    t2|t3|m2|w1|r1|s1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"

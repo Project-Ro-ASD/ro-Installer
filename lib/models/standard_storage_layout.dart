@@ -12,7 +12,7 @@ class StandardStorageLayout {
   static const int bootBytes = 2 * 1024 * 1024 * 1024;
 
   // Temporary safety floor inherited from the previous root-space guard.
-  // Keep this floor alongside the measured preflight budget. This is NOT
+  // Keep this floor together with the measured preflight budget. This is NOT
   // the final Ro-ASD product minimum; lowering it needs validated payload and
   // filesystem-headroom evidence.
   static const int temporaryMinimumRootBytes = 40 * 1024 * 1024 * 1024;

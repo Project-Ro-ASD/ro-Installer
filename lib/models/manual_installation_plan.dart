@@ -1,6 +1,7 @@
 import '../services/helper_protocol.dart';
 import 'approved_full_disk_plan.dart';
 import 'gpt_disk_snapshot.dart';
+import 'shrink_installation_plan.dart';
 import 'standard_storage_layout.dart';
 
 enum ManualPartitionSource { existing, create }
@@ -179,6 +180,7 @@ final class ManualInstallationPlan {
     this.boot,
     this.root, [
     this.replaced,
+    this.shrunk,
   ]);
   static const espTypeGuid = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b';
   static const msrTypeGuid = 'e3c9e316-0b5c-4db8-817d-f92df00215ae';
@@ -190,6 +192,7 @@ final class ManualInstallationPlan {
     msrTypeGuid,
     recoveryTypeGuid,
   };
+  static const basicDataTypeGuid = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7';
   static const rootTypeGuid = '0fc63daf-8483-4772-8e79-3d69d8477de4';
 
   /// Plain Linux filesystem, deliberately not XBOOTLDR: systemd would claim it.
@@ -211,6 +214,10 @@ final class ManualInstallationPlan {
   /// Set only by a replace plan: the partition whose range holds the new
   /// layout and whose slot becomes the root. It is not part of the layout.
   final GptPartitionSnapshot? replaced;
+
+  /// Set only by a shrink plan: the NTFS partition that keeps its start and
+  /// loses its tail. The layout lives in that freed tail; N stays in place.
+  final ShrunkPartition? shrunk;
   List<ManualPartitionBinding> get parts => [esp, boot, root];
 
   factory ManualInstallationPlan.build({
@@ -219,8 +226,26 @@ final class ManualInstallationPlan {
     required ManualPartitionChoice boot,
     required ManualPartitionChoice root,
     int? replacedNumber,
+    ShrunkPartition? shrunk,
   }) {
+    if (replacedNumber != null && shrunk != null) {
+      throw const FormatException('A plan is either replace or shrink');
+    }
     GptPartitionSnapshot? replaced;
+    if (shrunk != null) {
+      final rows = snapshot.partitions.where((p) => p.number == shrunk.number);
+      if (rows.length != 1) {
+        throw const FormatException('Shrunk partition is not in the snapshot');
+      }
+      final source = rows.single;
+      if (source.typeGuid != basicDataTypeGuid ||
+          int.parse(source.attributesHex[15], radix: 16) & 1 != 0 ||
+          source.partitionGuid != shrunk.partitionGuid ||
+          source.startSector != shrunk.startSector ||
+          source.endSector != shrunk.oldEndSector) {
+        throw const FormatException('Shrunk partition does not match');
+      }
+    }
     if (replacedNumber != null) {
       final rows = snapshot.partitions.where((p) => p.number == replacedNumber);
       if (rows.length != 1) {
@@ -234,6 +259,8 @@ final class ManualInstallationPlan {
           int.parse(replaced.attributesHex[15], radix: 16) & 1 != 0) {
         throw const FormatException('Partition type cannot be replaced');
       }
+    }
+    if (replaced != null || shrunk != null) {
       final esps = snapshot.partitions
           .where((p) => p.typeGuid == espTypeGuid)
           .map((p) => p.number)
@@ -281,7 +308,8 @@ final class ManualInstallationPlan {
         existing = selected.single;
         // A reused ESP keeps whatever attributes it has: it is never modified.
         final anyAttributes =
-            replaced != null && role == ManualPartitionRole.esp;
+            (replaced != null || shrunk != null) &&
+            role == ManualPartitionRole.esp;
         if (existing.typeGuid != typeGuidOf(role) ||
             (!anyAttributes && existing.attributesHex != '0000000000000000')) {
           throw const FormatException(
@@ -305,6 +333,8 @@ final class ManualInstallationPlan {
         final alignment = 1024 * 1024 ~/ snapshot.logicalSectorBytes;
         final inside = replaced != null
             ? start >= replaced.startSector && end <= replaced.endSector
+            : shrunk != null
+            ? start > shrunk.newEndSector && end <= shrunk.oldEndSector
             : snapshot.freeExtents.any(
                 (gap) => start >= gap.startSector && end <= gap.endSector,
               );
@@ -328,7 +358,7 @@ final class ManualInstallationPlan {
         }
       }
       final reusedEsp =
-          replaced != null &&
+          (replaced != null || shrunk != null) &&
           role == ManualPartitionRole.esp &&
           existing != null;
       if (!reusedEsp &&
@@ -369,6 +399,7 @@ final class ManualInstallationPlan {
       resolvedBoot,
       resolvedRoot,
       replaced,
+      shrunk,
     );
   }
 
@@ -400,6 +431,7 @@ final class ManualInstallationPlan {
     snapshot.partitions.where(
       (p) =>
           p.number != replaced?.number &&
+          p.number != shrunk?.number &&
           parts.every((part) => p.number != part.existingPartition?.number),
     ),
   );
@@ -418,7 +450,11 @@ final class ManualInstallationPlan {
   Map<String, dynamic> get intentJson => {
     'schemaVersion': 1,
     'layoutVersion': StandardStorageLayout.layoutVersion,
-    'mode': replaced == null ? 'manual' : 'replace',
+    'mode': replaced != null
+        ? 'replace'
+        : shrunk != null
+        ? 'shrink'
+        : 'manual',
     'device': snapshot.device.json,
     'tableFingerprint': snapshot.tableFingerprint,
     'fileSystem': 'btrfs',
@@ -435,10 +471,13 @@ final class ManualInstallationPlan {
         'endSector': replaced!.endSector,
         'typeGuid': replaced!.typeGuid,
       },
+    if (shrunk != null) 'shrunk': shrunk!.json,
   };
   Map<String, dynamic> get json {
-    // The manual wire form cannot carry the replaced partition.
-    if (replaced != null) throw StateError('A replace plan has no manual form');
+    // The manual wire form cannot carry the replaced or shrunk partition.
+    if (replaced != null || shrunk != null) {
+      throw StateError('A replace or shrink plan has no manual form');
+    }
     return _manualJson;
   }
 

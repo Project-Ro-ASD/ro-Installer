@@ -43,6 +43,9 @@ String? replaceFileSystemUuid(Object? value) {
 /// An operating system the probe recognised on a partition.
 final class ReplaceSystem {
   const ReplaceSystem._(this.kind, this.name);
+
+  /// For parsers of other modes that describe the same kind of system.
+  const ReplaceSystem.parsed(this.kind, this.name);
   final String kind, name;
 }
 
@@ -169,50 +172,15 @@ final class ReplaceEspInfo {
   /// decides at validation.
   final int? availableBytes, requiredBytes;
   bool get measured => availableBytes != null;
-}
 
-/// The helper's answer to describe-replace-candidates, checked against the
-/// snapshot it was asked about.
-final class ReplaceCandidates {
-  const ReplaceCandidates._(this.candidates, this.esp, this.espReason);
-  final List<ReplaceCandidate> candidates;
-  final ReplaceEspInfo? esp;
-
-  /// 'two_esps' when the disk has more than one ESP: nothing is replaceable.
-  final String? espReason;
-
-  ReplaceCandidate? candidate(int number) =>
-      candidates.where((c) => c.number == number).firstOrNull;
-
-  factory ReplaceCandidates.fromJson(
-    Object? rows,
+  /// The table's ESP description and reason, checked against [snapshot]. Shared
+  /// by every mode that reuses the disk's only ESP.
+  static (ReplaceEspInfo?, String?) parse(
     Object? esp,
     Object? espReason,
     GptDiskSnapshot snapshot,
   ) {
-    final parts = [...snapshot.partitions]
-      ..sort((a, b) => a.number.compareTo(b.number));
-    if (rows is! List || rows.length != parts.length) {
-      throw const FormatException('Candidates do not match the table');
-    }
-    final result = <ReplaceCandidate>[];
-    for (var i = 0; i < parts.length; i++) {
-      final row = ReplaceCandidate.fromJson(rows[i]);
-      final part = parts[i];
-      if (row.number != part.number ||
-          row.typeGuid != part.typeGuid ||
-          row.sizeBytes !=
-              (part.endSector - part.startSector + 1) *
-                  snapshot.logicalSectorBytes ||
-          (row.replaceable &&
-              (ManualInstallationPlan.notReplaceableTypes.contains(
-                    part.typeGuid,
-                  ) ||
-                  int.parse(part.attributesHex[15], radix: 16) & 1 != 0))) {
-        throw const FormatException('Candidate does not match its partition');
-      }
-      result.add(row);
-    }
+    final parts = snapshot.partitions;
     final esps = parts
         .where((p) => p.typeGuid == ManualInstallationPlan.espTypeGuid)
         .toList();
@@ -260,10 +228,53 @@ final class ReplaceCandidates {
         required,
       );
     }
-    return ReplaceCandidates._(
-      List.unmodifiable(result),
-      info,
-      espReason as String?,
-    );
+    return (info, espReason as String?);
+  }
+}
+
+/// The helper's answer to describe-replace-candidates, checked against the
+/// snapshot it was asked about.
+final class ReplaceCandidates {
+  const ReplaceCandidates._(this.candidates, this.esp, this.espReason);
+  final List<ReplaceCandidate> candidates;
+  final ReplaceEspInfo? esp;
+
+  /// 'two_esps' when the disk has more than one ESP: nothing is replaceable.
+  final String? espReason;
+
+  ReplaceCandidate? candidate(int number) =>
+      candidates.where((c) => c.number == number).firstOrNull;
+
+  factory ReplaceCandidates.fromJson(
+    Object? rows,
+    Object? esp,
+    Object? espReason,
+    GptDiskSnapshot snapshot,
+  ) {
+    final parts = [...snapshot.partitions]
+      ..sort((a, b) => a.number.compareTo(b.number));
+    if (rows is! List || rows.length != parts.length) {
+      throw const FormatException('Candidates do not match the table');
+    }
+    final result = <ReplaceCandidate>[];
+    for (var i = 0; i < parts.length; i++) {
+      final row = ReplaceCandidate.fromJson(rows[i]);
+      final part = parts[i];
+      if (row.number != part.number ||
+          row.typeGuid != part.typeGuid ||
+          row.sizeBytes !=
+              (part.endSector - part.startSector + 1) *
+                  snapshot.logicalSectorBytes ||
+          (row.replaceable &&
+              (ManualInstallationPlan.notReplaceableTypes.contains(
+                    part.typeGuid,
+                  ) ||
+                  int.parse(part.attributesHex[15], radix: 16) & 1 != 0))) {
+        throw const FormatException('Candidate does not match its partition');
+      }
+      result.add(row);
+    }
+    final (info, reason) = ReplaceEspInfo.parse(esp, espReason, snapshot);
+    return ReplaceCandidates._(List.unmodifiable(result), info, reason);
   }
 }
