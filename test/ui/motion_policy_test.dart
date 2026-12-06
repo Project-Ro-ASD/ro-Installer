@@ -59,9 +59,7 @@ void main() {
     expect(policy.scale(RoMotion.step), RoMotion.reduced);
   });
 
-  testWidgets('reducedOf honours MediaQuery.disableAnimations', (
-    tester,
-  ) async {
+  testWidgets('reducedOf honours MediaQuery.disableAnimations', (tester) async {
     final policy = MotionPolicy(environment: const {});
     bool? seen;
     await tester.pumpWidget(

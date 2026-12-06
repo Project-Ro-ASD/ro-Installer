@@ -1,0 +1,238 @@
+import 'package:flutter/foundation.dart';
+
+import '../../models/detected_systems.dart';
+import '../../models/free_space_installation_plan.dart';
+import '../../services/disk_discovery.dart';
+import '../../services/disk_service.dart';
+import '../../services/helper_client.dart';
+import '../../state/installer_state.dart';
+import '../../widgets/replace_partition_picker.dart';
+import '../../widgets/shrink_partition_picker.dart';
+
+/// The disk step's flow without any widgets: discovery, the systems scan the
+/// user confirms, the free-space scan and the method selections.
+///
+/// Moved verbatim from `_DiskSelectionScreenState`; `mounted` became
+/// [_disposed] and `setState` became [notifyListeners].
+class DiskFlowController extends ChangeNotifier {
+  DiskFlowController({
+    required this.state,
+    HelperClient? helperClient,
+    DiskService? diskService,
+  }) : _helperClient = helperClient,
+       _diskService = diskService;
+
+  final InstallerState state;
+  final HelperClient? _helperClient;
+  final DiskService? _diskService;
+
+  /// Client for protocol v2 operations (as the screen used it).
+  HelperClient get helperV2 =>
+      _helperClient ?? HelperClient(protocolVersion: 2);
+
+  /// Client for the fresh device probe (as the screen used it).
+  HelperClient get helperProbe => _helperClient ?? HelperClient.instance;
+
+  bool _disposed = false;
+  bool get disposed => _disposed;
+
+  List<Map<String, dynamic>> _disks = <Map<String, dynamic>>[];
+  List<Map<String, dynamic>> get disks => _disks;
+  bool _isLoading = true;
+  bool get isLoading => _isLoading;
+  DiskDiscoveryResult? _discovery;
+  DiskDiscoveryResult? get discovery => _discovery;
+
+  // The one scan the user sees; its fingerprint is what gets confirmed.
+  DetectedSystems? _systems;
+  DetectedSystems? get systems => _systems;
+  bool _systemsLoading = false;
+  bool get systemsLoading => _systemsLoading;
+  bool _systemsFailed = false;
+  bool get systemsFailed => _systemsFailed;
+  int _systemsToken = 0;
+
+  bool _scanningFree = false;
+  bool get scanningFree => _scanningFree;
+  bool _freeLimit = false;
+  bool get freeLimit => _freeLimit;
+  List<FreeSpaceInstallationPlan> _freePlans = [];
+  List<FreeSpaceInstallationPlan> get freePlans => _freePlans;
+  int? _freeRevision;
+  int? get freeRevision => _freeRevision;
+
+  ReplaceSelection? _replace;
+  ReplaceSelection? get replace => _replace;
+  set replace(ReplaceSelection? value) {
+    _replace = value;
+    _changed();
+  }
+
+  ShrinkSelection? _shrink;
+  ShrinkSelection? get shrink => _shrink;
+  set shrink(ShrinkSelection? value) {
+    _shrink = value;
+    _changed();
+  }
+
+  bool _isConfirming = false;
+  bool get isConfirming => _isConfirming;
+  @protected
+  set isConfirming(bool value) {
+    _isConfirming = value;
+    _changed();
+  }
+
+  void _changed() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  Future<void> loadDisks() async {
+    _isLoading = true;
+    _changed();
+    final result = await (_diskService ?? DiskService.instance).discoverDisks();
+    final diskList = result.disks;
+    if (_disposed) return;
+
+    state.clearDiskSelection();
+    _discovery = result;
+    _disks = diskList.map((disk) => Map<String, dynamic>.from(disk)).toList();
+    if (_disks.isNotEmpty && state.selectedDisk.isEmpty) {
+      final safeDisks = _disks.where((disk) => disk['isLive'] != true).toList();
+      if (safeDisks.isNotEmpty) {
+        state.selectDisk(safeDisks.first);
+      }
+    }
+    _isLoading = false;
+    _changed();
+    if (result.succeeded && diskList.isNotEmpty) {
+      await probeSystems();
+    }
+  }
+
+  Future<void> probeSystems() async {
+    final token = ++_systemsToken;
+    state.confirmedSystemsFingerprint = null;
+    // A replace plan was validated against the scan being replaced.
+    if (state.partitionMethod == 'replace') {
+      state.clearConfirmation();
+      _replace = null;
+    }
+    if (state.partitionMethod == 'shrink') {
+      state.clearConfirmation();
+      _shrink = null;
+    }
+    _systems = null;
+    _systemsFailed = false;
+    _systemsLoading = true;
+    _changed();
+    DetectedSystems? scan;
+    var failed = false;
+    try {
+      scan = await helperV2.probeSystems();
+    } on HelperException {
+      failed = true;
+    }
+    if (_disposed || token != _systemsToken) return;
+    _systems = scan;
+    _systemsFailed = failed;
+    _systemsLoading = false;
+    _changed();
+  }
+
+  /// Returns the helper error the view should report, or null.
+  Future<HelperException?> scanFreeSpace() async {
+    if (_scanningFree ||
+        _isConfirming ||
+        state.partitionMethod != 'free_space' ||
+        state.selectedDisk.isEmpty) {
+      return null;
+    }
+    final path = state.selectedDisk;
+    final revision = state.diskSelectionRevision;
+    _scanningFree = true;
+    _freePlans = [];
+    _freeLimit = false;
+    _freeRevision = null;
+    _changed();
+    try {
+      final snapshot = await helperV2.probeFreeSpace(path);
+      if (_disposed ||
+          state.diskSelectionRevision != revision ||
+          state.selectedDisk != path ||
+          state.partitionMethod != 'free_space') {
+        return null;
+      }
+      final candidates = <FreeSpaceInstallationPlan>[];
+      if (snapshot.partitions.length <= 30) {
+        for (final extent in snapshot.freeExtents) {
+          try {
+            candidates.add(FreeSpaceInstallationPlan.build(snapshot, extent));
+          } on FormatException {
+            /* Not a deployable gap. */
+          }
+        }
+      }
+      if (candidates.isNotEmpty) state.selectFreeSpacePlan(candidates.first);
+      _freePlans = candidates;
+      _freeLimit = snapshot.partitions.length > 30;
+      _freeRevision = state.diskSelectionRevision;
+      return null;
+    } on HelperException catch (error) {
+      if (!_disposed && state.diskSelectionRevision == revision) return error;
+      return null;
+    } finally {
+      if (!_disposed) {
+        _scanningFree = false;
+        _changed();
+      }
+    }
+  }
+
+  bool selectFreePlan(FreeSpaceInstallationPlan plan) {
+    if (_isConfirming || !state.selectFreeSpacePlan(plan)) return false;
+    _freeRevision = state.diskSelectionRevision;
+    _changed();
+    return true;
+  }
+
+  /// The picked plan, ticked, and not blocked by a Fedora folder we may not take.
+  bool get replaceReady {
+    final selection = _replace;
+    return selection != null &&
+        identical(selection.plan, state.selectedReplacePlan) &&
+        selection.acknowledged &&
+        !replaceFedoraTaken(selection.plan);
+  }
+
+  /// The picked plan, for the size the user chose, with the backup ticked.
+  bool get shrinkReady {
+    final selection = _shrink;
+    return selection != null &&
+        identical(selection.plan, state.selectedShrinkPlan) &&
+        selection.acknowledged;
+  }
+
+  /// The disk step's "Next" enable condition.
+  bool get canContinue =>
+      !(_isLoading ||
+          _systemsLoading ||
+          _systems == null ||
+          _scanningFree ||
+          (state.partitionMethod == 'manual' &&
+              state.selectedManualPlan == null) ||
+          (state.partitionMethod == 'free_space' &&
+              state.selectedFreeSpacePlan == null) ||
+          (state.partitionMethod == 'replace' &&
+              (state.selectedReplacePlan == null || !replaceReady)) ||
+          (state.partitionMethod == 'shrink' &&
+              (state.selectedShrinkPlan == null || !shrinkReady)) ||
+          _isConfirming ||
+          _discovery?.succeeded != true);
+}
