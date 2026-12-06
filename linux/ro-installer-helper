@@ -1765,7 +1765,8 @@ def stop_backend_group(process):
 
 
 def ntfs_write_running():
-    """The session marks a running NTFS write (ntfsresize) in its directory."""
+    """The session marks a running file system write (the NTFS or ext4/Btrfs --shrink CLI)
+    in its directory; the marker keeps its Faz 2 name for every file system."""
     try:return any(Path(LOCK_DIRECTORY).glob('session-*/ntfs-write'))
     except OSError:return False
 

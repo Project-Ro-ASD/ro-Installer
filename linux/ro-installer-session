@@ -252,19 +252,30 @@ def reap_exited_orphans(exclude=()):
                 except OSError:pass
 
 
-# The one NTFS write: exactly the --shrink CLI the engine asks for. Never a
+# The file system writes: exactly the --shrink CLIs the engine asks for. Never a
 # process name: the CLI and everything it starts are tracked by pidfd.
+# NTFS: <node> <targetBytes> <fingerprint>.
 NTFS_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_ntfs.py', '--shrink')
+# ext4/Btrfs: <fs> <node> <targetBytes> <fingerprint>. Its Btrfs mount lives in
+# the CLI's own private namespace, so the write is still just these processes.
+LINUXFS_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_linuxfs.py', '--shrink')
+LINUXFS_WRITE_FILESYSTEMS = frozenset({'ext4', 'btrfs'})
 
 
-def ntfs_write(command, args):
-    return len(args) == len(NTFS_WRITE) + 2 and (command, *args[:len(NTFS_WRITE) - 1]) == NTFS_WRITE
+def shrink_write(command, args):
+    call = (command, *args)
+    if call[:len(NTFS_WRITE)] == NTFS_WRITE:
+        return len(call) == len(NTFS_WRITE) + 3
+    if call[:len(LINUXFS_WRITE)] == LINUXFS_WRITE:
+        return len(call) == len(LINUXFS_WRITE) + 4 and call[len(LINUXFS_WRITE)] in LINUXFS_WRITE_FILESYSTEMS
+    return False
 
 
 class WriteGuard:
-    """Processes of a running NTFS write (the CLI and its descendants, such as
-    ntfsresize in its own session). No supervisor path signals them: timeouts,
-    engine death and a lost engine socket wait until they end by themselves.
+    """Processes of a running file system write (the CLI and its descendants,
+    such as ntfsresize, e2fsck/resize2fs or btrfs in their own session). No
+    supervisor path signals them: timeouts, engine death and a lost engine
+    socket wait until they end by themselves.
     While one runs, `marker` exists so the helper pauses its watchdog too."""
 
     def __init__(self):
@@ -302,7 +313,7 @@ class WriteGuard:
         done = threading.Event()
         def follow():
             # Children are recorded while the CLI lives, so an early CLI death
-            # still leaves its ntfsresize protected after reparenting to us.
+            # still leaves its resize protected after reparenting to us.
             while not done.is_set():
                 for pid in descendants(process.pid):self._add(pid)
                 done.wait(.02)
@@ -371,7 +382,7 @@ def kill_owned_children(exclude=(),reap=True):
     # pidfds avoid signalling a reused PID. Only this supervisor's descendants.
     # reap=False is for the final sweep, which runs while client threads may
     # still hold untracked Popens: it only kills, the later waitpid loop reaps.
-    # A running NTFS write is never signalled (WriteGuard); callers wait first.
+    # A running file system write is never signalled (WriteGuard); callers wait first.
     killed=False
     if reap:reap_exited_orphans(exclude)
     for pid in descendants(os.getpid()) - set(exclude) - WRITES.protected():
@@ -440,6 +451,7 @@ class Supervisor:
         self.socket = socket.socket(socket.AF_UNIX)
         self.path = directory + '/commands.sock'
         self.socket.bind(self.path)
+        # One marker for every file system write; the helper looks for this name.
         WRITES.marker = directory + '/ntfs-write'
         self.socket.listen(8)
         self.socket.settimeout(.2)
@@ -546,10 +558,10 @@ class Supervisor:
         if command in ('mount','umount'):
             if not args:raise RuntimeError('missing mount target')
             verify_mount_target(args[-1])
-        write = ntfs_write(command, args)
-        # The NTFS write runs to completion: no timeout and no stdin, ever.
+        write = shrink_write(command, args)
+        # A file system write runs to completion: no timeout and no stdin, ever.
         if write and (request['timeoutMs'] is not None or request['stdin'] is not None):
-            raise RuntimeError('NTFS write must run without timeout')
+            raise RuntimeError('File system write must run without timeout')
         measured=time.monotonic_ns()
         try:
             process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None else subprocess.DEVNULL,
@@ -573,7 +585,7 @@ class Supervisor:
                             process.kill()
                             return
                         # The engine is gone, the write is not: keep draining
-                        # so ntfsresize never meets a closed pipe.
+                        # so the resize never meets a closed pipe.
                         lost = True
             except OSError as error:
                 errors.append(error)
@@ -594,7 +606,7 @@ class Supervisor:
                 process.wait()
                 status=-124
             if write:
-                # A CLI that died early may leave ntfsresize running.
+                # A CLI that died early may leave its resize running.
                 if WRITES.protected():status=-125
                 WRITES.wait_processes()
             if kill_owned_children(exclude=(self.engine.pid,)):
@@ -618,7 +630,7 @@ class Supervisor:
 
     def wait_engine(self, terminate):
         """Engine status, or None on the watchdog or the helper's stop. The
-        watchdog pauses while an NTFS write runs."""
+        watchdog pauses while a file system write runs."""
         deadline = last = time.monotonic()
         deadline += self.gate.BACKEND_TIMEOUT
         while not terminate.is_set():
@@ -641,7 +653,7 @@ class Supervisor:
         server.start()
         status,leaked=9,False
         # The helper stops an authorized install with SIGTERM (never SIGKILL)
-        # so a running NTFS write is waited for before the sweep.
+        # so a running file system write is waited for before the sweep.
         terminate=threading.Event()
         previous=None
         if threading.current_thread() is threading.main_thread():
@@ -656,7 +668,7 @@ class Supervisor:
             self.stop.set()
             self.socket.close()
             server.join()
-            # A running NTFS write ends by itself, then the rest is swept.
+            # A running file system write ends by itself, then the rest is swept.
             WRITES.wait()
             # No reaping here: client threads may still own untracked Popens.
             # Not taking self.serial avoids waiting on a running command, which

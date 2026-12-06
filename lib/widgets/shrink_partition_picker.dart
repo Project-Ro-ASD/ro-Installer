@@ -79,7 +79,7 @@ List<String> shrinkNoteLines(InstallerState state, ShrinkSelection s) => [
   if (s.candidate.resumable) state.t('shrink_resume_note'),
   if (shrinkRecoveryFollows(s.plan.snapshot, s.candidate.number))
     state.t('shrink_recovery_note'),
-  if (s.candidate.system?.kind != 'linux') state.t('shrink_chkdsk_note'),
+  if (s.candidate.isNtfs) state.t('shrink_chkdsk_note'),
 ];
 
 /// Lists the NTFS partitions, greys out those that cannot be shrunk (with the

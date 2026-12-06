@@ -23,12 +23,13 @@ void main() {
     catalog = await InstallerTranslationCatalog.loadBundled();
   });
 
-  ShrinkInstallationPlan plan() {
+  /// [fs] 'ext4' or 'btrfs': the same table's plan for a Linux partition 2.
+  ShrinkInstallationPlan plan([String fs = 'ntfs']) {
     final v =
         jsonDecode(File('test/fixtures/shrink_plan_v1.json').readAsStringSync())
             as Map<String, dynamic>;
     return ShrinkInstallationPlan.fromHelper(
-      v['plan'],
+      fs == 'ntfs' ? v['plan'] : (v[fs] as Map<String, dynamic>)['plan'],
       GptDiskSnapshot.fromJson(v['snapshot']),
     );
   }
@@ -96,109 +97,148 @@ void main() {
     'messageKey': key,
   };
 
-  testWidgets(
-    'window close is refused while the shrink stage runs; chkdsk note after',
-    (tester) async {
-      final p = plan();
-      final state = confirmed(p);
-      final stream = StreamController<List<int>>();
-      final process = f.FakeHelperProcess(stream.stream);
-      var exported = false;
-      await pump(tester, state, process, () => exported = true);
-      void send(Map<String, dynamic> value) =>
-          stream.add(utf8.encode('${jsonEncode(value)}\n'));
-      final sent = jsonDecode(process.sent);
-      expect(sent['operation'], 'install-shrink');
-      expect(sent['confirmedPlan'], p.json);
+  for (final fs in ['ntfs', 'ext4', 'btrfs']) {
+    testWidgets(
+      '$fs: window close is refused while the shrink stage runs; chkdsk note '
+      'only for NTFS',
+      (tester) async {
+        final p = plan(fs);
+        final ntfs = fs == 'ntfs';
+        final powerKey = ntfs
+            ? 'shrink_do_not_power_off'
+            : 'shrink_do_not_power_off_linux';
+        final state = confirmed(p);
+        final stream = StreamController<List<int>>();
+        final process = f.FakeHelperProcess(stream.stream);
+        var exported = false;
+        await pump(tester, state, process, () => exported = true);
+        void send(Map<String, dynamic> value) =>
+            stream.add(utf8.encode('${jsonEncode(value)}\n'));
+        final sent = jsonDecode(process.sent);
+        expect(sent['operation'], 'install-shrink');
+        expect(sent['confirmedPlan'], p.json);
 
-      send(progress(1, 'install_stage_disk_preparation'));
-      await tester.pump();
-      await tester.pump();
-      expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
+        send(progress(1, 'install_stage_disk_preparation'));
+        await tester.pump();
+        await tester.pump();
+        expect(
+          await tester.binding.handleRequestAppExit(),
+          AppExitResponse.exit,
+        );
 
-      send(progress(2, 'install_stage_partitioning'));
-      await tester.pump();
-      await tester.pump();
-      expect(
-        await tester.binding.handleRequestAppExit(),
-        AppExitResponse.cancel,
-      );
-      expect(find.text(state.t('shrink_do_not_power_off')), findsWidgets);
+        send(progress(2, 'install_stage_partitioning'));
+        await tester.pump();
+        await tester.pump();
+        expect(
+          await tester.binding.handleRequestAppExit(),
+          AppExitResponse.cancel,
+        );
+        expect(find.text(state.t(powerKey)), findsWidgets);
+        expect(
+          find.textContaining('Windows'),
+          ntfs ? findsWidgets : findsNothing,
+        );
 
-      send(progress(3, 'install_stage_formatting'));
-      await tester.pump();
-      await tester.pump();
-      expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
-      expect(find.text(state.t('shrink_do_not_power_off')), findsNothing);
+        send(progress(3, 'install_stage_formatting'));
+        await tester.pump();
+        await tester.pump();
+        expect(
+          await tester.binding.handleRequestAppExit(),
+          AppExitResponse.exit,
+        );
+        expect(find.text(state.t(powerKey)), findsNothing);
 
-      send(v2.report(v2.fixture()));
-      send({
-        ...f.result('install-shrink', {'installed': true}),
-        'protocolVersion': 2,
-      });
-      await stream.close();
-      for (var i = 0; i < 30 && !exported; i++) {
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-      await tester.pump(const Duration(seconds: 1));
-      expect(exported, isTrue);
-      expect(find.text(state.t('install_badge_success')), findsOneWidget);
-      expect(find.text(state.t('shrink_chkdsk_note')), findsOneWidget);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-      state.dispose();
-    },
-  );
+        send(v2.report(v2.fixture()));
+        send({
+          ...f.result('install-shrink', {'installed': true}),
+          'protocolVersion': 2,
+        });
+        await stream.close();
+        for (var i = 0; i < 30 && !exported; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pump(const Duration(seconds: 1));
+        expect(exported, isTrue);
+        expect(find.text(state.t('install_badge_success')), findsOneWidget);
+        // Only Windows checks its disk after its volume was shrunk.
+        expect(
+          find.text(state.t('shrink_chkdsk_note')),
+          ntfs ? findsOneWidget : findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        state.dispose();
+      },
+    );
+  }
 
-  const shrinkTexts = {
+  const ntfsTexts = {
     'SHRINK_REFUSED': 'shrink_refused_windows_unchanged',
     'SHRINK_INCOMPLETE': 'shrink_incomplete_table_unchanged',
     'SHRINK_TABLE_FAILED': 'shrink_incomplete_table_entry',
   };
-  for (final primary in [...shrinkTexts.keys, 'STAGE_2_FAILED']) {
-    testWidgets('a $primary install ends with the matching message', (
-      tester,
-    ) async {
-      final state = confirmed(plan());
-      final report = v2.fixture()
-        ..['terminalStatus'] = 'failed'
-        ..['primaryError'] = primary
-        ..['failedStage'] = 2
-        ..['lastSuccessfulStage'] = 1;
-      final process = f.FakeHelperProcess(
-        f.messages([
-          progress(2, 'install_stage_partitioning'),
-          v2.report(report),
-          {
-            'protocolVersion': 2,
-            'type': 'result',
-            'operation': 'install-shrink',
-            'ok': false,
-            'error': {'code': 'INSTALL_FAILED', 'message': 'failure'},
-          },
-        ]),
-        status: 8,
-      );
-      var exported = false;
-      await pump(tester, state, process, () => exported = true);
-      for (var i = 0; i < 30 && !exported; i++) {
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-      await tester.pump(const Duration(seconds: 1));
-      expect(exported, isTrue);
-      expect(find.text(state.t('install_badge_failure')), findsOneWidget);
-      // Exactly the text of this failure, never another shrink text.
-      for (final entry in shrinkTexts.entries) {
-        expect(
-          find.text(state.t(entry.value)),
-          entry.key == primary ? findsOneWidget : findsNothing,
+  const linuxTexts = {
+    'SHRINK_REFUSED': 'shrink_refused_linux_unchanged',
+    'SHRINK_INCOMPLETE': 'shrink_incomplete_linux_table_unchanged',
+    'SHRINK_TABLE_FAILED': 'shrink_incomplete_linux_table_entry',
+  };
+  for (final fs in ['ntfs', 'ext4']) {
+    for (final primary in [...ntfsTexts.keys, 'STAGE_2_FAILED']) {
+      testWidgets('$fs: a $primary install ends with the matching message', (
+        tester,
+      ) async {
+        final state = confirmed(plan(fs));
+        final shrinkTexts = fs == 'ntfs' ? ntfsTexts : linuxTexts;
+        final otherTexts = fs == 'ntfs' ? linuxTexts : ntfsTexts;
+        final report = v2.fixture()
+          ..['terminalStatus'] = 'failed'
+          ..['primaryError'] = primary
+          ..['failedStage'] = 2
+          ..['lastSuccessfulStage'] = 1;
+        final process = f.FakeHelperProcess(
+          f.messages([
+            progress(2, 'install_stage_partitioning'),
+            v2.report(report),
+            {
+              'protocolVersion': 2,
+              'type': 'result',
+              'operation': 'install-shrink',
+              'ok': false,
+              'error': {'code': 'INSTALL_FAILED', 'message': 'failure'},
+            },
+          ]),
+          status: 8,
         );
-      }
-      // A finished install never holds the window.
-      expect(await tester.binding.handleRequestAppExit(), AppExitResponse.exit);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
-      state.dispose();
-    });
+        var exported = false;
+        await pump(tester, state, process, () => exported = true);
+        for (var i = 0; i < 30 && !exported; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pump(const Duration(seconds: 1));
+        expect(exported, isTrue);
+        expect(find.text(state.t('install_badge_failure')), findsOneWidget);
+        // Exactly the text of this failure, never another shrink text.
+        for (final entry in shrinkTexts.entries) {
+          expect(
+            find.text(state.t(entry.value)),
+            entry.key == primary ? findsOneWidget : findsNothing,
+          );
+        }
+        for (final key in otherTexts.values) {
+          expect(find.text(state.t(key)), findsNothing);
+        }
+        if (fs != 'ntfs') {
+          expect(find.textContaining('Windows'), findsNothing);
+        }
+        // A finished install never holds the window.
+        expect(
+          await tester.binding.handleRequestAppExit(),
+          AppExitResponse.exit,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        state.dispose();
+      });
+    }
   }
 }

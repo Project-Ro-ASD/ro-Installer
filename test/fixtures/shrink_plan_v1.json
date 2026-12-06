@@ -1,4 +1,158 @@
 {
+ "btrfs": {
+  "facts": {
+   "clusterBytes": 4096,
+   "deviceBytes": 85361426432,
+   "fileSystem": "btrfs",
+   "inspectionFingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "minimumBytes": 10737418240,
+   "state": "clean",
+   "volumeBytes": 85361426432
+  },
+  "keepFloorBytes": 32212254720,
+  "plan": {
+   "boot": {
+    "endSector": 77594623,
+    "fileSystem": "ext4",
+    "formatOnInstall": true,
+    "mountPoint": "/boot",
+    "number": 3,
+    "source": "create",
+    "startSector": 73400320,
+    "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+   },
+   "device": {
+    "diskSequence": 11,
+    "majorMinor": "252:0",
+    "path": "/dev/vda",
+    "size": 274877906944
+   },
+   "diskSwap": false,
+   "esp": {
+    "attributesHex": "8000000000000000",
+    "endSector": 1050623,
+    "fileSystem": "fat32",
+    "formatOnInstall": false,
+    "mountPoint": "/boot/efi",
+    "number": 1,
+    "partitionGuid": "22222222-2222-2222-2222-222222222222",
+    "source": "existing",
+    "startSector": 2048,
+    "typeGuid": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+   },
+   "fileSystem": "btrfs",
+   "layoutVersion": 2,
+   "mode": "shrink",
+   "root": {
+    "endSector": 167772159,
+    "fileSystem": "btrfs",
+    "formatOnInstall": true,
+    "mountPoint": "/",
+    "number": 4,
+    "source": "create",
+    "startSector": 77594624,
+    "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+   },
+   "schemaVersion": 1,
+   "shrunk": {
+    "fileSystem": "btrfs",
+    "inspectionFingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "newEndSector": 73400319,
+    "number": 2,
+    "oldEndSector": 167772159,
+    "partitionGuid": "33333333-3333-3333-3333-333333333333",
+    "resume": false,
+    "roBytes": 48318382080,
+    "startSector": 1050624,
+    "targetBytes": 37043044352
+   },
+   "subvolumes": {
+    "home": "/home",
+    "root": "/",
+    "var_cache": "/var/cache",
+    "var_log": "/var/log",
+    "var_tmp": "/var/tmp"
+   },
+   "tableFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+ },
+ "ext4": {
+  "facts": {
+   "clusterBytes": 134217728,
+   "deviceBytes": 85361426432,
+   "fileSystem": "ext4",
+   "inspectionFingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "minimumBytes": 10737418240,
+   "state": "clean",
+   "volumeBytes": 85228257280
+  },
+  "keepFloorBytes": 32212254720,
+  "plan": {
+   "boot": {
+    "endSector": 77594623,
+    "fileSystem": "ext4",
+    "formatOnInstall": true,
+    "mountPoint": "/boot",
+    "number": 3,
+    "source": "create",
+    "startSector": 73400320,
+    "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+   },
+   "device": {
+    "diskSequence": 11,
+    "majorMinor": "252:0",
+    "path": "/dev/vda",
+    "size": 274877906944
+   },
+   "diskSwap": false,
+   "esp": {
+    "attributesHex": "8000000000000000",
+    "endSector": 1050623,
+    "fileSystem": "fat32",
+    "formatOnInstall": false,
+    "mountPoint": "/boot/efi",
+    "number": 1,
+    "partitionGuid": "22222222-2222-2222-2222-222222222222",
+    "source": "existing",
+    "startSector": 2048,
+    "typeGuid": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+   },
+   "fileSystem": "btrfs",
+   "layoutVersion": 2,
+   "mode": "shrink",
+   "root": {
+    "endSector": 167772159,
+    "fileSystem": "btrfs",
+    "formatOnInstall": true,
+    "mountPoint": "/",
+    "number": 4,
+    "source": "create",
+    "startSector": 77594624,
+    "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+   },
+   "schemaVersion": 1,
+   "shrunk": {
+    "fileSystem": "ext4",
+    "inspectionFingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "newEndSector": 73400319,
+    "number": 2,
+    "oldEndSector": 167772159,
+    "partitionGuid": "33333333-3333-3333-3333-333333333333",
+    "resume": false,
+    "roBytes": 48318382080,
+    "startSector": 1050624,
+    "targetBytes": 37043044352
+   },
+   "subvolumes": {
+    "home": "/home",
+    "root": "/",
+    "var_cache": "/var/cache",
+    "var_log": "/var/log",
+    "var_tmp": "/var/tmp"
+   },
+   "tableFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+ },
  "facts": {
   "clusterBytes": 4096,
   "deviceBytes": 85361426432,
@@ -52,6 +206,7 @@
    },
    "schemaVersion": 1,
    "shrunk": {
+    "fileSystem": "ntfs",
     "inspectionFingerprint": "abababababababababababababababababababababababababababababababab",
     "newEndSector": 73400319,
     "number": 2,
@@ -153,6 +308,7 @@
   },
   "schemaVersion": 1,
   "shrunk": {
+   "fileSystem": "ntfs",
    "inspectionFingerprint": "abababababababababababababababababababababababababababababababab",
    "newEndSector": 73400319,
    "number": 2,
@@ -227,6 +383,7 @@
    },
    "schemaVersion": 1,
    "shrunk": {
+    "fileSystem": "ntfs",
     "inspectionFingerprint": "abababababababababababababababababababababababababababababababab",
     "newEndSector": 74450943,
     "number": 2,

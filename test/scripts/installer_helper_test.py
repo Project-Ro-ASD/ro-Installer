@@ -928,18 +928,32 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                 ("0755", "0644", "0644", "0644", "root", "bad-shebang"),
                 ("0755", "0644", "0644", "0644", "root", "symlink"),
             ]
-            for release_number, (mode, gpt_mode, manual_mode, ntfs_mode, ntfs_user, ntfs_kind) in enumerate(cases, 1):
+            # The ext4/Btrfs worker gets the same checks as the NTFS one.
+            cases = [(*case, "ntfs") for case in cases] + [
+                ("0755", "0644", "0644", "0666", "root", "normal", "linuxfs"),
+                ("0755", "0644", "0644", "0755", "root", "normal", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "nobody", "normal", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "root", "missing", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "root", "bad-shebang", "linuxfs"),
+                ("0755", "0644", "0644", "0644", "root", "symlink", "linuxfs"),
+            ]
+            for release_number, (mode, gpt_mode, manual_mode, worker_mode, worker_user, worker_kind, worker) in enumerate(cases, 1):
                 release = str(release_number)
-                ntfs_install = f'install -Dm644 %{{_sourcedir}}/ntfs %{{buildroot}}{package.NTFS}'
-                ntfs_listing = f'%attr({ntfs_mode},{ntfs_user},root) {package.NTFS}'
-                if ntfs_kind == 'missing':
-                    ntfs_install = ntfs_listing = ''
-                elif ntfs_kind == 'symlink':
-                    ntfs_install = f'ln -s ro_installer_gpt.py %{{buildroot}}{package.NTFS}'
-                if ntfs_kind == 'bad-shebang':
-                    (top / 'SOURCES/ntfs').write_bytes(b'#!/usr/bin/env python3\n')
-                else:
-                    shutil.copy2(ROOT / 'linux/ro_installer_ntfs.py', top / 'SOURCES/ntfs')
+                installs, listings = {}, {}
+                for name, path in (('ntfs', package.NTFS), ('linuxfs', package.LINUXFS)):
+                    kind, file_mode, user = (worker_kind, worker_mode, worker_user) if name == worker else ('normal', '0644', 'root')
+                    installs[name] = f'install -Dm644 %{{_sourcedir}}/{name} %{{buildroot}}{path}'
+                    listings[name] = f'%attr({file_mode},{user},root) {path}'
+                    if kind == 'missing':
+                        installs[name] = listings[name] = ''
+                    elif kind == 'symlink':
+                        installs[name] = f'ln -s ro_installer_gpt.py %{{buildroot}}{path}'
+                    if kind == 'bad-shebang':
+                        (top / f'SOURCES/{name}').write_bytes(b'#!/usr/bin/env python3\n')
+                    else:
+                        shutil.copy2(ROOT / f'linux/ro_installer_{name}.py', top / f'SOURCES/{name}')
+                ntfs_install, ntfs_listing = installs['ntfs'], listings['ntfs']
+                linuxfs_install, linuxfs_listing = installs['linuxfs'], listings['linuxfs']
                 spec = top / "SPECS/fixture.spec"
                 spec.write_text(f'''Name: helper-payload-fixture
 Version: 1
@@ -956,6 +970,7 @@ install -Dm644 %{{_sourcedir}}/gpt %{{buildroot}}{package.GPT}
 install -Dm644 %{{_sourcedir}}/manual %{{buildroot}}{package.MANUAL}
 install -Dm644 %{{_sourcedir}}/systems %{{buildroot}}{package.SYSTEMS}
 {ntfs_install}
+{linuxfs_install}
 install -Dm644 %{{_sourcedir}}/schema %{{buildroot}}{package.SCHEMA}
 install -Dm755 %{{_sourcedir}}/session %{{buildroot}}{package.SESSION}
 install -Dm755 %{{_sourcedir}}/helper %{{buildroot}}{package.HELPER}
@@ -968,6 +983,7 @@ install -Dm644 %{{_sourcedir}}/policy %{{buildroot}}{package.POLICY}
 %attr({manual_mode},root,root) {package.MANUAL}
 %attr(0644,root,root) {package.SYSTEMS}
 {ntfs_listing}
+{linuxfs_listing}
 %attr(0644,root,root) {package.SCHEMA}
 %attr(0755,root,root) {package.SESSION}
 %attr({mode},root,root) {package.HELPER}

@@ -383,8 +383,8 @@ class PostInstallValidationStage {
       ctx.bootPartition,
     ], 'Standart Btrfs, /boot veya ESP mount/fstab sözleşmesi tutarsız.');
     if (failure != null) return failure;
-    // Old bytes of a replaced partition or of the freed NTFS tail must not
-    // leave a second signature next to the new file systems.
+    // Old bytes of a replaced partition or of a shrunk partition's freed tail
+    // must not leave a second signature next to the new file systems.
     if (ctx.state['partitionMethod'] == 'replace' ||
         ctx.state['partitionMethod'] == 'shrink') {
       failure = await _validateSingleSignatures(ctx);

@@ -44,8 +44,8 @@ class _InstallingScreenState extends State<InstallingScreen>
   String _reportStatus = 'unavailable';
   bool _systemsChanged = false;
 
-  /// A shrink install is in its partitioning stage: ntfsresize may be
-  /// writing Windows' file system. The window may not close meanwhile (the
+  /// A shrink install is in its partitioning stage: a resize may be writing
+  /// the shrunk partition's file system. The window may not close meanwhile (the
   /// helper never cancels an authorized install; this keeps the warning up).
   bool _shrinkRunning = false;
   late final AppLifecycleListener _exitGuard;
@@ -503,8 +503,14 @@ class _InstallingScreenState extends State<InstallingScreen>
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final state = Provider.of<InstallerState>(context);
+    // Windows is named only when an NTFS volume is shrunk.
+    final linuxShrink = state.confirmedShrinkPlan?.shrunk.isNtfs == false;
     final visibleStatusText = _shrinkRunning
-        ? state.t('shrink_do_not_power_off')
+        ? state.t(
+            linuxShrink
+                ? 'shrink_do_not_power_off_linux'
+                : 'shrink_do_not_power_off',
+          )
         : _statusText.isEmpty
         ? state.t('install_progress_initial')
         : _statusText;
@@ -553,19 +559,26 @@ class _InstallingScreenState extends State<InstallingScreen>
               success &&
                   _sessionReport?.json['boot']?['leftoverCleanup'] == 'failed'
               ? state.t('install_leftover_cleanup_failed')
+              // Only Windows checks its disk after an NTFS shrink.
               : success && state.partitionMethod == 'shrink'
-              ? state.t('shrink_chkdsk_note')
+              ? (linuxShrink ? null : state.t('shrink_chkdsk_note'))
               // A failed shrink says exactly what it touched.
               : failed
               ? switch (_sessionReport?.json['primaryError']) {
                   'SHRINK_REFUSED' => state.t(
-                    'shrink_refused_windows_unchanged',
+                    linuxShrink
+                        ? 'shrink_refused_linux_unchanged'
+                        : 'shrink_refused_windows_unchanged',
                   ),
                   'SHRINK_INCOMPLETE' => state.t(
-                    'shrink_incomplete_table_unchanged',
+                    linuxShrink
+                        ? 'shrink_incomplete_linux_table_unchanged'
+                        : 'shrink_incomplete_table_unchanged',
                   ),
                   'SHRINK_TABLE_FAILED' => state.t(
-                    'shrink_incomplete_table_entry',
+                    linuxShrink
+                        ? 'shrink_incomplete_linux_table_entry'
+                        : 'shrink_incomplete_table_entry',
                   ),
                   _ => null,
                 }

@@ -33,6 +33,7 @@ Map<String, dynamic> row({Map<String, dynamic> changes = const {}}) => {
   'label': 'Windows',
   'usedBytes': 20 * gib,
   'system': {'kind': 'windows', 'name': 'Windows 11'},
+  'fileSystem': 'ntfs',
   'shrinkable': true,
   'reason': null,
   'state': 'clean',
@@ -105,6 +106,7 @@ void main() {
                 'roDefaultBytes': null,
                 'inspectionFingerprint': null,
                 'system': null,
+                'fileSystem': null,
               },
             ),
           ],
@@ -139,6 +141,19 @@ void main() {
         'wrong size': description(
           candidates: [
             row(changes: {'sizeBytes': 1}),
+          ],
+        ),
+        'no file system key': description(
+          candidates: [(row()..remove('fileSystem'))],
+        ),
+        'unknown file system': description(
+          candidates: [
+            row(changes: {'fileSystem': 'vfat'}),
+          ],
+        ),
+        'XFS offered': description(
+          candidates: [
+            row(changes: {'fileSystem': 'xfs'}),
           ],
         ),
         'ESP missing': description(esp: null),
@@ -231,11 +246,65 @@ void main() {
           'roBytes': ro,
           'partitionGuid': '33333333-3333-3333-3333-333333333333',
           'inspectionFingerprint': fingerprint,
+          'fileSystem': 'ntfs',
         },
       });
       expect(process.sent, isNot(contains('confirmedSystemsFingerprint')));
       expect(plan.shrunkNumber, 2);
       expect(plan.json, s.fixture()['plan']);
+    });
+    test(
+      'an ext4 or Btrfs row sends its file system and gets its plan',
+      () async {
+        for (final fs in ['ext4', 'btrfs']) {
+          late f.FakeHelperProcess process;
+          final v = s.fixture()[fs] as Map<String, dynamic>;
+          final pick = candidate({
+            'fileSystem': fs,
+            'inspectionFingerprint': 'cd' * 32,
+          });
+          final plan = await validate(
+            v['plan'],
+            pick: pick,
+            sent: (p) => process = p,
+          );
+          expect(jsonDecode(process.sent)['shrink']['fileSystem'], fs);
+          expect(plan.shrunk.fileSystem, fs);
+          // A plan for another file system is not the one asked for.
+          final other = s.copy(v['plan'])
+            ..['shrunk']['fileSystem'] = fs == 'ext4' ? 'btrfs' : 'ext4';
+          await expectLater(
+            validate(other, pick: pick),
+            throwsA(f.helperError('PROTOCOL_ERROR')),
+            reason: fs,
+          );
+        }
+      },
+    );
+    test('the describe wait grows with the partitions it may inspect', () {
+      // Partitions 2 and 7 of the fixture are basic data: two inspections.
+      expect(
+        HelperClient.shrinkDescribeTimeout(snapshot()),
+        HelperClient.shrinkDescribeBaseTimeout +
+            HelperClient.shrinkPerPartitionTimeout * 2,
+      );
+      final linux = s.copy(s.fixture());
+      s.partitionOf(linux, 7)['typeGuid'] = s.linuxTypeGuid;
+      expect(
+        HelperClient.shrinkDescribeTimeout(s.snapshotOf(linux)),
+        HelperClient.shrinkDescribeTimeout(snapshot()),
+      );
+      s.partitionOf(linux, 7)['attributesHex'] = '0000000000000001';
+      expect(
+        HelperClient.shrinkDescribeTimeout(s.snapshotOf(linux)),
+        HelperClient.shrinkDescribeBaseTimeout +
+            HelperClient.shrinkPerPartitionTimeout,
+      );
+      // One ext4/Btrfs inspection alone may take the helper's 130 s bound.
+      expect(
+        HelperClient.shrinkValidationTimeout,
+        greaterThanOrEqualTo(const Duration(seconds: 130 + 130)),
+      );
     });
     test('the size is clamped before it is asked', () async {
       // Not MiB aligned or outside the row: never sent, never believed.
@@ -493,7 +562,15 @@ void main() {
     );
   });
 
-  test('the backend waits as long for shrink as for replace', () {
-    expect(backendGateTimeout('install-shrink'), const Duration(seconds: 200));
+  test('the backend waits for a shrink admission with ext4/Btrfs facts', () {
+    // Systems 30 + table 30 + facts 130 + rows 30 + ESP 40 + proof 30 s.
+    expect(
+      backendGateTimeout('install-shrink'),
+      greaterThan(const Duration(seconds: 290)),
+    );
+    expect(
+      backendGateTimeout('install-shrink'),
+      greaterThan(backendGateTimeout('install-replace')),
+    );
   });
 }
