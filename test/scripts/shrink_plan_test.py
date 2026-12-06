@@ -506,9 +506,11 @@ class LinuxShrinkPlanTests(unittest.TestCase):
 
     def test_state_consistency(self):
         s = linux_disk(); size = size_of(s, 2)
-        # ext4: the worker's volume is whole blocks; clean only when less than a group short.
+        # ext4: the worker's volume is whole blocks; resumable exactly when at least one group short.
         self.assertEqual(linux_plan(s, 'ext4', unit=self.GROUP, volume=size - 4096)['shrunk']['resume'], False)
-        for volume, state in ((size - self.GROUP, 'clean'), (size, 'resumable'), (size - 512, 'clean')):
+        self.assertEqual(linux_plan(s, 'ext4', unit=self.GROUP, volume=size - self.GROUP + MIB)['shrunk']['resume'], False)
+        for volume, state in ((size - self.GROUP, 'clean'), (size, 'resumable'), (size - 512, 'clean'),
+                              (size - 4096, 'resumable'), (size - self.GROUP + MIB, 'resumable')):
             with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
                 linux_plan(s, 'ext4', unit=self.GROUP, volume=volume, state=state)
         # Btrfs: resumable exactly when at least one sectorsize short.

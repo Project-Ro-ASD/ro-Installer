@@ -482,9 +482,8 @@ def shrink_facts_for(facts, size, sector):
 
     NTFS facts (no fileSystem key, or 'ntfs'): volume = k*cluster + sector,
     resumable exactly when at least one cluster short. ext4: volume a whole
-    number of 1 KiB, clean only when less than one group short (the worker
-    calls any whole block short resumable; resume then needs whole groups).
-    Btrfs: volume a whole number of sectorsize units, resumable exactly when
+    number of 1 KiB, resumable exactly when at least one block group (its
+    clusterBytes) short. Btrfs: volume a whole number of sectorsize units, resumable exactly when
     at least one unit short."""
     if not isinstance(facts, dict) or set(facts) - {'fileSystem'} != SHRINK_FACT_KEYS:
         raise ValueError('Invalid shrink facts')
@@ -505,7 +504,7 @@ def shrink_facts_for(facts, size, sector):
     if fs == 'ntfs':
         bad = minimum % sector or (volume - sector) % cluster or (device - volume >= cluster) != resumable
     elif fs == 'ext4':
-        bad = volume % 1024 or (device - volume >= cluster if not resumable else device == volume)
+        bad = volume % 1024 or (device - volume >= cluster) != resumable
     else:
         bad = volume % cluster or (device - volume >= cluster) != resumable
     if bad:

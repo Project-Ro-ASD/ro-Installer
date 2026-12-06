@@ -48,8 +48,16 @@ REFUSALS = frozenset({'dirty', 'unreadable', 'multi_device', 'busy_fs', 'changed
 TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
 # Read-only tools are bounded; a killed read-only tool changes nothing.
 FACTS_TIMEOUT = 90
+# The read-only consistency checks (trial before the write, post-check after
+# it, resume check) take time with the data: a fixed base plus a share per
+# GiB of the file system's measured minimum (its used data), capped. A check
+# that times out after a finished write leaves resize_failed / unreadable, so
+# a bound too small for a big disk would trap it for good. The write itself
+# is never bounded; these bounds only wrap read-only tools.
 TRIAL_TIMEOUT = 300
 CHECK_TIMEOUT = 600
+CHECK_SECONDS_PER_GIB = 60
+CHECK_TIMEOUT_CAP = 8 * 60 * 60
 MOUNT_TIMEOUT = 30
 # ext4 features that mean "the owning system has unfinished work".
 # 8 x block size blocks per group at most (one bitmap block): 8 * 64 KiB * 64 KiB.
@@ -234,10 +242,20 @@ def _int(value, base=10):
     return int(value, base)
 
 
-def _state(size, volume, unit):
+def _state(size, volume, unit, threshold=None):
+    """'resumable' when the volume is at least `threshold` (default one `unit`)
+    short of its partition, else 'clean'. The volume is a whole number of units."""
     if not 0 < volume <= size or volume % unit:
         raise ValueError('File system extent does not fit its partition')
-    return 'resumable' if size - volume >= unit else 'clean'
+    return 'resumable' if size - volume >= (unit if threshold is None else threshold) else 'clean'
+
+
+def check_timeout(base, minimum_bytes):
+    """Bound of one read-only check: `base` seconds plus CHECK_SECONDS_PER_GIB
+    per started GiB of `minimum_bytes`, at most CHECK_TIMEOUT_CAP."""
+    if type(minimum_bytes) is not int or not 0 <= minimum_bytes <= MAX_BYTES:
+        raise ValueError('Invalid file system size')
+    return min(CHECK_TIMEOUT_CAP, base + CHECK_SECONDS_PER_GIB * -(-minimum_bytes // GIB))
 
 
 def facts_fingerprint(fs, evidence, result):
@@ -287,7 +305,10 @@ def _ext4_facts(fd, size):
     _signature(fd, 'ext4')
     header = ext4_header(fd)
     block, volume = header['blockBytes'], header['volumeBytes']
-    state = _state(size, volume, block)
+    # Resumable only when at least one whole block group short: mke2fs drops a
+    # short last group and our own shrink leaves T - (T//group)*group beyond
+    # the volume, so any smaller gap is an ordinary clean volume.
+    state = _state(size, volume, block, header['groupBytes'])
     status, raw = run_tool((RESIZE2FS, '-P', node(fd)), fd, timeout=FACTS_TIMEOUT)
     rows = re.findall(r'^Estimated minimum size of the filesystem: ([0-9]{1,20})$', raw.decode('utf-8', errors='strict'), re.M)
     if status != 0 or len(rows) != 1 or not 0 < int(rows[0]) <= MAX_BYTES // block:
@@ -326,7 +347,7 @@ def ext4_clean(fd, timeout):
 def _ext4_shrink(fd, facts, evidence, volume, log_fd):
     if volume < facts['minimumBytes']:
         raise LinuxFsRefusal('trial_failed', 'Target below the ext4 minimum')
-    verdict, detail = ext4_clean(fd, TRIAL_TIMEOUT)
+    verdict, detail = ext4_clean(fd, check_timeout(TRIAL_TIMEOUT, facts['minimumBytes']))
     if verdict != 'clean':
         log(log_fd, f'trial: {detail}; nothing written')
         raise LinuxFsRefusal('trial_failed', 'Read-only ext4 check was not clean')
@@ -356,7 +377,7 @@ def _ext4_shrink(fd, facts, evidence, volume, log_fd):
     if header['volumeBytes'] != volume or header['groupBytes'] != facts['clusterBytes']:
         log(log_fd, f'post-check: extent mismatch, volumeBytes {header["volumeBytes"]} != target {volume}')
         raise LinuxFsRefusal('resize_failed')
-    verdict, detail = ext4_clean(fd, CHECK_TIMEOUT)
+    verdict, detail = ext4_clean(fd, check_timeout(CHECK_TIMEOUT, facts['minimumBytes']))
     if verdict != 'clean':
         log(log_fd, f'post-check: resized ext4 not verified clean: {detail}')
         raise LinuxFsRefusal('resize_failed')
@@ -611,7 +632,7 @@ def _btrfs_shrink(fd, device, facts, evidence, volume, log_fd):
     if after != volume:
         log(log_fd, f'post-check: extent mismatch, volumeBytes {after} != target {volume}')
         raise LinuxFsRefusal('resize_failed')
-    verdict, detail = btrfs_clean(fd, CHECK_TIMEOUT)
+    verdict, detail = btrfs_clean(fd, check_timeout(CHECK_TIMEOUT, facts['minimumBytes']))
     if verdict != 'clean':
         log(log_fd, f'post-check: resized Btrfs not verified clean: {detail}')
         raise LinuxFsRefusal('resize_failed')
@@ -661,9 +682,10 @@ def _check_request(fs, size):
 def shrink_facts(fs, device, size):
     """Read-only shrink eligibility of one ext4 / Btrfs partition.
 
-    state 'clean': the volume fills its partition (less than one unit short).
+    state 'clean': the volume fills its partition (less than one unit short;
+    for ext4 less than one block group, the rounding unit).
     state 'resumable': a finished earlier resize left the volume at least one
-    unit short of the partition. Raises LinuxFsRefusal('dirty' | 'unreadable'
+    unit (ext4: one block group) short of the partition. Raises LinuxFsRefusal('dirty' | 'unreadable'
     | 'multi_device' | 'busy_fs'); never replays a journal or a log.
     """
     _check_request(fs, size)
@@ -704,7 +726,7 @@ def shrink(fs, device, target_bytes, expected_fingerprint, *, log_fd=2):
                 raise LinuxFsRefusal('changed')
             # Only a finished write is resumed; a cut one never reads clean.
             # A check that could not finish proves nothing: unreadable.
-            verdict, detail = (ext4_clean if fs == 'ext4' else btrfs_clean)(fd, CHECK_TIMEOUT)
+            verdict, detail = (ext4_clean if fs == 'ext4' else btrfs_clean)(fd, check_timeout(CHECK_TIMEOUT, facts['minimumBytes']))
             if verdict != 'clean':
                 log(log_fd, f'resume check: {detail}')
                 raise LinuxFsRefusal('dirty' if verdict == 'unclean' else 'unreadable')

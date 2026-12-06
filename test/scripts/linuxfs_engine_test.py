@@ -228,6 +228,84 @@ class Ext4Tests(Base):
             finally:
                 log.close()
 
+    def test_ext4_short_last_group_from_mkfs_is_clean_and_shrinkable(self):
+        # mke2fs drops a short last group: a 10241 MiB partition holds a 10240 MiB
+        # volume. That 1 MiB gap is less than one group: clean, not resumable.
+        with tempfile.TemporaryDirectory() as td:
+            size = 10241*MIB; path = ext4_image(td, size)
+            value = worker.shrink_facts('ext4', str(path), size)
+            self.assertEqual((value['state'], value['volumeBytes']), ('clean', 10240*MIB))
+            self.assertLess(size - value['volumeBytes'], value['clusterBytes'])
+            # The plan's own facts check agrees (clean exactly when < one group short).
+            self.assertEqual(legacy.load_module('gpt_for_engine', legacy.ROOT/'linux/ro_installer_gpt.py')
+                             .shrink_facts_for(value, size, 512)['state'], 'clean')
+            target = 4*GIB + 7*MIB
+            result, _ = self.shrink(td, 'ext4', path, target, value['inspectionFingerprint'])
+            self.assertEqual(result, {'resized': True, 'volumeBytes': 4*GIB})
+
+    def test_ext4_after_own_shrink_is_clean_and_shrinkable_again(self):
+        # After our shrink the partition is T and the volume (T//group)*group:
+        # the gap is under one group, so the next shrink treats it as clean.
+        with tempfile.TemporaryDirectory() as td:
+            size = GIB; path = ext4_image(td, size)
+            value = worker.shrink_facts('ext4', str(path), size)
+            target = 705*MIB
+            result, _ = self.shrink(td, 'ext4', path, target, value['inspectionFingerprint'])
+            self.assertEqual(result, {'resized': True, 'volumeBytes': 640*MIB})
+            os.truncate(path, target)  # the helper ended the partition at T
+            again = worker.shrink_facts('ext4', str(path), target)
+            self.assertEqual((again['state'], again['volumeBytes']), ('clean', 640*MIB))
+            result, _ = self.shrink(td, 'ext4', path, 300*MIB, again['inspectionFingerprint'])
+            self.assertEqual(result, {'resized': True, 'volumeBytes': 256*MIB})
+            # A half-done shrink (partition still long, volume >= one group short) is resumable.
+            os.truncate(path, target)
+            half = worker.shrink_facts('ext4', str(path), target)
+            self.assertEqual((half['state'], half['volumeBytes']), ('resumable', 256*MIB))
+            self.assertGreaterEqual(target - half['volumeBytes'], half['clusterBytes'])
+
+    def test_ext4_state_threshold_is_one_group(self):
+        group = 128*MIB
+        self.assertEqual(worker._state(10241*MIB, 10240*MIB, 4096, group), 'clean')
+        self.assertEqual(worker._state(705*MIB, 640*MIB, 4096, group), 'clean')
+        self.assertEqual(worker._state(640*MIB + group - 4096, 640*MIB, 4096, group), 'clean')
+        self.assertEqual(worker._state(640*MIB + group, 640*MIB, 4096, group), 'resumable')
+        self.assertEqual(worker._state(640*MIB + 4096, 640*MIB, 4096), 'resumable')  # Btrfs: one unit
+        with self.assertRaises(ValueError):
+            worker._state(705*MIB, 640*MIB + 1024, 4096, group)  # not whole blocks
+
+    def test_read_only_check_bounds_scale_with_the_file_system(self):
+        self.assertEqual(worker.check_timeout(worker.TRIAL_TIMEOUT, 0), 300)
+        self.assertEqual(worker.check_timeout(worker.CHECK_TIMEOUT, 0), 600)
+        self.assertEqual(worker.check_timeout(worker.CHECK_TIMEOUT, 1), 660)
+        self.assertEqual(worker.check_timeout(worker.CHECK_TIMEOUT, 20*GIB), 600 + 20*60)
+        self.assertEqual(worker.check_timeout(worker.TRIAL_TIMEOUT, 20*GIB + 1), 300 + 21*60)
+        self.assertEqual(worker.check_timeout(worker.CHECK_TIMEOUT, 400*GIB), 600 + 400*60)
+        self.assertEqual(worker.check_timeout(worker.CHECK_TIMEOUT, 1024*GIB), worker.CHECK_TIMEOUT_CAP)
+        self.assertEqual(worker.CHECK_TIMEOUT_CAP, 8*60*60)
+        for bad in (-1, worker.MAX_BYTES + 1, 1.0, None):
+            with self.assertRaises(ValueError):
+                worker.check_timeout(600, bad)
+
+    def test_checks_use_the_scaled_bounds(self):
+        with tempfile.TemporaryDirectory() as td:
+            size = 512*MIB; path = ext4_image(td, size)
+            value = worker.shrink_facts('ext4', str(path), size)
+            seen = []
+            def clean(fd, timeout):
+                seen.append(timeout); return 'clean', ''
+            with mock.patch.object(worker, 'ext4_clean', side_effect=clean):
+                result, _ = self.shrink(td, 'ext4', path, 256*MIB, value['inspectionFingerprint'])
+            self.assertEqual(result['resized'], True)
+            minimum = value['minimumBytes']
+            self.assertEqual(seen, [worker.check_timeout(worker.TRIAL_TIMEOUT, minimum),
+                                    worker.check_timeout(worker.CHECK_TIMEOUT, minimum)])
+            os.truncate(path, size)
+            again = worker.shrink_facts('ext4', str(path), size)
+            seen.clear()
+            with mock.patch.object(worker, 'ext4_clean', side_effect=clean):
+                self.assertEqual(self.shrink(td, 'ext4', path, 256*MIB, again['inspectionFingerprint'])[0]['resized'], False)
+            self.assertEqual(seen, [worker.check_timeout(worker.CHECK_TIMEOUT, again['minimumBytes'])])
+
     def test_ext4_trial_failure_no_write(self):
         with tempfile.TemporaryDirectory() as td:
             source = Path(td)/'src'; source.mkdir(); (source/'a').write_bytes(os.urandom(3*MIB))
