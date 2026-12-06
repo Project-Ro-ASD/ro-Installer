@@ -1,13 +1,15 @@
 import 'package:flutter/foundation.dart';
 
+import '../../models/approved_full_disk_plan.dart';
 import '../../models/detected_systems.dart';
 import '../../models/free_space_installation_plan.dart';
-import '../../services/disk_discovery.dart';
 import '../../services/disk_service.dart';
 import '../../services/helper_client.dart';
+import '../../services/helper_protocol.dart';
 import '../../state/installer_state.dart';
 import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
+import 'approval.dart';
 
 /// The disk step's flow without any widgets: discovery, the systems scan the
 /// user confirms, the free-space scan and the method selections.
@@ -235,4 +237,213 @@ class DiskFlowController extends ChangeNotifier {
               (state.selectedShrinkPlan == null || !shrinkReady)) ||
           _isConfirming ||
           _discovery?.succeeded != true);
+
+  /// Systems on the selected disk that a full-disk install erases.
+  List<DetectedSystem> erasedSystems(DetectedSystems scan) =>
+      state.partitionMethod == 'full'
+      ? [
+          for (final system in scan.systems)
+            if (system.disk == state.selectedDisk) system,
+        ]
+      : const [];
+
+  /// Confirms the selected plan exactly as the disk screen always did: the
+  /// same guards, the fresh probe (full disk), the helper validation
+  /// (manual), the revision and scan-identity checks, then
+  /// `confirm*Plan`, the systems fingerprint and the next step.
+  Future<ConfirmResult> confirm(ApprovalPrompt approve) async {
+    if (state.selectedDisk.isEmpty || state.selectedDiskDetails == null) {
+      return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+    final scan = _systems;
+    if (_isConfirming ||
+        _isLoading ||
+        _systemsLoading ||
+        scan == null ||
+        _discovery?.succeeded != true) {
+      return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+    final selectedPath = state.selectedDisk;
+    final isLive = state.selectedDiskDetails!['isLive'] == true;
+    final isSafe = state.selectedDiskDetails!['isSafe'] == true;
+
+    if (isLive) {
+      await approve(const LiveTargetNotice());
+      return const ConfirmResult(ConfirmOutcome.blocked);
+    }
+    switch (state.partitionMethod) {
+      case 'manual':
+        return _confirmManual(scan, approve);
+      case 'free_space':
+        return _confirmFreeSpace(scan, approve);
+      case 'replace':
+        return _confirmReplace(scan, approve);
+      case 'shrink':
+        return _confirmShrink(scan, approve);
+      case 'full':
+        break;
+      default:
+        return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+
+    isConfirming = true;
+    state.clearConfirmation();
+    final revision = state.diskSelectionRevision;
+    DeviceIdentity identity;
+    try {
+      identity = await helperProbe.probe(selectedPath);
+    } on HelperException catch (error) {
+      if (_disposed) return ConfirmResult(ConfirmOutcome.failed, error);
+      isConfirming = false;
+      return ConfirmResult(ConfirmOutcome.failed, error);
+    }
+    if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
+    final plan = ApprovedFullDiskPlan(identity);
+    if (state.diskSelectionRevision != revision ||
+        !plan.matchesState({
+          'selectedDisk': state.selectedDisk,
+          'partitionMethod': state.partitionMethod,
+          'fileSystem': state.fileSystem,
+        })) {
+      isConfirming = false;
+      return const ConfirmResult(ConfirmOutcome.stale);
+    }
+    final confirmed = await approve(
+      FullDiskApproval(
+        identity: identity,
+        isSafe: isSafe,
+        erasedSystems: erasedSystems(scan),
+      ),
+    );
+    if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
+    isConfirming = false;
+    if (!confirmed) return const ConfirmResult(ConfirmOutcome.declined);
+    if (identical(scan, _systems) && state.confirmPlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
+      state.nextStep();
+      return const ConfirmResult(ConfirmOutcome.confirmed);
+    }
+    return const ConfirmResult(ConfirmOutcome.stale);
+  }
+
+  Future<ConfirmResult> _confirmFreeSpace(
+    DetectedSystems scan,
+    ApprovalPrompt approve,
+  ) async {
+    final plan = state.selectedFreeSpacePlan;
+    if (plan == null ||
+        _isConfirming ||
+        _scanningFree ||
+        _freeRevision != state.diskSelectionRevision) {
+      return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+    final revision = state.diskSelectionRevision;
+    isConfirming = true;
+    final confirmed = await approve(FreeSpaceApproval(plan));
+    if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
+    isConfirming = false;
+    if (!confirmed) return const ConfirmResult(ConfirmOutcome.declined);
+    if (identical(scan, _systems) && state.confirmFreeSpacePlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
+      state.nextStep();
+      return const ConfirmResult(ConfirmOutcome.confirmed);
+    }
+    return const ConfirmResult(ConfirmOutcome.stale);
+  }
+
+  Future<ConfirmResult> _confirmManual(
+    DetectedSystems scan,
+    ApprovalPrompt approve,
+  ) async {
+    final plan = state.selectedManualPlan;
+    if (plan == null || _isConfirming) {
+      return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+    final revision = state.diskSelectionRevision;
+    isConfirming = true;
+    try {
+      await helperV2.validateManualPlan(plan);
+      if (_disposed ||
+          revision != state.diskSelectionRevision ||
+          !identical(plan, state.selectedManualPlan)) {
+        return const ConfirmResult(ConfirmOutcome.stale);
+      }
+      final accepted = await approve(ManualApproval(plan));
+      if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
+      if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
+      if (identical(scan, _systems) && state.confirmManualPlan(plan, revision)) {
+        state.confirmedSystemsFingerprint = scan.fingerprint;
+        state.nextStep();
+        return const ConfirmResult(ConfirmOutcome.confirmed);
+      }
+      return const ConfirmResult(ConfirmOutcome.stale);
+    } on HelperException catch (error) {
+      if (!_disposed && revision == state.diskSelectionRevision) {
+        return ConfirmResult(ConfirmOutcome.failed, error);
+      }
+      return const ConfirmResult(ConfirmOutcome.stale);
+    } finally {
+      if (!_disposed) isConfirming = false;
+    }
+  }
+
+  Future<ConfirmResult> _confirmReplace(
+    DetectedSystems scan,
+    ApprovalPrompt approve,
+  ) async {
+    final selection = _replace;
+    final plan = state.selectedReplacePlan;
+    if (selection == null ||
+        plan == null ||
+        !identical(selection.plan, plan) ||
+        !replaceReady ||
+        _isConfirming) {
+      return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+    final revision = state.diskSelectionRevision;
+    isConfirming = true;
+    final accepted = await approve(ReplaceApproval(selection, plan));
+    if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
+    isConfirming = false;
+    if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
+    if (identical(scan, _systems) &&
+        replaceReady &&
+        identical(_replace?.plan, plan) &&
+        state.confirmReplacePlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
+      state.nextStep();
+      return const ConfirmResult(ConfirmOutcome.confirmed);
+    }
+    return const ConfirmResult(ConfirmOutcome.stale);
+  }
+
+  Future<ConfirmResult> _confirmShrink(
+    DetectedSystems scan,
+    ApprovalPrompt approve,
+  ) async {
+    final selection = _shrink;
+    final plan = state.selectedShrinkPlan;
+    if (selection == null ||
+        plan == null ||
+        !identical(selection.plan, plan) ||
+        !shrinkReady ||
+        _isConfirming) {
+      return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+    final revision = state.diskSelectionRevision;
+    isConfirming = true;
+    final accepted = await approve(ShrinkApproval(selection, plan));
+    if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
+    isConfirming = false;
+    if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
+    if (identical(scan, _systems) &&
+        shrinkReady &&
+        identical(_shrink?.plan, plan) &&
+        state.confirmShrinkPlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
+      state.nextStep();
+      return const ConfirmResult(ConfirmOutcome.confirmed);
+    }
+    return const ConfirmResult(ConfirmOutcome.stale);
+  }
 }

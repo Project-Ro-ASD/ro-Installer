@@ -1,5 +1,4 @@
 import 'package:flutter/animation.dart';
-import 'package:flutter/painting.dart';
 
 /// Colours of the "Halka + Rehber" installer UI.
 abstract final class RoColors {

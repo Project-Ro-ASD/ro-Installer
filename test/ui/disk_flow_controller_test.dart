@@ -11,6 +11,9 @@ import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/state/installer_state.dart';
+import 'package:ro_installer/services/helper_protocol.dart';
+import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/ui/flow/approval.dart';
 import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
 
 const gib = 1024 * 1024 * 1024;
@@ -40,6 +43,29 @@ class FakeClient extends HelperClient {
     systemsCalls++;
     if (systemsAnswers.isNotEmpty) return systemsAnswers.removeAt(0).future;
     return Future.value(systems('ab' * 32));
+  }
+
+  final identity = DeviceIdentity(
+    path: '/dev/vda',
+    majorMinor: '252:0',
+    size: 256 * gib,
+    diskSequence: 11,
+  );
+  final probed = <String>[];
+  Completer<DeviceIdentity>? probeAnswer;
+  @override
+  Future<DeviceIdentity> probe(String disk) {
+    probed.add(disk);
+    return probeAnswer?.future ?? Future.value(identity);
+  }
+
+  HelperException? manualError;
+  @override
+  Future<ManualInstallationPlan> validateManualPlan(
+    ManualInstallationPlan proposed,
+  ) async {
+    if (manualError != null) throw manualError!;
+    return proposed;
   }
 
   @override
@@ -184,5 +210,106 @@ void main() {
     held.complete(systems('ab' * 32));
     await pending;
     expect(notified, 0);
+  });
+
+  group('confirm', () {
+    test('full disk approves the fresh probe identity', () async {
+      final t = make();
+      await t.flow.loadDisks();
+      expect(t.client.probed, isEmpty, reason: 'listing never probes');
+      final requests = <ApprovalRequest>[];
+      final result = await t.flow.confirm((r) async {
+        requests.add(r);
+        return true;
+      });
+      expect(result.outcome, ConfirmOutcome.confirmed);
+      expect(t.client.probed, ['/dev/vda']);
+      expect(requests.single, isA<FullDiskApproval>());
+      expect(
+        (requests.single as FullDiskApproval).identity.json,
+        t.client.identity.json,
+      );
+      expect(t.state.confirmedPlan!.device.json, t.client.identity.json);
+      expect(t.state.confirmedSystemsFingerprint, 'ab' * 32);
+      expect(t.state.currentStep, 2);
+    });
+
+    test('a disk change during the fresh probe makes it stale', () async {
+      final t = make(runner: lsblk([disk('vda'), disk('vdb')]));
+      await t.flow.loadDisks();
+      t.client.probeAnswer = Completer();
+      var asked = false;
+      final pending = t.flow.confirm((_) async => asked = true);
+      t.state.selectDisk(t.flow.disks[1]);
+      t.client.probeAnswer!.complete(t.client.identity);
+      final result = await pending;
+      expect(result.outcome, ConfirmOutcome.stale);
+      expect(asked, isFalse);
+      expect(t.state.confirmedPlan, isNull);
+      expect(t.state.currentStep, 1);
+    });
+
+    test('a declined approval confirms nothing', () async {
+      final t = make();
+      await t.flow.loadDisks();
+      final result = await t.flow.confirm((_) async => false);
+      expect(result.outcome, ConfirmOutcome.declined);
+      expect(t.state.confirmedPlan, isNull);
+      expect(t.state.confirmedSystemsFingerprint, isNull);
+      expect(t.state.currentStep, 1);
+      expect(t.flow.isConfirming, isFalse);
+    });
+
+    test('the live boot disk is blocked after a notice', () async {
+      final t = make(
+        runner: lsblk([
+          {...disk('sdb', rm: true), 'mountpoints': ['/run/initramfs/live']},
+        ]),
+      );
+      await t.flow.loadDisks();
+      t.state.selectDisk(t.flow.disks.single);
+      await t.flow.probeSystems();
+      final requests = <ApprovalRequest>[];
+      final result = await t.flow.confirm((r) async {
+        requests.add(r);
+        return true;
+      });
+      expect(result.outcome, ConfirmOutcome.blocked);
+      expect(requests.single, isA<LiveTargetNotice>());
+      expect(t.client.probed, isEmpty);
+      expect(t.state.confirmedPlan, isNull);
+    });
+
+    test('systems rescanned while asking means nothing is confirmed', () async {
+      final t = make();
+      await t.flow.loadDisks();
+      final result = await t.flow.confirm((_) async {
+        t.client.systemsAnswers.add(
+          Completer()..complete(systems('cd' * 32)),
+        );
+        await t.flow.probeSystems();
+        return true;
+      });
+      expect(result.outcome, ConfirmOutcome.stale);
+      expect(t.state.confirmedPlan, isNull);
+      expect(t.state.currentStep, 1);
+    });
+
+    test('replace without an acknowledged selection is not ready', () async {
+      final t = make();
+      await t.flow.loadDisks();
+      t.state.updatePartitionMethod('replace');
+      var asked = false;
+      final result = await t.flow.confirm((_) async => asked = true);
+      expect(result.outcome, ConfirmOutcome.notReady);
+      expect(asked, isFalse);
+    });
+
+    test('a missing target is not ready', () async {
+      final t = make(runner: lsblk([]));
+      await t.flow.loadDisks();
+      final result = await t.flow.confirm((_) async => true);
+      expect(result.outcome, ConfirmOutcome.notReady);
+    });
   });
 }
