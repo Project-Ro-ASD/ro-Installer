@@ -52,6 +52,8 @@ TRIAL_TIMEOUT = 300
 CHECK_TIMEOUT = 600
 MOUNT_TIMEOUT = 30
 # ext4 features that mean "the owning system has unfinished work".
+# 8 x block size blocks per group at most (one bitmap block): 8 * 64 KiB * 64 KiB.
+EXT4_MAX_GROUP = 8 * 65536 * 65536
 EXT4_DIRTY_FEATURES = frozenset({'needs_recovery', 'orphan_present'})
 # ext4 layouts this engine does not shrink.
 EXT4_UNSUPPORTED_FEATURES = frozenset({'bigalloc', 'journal_dev'})
@@ -82,16 +84,24 @@ def _power_of_two(value, low, high):
 def volume_bytes(fs, target, unit, *, sector=None):
     """The volume a MiB-aligned partition of `target` bytes will hold.
 
-    ntfs ((T-sector)//cluster)*cluster+sector; ext4 (T//block)*block;
-    btrfs (T//sectorsize)*sectorsize. `unit` is the facts' clusterBytes.
+    ntfs ((T-sector)//cluster)*cluster+sector; ext4 (T//group)*group with
+    group = blocks per group x block size (resize2fs drops a short last
+    group, so only whole groups are ever asked for); btrfs
+    (T//sectorsize)*sectorsize. `unit` is the facts' clusterBytes.
     """
-    if not valid_target(target) or not _power_of_two(unit, 512, 65536):
-        raise ValueError('Invalid shrink target or unit')
+    if not valid_target(target):
+        raise ValueError('Invalid shrink target')
+    if fs == 'ext4':
+        if type(unit) is not int or not 8 * 1024 <= unit <= EXT4_MAX_GROUP or unit % 1024:
+            raise ValueError('Invalid ext4 block group size')
+        return (target // unit) * unit
+    if not _power_of_two(unit, 512, 65536):
+        raise ValueError('Invalid shrink unit')
     if fs == 'ntfs':
         if sector not in (512, 4096) or unit < sector:
             raise ValueError('NTFS rounding needs its sector size')
         return ((target - sector) // unit) * unit + sector
-    if fs == 'ext4' and unit >= 1024 or fs == 'btrfs' and unit >= 4096:
+    if fs == 'btrfs' and unit >= 4096:
         return (target // unit) * unit
     raise ValueError('Unsupported file system rounding')
 
@@ -137,8 +147,15 @@ def node(fd):
     return f'/proc/self/fd/{fd}'
 
 
-def run_tool(argv, fd, *, timeout, limit=65536):
-    """Bounded read-only tool. Returns (status, stdout). Never the write."""
+class ToolTimeout(ValueError):
+    """A bounded read-only tool ran out of time and was killed."""
+
+
+def run_tool(argv, fd, *, timeout, limit=65536, tail=None):
+    """Bounded read-only tool. Returns (status, stdout). Never the write.
+
+    `tail`, when a bytearray, receives the last 2 KiB of stdout+stderr for
+    the log, also when the tool times out or overflows."""
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         close_fds=True, pass_fds=inherited_fds(fd), env=dict(TOOL_ENV))
     streams = [process.stdout, process.stderr]; output = bytearray(); total = 0
@@ -148,9 +165,11 @@ def run_tool(argv, fd, *, timeout, limit=65536):
             remaining = deadline - time.monotonic()
             ready = select.select(streams, [], [], max(0, remaining))[0]
             if remaining <= 0 or not ready:
-                raise ValueError('Linux file system inspection deadline')
+                raise ToolTimeout('Linux file system inspection deadline')
             for stream in ready:
                 chunk = os.read(stream.fileno(), 4096); total += len(chunk)
+                if tail is not None:
+                    tail.extend(chunk); del tail[:-2048]
                 if total > limit:
                     raise ValueError('Linux file system inspection output limit')
                 if not chunk: streams.remove(stream)
@@ -230,7 +249,7 @@ def facts_fingerprint(fs, evidence, result):
 # ---------------------------------------------------------------- ext4
 
 EXT4_FIELDS = ('Filesystem magic number', 'Filesystem revision #', 'Filesystem features', 'Filesystem state',
-               'Block count', 'Block size', 'FS Error count', 'Journal start', 'Journal device', 'Journal UUID')
+               'Block count', 'Block size', 'Blocks per group', 'FS Error count', 'Journal start', 'Journal device', 'Journal UUID')
 
 
 def ext4_superblock(fd):
@@ -246,20 +265,21 @@ def ext4_header(fd):
     if status != 0 or b'\0' in raw:
         raise ValueError('ext4 header unreadable')
     fields = _fields(raw.decode('utf-8', errors='strict'), EXT4_FIELDS, lambda name: r'^' + name + r':[ \t]*([^\n]*)$')
-    for name in EXT4_FIELDS[:6]:
+    for name in EXT4_FIELDS[:7]:
         if name not in fields:
             raise ValueError('ext4 header incomplete')
     features = set(fields['Filesystem features'].split())
     if (fields['Filesystem magic number'] != '0xEF53' or not fields['Filesystem revision #'].startswith('1 ')
             or features & EXT4_UNSUPPORTED_FEATURES or 'Journal device' in fields or 'Journal UUID' in fields):
         raise ValueError('Unsupported ext4 layout')
-    block = _int(fields['Block size']); count = _int(fields['Block count'])
-    if not _power_of_two(block, 1024, 65536) or not 0 < count <= MAX_BYTES // block:
+    block = _int(fields['Block size']); count = _int(fields['Block count']); per_group = _int(fields['Blocks per group'])
+    if (not _power_of_two(block, 1024, 65536) or not 0 < count <= MAX_BYTES // block
+            or not 8 <= per_group <= 8 * block or per_group % 8):
         raise ValueError('Unsupported ext4 geometry')
     if (features & EXT4_DIRTY_FEATURES or fields['Filesystem state'] != 'clean'
             or fields.get('FS Error count', '0') != '0' or fields.get('Journal start', '0') != '0'):
         raise LinuxFsRefusal('dirty', 'ext4 needs its own system to finish recovery')
-    return {'blockBytes': block, 'volumeBytes': block * count}
+    return {'blockBytes': block, 'groupBytes': block * per_group, 'volumeBytes': block * count}
 
 
 def _ext4_facts(fd, size):
@@ -274,24 +294,41 @@ def _ext4_facts(fd, size):
         raise ValueError('ext4 minimum unavailable')
     if ext4_superblock(fd) != before or ext4_header(fd) != header:
         raise ValueError('ext4 changed during inspection')
-    result = {'fileSystem': 'ext4', 'deviceBytes': size, 'volumeBytes': volume, 'clusterBytes': block,
+    # The rounding unit is one whole block group (see volume_bytes).
+    result = {'fileSystem': 'ext4', 'deviceBytes': size, 'volumeBytes': volume, 'clusterBytes': header['groupBytes'],
               'minimumBytes': int(rows[0]) * block, 'state': state}
     return {**result, 'inspectionFingerprint': facts_fingerprint('ext4', before, result)}, before
 
 
+def read_only_check(label, argv, fd, timeout):
+    """('clean' | 'unclean' | 'timeout' | 'error', log detail) of one bounded
+    read-only consistency check. Only 'unclean' is evidence of damage."""
+    tail = bytearray()
+    try:
+        status, _ = run_tool(argv, fd, timeout=timeout, limit=1024**2, tail=tail)
+    except ToolTimeout:
+        return 'timeout', f'{label} timeout after {timeout} s'
+    except ValueError:
+        return 'unclean', f'{label} output over the limit'
+    except OSError as error:
+        return 'error', f'{label} could not run: {error.strerror}'
+    if status == 0:
+        return 'clean', ''
+    text = tail.decode('utf-8', errors='replace').strip().replace('\n', ' | ')
+    return 'unclean', f'{label} exit {status}: {text}'
+
+
 def ext4_clean(fd, timeout):
     """`e2fsck -fn`: opens read only, answers no, never replays the journal."""
-    try:
-        status, _ = run_tool((E2FSCK, '-fn', node(fd)), fd, timeout=timeout, limit=1024**2)
-    except (ValueError, OSError):
-        return False
-    return status == 0
+    return read_only_check('e2fsck -fn', (E2FSCK, '-fn', node(fd)), fd, timeout)
 
 
 def _ext4_shrink(fd, facts, evidence, volume, log_fd):
     if volume < facts['minimumBytes']:
         raise LinuxFsRefusal('trial_failed', 'Target below the ext4 minimum')
-    if not ext4_clean(fd, TRIAL_TIMEOUT):
+    verdict, detail = ext4_clean(fd, TRIAL_TIMEOUT)
+    if verdict != 'clean':
+        log(log_fd, f'trial: {detail}; nothing written')
         raise LinuxFsRefusal('trial_failed', 'Read-only ext4 check was not clean')
     if ext4_superblock(fd) != evidence:
         raise LinuxFsRefusal('changed')
@@ -313,13 +350,16 @@ def _ext4_shrink(fd, facts, evidence, volume, log_fd):
         raise LinuxFsRefusal('resize_failed')
     try:
         header = ext4_header(fd)
-        if header['volumeBytes'] != volume or header['blockBytes'] != facts['clusterBytes']:
-            raise ValueError('Resized ext4 extent mismatch')
-        if not ext4_clean(fd, CHECK_TIMEOUT):
-            raise ValueError('Resized ext4 is not clean')
-    except (ValueError, OSError, UnicodeError):
-        log(log_fd, 'ext4 post-check failed')
+    except (ValueError, OSError, UnicodeError) as error:
+        log(log_fd, f'post-check: ext4 header after resize unreadable or dirty ({error})')
         raise LinuxFsRefusal('resize_failed') from None
+    if header['volumeBytes'] != volume or header['groupBytes'] != facts['clusterBytes']:
+        log(log_fd, f'post-check: extent mismatch, volumeBytes {header["volumeBytes"]} != target {volume}')
+        raise LinuxFsRefusal('resize_failed')
+    verdict, detail = ext4_clean(fd, CHECK_TIMEOUT)
+    if verdict != 'clean':
+        log(log_fd, f'post-check: resized ext4 not verified clean: {detail}')
+        raise LinuxFsRefusal('resize_failed')
 
 
 # ---------------------------------------------------------------- Btrfs
@@ -404,12 +444,54 @@ def mount_source_is(target, fd):
     return info is not None and stat.S_ISBLK(info.st_mode) and info.st_rdev == os.fstat(fd).st_rdev
 
 
+def device_mounts(mountinfo, rdev):
+    """How many rows of a mountinfo file have this block device as source."""
+    count = 0
+    with open(mountinfo) as info:
+        for line in info:
+            _, sep, tail = line.partition(' - ')
+            fields = tail.split()
+            if not sep or len(fields) < 2 or not fields[1].startswith('/dev/'):
+                continue
+            try:
+                found = os.stat(fields[1])
+            except OSError:
+                continue
+            if stat.S_ISBLK(found.st_mode) and found.st_rdev == rdev:
+                count += 1
+    return count
+
+
+def require_unclaimed(device, fd):
+    """Immediately before our mount: nobody (init namespace or ours) has the
+    device mounted and nothing holds it exclusively."""
+    rdev = os.fstat(fd).st_rdev
+    if device_mounts('/proc/1/mountinfo', rdev) or device_mounts('/proc/self/mountinfo', rdev):
+        raise ValueError('Device is mounted elsewhere')
+    try:
+        os.close(os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_EXCL))
+    except OSError:
+        raise ValueError('Device is claimed elsewhere') from None
+
+
+def require_only_ours(fd):
+    """Immediately after our mount: exactly our private mount, none outside."""
+    rdev = os.fstat(fd).st_rdev
+    if device_mounts('/proc/1/mountinfo', rdev) or device_mounts('/proc/self/mountinfo', rdev) != 1:
+        raise ValueError('Device is mounted elsewhere')
+
+
 def mount_base():
     os.makedirs(MOUNT_BASE, mode=0o700, exist_ok=True)
     info = os.lstat(MOUNT_BASE)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
         raise ValueError('Unsafe mount directory')
     return MOUNT_BASE
+
+
+def require_block(device, fd):
+    if not stat.S_ISBLK(os.fstat(fd).st_mode) or not stat.S_ISBLK(os.stat(device).st_mode):
+        raise ValueError('Block device required to mount')
 
 
 @contextlib.contextmanager
@@ -421,11 +503,11 @@ def mounted(device, fd, options, *, log_fd=None):
     is released before returning; an unmount failure raises.
     """
     require_private_namespace()
-    if not stat.S_ISBLK(os.fstat(fd).st_mode) or not stat.S_ISBLK(os.stat(device).st_mode):
-        raise ValueError('Block device required to mount')
+    require_block(device, fd)
     target = tempfile.mkdtemp(prefix='btrfs-', dir=mount_base())
     argv = (MOUNT, '-t', 'btrfs', '-o', options, '--', device, target)
     try:
+        require_unclaimed(device, fd)
         try:
             code = run_write(argv, fd, log_fd=log_fd) if log_fd is not None else run_tool(argv, fd, timeout=MOUNT_TIMEOUT)[0]
         except ValueError:
@@ -434,6 +516,7 @@ def mounted(device, fd, options, *, log_fd=None):
             raise ValueError('Btrfs mount failed')
         if not mount_source_is(target, fd):
             raise ValueError('Mounted source is not the inspected device')
+        require_only_ours(fd)
         yield target
     finally:
         if mount_rows(target):  # also after a timed-out or failed mount
@@ -489,11 +572,7 @@ def _btrfs_facts(fd, device, size):
 
 
 def btrfs_clean(fd, timeout):
-    try:
-        status, _ = run_tool((BTRFS, 'check', '--readonly', node(fd)), fd, timeout=timeout, limit=1024**2)
-    except (ValueError, OSError):
-        return False
-    return status == 0
+    return read_only_check('btrfs check --readonly', (BTRFS, 'check', '--readonly', node(fd)), fd, timeout)
 
 
 def _btrfs_shrink(fd, device, facts, evidence, volume, log_fd):
@@ -506,13 +585,15 @@ def _btrfs_shrink(fd, device, facts, evidence, volume, log_fd):
     try:
         with mounted(device, fd, RW_MOUNT, log_fd=log_fd) as target:
             btrfs_busy(target, fd)
+            require_only_ours(fd)
             status = run_write((BTRFS, 'filesystem', 'resize', f'1:{volume}', target), fd, log_fd=log_fd)
             if status == 0 and run_write((BTRFS, 'filesystem', 'sync', target), fd, log_fd=log_fd) != 0:
                 status = -1
     except LinuxFsRefusal:
         raise  # busy_fs, found before the resize ran
-    except (ValueError, OSError):
+    except (ValueError, OSError) as error:
         if status is None:
+            log(log_fd, f'no resize: {error}')
             raise LinuxFsRefusal('trial_failed') from None  # the resize never ran
         log(log_fd, f'btrfs resize exit {status}; sync or unmount failed')
         raise LinuxFsRefusal('resize_failed') from None
@@ -523,11 +604,17 @@ def _btrfs_shrink(fd, device, facts, evidence, volume, log_fd):
             log(log_fd, f'btrfs resize exit {status}; volume unreadable')
         raise LinuxFsRefusal('resize_failed')
     try:
-        if btrfs_super(fd)['volumeBytes'] != volume or not btrfs_clean(fd, CHECK_TIMEOUT):
-            raise ValueError('Btrfs post-check failed')
-    except (ValueError, OSError, UnicodeError):
-        log(log_fd, 'Btrfs post-check failed')
+        after = btrfs_super(fd)['volumeBytes']
+    except (ValueError, OSError, UnicodeError) as error:
+        log(log_fd, f'post-check: Btrfs super block after resize unreadable or dirty ({error})')
         raise LinuxFsRefusal('resize_failed') from None
+    if after != volume:
+        log(log_fd, f'post-check: extent mismatch, volumeBytes {after} != target {volume}')
+        raise LinuxFsRefusal('resize_failed')
+    verdict, detail = btrfs_clean(fd, CHECK_TIMEOUT)
+    if verdict != 'clean':
+        log(log_fd, f'post-check: resized Btrfs not verified clean: {detail}')
+        raise LinuxFsRefusal('resize_failed')
 
 
 # ---------------------------------------------------------------- shared
@@ -616,8 +703,11 @@ def shrink(fs, device, target_bytes, expected_fingerprint, *, log_fd=2):
             if volume != facts['volumeBytes']:
                 raise LinuxFsRefusal('changed')
             # Only a finished write is resumed; a cut one never reads clean.
-            if not (ext4_clean if fs == 'ext4' else btrfs_clean)(fd, CHECK_TIMEOUT):
-                raise LinuxFsRefusal('dirty')
+            # A check that could not finish proves nothing: unreadable.
+            verdict, detail = (ext4_clean if fs == 'ext4' else btrfs_clean)(fd, CHECK_TIMEOUT)
+            if verdict != 'clean':
+                log(log_fd, f'resume check: {detail}')
+                raise LinuxFsRefusal('dirty' if verdict == 'unclean' else 'unreadable')
             return {'resized': False, 'volumeBytes': facts['volumeBytes']}
         if volume >= facts['volumeBytes']:
             raise ValueError('Target does not shrink the volume')

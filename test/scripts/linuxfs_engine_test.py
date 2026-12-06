@@ -63,10 +63,18 @@ def dump_file(path, name):
                           check=True, timeout=60).stdout
 
 
-def ext4_blocks(path):
+def ext4_field(path, name):
     text = subprocess.run(['/usr/sbin/dumpe2fs', '-h', str(path)], capture_output=True, check=True,
                           text=True, timeout=30).stdout
-    return int(next(row.split(':')[1] for row in text.splitlines() if row.startswith('Block count:')))
+    return int(next(row.split(':')[1] for row in text.splitlines() if row.startswith(name + ':')))
+
+
+def ext4_blocks(path):
+    return ext4_field(path, 'Block count')
+
+
+def ext4_group_bytes(path):
+    return ext4_field(path, 'Blocks per group') * ext4_field(path, 'Block size')
 
 
 def crc32c(data):
@@ -124,7 +132,9 @@ class Ext4Tests(Base):
             self.assertEqual(value['state'], 'clean')
             self.assertEqual(value['deviceBytes'], size)
             self.assertEqual(value['volumeBytes'], size)
-            self.assertEqual(value['clusterBytes'], 4096)
+            # The ext4 rounding unit is one whole block group.
+            self.assertEqual(value['clusterBytes'], ext4_group_bytes(path))
+            self.assertEqual(value['clusterBytes'], 32768 * 4096)
             self.assertTrue(0 < value['minimumBytes'] < value['volumeBytes'])
             self.assertEqual(value['minimumBytes'] % 4096, 0)
             self.assertRegex(value['inspectionFingerprint'], '^[0-9a-f]{64}$')
@@ -159,7 +169,7 @@ class Ext4Tests(Base):
             value = worker.shrink_facts('ext4', str(path), size)
             target = 200*MIB + 3*MIB
             result, log = self.shrink(td, 'ext4', path, target, value['inspectionFingerprint'])
-            volume = worker.volume_bytes('ext4', target, 4096)
+            volume = worker.volume_bytes('ext4', target, value['clusterBytes'])
             self.assertEqual(result, {'resized': True, 'volumeBytes': volume})
             self.assertEqual(ext4_blocks(path) * 4096, volume)
             # resize2fs truncates a regular-file image to the new volume; a
@@ -196,6 +206,28 @@ class Ext4Tests(Base):
             self.refusal('changed', self.shrink, td, 'ext4', path, target - MIB, value['inspectionFingerprint'])
             self.assertEqual(digest(path), before)
 
+    def test_ext4_partial_last_group_target_succeeds(self):
+        # Regression: 1025 MiB asked 262400 blocks; resize2fs drops a short
+        # last group and made 262144. Whole-group rounding asks for 262144.
+        with tempfile.TemporaryDirectory() as td:
+            size = 2*GIB; path = ext4_image(td, size)
+            value = worker.shrink_facts('ext4', str(path), size)
+            target = 1025*MIB
+            volume = worker.volume_bytes('ext4', target, value['clusterBytes'])
+            self.assertEqual(volume, 1024*MIB)
+            result, _ = self.shrink(td, 'ext4', path, target, value['inspectionFingerprint'])
+            self.assertEqual(result, {'resized': True, 'volumeBytes': volume})
+            self.assertEqual(ext4_blocks(path) * 4096, volume)
+            os.truncate(path, size)
+            again = worker.shrink_facts('ext4', str(path), size)
+            self.assertEqual((again['state'], again['volumeBytes']), ('resumable', volume))
+            log = Log(td)
+            try:
+                self.assertEqual(worker.shrink('ext4', str(path), target, again['inspectionFingerprint'], log_fd=log.fd),
+                                 {'resized': False, 'volumeBytes': volume})
+            finally:
+                log.close()
+
     def test_ext4_trial_failure_no_write(self):
         with tempfile.TemporaryDirectory() as td:
             source = Path(td)/'src'; source.mkdir(); (source/'a').write_bytes(os.urandom(3*MIB))
@@ -204,10 +236,44 @@ class Ext4Tests(Base):
             value = worker.shrink_facts('ext4', str(path), size)
             self.assertEqual(value['state'], 'clean')
             before = digest(path)
-            with mock.patch.object(worker, 'run_write', wraps=worker.run_write) as write:
-                self.refusal('trial_failed', self.shrink, td, 'ext4', path, 256*MIB, value['inspectionFingerprint'])
-                write.assert_not_called()
+            log = Log(td)
+            try:
+                with mock.patch.object(worker, 'run_write', wraps=worker.run_write) as write:
+                    self.refusal('trial_failed', worker.shrink, 'ext4', str(path), 256*MIB,
+                                 value['inspectionFingerprint'], log_fd=log.fd)
+                    write.assert_not_called()
+                self.assertRegex(log.text(), r'trial: e2fsck -fn exit 4: .+; nothing written')
+            finally:
+                log.close()
             self.assertEqual(digest(path), before)
+
+    def test_read_only_check_reports_timeout_and_tail(self):
+        fd = os.open('/', os.O_RDONLY)
+        try:
+            verdict, detail = worker.read_only_check('probe', ('/bin/sh', '-c', 'sleep 5'), fd, 0.3)
+            self.assertEqual((verdict, detail), ('timeout', 'probe timeout after 0.3 s'))
+            verdict, detail = worker.read_only_check('probe', ('/bin/sh', '-c', 'echo bad inode >&2; exit 4'), fd, 5)
+            self.assertEqual((verdict, detail), ('unclean', 'probe exit 4: bad inode'))
+            self.assertEqual(worker.read_only_check('probe', ('/bin/sh', '-c', 'exit 0'), fd, 5), ('clean', ''))
+        finally:
+            os.close(fd)
+
+    def test_ext4_resume_check_timeout_is_unreadable_not_dirty(self):
+        with tempfile.TemporaryDirectory() as td:
+            size = 512*MIB; target = 256*MIB; path = ext4_image(td, size)
+            subprocess.run(['/usr/sbin/e2fsck', '-f', '-p', str(path)], capture_output=True, check=True, timeout=60)
+            subprocess.run(['/usr/sbin/resize2fs', str(path), f'{target // 512}s'], capture_output=True, check=True, timeout=60)
+            os.truncate(path, size)
+            value = worker.shrink_facts('ext4', str(path), size)
+            for verdict, reason in (('timeout', 'unreadable'), ('error', 'unreadable'), ('unclean', 'dirty')):
+                log = Log(td)
+                try:
+                    with mock.patch.object(worker, 'ext4_clean', return_value=(verdict, f'e2fsck {verdict}')):
+                        self.refusal(reason, worker.shrink, 'ext4', str(path), target,
+                                     value['inspectionFingerprint'], log_fd=log.fd)
+                    self.assertIn(f'resume check: e2fsck {verdict}', log.text())
+                finally:
+                    log.close()
 
     def test_ext4_fingerprint_and_target_guards(self):
         with tempfile.TemporaryDirectory() as td:
@@ -246,8 +312,14 @@ class Ext4Tests(Base):
             with mock.patch.object(worker, 'run_write', side_effect=[0, 1]):
                 self.refusal('resize_failed', self.shrink, td, 'ext4', path, 256*MIB, value['inspectionFingerprint'])
             # A "successful" write that did not shrink fails the post-check.
-            with mock.patch.object(worker, 'run_write', side_effect=[0, 0]):
-                self.refusal('resize_failed', self.shrink, td, 'ext4', path, 256*MIB, value['inspectionFingerprint'])
+            log = Log(td)
+            try:
+                with mock.patch.object(worker, 'run_write', side_effect=[0, 0]):
+                    self.refusal('resize_failed', worker.shrink, 'ext4', str(path), 256*MIB,
+                                 value['inspectionFingerprint'], log_fd=log.fd)
+                self.assertIn(f'post-check: extent mismatch, volumeBytes {size} != target {256*MIB}', log.text())
+            finally:
+                log.close()
 
     def test_ext4_unreadable(self):
         with tempfile.TemporaryDirectory() as td:
@@ -347,6 +419,54 @@ class BtrfsTests(Base):
                 worker.replace_idle(raw)
             self.assertEqual(raised.exception.reason, 'busy_fs')
 
+    def test_device_mounts_counts_only_that_block_device(self):
+        with open('/proc/self/mountinfo') as info:
+            sources = [line.partition(' - ')[2].split()[1] for line in info if ' - ' in line]
+        devices = [path for path in sources if path.startswith('/dev/') and os.path.exists(path)
+                   and os.stat(path).st_rdev and __import__('stat').S_ISBLK(os.stat(path).st_mode)]
+        if not devices:
+            self.skipTest('no block-device mount visible')
+        rdev = os.stat(devices[0]).st_rdev
+        with tempfile.TemporaryDirectory() as td:
+            info = Path(td)/'mountinfo'
+            info.write_text(f'36 25 0:32 / /a rw,relatime shared:1 - btrfs {devices[0]} rw\n'
+                            f'37 25 0:33 / /b rw - tmpfs tmpfs rw\n'
+                            f'38 25 0:34 / /c rw - ext4 /dev/null rw\n'
+                            f'39 25 0:35 / /d rw master:2 - btrfs {devices[0]} rw\n')
+            self.assertEqual(worker.device_mounts(str(info), rdev), 2)
+            self.assertEqual(worker.device_mounts(str(info), rdev + 1), 0)
+
+    def test_btrfs_mounted_elsewhere_refused_without_resize(self):
+        with tempfile.TemporaryDirectory() as td:
+            size = 4*GIB; path = btrfs_image(td, size)
+            with mock.patch.object(worker, 'btrfs_mounted_facts', return_value=GIB):
+                value = worker.shrink_facts('btrfs', str(path), size)
+            log = Log(td)
+            try:
+                with mock.patch.object(worker, 'btrfs_mounted_facts', return_value=GIB), \
+                        mock.patch.object(worker, 'require_private_namespace'), \
+                        mock.patch.object(worker, 'require_block'), \
+                        mock.patch.object(worker, 'mount_base', return_value=td), \
+                        mock.patch.object(worker, 'device_mounts', return_value=1), \
+                        mock.patch.object(worker, 'run_write') as write:
+                    self.refusal('trial_failed', worker.shrink, 'btrfs', str(path), 3*GIB,
+                                 value['inspectionFingerprint'], log_fd=log.fd)
+                    write.assert_not_called()
+                self.assertIn('no resize: Device is mounted elsewhere', log.text())
+            finally:
+                log.close()
+            # Only our own mount, and none outside, passes after mounting.
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                with mock.patch.object(worker, 'device_mounts', side_effect=[0, 1]):
+                    worker.require_only_ours(fd)
+                for counts in ([1, 1], [0, 2], [0, 0]):
+                    with mock.patch.object(worker, 'device_mounts', side_effect=counts):
+                        with self.assertRaises(ValueError):
+                            worker.require_only_ours(fd)
+            finally:
+                os.close(fd)
+
     @unittest.skipUnless(ROOT and shutil.which('losetup'), 'root-only: needs a loop device and a mount')
     def test_btrfs_shrink_real(self):
         with tempfile.TemporaryDirectory() as td:
@@ -378,9 +498,14 @@ class BtrfsTests(Base):
 
 class SharedTests(Base):
     def test_rounding_values(self):
-        self.assertEqual(worker.volume_bytes('ext4', 256*MIB, 4096), 256*MIB)
-        self.assertEqual(worker.volume_bytes('ext4', 256*MIB, 65536), 256*MIB)
-        self.assertEqual(worker.volume_bytes('ext4', 3*MIB, 1024), 3*MIB)
+        # ext4: whole block groups (blocks per group x block size).
+        self.assertEqual(worker.volume_bytes('ext4', 256*MIB, 128*MIB), 256*MIB)
+        self.assertEqual(worker.volume_bytes('ext4', 1025*MIB, 128*MIB), 1024*MIB)
+        self.assertEqual(worker.volume_bytes('ext4', 1025*MIB, 8*MIB), 1024*MIB)
+        self.assertEqual(worker.volume_bytes('ext4', 100*MIB, 128*MIB), 0)
+        for unit in (4096, 8*MIB + 512, 64*GIB):
+            with self.assertRaises(ValueError):
+                worker.volume_bytes('ext4', 256*MIB, unit)
         self.assertEqual(worker.volume_bytes('btrfs', 1025*MIB, 4096), 1025*MIB)
         self.assertEqual(worker.volume_bytes('btrfs', 1025*MIB, 65536), 1025*MIB)
         # Non power-of-two-aligned units still round down, never up.
@@ -388,7 +513,7 @@ class SharedTests(Base):
         self.assertEqual(worker.volume_bytes('ntfs', 256*MIB, 4096, sector=4096), 256*MIB)
         for target in (256*MIB + 512, 0, -MIB, 1.0 * MIB):
             with self.assertRaises(ValueError):
-                worker.volume_bytes('ext4', target, 4096)
+                worker.volume_bytes('ext4', target, 128*MIB)
         for unit in (0, 3000, 131072, 256):
             with self.assertRaises(ValueError):
                 worker.volume_bytes('btrfs', 256*MIB, unit)
