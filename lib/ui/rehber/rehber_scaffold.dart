@@ -141,17 +141,33 @@ class RehberScaffold extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 40),
         child: Row(
           children: [
-            Visibility(
-              visible: onBack != null,
-              maintainSize: true,
-              maintainAnimation: true,
-              maintainState: true,
-              child: TextButton.icon(
-                key: const ValueKey('rehber-back'),
-                onPressed: onBack,
-                icon: const Icon(Icons.arrow_back_rounded, size: 18),
-                label: Text(backLabel ?? ''),
-                style: TextButton.styleFrom(foregroundColor: RoColors.muted),
+            // Enter on the focused back button goes back, not forward: this
+            // Focus sits below the scaffold-wide shortcuts and handles it first.
+            Focus(
+              canRequestFocus: false,
+              skipTraversal: true,
+              onKeyEvent: (_, event) {
+                if (onBack != null &&
+                    event is KeyDownEvent &&
+                    (event.logicalKey == LogicalKeyboardKey.enter ||
+                        event.logicalKey == LogicalKeyboardKey.numpadEnter)) {
+                  onBack();
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: Visibility(
+                visible: onBack != null,
+                maintainSize: true,
+                maintainAnimation: true,
+                maintainState: true,
+                child: TextButton.icon(
+                  key: const ValueKey('rehber-back'),
+                  onPressed: onBack,
+                  icon: const Icon(Icons.arrow_back_rounded, size: 18),
+                  label: Text(backLabel ?? ''),
+                  style: TextButton.styleFrom(foregroundColor: RoColors.muted),
+                ),
               ),
             ),
             const Spacer(),
@@ -374,20 +390,17 @@ class _EntranceState extends State<_Entrance>
       animation: _t,
       child: child,
       builder: (context, child) {
-        final t = _t.value;
-        if (t >= 1) return child!;
-        Widget out = Opacity(opacity: t.clamp(0.0, 1.0), child: child);
-        if (!_reduced) {
-          out = Transform.translate(offset: Offset(0, 8 * (1 - t)), child: out);
-          final sigma = 4 * (1 - t);
-          if (sigma > 0.01) {
-            out = ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-              child: out,
-            );
-          }
-        }
-        return out;
+        // The structure stays the same for the whole life of the widget so
+        // focus and hover state below are never remounted.
+        final t = _t.value.clamp(0.0, 1.0);
+        final sigma = _reduced ? 0.0 : 4 * (1 - t);
+        return ImageFiltered(
+          imageFilter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          child: Transform.translate(
+            offset: Offset(0, _reduced ? 0 : 8 * (1 - t)),
+            child: Opacity(opacity: t, child: child),
+          ),
+        );
       },
     );
   }

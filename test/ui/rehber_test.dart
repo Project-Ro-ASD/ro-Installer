@@ -16,11 +16,11 @@ Widget host({
   bool withBack = true,
   Widget? bodyOverride,
 }) {
-  return Directionality(
-    textDirection: dir,
-    child: MaterialApp(
-      theme: AppTheme.darkTheme,
-      home: Scaffold(
+  return MaterialApp(
+    theme: AppTheme.darkTheme,
+    home: Directionality(
+      textDirection: dir,
+      child: Scaffold(
         body: RehberScaffold(
           answers: [RehberAnswer('Dil', 'Türkçe', onTap: onAnswer)],
           title: 'Hangi diski kullanalım?',
@@ -62,16 +62,16 @@ void main() {
       setView(t, 1280, 720);
       await t.pumpWidget(host(dir: dir, onPrimary: () {}));
       await t.pump(const Duration(milliseconds: 700));
-      final r = t.getRect(find.byKey(const ValueKey('rehber-primary')));
-      expect(const Offset(0, 0) & const Size(1280, 720), isNotNull);
-      expect(
-        (Offset.zero & const Size(1280, 720)).contains(r.topLeft) &&
-            (Offset.zero & const Size(1280, 720)).contains(
-              r.bottomRight - const Offset(1, 1),
-            ),
-        isTrue,
-        reason: '$r',
-      );
+      final view = Offset.zero & const Size(1280, 720);
+      final primary = t.getRect(find.byKey(const ValueKey('rehber-primary')));
+      final back = t.getRect(find.byKey(const ValueKey('rehber-back')));
+      expect(view.expandToInclude(primary), view, reason: '$primary');
+      expect(view.expandToInclude(back), view, reason: '$back');
+      if (dir == TextDirection.ltr) {
+        expect(back.center.dx, lessThan(primary.center.dx));
+      } else {
+        expect(back.center.dx, greaterThan(primary.center.dx));
+      }
       expect(t.takeException(), isNull);
     });
   }
@@ -89,9 +89,21 @@ void main() {
       ),
       findsOneWidget,
     );
-    final r = t.getRect(find.byKey(const ValueKey('rehber-primary')));
-    expect(r.bottom, lessThanOrEqualTo(600));
-    expect(r.right, lessThanOrEqualTo(800));
+    final primaryKey = find.byKey(const ValueKey('rehber-primary'));
+    final before = t.getRect(primaryKey);
+    final backBefore = t.getRect(find.byKey(const ValueKey('rehber-back')));
+    expect(before.bottom, lessThanOrEqualTo(600));
+    expect(before.right, lessThanOrEqualTo(800));
+    final last = find.text('Seçenek 11');
+    expect(t.getRect(last).top, greaterThan(600 - 72));
+    await t.drag(
+      find.byKey(const ValueKey('rehber-left')),
+      const Offset(0, -3000),
+    );
+    await t.pump(const Duration(milliseconds: 700));
+    expect(t.getRect(last).bottom, lessThanOrEqualTo(600 - 72));
+    expect(t.getRect(primaryKey), before);
+    expect(t.getRect(find.byKey(const ValueKey('rehber-back'))), backBefore);
   });
 
   testWidgets('Enter triggers primary, Escape triggers back', (t) async {
@@ -158,10 +170,105 @@ void main() {
 
   testWidgets('entrance finishes within 600 ms', (t) async {
     setView(t, 1280, 720);
-    await t.pumpWidget(host(onPrimary: () {}));
-    await t.pump();
+    final body = Column(
+      children: [
+        RehberStagger(
+          columns: 2,
+          children: [
+            for (var i = 0; i < 12; i++)
+              RehberOption(title: 'Seçenek $i', selected: false, onTap: () {}),
+          ],
+        ),
+        RehberStagger(
+          children: [
+            RehberSwitchRow(label: 'Yedek', value: false, onChanged: (_) {}),
+          ],
+        ),
+      ],
+    );
+    await t.pumpWidget(host(onPrimary: () {}, bodyOverride: body));
+    final last = find.text('Seçenek 11');
+    final sw = find.text('Yedek');
+    double opacityOf(Finder f) => find
+        .ancestor(of: f, matching: find.byType(Opacity))
+        .evaluate()
+        .map((e) => (e.widget as Opacity).opacity)
+        .reduce((a, b) => a * b);
+    expect(opacityOf(last), lessThan(1));
+    final lastEarly = t.getRect(last);
     await t.pump(const Duration(milliseconds: 600));
-    expect(t.binding.hasScheduledFrame, isFalse);
+    expect(opacityOf(last), 1);
+    expect(opacityOf(sw), 1);
+    final lastAt600 = t.getRect(last);
+    final swAt600 = t.getRect(sw);
+    await t.pump(const Duration(milliseconds: 2000));
+    expect(t.getRect(last), lastAt600);
+    expect(t.getRect(sw), swAt600);
+    expect(lastEarly.top, greaterThan(lastAt600.top));
+  });
+
+  testWidgets('Enter on a focused tile fires primary, Space selects it', (
+    t,
+  ) async {
+    setView(t, 1280, 720);
+    var primary = 0, taps = 0;
+    await t.pumpWidget(
+      host(
+        onPrimary: () => primary++,
+        bodyOverride: RehberStagger(
+          children: [
+            RehberOption(title: 'Bir', selected: false, onTap: () => taps++),
+          ],
+        ),
+      ),
+    );
+    await t.pump(const Duration(milliseconds: 700));
+    Focus.of(t.element(find.text('Bir'))).requestFocus();
+    await t.pump();
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    expect(primary, 1);
+    expect(taps, 0);
+    await t.sendKeyEvent(LogicalKeyboardKey.space);
+    expect(taps, 1);
+    expect(primary, 1);
+  });
+
+  testWidgets('Enter on the focused back button goes back, not forward', (
+    t,
+  ) async {
+    setView(t, 1280, 720);
+    var primary = 0, back = 0;
+    await t.pumpWidget(host(onPrimary: () => primary++, onBack: () => back++));
+    await t.pump(const Duration(milliseconds: 700));
+    Focus.of(
+      t.element(
+        find.descendant(
+          of: find.byKey(const ValueKey('rehber-back')),
+          matching: find.byType(Icon),
+        ),
+      ),
+    ).requestFocus();
+    await t.pump();
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    expect(back, 1);
+    expect(primary, 0);
+  });
+
+  testWidgets('a tile focused during the entrance keeps focus afterwards', (
+    t,
+  ) async {
+    setView(t, 1280, 720);
+    await t.pumpWidget(host(onPrimary: () {}));
+    await t.pump(const Duration(milliseconds: 50));
+    final node = Focus.of(t.element(find.text('Seçenek 1')))..requestFocus();
+    await t.pump(const Duration(milliseconds: 100));
+    expect(node.hasPrimaryFocus, isTrue);
+    await t.pump(const Duration(milliseconds: 800));
+    expect(node.hasPrimaryFocus, isTrue);
+    expect(
+      identical(Focus.of(t.element(find.text('Seçenek 1'))), node),
+      isTrue,
+    );
   });
 
   testWidgets('switch row toggles and reports state', (t) async {
