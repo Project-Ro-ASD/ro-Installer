@@ -323,9 +323,14 @@ class LinuxShrinkCandidateTests(unittest.TestCase):
                  8: btrfs(btrfs=BTRFS_SUPER.replace(b'num_devices\t\t\t1', b'num_devices\t\t\t2'))}
         facts = {2: {'refusal': 'dirty'}, 3: {'refusal': 'busy_fs'}, 4: {'refusal': 'busy_fs'}, 5: {'refusal': 'multi_device'},
                  6: lfacts('btrfs'), 7: clean(), 8: lfacts('btrfs')}
-        fake = lprobe(s, specs, facts)
+        fake = lprobe(s, {**specs, 8: btrfs()}, {**facts, 8: {'refusal': 'multi_device'}})
+        # Refused rows are still read for swap files (read-only mount), so their own reasons stay.
         self.assertEqual({n: r['reason'] for n, r in fake.by.items()},
                          {2: 'dirty', 3: 'busy_fs', 4: 'busy_fs', 5: 'multi_device', 6: 'unreadable', 7: 'unreadable', 8: 'multi_device'})
+        # A multi-device Btrfs found by its signature is never mounted: its swap files are unknown, so every
+        # Linux row fails safe.
+        fake = lprobe(s, specs, facts)
+        self.assertEqual(set(r['reason'] for r in fake.by.values()), {'unreadable'})
         bad = lprobe(esp_disk((2, LINUX, BIG, ZERO)), {1: ESP_EMPTY, 2: ext4()}, {2: {'refusal': 'hibernated'}})
         self.assertEqual(bad.by[2]['reason'], 'unreadable')  # ntfs-only refusal does not apply
 
@@ -377,6 +382,47 @@ class LinuxShrinkCandidateTests(unittest.TestCase):
         arch = {'etc/os-release': b'ID=arch\nNAME="Arch Linux"\n', 'etc/fstab': hidden}
         unknown = lprobe(s2, {1: ESP_EMPTY, 2: btrfs(arch), 3: ext4(UBUNTU)}, {2: lfacts('btrfs'), 3: lfacts('ext4')})
         self.assertEqual({n: r['reason'] for n, r in unknown.by.items()}, {2: 'unreadable', 3: 'unreadable'})
+
+    def test_linux_rows_whose_swap_files_were_not_read_refuse_every_linux_row(self):
+        hib = {'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': b'/swap.img none swap sw 0 0\n',
+               'swap.img': SUSPENDED + b'\0' * 100}
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, NTFS, BIG, ZERO))
+        ntfs = dict(NTFS_SIG, tree=WINDOWS_TREE)
+        reasons = lambda specs, facts, **kw: {n: r['reason'] for n, r in lprobe(s, specs, facts, **kw).by.items()}
+        # The hibernated root reads dirty (needs_recovery); its /swap.img is still read: everything Linux refused.
+        got = reasons({1: ESP_EMPTY, 2: ext4(hib), 3: btrfs(), 4: ntfs}, {2: {'refusal': 'dirty'}, 3: lfacts('btrfs'), 4: clean()})
+        self.assertEqual(got, {2: 'hibernated', 3: 'hibernated', 4: None})
+        # Its tree cannot be read (mount fails): unknown, so the clean data row is refused as unreadable.
+        got = reasons({1: ESP_EMPTY, 2: ext4(hib, mount_error='bad superblock'), 3: btrfs(), 4: ntfs},
+                      {2: {'refusal': 'dirty'}, 3: lfacts('btrfs'), 4: clean()})
+        self.assertEqual(got, {2: 'unreadable', 3: 'unreadable', 4: None})
+        # No facts for the root (the helper could not inspect it): still read for swap files.
+        got = reasons({1: ESP_EMPTY, 2: ext4(hib), 3: btrfs(), 4: ntfs}, {3: lfacts('btrfs'), 4: clean()})
+        self.assertEqual(got, {2: 'hibernated', 3: 'hibernated', 4: None})
+        specs = {1: ESP_EMPTY, 2: ext4(UBUNTU), 3: btrfs(), 4: ntfs}
+        facts = {2: lfacts('ext4'), 3: lfacts('btrfs'), 4: clean()}
+        # Live and busy partitions (held by the running system) do not count.
+        self.assertEqual(reasons(specs, facts, live={'252:3'}), {2: None, 3: 'live', 4: None})
+        self.assertEqual(reasons({**specs, 3: {'busy': True}}, facts), {2: None, 3: 'busy', 4: None})
+        # XFS (cannot_shrink) does not count either: a swap file there is a known limit.
+        self.assertEqual(reasons({**specs, 3: {'signature': blkid('xfs')}}, facts), {2: None, 3: 'cannot_shrink', 4: None})
+
+    def test_deadline_skipped_row_refuses_every_linux_row(self):
+        s = esp_disk((2, NTFS, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, BIG, ZERO))
+        specs = {1: ESP_EMPTY, 2: dict(NTFS_SIG, tree=WINDOWS_TREE), 3: ext4(UBUNTU), 4: btrfs()}
+        facts = {2: clean(), 3: lfacts('ext4'), 4: lfacts('btrfs')}
+        real = worker.read_shrink_row
+        state = {'late': False}
+        def row(snapshot, part, r, *a):
+            done = real(snapshot, part, r, *a)
+            state['late'] = part['number'] == 3  # the clock runs out right after row 3
+            return done
+        with mock.patch.object(worker, 'read_shrink_row', side_effect=row), \
+             mock.patch.object(worker.time, 'monotonic', side_effect=lambda: 10 ** 6 if state['late'] else 0):
+            fake = lprobe(s, specs, facts)
+        # Row 4 was skipped (file system unknown, swap files unread): every Linux row fails safe; NTFS stays.
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: None, 3: 'unreadable', 4: 'unreadable'})
+        self.assertIsNone(fake.by[4]['fileSystem'])
 
     def test_hibernated_root_and_its_separate_btrfs_data_partition_are_both_refused(self):
         swap_uuid = '22222222-3333-4444-8555-666666666666'
@@ -516,7 +562,10 @@ class LinuxShrinkCandidateTests(unittest.TestCase):
             self.assertEqual((row['state'], row['shrinkable'], row['reason']), ('resumable', True, None))
             self.assertEqual((row['roMinBytes'], row['roMaxBytes'], row['roDefaultBytes']), (BIG - vol,) * 3)
         self.assertEqual((fake.by[3]['reason'], fake.by[5]['reason']), ('unreadable', 'unreadable'))
-        self.assertEqual([a for a in fake.log if a[0] == worker.MOUNT and a[2] in ('ext4', 'btrfs')], [])
+        # A resumed ext4/Btrfs volume is clean: it is mounted read only so its swap files are checked too.
+        mounts = [a for a in fake.log if a[0] == worker.MOUNT and a[2] in ('ext4', 'btrfs')]
+        self.assertEqual(len(mounts), 4)
+        self.assertTrue(all(a[4].split(',')[0] == 'ro' for a in mounts))
 
     def test_linux_too_small_uses_the_linux_floor(self):
         size = 51 * GIB  # floor 30 GiB leaves 21 GiB < 42 GiB

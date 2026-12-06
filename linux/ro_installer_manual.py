@@ -947,6 +947,31 @@ def swap_partitions_hibernated(snapshot, swaps, deadline):
     return other_swap_hibernated(snapshot, swaps, deadline)
 
 
+def read_mounted(snapshot, part, path, device, kind, detail, deadline):
+    """mount_and_read for a shrink row: any failure is 'unreadable', never an aborted probe."""
+    try:
+        return mount_and_read(snapshot, part, path, device, kind, detail, deadline)
+    except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return 'unreadable'
+
+
+def new_detail():
+    return {'system': None, 'linkedBoot': None, 'usedBytes': None, 'releaseIds': set(), 'swapHibernated': False,
+            'swapUnknown': False}
+
+
+def note_swap_files(ctx, number, reason, detail):
+    """Record what a Linux row's read showed about its swap files. A row only counts as checked when its tree
+    was read; probe_shrink_candidates refuses every ext4/Btrfs row when any Linux row was not."""
+    if reason is not None or detail['usedBytes'] is None:
+        return
+    ctx.setdefault('swapRead', set()).add(number)
+    if detail['swapHibernated']:
+        ctx['hibernated'] = True
+    if detail['swapUnknown']:
+        ctx['swapUnknown'] = True
+
+
 def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ctx, esp):
     """Fill `row` for one candidate partition; returns False when it is not a shrinkable-kind and must not be listed."""
     number = part['number']
@@ -977,17 +1002,25 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
         row['reason'] = reason; return True
     if kind == 'xfs':
         row['reason'] = 'cannot_shrink'; return True
+    linux = kind != 'ntfs'
+    def refuse_unread(reason):
+        # A Linux row refused before its full read (dirty, no facts, ...): its swap files are still read
+        # (read-only mount, no journal or log replay) so a hibernated system cannot hide behind its own refusal.
+        if linux:
+            detail = new_detail()
+            note_swap_files(ctx, number, read_mounted(snapshot, part, path, device, kind, detail, deadline), detail)
+        row['reason'] = reason
+        return True
     given = facts_by_number.get(number)
     if isinstance(given, dict) and set(given) == {'refusal'} and given['refusal'] in FACT_REFUSALS[kind]:
-        row['reason'] = given['refusal']; return True
+        return refuse_unread(given['refusal'])
     sector = snapshot['logicalSectorBytes']
     try:
         facts = gpt.shrink_facts_for(given, row['sizeBytes'], sector)
         if gpt.shrink_filesystem(facts) != kind:
             raise ValueError('Facts of another file system')
     except ValueError:
-        row['reason'] = 'unreadable'; return True
-    linux = kind != 'ntfs'
+        return refuse_unread('unreadable')
     resume = facts['state'] == 'resumable'
     if linux:
         # Hibernation, fail closed and never attributed to a row: any suspend signature in an inactive swap
@@ -1002,16 +1035,15 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
             row['reason'] = 'unreadable'; return True
         if ctx['swap']:
             ctx['hibernated'] = True
-    detail = {'system': None, 'linkedBoot': None, 'usedBytes': None, 'releaseIds': set(), 'swapHibernated': False, 'swapUnknown': False}
-    if not resume:
-        # A volume we half-shrank is dirty by our own doing and is not mounted; everything else is read mounted.
-        reason = mount_and_read(snapshot, part, path, device, kind, detail, deadline)
+    detail = new_detail()
+    if not resume or linux:
+        # An NTFS volume we half-shrank is dirty by our own doing and is not mounted; everything else is read
+        # mounted (a resumed ext4/Btrfs volume is clean: its swap files are read like any other row's).
+        reason = read_mounted(snapshot, part, path, device, kind, detail, deadline)
+        if linux:
+            note_swap_files(ctx, number, reason, detail)
         if reason is not None or detail['usedBytes'] is None:
             row['reason'] = reason or 'unreadable'; return True
-        if linux and detail['swapHibernated']:
-            ctx['hibernated'] = True
-        if linux and detail['swapUnknown']:
-            ctx['swapUnknown'] = True
         if detail['swapHibernated']:
             row['reason'] = 'hibernated'; return True
         if detail['swapUnknown']:
@@ -1081,7 +1113,15 @@ def probe_shrink_candidates(path, expected, facts_by_number):
             continue
         rows.append(row)
     # Fail closed: hibernation evidence anywhere refuses every ext4/Btrfs row; a swap file that could not be
-    # checked makes every one of them unreadable. NTFS rows are not concerned.
+    # checked, or a non-NTFS row whose swap files were never read (refused early, mount failed, skipped at the
+    # deadline, file system unknown), makes every one of them unreadable. Not counted: NTFS, BitLocker, XFS
+    # (cannot_shrink; a swap file there is a known limit) and partitions the running live system holds
+    # (live, busy). NTFS rows are not concerned.
+    checked = ctx.get('swapRead', set())
+    for row in rows:
+        if (row['fileSystem'] not in ('ntfs', 'xfs') and row['reason'] not in ('live', 'busy', 'bitlocker')
+                and row['number'] not in checked):
+            ctx['swapUnknown'] = True
     blanket = 'hibernated' if ctx.get('hibernated') else 'unreadable' if ctx.get('swapUnknown') else None
     for row in rows:
         if blanket is not None and row['fileSystem'] in ('ext4', 'btrfs'):
