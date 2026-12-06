@@ -36,6 +36,8 @@ class RoStageProgress extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Not in the (const) constructor: list properties are not const-evaluable.
+    assert(labels.isNotEmpty, 'RoStageProgress needs at least one label');
     final target = ((stage + within) / (labels.length - 1)).clamp(0.0, 1.0);
     final duration = MotionScope.durationOf(context, RoMotion.step);
     final textStyle = Theme.of(context).textTheme.labelMedium;

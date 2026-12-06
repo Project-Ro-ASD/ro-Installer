@@ -196,6 +196,14 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pump();
     expect(find.byKey(ring), findsOneWidget);
+    expect(tester.getSize(find.byKey(ring)), const Size(26, 26));
+    final box = find.descendant(
+      of: find.byType(RoMorphCheckbox),
+      matching: find.byWidgetPredicate(
+        (w) => w is AnimatedContainer && w.constraints?.maxWidth == 20,
+      ),
+    );
+    expect(tester.getCenter(find.byKey(ring)), tester.getCenter(box));
   });
 
   testWidgets('long label does not overflow', (tester) async {

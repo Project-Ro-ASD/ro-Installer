@@ -73,13 +73,20 @@ class _RoMorphCheckboxState extends State<RoMorphCheckbox> {
                   clipBehavior: Clip.none,
                   children: [
                     if (_focused && enabled)
-                      Container(
-                        key: const ValueKey('morph-checkbox-focus'),
-                        width: 26,
-                        height: 26,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(value ? 13 : 9),
-                          border: Border.all(color: RoColors.accent2, width: 2),
+                      OverflowBox(
+                        minWidth: 26,
+                        maxWidth: 26,
+                        minHeight: 26,
+                        maxHeight: 26,
+                        child: Container(
+                          key: const ValueKey('morph-checkbox-focus'),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(value ? 13 : 9),
+                            border: Border.all(
+                              color: RoColors.accent2,
+                              width: 2,
+                            ),
+                          ),
                         ),
                       ),
                     if (value && !reduced) const _Ping(),
