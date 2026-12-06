@@ -592,7 +592,7 @@
   "rehber_back": "Pregunta anterior",
   "rehber_answer_language": "Idioma",
   "rehber_answer_disk": "Disco",
-  "disk_q_title": "¿En qué disco desea instalar Ro-ASD?",
+  "disk_q_title": "¿En qué disco quieres instalar Ro-ASD?",
   "disk_q_found": "Discos encontrados: {count}",
   "disk_q_scanning": "Buscando discos…",
   "disk_q_none": "No se encontró ningún disco donde instalar.",
