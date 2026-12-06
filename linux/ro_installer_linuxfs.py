@@ -49,8 +49,8 @@ TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
 # Read-only tools are bounded; a killed read-only tool changes nothing.
 FACTS_TIMEOUT = 90
 # The read-only consistency checks (trial before the write, post-check after
-# it, resume check) take time with the data: a fixed base plus a share per
-# GiB of the file system's measured minimum (its used data), capped. A check
+# it, resume check) take time with the file system: a fixed base plus a share
+# per GiB of its volume as inspected (waiting is cheap, a trap is not), capped. A check
 # that times out after a finished write leaves resize_failed / unreadable, so
 # a bound too small for a big disk would trap it for good. The write itself
 # is never bounded; these bounds only wrap read-only tools.
@@ -250,12 +250,12 @@ def _state(size, volume, unit, threshold=None):
     return 'resumable' if size - volume >= (unit if threshold is None else threshold) else 'clean'
 
 
-def check_timeout(base, minimum_bytes):
+def check_timeout(base, volume_bytes):
     """Bound of one read-only check: `base` seconds plus CHECK_SECONDS_PER_GIB
-    per started GiB of `minimum_bytes`, at most CHECK_TIMEOUT_CAP."""
-    if type(minimum_bytes) is not int or not 0 <= minimum_bytes <= MAX_BYTES:
+    per started GiB of `volume_bytes`, at most CHECK_TIMEOUT_CAP."""
+    if type(volume_bytes) is not int or not 0 <= volume_bytes <= MAX_BYTES:
         raise ValueError('Invalid file system size')
-    return min(CHECK_TIMEOUT_CAP, base + CHECK_SECONDS_PER_GIB * -(-minimum_bytes // GIB))
+    return min(CHECK_TIMEOUT_CAP, base + CHECK_SECONDS_PER_GIB * -(-volume_bytes // GIB))
 
 
 def facts_fingerprint(fs, evidence, result):
@@ -347,7 +347,7 @@ def ext4_clean(fd, timeout):
 def _ext4_shrink(fd, facts, evidence, volume, log_fd):
     if volume < facts['minimumBytes']:
         raise LinuxFsRefusal('trial_failed', 'Target below the ext4 minimum')
-    verdict, detail = ext4_clean(fd, check_timeout(TRIAL_TIMEOUT, facts['minimumBytes']))
+    verdict, detail = ext4_clean(fd, check_timeout(TRIAL_TIMEOUT, facts['volumeBytes']))
     if verdict != 'clean':
         log(log_fd, f'trial: {detail}; nothing written')
         raise LinuxFsRefusal('trial_failed', 'Read-only ext4 check was not clean')
@@ -377,7 +377,7 @@ def _ext4_shrink(fd, facts, evidence, volume, log_fd):
     if header['volumeBytes'] != volume or header['groupBytes'] != facts['clusterBytes']:
         log(log_fd, f'post-check: extent mismatch, volumeBytes {header["volumeBytes"]} != target {volume}')
         raise LinuxFsRefusal('resize_failed')
-    verdict, detail = ext4_clean(fd, check_timeout(CHECK_TIMEOUT, facts['minimumBytes']))
+    verdict, detail = ext4_clean(fd, check_timeout(CHECK_TIMEOUT, facts['volumeBytes']))
     if verdict != 'clean':
         log(log_fd, f'post-check: resized ext4 not verified clean: {detail}')
         raise LinuxFsRefusal('resize_failed')
@@ -632,7 +632,7 @@ def _btrfs_shrink(fd, device, facts, evidence, volume, log_fd):
     if after != volume:
         log(log_fd, f'post-check: extent mismatch, volumeBytes {after} != target {volume}')
         raise LinuxFsRefusal('resize_failed')
-    verdict, detail = btrfs_clean(fd, check_timeout(CHECK_TIMEOUT, facts['minimumBytes']))
+    verdict, detail = btrfs_clean(fd, check_timeout(CHECK_TIMEOUT, facts['volumeBytes']))
     if verdict != 'clean':
         log(log_fd, f'post-check: resized Btrfs not verified clean: {detail}')
         raise LinuxFsRefusal('resize_failed')
@@ -726,7 +726,7 @@ def shrink(fs, device, target_bytes, expected_fingerprint, *, log_fd=2):
                 raise LinuxFsRefusal('changed')
             # Only a finished write is resumed; a cut one never reads clean.
             # A check that could not finish proves nothing: unreadable.
-            verdict, detail = (ext4_clean if fs == 'ext4' else btrfs_clean)(fd, check_timeout(CHECK_TIMEOUT, facts['minimumBytes']))
+            verdict, detail = (ext4_clean if fs == 'ext4' else btrfs_clean)(fd, check_timeout(CHECK_TIMEOUT, facts['volumeBytes']))
             if verdict != 'clean':
                 log(log_fd, f'resume check: {detail}')
                 raise LinuxFsRefusal('dirty' if verdict == 'unclean' else 'unreadable')

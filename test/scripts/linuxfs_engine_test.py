@@ -296,15 +296,15 @@ class Ext4Tests(Base):
             with mock.patch.object(worker, 'ext4_clean', side_effect=clean):
                 result, _ = self.shrink(td, 'ext4', path, 256*MIB, value['inspectionFingerprint'])
             self.assertEqual(result['resized'], True)
-            minimum = value['minimumBytes']
-            self.assertEqual(seen, [worker.check_timeout(worker.TRIAL_TIMEOUT, minimum),
-                                    worker.check_timeout(worker.CHECK_TIMEOUT, minimum)])
+            volume = value['volumeBytes']  # the volume as inspected, not the data
+            self.assertEqual(seen, [worker.check_timeout(worker.TRIAL_TIMEOUT, volume),
+                                    worker.check_timeout(worker.CHECK_TIMEOUT, volume)])
             os.truncate(path, size)
             again = worker.shrink_facts('ext4', str(path), size)
             seen.clear()
             with mock.patch.object(worker, 'ext4_clean', side_effect=clean):
                 self.assertEqual(self.shrink(td, 'ext4', path, 256*MIB, again['inspectionFingerprint'])[0]['resized'], False)
-            self.assertEqual(seen, [worker.check_timeout(worker.CHECK_TIMEOUT, again['minimumBytes'])])
+            self.assertEqual(seen, [worker.check_timeout(worker.CHECK_TIMEOUT, again['volumeBytes'])])
 
     def test_ext4_trial_failure_no_write(self):
         with tempfile.TemporaryDirectory() as td:

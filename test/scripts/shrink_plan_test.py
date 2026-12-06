@@ -5,6 +5,7 @@ import copy
 import json
 import struct
 import unittest
+import unittest.mock
 import zlib
 import installer_helper_test as legacy
 from gpt_probe_test import Image, gpt
@@ -519,6 +520,21 @@ class LinuxShrinkPlanTests(unittest.TestCase):
                 linux_plan(s, 'btrfs', unit=4096, volume=volume, state=state)
         with self.assertRaisesRegex(ValueError, '^Invalid shrink facts$'):
             linux_plan(s, 'btrfs', unit=4096, state='dirty')
+
+    def test_clean_cut_eaten_by_the_rounding_unit_is_too_small(self):
+        # A big ext4 group (64 KiB blocks) can swallow the whole cut: the resize would produce the volume it
+        # already has. Never planned as a shrink. Small role sizes make the edge reachable in this fixture.
+        s = linux_disk(); size = size_of(s, 2)
+        volume = size // GIB * GIB  # 511 MiB short: less than one group, clean
+        with unittest.mock.patch.object(gpt, 'BOOT_BYTES', 64 * MIB), unittest.mock.patch.object(gpt, 'MIN_ROOT_BYTES', 64 * MIB):
+            with self.assertRaisesRegex(ValueError, '^Range too small$'):
+                linux_plan(s, 'ext4', unit=GIB, ro=128 * MIB, volume=volume)
+            # One more MiB of cut than the slack still lands in the same group: refused the same way.
+            with self.assertRaisesRegex(ValueError, '^Range too small$'):
+                linux_plan(s, 'ext4', unit=GIB, ro=511 * MIB, volume=volume)
+        # At real role sizes the same facts shrink by whole groups.
+        plan = linux_plan(s, 'ext4', unit=GIB, volume=volume)
+        self.assertLess(gpt.fs_volume_bytes('ext4', plan['shrunk']['targetBytes'], 512, GIB), volume)
 
     def test_resume_per_file_system(self):
         s = linux_disk(); p = part(s, 2)

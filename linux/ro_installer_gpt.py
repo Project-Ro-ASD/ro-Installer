@@ -570,6 +570,9 @@ def shrink_plan(snapshot, number, ro_bytes, facts, keep_floor_bytes, esp, esp_by
     produced = fs_volume_bytes(fs, retained, sector, cluster)
     if not f['minimumBytes'] <= produced <= retained or retained % sector:
         raise ValueError('Invalid shrink target')
+    if not resume and produced >= f['volumeBytes']:
+        # The rounding unit (an ext4 group of 64 KiB blocks: up to 4 GiB) eats the whole cut: nothing to shrink.
+        raise ValueError('Range too small')
     new_end = start + retained // sector - 1
     tail_start = (new_end + 1 + align - 1) // align * align
     tail_end = (old_end + 1) // align * align - 1

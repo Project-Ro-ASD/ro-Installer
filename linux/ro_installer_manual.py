@@ -564,6 +564,28 @@ def fstab_swap_refs(fstab):
     return frozenset(refs)
 
 
+def fstab_mount_refs(fstab):
+    """Identities of the block devices an fstab mounts (swap excluded): frozenset of ('uuid' | 'partuuid', id).
+    None when one is named in a way that cannot be matched here (LABEL=, PARTLABEL=, a kernel or mapper name).
+    Pseudo, network and bind entries name no partition and are skipped."""
+    refs = set()
+    for line in fstab.decode('utf-8', errors='replace').splitlines():
+        fields = line.split('#')[0].split()
+        if len(fields) < 3 or fields[2] == 'swap':
+            continue
+        spec = fields[0].replace('"', '')
+        if '=' not in spec and not spec.startswith('/dev/'):
+            continue  # tmpfs, proc, none, host:/path, //server/share, a bind source
+        found = re.fullmatch(r'(UUID|PARTUUID)=(\S+)|/dev/disk/by-(uuid|partuuid)/(\S+)', spec)
+        if found is None:
+            return None
+        kind = (found.group(1) or found.group(3)).lower(); value = found.group(2) or found.group(4)
+        if not RAW_UUID.fullmatch(value):
+            return None
+        refs.add((kind, value.lower()))
+    return frozenset(refs)
+
+
 def check_swapfiles(root, kind, prefix, fstab, row):
     """Set row['swapHibernated'] when a swap file listed in the candidate's fstab carries a suspend signature,
     row['swapUnknown'] when a listed Btrfs swap file cannot be located (it may live in another subvolume)."""
@@ -626,6 +648,7 @@ def read_tree(target, kind, row, until=None):
                 row['linkedBoot'] = boot_uuid(fstab)
             if fstab is not None and 'swapRefs' in row:
                 row['swapRefs'] = fstab_swap_refs(fstab)
+                row['mountRefs'] = fstab_mount_refs(fstab)
             if found is not None or fstab is not None:
                 if fstab is not None and 'swapHibernated' in row:
                     check_swapfiles(root, kind, prefix, fstab, row)
@@ -980,15 +1003,35 @@ def hibernated_swap_areas(snapshot, swaps, deadline):
 
 
 def hibernation_refusals(areas, claims):
-    """Row numbers a hibernated swap area refuses. `claims`: row number -> the swap identities its fstab names,
-    or None when that cannot be told. An area some row names refuses those rows and every row that cannot be told;
-    an area no row names may still be any row's resume device: it refuses every row (fail safe)."""
-    refused = set()
-    for area in areas:
-        keys = {(key, area[key]) for key in ('uuid', 'partuuid') if area[key]}
-        owners = {n for n, refs in claims.items() if refs is not None and refs & keys}
-        refused |= (owners | {n for n, refs in claims.items() if refs is None}) if owners else set(claims)
-    return refused
+    """Row numbers refused while hibernated swap areas exist. Fail closed: every ext4/Btrfs row is refused unless
+    it is provably unrelated to every hibernated system. `claims`: row number -> {'root': a Linux system root read
+    from the row, 'swap': swap identities its fstab names or None, 'mounts': block devices its fstab mounts or None,
+    'ids': the row's own identities}.
+
+    Only a system root may be spared, and only when every area is named by some root on this disk (those are the
+    hibernated systems; an area nobody here names belongs to a system we cannot read), each of them has a fully
+    matchable fstab, the root names no hibernated area itself and no hibernated system mounts it. Data and /home
+    partitions are never spared: a hibernated kernel may still hold them mounted."""
+    everyone = set(claims)
+    if not areas:
+        return set()
+    names = [{(key, area[key]) for key in ('uuid', 'partuuid') if area[key]} for area in areas]
+    hibernated = set()
+    for keys in names:
+        owners = {n for n, c in claims.items() if c['root'] and c['swap'] is not None and c['swap'] & keys}
+        if not owners:
+            return everyone
+        hibernated |= owners
+    mounted = set()
+    for n in hibernated:
+        if claims[n]['mounts'] is None:
+            return everyone
+        mounted |= claims[n]['mounts']
+    every_name = set().union(*names)
+    spared = {n for n, c in claims.items()
+              if n not in hibernated and c['root'] and c['swap'] is not None and not c['swap'] & every_name
+              and c['mounts'] is not None and not c['ids'] & mounted}
+    return everyone - spared
 
 
 UNREAD = object()
@@ -1038,13 +1081,13 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
     resume = facts['state'] == 'resumable'
     if linux:
         # A hibernated Linux (a swap partition on any disk, or a swap file inside the candidate) is refused for both
-        # file systems. Swap partitions are attributed after the loop (hibernation_refusals); unknown fails safe.
+        # file systems. Swap partitions are judged after the loop (hibernation_refusals, fail closed); unknown fails safe.
         if 'swap' not in ctx:
             ctx['swap'] = hibernated_swap_areas(snapshot, swaps, deadline)
         if ctx['swap'] is None:
             row['reason'] = 'unreadable'; return True
     detail = {'system': None, 'linkedBoot': None, 'usedBytes': None, 'releaseIds': set(), 'swapHibernated': False, 'swapUnknown': False,
-              'swapRefs': UNREAD}
+              'swapRefs': UNREAD, 'mountRefs': None}
     if not resume:
         # A volume we half-shrank is dirty by our own doing and is not mounted; everything else is read mounted.
         reason = mount_and_read(snapshot, part, path, device, kind, detail, deadline)
@@ -1055,13 +1098,15 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
         if detail['swapUnknown']:
             row['reason'] = 'unreadable'; return True
     if linux:
+        # A root we read (not a resumed volume we did not mount) with its fstab is the only row that can be proven
+        # unrelated to a hibernated system; everything else is refused while one exists (hibernation_refusals).
         refs = detail['swapRefs']
-        if resume:
-            refs = None  # not mounted: whose swap it named is unknown
-        elif refs is UNREAD:
-            # No fstab: a Linux system still could resume (cmdline); anything else boots nothing.
-            refs = None if (detail['system'] or {}).get('kind') == 'linux' else frozenset()
-        ctx.setdefault('claims', {})[number] = refs
+        root = not resume and (detail['system'] or {}).get('kind') == 'linux' and refs is not UNREAD
+        ids = {('partuuid', part['partitionGuid'].lower())}
+        if signature['fsUuid']:
+            ids.add(('uuid', signature['fsUuid']))
+        ctx.setdefault('claims', {})[number] = {'root': root, 'swap': refs if root else None,
+                                                'mounts': detail['mountRefs'] if root else None, 'ids': ids}
     system = detail['system']
     if resume:
         system = {'kind': 'windows'} if not linux else {'kind': 'linux'}  # floor only; a resumed volume is our own work
