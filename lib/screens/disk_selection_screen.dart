@@ -174,6 +174,8 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
 
   /// The decision dialog for each approval request (texts unchanged).
   Future<bool> _promptFor(InstallerState state, ApprovalRequest request) async {
+    // The page left while the helper answered: nobody can approve.
+    if (!mounted) return false;
     switch (request) {
       case LiveTargetNotice():
         await _showDecisionDialog(
@@ -548,7 +550,11 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                 NebulaSecondaryButton(
                   label: state.t('prev'),
                   icon: Icons.arrow_back_rounded,
-                  onPressed: widget.onBack ?? state.previousStep,
+                  // A caller's back only switches its sub-question, so it
+                  // waits for a running confirmation to finish.
+                  onPressed: widget.onBack == null
+                      ? state.previousStep
+                      : (flow.isConfirming ? null : widget.onBack),
                 ),
                 const Spacer(),
                 if (!compact)

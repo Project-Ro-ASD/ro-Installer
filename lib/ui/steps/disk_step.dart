@@ -74,6 +74,15 @@ class _DiskStepState extends State<DiskStep> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _report());
   }
 
+  /// Like `previousStep`: proposals made on the method page are dropped and
+  /// the revision moves on, so nothing approved there survives going back.
+  void _backToDiskQuestion() {
+    _state
+      ..clearConfirmation()
+      ..notifyListeners();
+    _ask(_DiskQuestion.disk);
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<InstallerState>();
@@ -89,7 +98,7 @@ class _DiskStepState extends State<DiskStep> {
             key: const ValueKey('disk-method'),
             flow: _flow,
             showInventory: false,
-            onBack: () => _ask(_DiskQuestion.disk),
+            onBack: _backToDiskQuestion,
             helperClient: widget.helperClient,
             diskService: widget.diskService,
           );

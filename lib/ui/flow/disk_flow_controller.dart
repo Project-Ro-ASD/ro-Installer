@@ -362,6 +362,17 @@ class DiskFlowController extends ChangeNotifier {
         ]
       : const [];
 
+  /// Asks [approve]; if the prompt itself fails (its page is gone), the
+  /// confirmation ends instead of staying "in progress" forever.
+  Future<bool> _ask(ApprovalPrompt approve, ApprovalRequest request) async {
+    try {
+      return await approve(request);
+    } catch (_) {
+      if (!_disposed) isConfirming = false;
+      rethrow;
+    }
+  }
+
   /// Confirms the selected plan exactly as the disk screen always did: the
   /// same guards, the fresh probe (full disk), the helper validation
   /// (manual), the revision and scan-identity checks, then
@@ -423,7 +434,8 @@ class DiskFlowController extends ChangeNotifier {
       isConfirming = false;
       return const ConfirmResult(ConfirmOutcome.stale);
     }
-    final confirmed = await approve(
+    final confirmed = await _ask(
+      approve,
       FullDiskApproval(
         identity: identity,
         isSafe: isSafe,
@@ -454,7 +466,7 @@ class DiskFlowController extends ChangeNotifier {
     }
     final revision = state.diskSelectionRevision;
     isConfirming = true;
-    final confirmed = await approve(FreeSpaceApproval(plan));
+    final confirmed = await _ask(approve, FreeSpaceApproval(plan));
     if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
     isConfirming = false;
     if (!confirmed) return const ConfirmResult(ConfirmOutcome.declined);
@@ -519,7 +531,7 @@ class DiskFlowController extends ChangeNotifier {
     }
     final revision = state.diskSelectionRevision;
     isConfirming = true;
-    final accepted = await approve(ReplaceApproval(selection, plan));
+    final accepted = await _ask(approve, ReplaceApproval(selection, plan));
     if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
     isConfirming = false;
     if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
@@ -549,7 +561,7 @@ class DiskFlowController extends ChangeNotifier {
     }
     final revision = state.diskSelectionRevision;
     isConfirming = true;
-    final accepted = await approve(ShrinkApproval(selection, plan));
+    final accepted = await _ask(approve, ShrinkApproval(selection, plan));
     if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
     isConfirming = false;
     if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
