@@ -567,7 +567,12 @@ class TransportTests(Base):
         public = json.dumps(device.public(), separators=(',', ':'))
         self.assertEqual(call.call_args.args, (('--shrink-candidates', '/dev/vda', public,
                                                  '{"2":{"refusal":"dirty"},"10":{"refusal":"unreadable"}}'),
-                                                worker.REPLACE_CANDIDATES_HARD_LIMIT))
+                                                worker.SHRINK_CANDIDATES_HARD_LIMIT))
+        # The shrink probe has its own, larger budget; replace keeps its own.
+        self.assertGreater(worker.SHRINK_CANDIDATES_TIMEOUT, worker.CANDIDATES_TIMEOUT)
+        self.assertGreaterEqual(worker.SHRINK_CANDIDATES_HARD_LIMIT, worker.SHRINK_CANDIDATES_TIMEOUT
+                                + worker.REPLACE_CANDIDATES_HARD_LIMIT - worker.CANDIDATES_TIMEOUT)
+        self.assertEqual(worker.REPLACE_CANDIDATES_HARD_LIMIT, 30)
         s = snapshot()
         fake = SimpleNamespace(partition_descriptor=mock.Mock(return_value=('/dev/vda2', '252:2')))
         with mock.patch.object(helper, 'manual_module', return_value=fake):

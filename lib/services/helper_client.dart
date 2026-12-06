@@ -74,13 +74,15 @@ class HelperClient {
 
   /// validate-shrink-plan reads the systems, the table, one partition's facts
   /// (an ext4/Btrfs check may take the helper's full 130 s bound), the row
-  /// and the ESP, each under its own bound.
-  static const shrinkValidationTimeout = Duration(seconds: 300);
+  /// (the shrink candidates worker, killed after 75 s) and the ESP, each under
+  /// its own bound.
+  static const shrinkValidationTimeout = Duration(seconds: 345);
 
   /// describe-shrink-candidates does the same for every partition that may
-  /// hold a shrinkable file system, one after another: a fixed part plus the
-  /// helper's per-partition bound (130 s for ext4/Btrfs, the larger one).
-  static const shrinkDescribeBaseTimeout = Duration(seconds: 170);
+  /// hold a shrinkable file system, one after another: a fixed part (with
+  /// the 75 s candidates worker) plus the helper's per-partition bound (130 s
+  /// for ext4/Btrfs, the larger one).
+  static const shrinkDescribeBaseTimeout = Duration(seconds: 215);
   static const shrinkPerPartitionTimeout = Duration(seconds: 130);
   static Duration shrinkDescribeTimeout(GptDiskSnapshot snapshot) =>
       shrinkDescribeBaseTimeout +

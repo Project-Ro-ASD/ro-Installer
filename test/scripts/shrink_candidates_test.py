@@ -240,13 +240,16 @@ def fake_suspend(specs):
     return check
 
 
-def lprobe(snapshot, specs, facts, **setup):
+def lprobe(snapshot, specs, facts, other=(), **setup):
+    """`other`: hibernated swap areas found on other disks (a list), or None when they could not be read."""
     fake = SwapFake(snapshot, specs)
     for key, value in setup.items():
         setattr(fake, key, value)
     run = lambda path, expected: worker.probe_shrink_candidates(path, expected, facts)
+    found = None if other is None else list(other)
     with mock.patch.object(worker, 'probe_replace_candidates', run), \
-         mock.patch.object(worker, 'suspend_signature', fake_suspend(specs)):
+         mock.patch.object(worker, 'suspend_signature', fake_suspend(specs)), \
+         mock.patch.object(worker, 'other_swap_hibernated', return_value=found):
         result = fake.run()
     fake.result = result
     fake.by = {r['number']: r for r in result['candidates']}
@@ -338,6 +341,100 @@ class LinuxShrinkCandidateTests(unittest.TestCase):
         self.assertEqual({n: r['reason'] for n, r in plain.by.items()}, {2: None, 3: None, 5: None})
         active = lprobe(s, specs, facts, swaps={'252:4'})
         self.assertEqual(active.by[2]['reason'], None)  # a swap the kernel is using holds no image
+
+    def test_hibernated_swap_on_another_disk_refuses_linux_rows(self):
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, NTFS, BIG, ZERO))
+        specs = {1: ESP_EMPTY, 2: ext4(UBUNTU), 3: btrfs(), 4: dict(NTFS_SIG, tree=WINDOWS_TREE)}
+        facts = {2: lfacts('ext4'), 3: lfacts('btrfs'), 4: clean()}
+        area = {'uuid': OTHER_UUID, 'partuuid': None}
+        fake = lprobe(s, specs, facts, other=[area])
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated', 4: None})
+        self.assertEqual((fake.by[2]['shrinkable'], fake.by[2]['roMaxBytes']), (False, None))
+        # Other disks unreadable: Linux rows fail safe, NTFS rows are not concerned.
+        unknown = lprobe(s, specs, facts, other=None)
+        self.assertEqual({n: r['reason'] for n, r in unknown.by.items()}, {2: 'unreadable', 3: 'unreadable', 4: None})
+
+    def test_hibernated_swap_refuses_only_the_rows_that_name_it(self):
+        swap_uuid = '22222222-3333-4444-8555-666666666666'
+        names = lambda spec: {'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': b'UUID=%s / ext4 defaults 0 1\n%s none swap sw 0 0\n' % (FS_UUID.encode(), spec)}
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, BIG, ZERO), (5, LINUX, 8 * GIB, ZERO))
+        swap = {'signature': blkid('swap', 'other', uuid=swap_uuid), 'suspend': True}
+        facts = {2: lfacts('ext4'), 3: lfacts('ext4'), 4: lfacts('btrfs')}
+        specs = {1: ESP_EMPTY, 2: ext4(names(b'UUID=' + swap_uuid.encode())), 3: ext4(UBUNTU), 4: btrfs(), 5: swap}
+        fake = lprobe(s, specs, facts)
+        # Row 2 names the swap; row 3 (a system that names none) and row 4 (no system) cannot resume from it.
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: None, 4: None})
+        # By partition GUID too, also on the by-partuuid path.
+        guid = b'00000005-0000-4000-8000-000000000000'
+        for spec in (b'PARTUUID=' + guid, b'/dev/disk/by-partuuid/' + guid, b'/dev/disk/by-uuid/' + swap_uuid.encode()):
+            got = lprobe(s, {**specs, 2: ext4(names(spec))}, facts)
+            self.assertEqual({n: r['reason'] for n, r in got.by.items()}, {2: 'hibernated', 3: None, 4: None})
+        # A row whose swap entry cannot be matched (LABEL=, kernel name) could resume from it: refused too.
+        for spec in (b'LABEL=swap', b'/dev/sda3'):
+            got = lprobe(s, {**specs, 3: ext4(names(spec))}, facts)
+            self.assertEqual({n: r['reason'] for n, r in got.by.items()}, {2: 'hibernated', 3: 'hibernated', 4: None})
+        # Nobody names it: any row may resume from it (fail safe, this disk's Linux rows).
+        nobody = lprobe(s, {**specs, 2: ext4(UBUNTU)}, facts)
+        self.assertEqual({n: r['reason'] for n, r in nobody.by.items()}, {2: 'hibernated', 3: 'hibernated', 4: 'hibernated'})
+        # An area on another disk is attributed the same way.
+        other = lprobe(s, {**specs, 5: dict(swap, suspend=False)}, facts, other=[{'uuid': swap_uuid, 'partuuid': None}])
+        self.assertEqual({n: r['reason'] for n, r in other.by.items()}, {2: 'hibernated', 3: None, 4: None})
+
+    def test_resumable_row_cannot_be_attributed_and_is_refused_with_the_owner(self):
+        swap_uuid = '22222222-3333-4444-8555-666666666666'
+        fstab = b'UUID=%s none swap sw 0 0\n' % swap_uuid.encode()
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO))
+        facts = {2: lfacts('ext4'), 3: lfacts('ext4', volumeBytes=100 * GIB, state='resumable')}
+        specs = {1: ESP_EMPTY, 2: ext4({'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': fstab}), 3: ext4()}
+        fake = lprobe(s, specs, facts, other=[{'uuid': swap_uuid, 'partuuid': None}])
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated'})
+        self.assertEqual(lprobe(s, specs, facts).by[3]['reason'], None)
+
+    def test_fstab_swap_refs_and_refusal_rule(self):
+        u = '22222222-3333-4444-8555-666666666666'
+        refs = worker.fstab_swap_refs(('# c\nUUID="%s" none swap sw 0 0\n/swap.img none swap sw 0 0\n'
+                                       'PARTUUID=%s none swap sw\nUUID=x / ext4 d 0 1\n' % (u.upper(), OTHER_UUID)).encode())
+        self.assertEqual(refs, frozenset({('uuid', u), ('partuuid', OTHER_UUID)}))
+        self.assertEqual(worker.fstab_swap_refs(b'# none\n'), frozenset())
+        for bad in (b'LABEL=s none swap sw 0 0\n', b'/dev/mapper/swap none swap sw 0 0\n', b'UUID=zz none swap sw 0 0\n'):
+            self.assertIsNone(worker.fstab_swap_refs(bad))
+        area = {'uuid': u, 'partuuid': None}
+        rule = worker.hibernation_refusals
+        self.assertEqual(rule([], {2: None, 3: frozenset()}), set())
+        self.assertEqual(rule([area], {2: frozenset({('uuid', u)}), 3: frozenset(), 4: None}), {2, 4})
+        self.assertEqual(rule([area], {2: frozenset(), 3: frozenset({('uuid', OTHER_UUID)})}), {2, 3})
+        self.assertEqual(rule([area, {'uuid': None, 'partuuid': None}], {2: frozenset({('uuid', u)}), 3: frozenset()}), {2, 3})
+
+    def test_other_disk_swap_scan(self):
+        s = rc.Fake(esp_disk((2, LINUX, BIG, ZERO)), {}).snapshot
+        devices = {'/dev/sdb2': ('8:18', blkid('swap', 'other', uuid=OTHER_UUID), True),
+                   '/dev/sdb3': ('8:19', blkid('swap', 'other'), False),
+                   '/dev/zram0': ('251:0', blkid('swap', 'other'), True),   # active swap: skipped
+                   '/dev/vda5': ('252:5', blkid('swap', 'other'), True)}    # this disk: read by the disk scan
+        opened = {}
+        def open_block(path):
+            if path == '/dev/gone':
+                return None
+            fd = os.open('/dev/null', os.O_RDONLY); opened[fd] = path
+            return fd, devices[path][0]
+        def signature(kind, fd, inherited, uuid=None):
+            self.assertEqual(kind, 'signature')
+            return devices[opened[fd]][1]
+        def run(listing, code=0):
+            with mock.patch.object(worker, 'run_tool', return_value=(code, listing)) as tool, \
+                 mock.patch.object(worker, 'disk_children', return_value={'252:5'}), \
+                 mock.patch.object(worker, 'open_block_device', side_effect=open_block), \
+                 mock.patch.object(worker, 'run_probe', side_effect=signature), \
+                 mock.patch.object(worker, 'suspend_signature', side_effect=lambda fd: devices[opened[fd]][2]):
+                result = worker.other_swap_hibernated(s, {'251:0'}, worker.time.monotonic() + 30)
+            self.assertEqual(tool.call_args.args[0], ('/usr/sbin/blkid', '-c', '/dev/null', '-t', 'TYPE=swap', '-o', 'device'))
+            return result
+        listing = b'/dev/sdb2\n/dev/sdb3\n/dev/zram0\n/dev/vda5\n/dev/gone\n'
+        self.assertEqual(run(listing), [{'uuid': OTHER_UUID, 'partuuid': None}])
+        self.assertEqual(run(b'', code=2), [])
+        self.assertIsNone(run(b'', code=4))  # the search failed: cannot be told
+        self.assertIsNone(run(b'/dev/sdb2\n' * 65))  # too many to read in time
+        self.assertIsNone(worker.other_swap_hibernated(s, set(), worker.time.monotonic() - 1))
 
     def test_unreadable_swap_probe_fails_safe(self):
         s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, 8 * GIB, ZERO))

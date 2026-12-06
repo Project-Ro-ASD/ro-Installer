@@ -1259,7 +1259,7 @@ class System:
     def shrink_candidates(self, device, facts):
         public = json.dumps(device.public(), separators=(',',':'))
         encoded = json.dumps({str(number): facts[number] for number in sorted(facts)}, separators=(',',':'))
-        return self.replace_worker(('--shrink-candidates', device.path, public, encoded), manual_module().REPLACE_CANDIDATES_HARD_LIMIT)
+        return self.replace_worker(('--shrink-candidates', device.path, public, encoded), manual_module().SHRINK_CANDIDATES_HARD_LIMIT)
 
     def partition_node(self, snapshot, source):
         return manual_module().partition_descriptor(snapshot, source)[0]

@@ -300,10 +300,15 @@ void main() {
         HelperClient.shrinkDescribeBaseTimeout +
             HelperClient.shrinkPerPartitionTimeout,
       );
-      // One ext4/Btrfs inspection alone may take the helper's 130 s bound.
+      // One ext4/Btrfs inspection alone may take the helper's 130 s bound,
+      // the shrink candidates worker its 75 s hard limit.
       expect(
         HelperClient.shrinkValidationTimeout,
-        greaterThanOrEqualTo(const Duration(seconds: 130 + 130)),
+        greaterThanOrEqualTo(const Duration(seconds: 130 + 130 + 75)),
+      );
+      expect(
+        HelperClient.shrinkDescribeBaseTimeout,
+        greaterThanOrEqualTo(const Duration(seconds: 170 + 75 - 30)),
       );
     });
     test('the size is clamped before it is asked', () async {

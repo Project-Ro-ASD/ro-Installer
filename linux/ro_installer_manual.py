@@ -19,6 +19,12 @@ import unicodedata
 
 FILESYSTEM_TIMEOUT = 2
 CANDIDATES_TIMEOUT = 15
+# The shrink probe mounts every Linux candidate and the ESP and reads swap areas on
+# every disk: a larger budget than replace's, so one slow disk does not turn the
+# rest of the list unreadable. Hard limit as for replace: the budget plus the last
+# row's probes (blkid 2 s + 2 s, btrfs 8 s), one swap-area probe and the table reads.
+SHRINK_CANDIDATES_TIMEOUT = 45
+SHRINK_CANDIDATES_HARD_LIMIT = 75
 MAX_LABEL = 24
 # Fixed code points, not categories: Python and Dart know different Unicode
 # versions. lib/models/manual_candidate.dart has the same text; a test compares.
@@ -211,16 +217,21 @@ def opened_partition(snapshot, binding):
     try:
         if partition_descriptor(snapshot, binding, fd) != (path, number):
             raise ValueError('Partition changed before probe')
-        inherited = (fd,)
-        lease = os.environ.get('RO_INSTALLER_LEASE_FD')
-        if lease is not None:
-            lease_fd = int(lease); os.fstat(lease_fd)
-            inherited += (lease_fd,)
-        yield path, fd, inherited
+        yield path, fd, probe_fds(fd)
         if partition_descriptor(snapshot, binding, fd) != (path, number):
             raise ValueError('Partition changed during probe')
     finally:
         os.close(fd)
+
+
+def probe_fds(fd):
+    """Descriptors a probe of `fd` inherits: it and the installation lease, if any."""
+    inherited = (fd,)
+    lease = os.environ.get('RO_INSTALLER_LEASE_FD')
+    if lease is not None:
+        lease_fd = int(lease); os.fstat(lease_fd)
+        inherited += (lease_fd,)
+    return inherited
 
 
 def probe_filesystem(snapshot, binding, *, admission=False):
@@ -532,6 +543,27 @@ def fstab_swapfiles(fstab):
     return found[:MAX_SWAPFILES]
 
 
+def fstab_swap_refs(fstab):
+    """Identities of the swap partitions an fstab lists: frozenset of ('uuid' | 'partuuid', id). None when one is
+    named in a way that cannot be matched here (LABEL=, a kernel or mapper name). Swap files are not listed."""
+    refs = set()
+    for line in fstab.decode('utf-8', errors='replace').splitlines():
+        fields = line.split('#')[0].split()
+        if len(fields) < 3 or fields[2] != 'swap':
+            continue
+        spec = fields[0].replace('"', '')
+        if spec.startswith('/') and not spec.startswith('/dev/'):
+            continue  # a swap file: check_swapfiles reads it inside the candidate
+        found = re.fullmatch(r'(UUID|PARTUUID)=(\S+)|/dev/disk/by-(uuid|partuuid)/(\S+)', spec)
+        if found is None:
+            return None
+        kind = (found.group(1) or found.group(3)).lower(); value = found.group(2) or found.group(4)
+        if not RAW_UUID.fullmatch(value):
+            return None
+        refs.add((kind, value.lower()))
+    return frozenset(refs)
+
+
 def check_swapfiles(root, kind, prefix, fstab, row):
     """Set row['swapHibernated'] when a swap file listed in the candidate's fstab carries a suspend signature,
     row['swapUnknown'] when a listed Btrfs swap file cannot be located (it may live in another subvolume)."""
@@ -592,6 +624,8 @@ def read_tree(target, kind, row, until=None):
                 row['releaseIds'] = release_ids(found)
             if row['linkedBoot'] is None and fstab is not None:
                 row['linkedBoot'] = boot_uuid(fstab)
+            if fstab is not None and 'swapRefs' in row:
+                row['swapRefs'] = fstab_swap_refs(fstab)
             if found is not None or fstab is not None:
                 if fstab is not None and 'swapHibernated' in row:
                     check_swapfiles(root, kind, prefix, fstab, row)
@@ -836,10 +870,18 @@ def shares_boot_dir(evidence, fedora_like, identities):
     return uuid.lower() in {i.lower() for i in identities[kind] if i}
 
 
+def swap_area(fields, partuuid=None):
+    """The identities a system's fstab may name a swap area by."""
+    uuid = fields.get('UUID', ''); partuuid = partuuid or fields.get('PART_ENTRY_UUID', '')
+    return {'uuid': uuid.lower() if RAW_UUID.fullmatch(uuid) else None,
+            'partuuid': partuuid.lower() if RAW_UUID.fullmatch(partuuid) else None}
+
+
 def disk_swap_hibernated(snapshot, swaps, deadline):
-    """True / False: does a swap partition of this disk hold a hibernation image. None: could not be told
-    (fail safe). Active swap and mounted partitions cannot hold one the kernel does not already know."""
+    """The swap partitions of this disk that hold a hibernation image (a list of swap_area), or None when that
+    could not be told (fail safe). Active swap and mounted partitions cannot hold one the kernel does not already know."""
     skipped = (gpt.ESP_TYPE, gpt.MSR_TYPE, gpt.RECOVERY_TYPE)
+    found = []
     for part in sorted(snapshot['partitions'], key=lambda item: item['number']):
         if part['typeGuid'] in skipped:
             continue
@@ -855,13 +897,101 @@ def disk_swap_hibernated(snapshot, swaps, deadline):
                 except NoSignature:
                     continue
                 if fields.get('TYPE') == 'swap' and suspend_signature(fd):
-                    return True
+                    found.append(swap_area(fields, part['partitionGuid']))
         except OSError as error:
             if error.errno != errno.EBUSY:
                 return None
         except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
             return None
-    return False
+    return found
+
+
+def disk_children(snapshot):
+    """major:minor of this disk's partitions as the kernel lists them."""
+    parent = Path('/sys/dev/block/' + snapshot['device']['majorMinor']).resolve(strict=True)
+    return {(child / 'dev').read_text().strip() for child in parent.iterdir() if (child / 'partition').is_file()}
+
+
+def open_block_device(path):
+    """(read-only descriptor, major:minor) of a block device node, or None when it is not one."""
+    real = os.path.realpath(path)
+    if not re.fullmatch(r'/dev/[A-Za-z0-9_./:-]{1,250}', real) or '/../' in real + '/':
+        raise ValueError('Unexpected device path')
+    fd = os.open(real, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    if not stat.S_ISBLK(info.st_mode):
+        os.close(fd)
+        return None
+    return fd, f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'
+
+
+def other_swap_hibernated(snapshot, swaps, deadline):
+    """Hibernation images in inactive swap areas of every other block device: a system on this disk may resume
+    from a swap partition on another one. A list of swap_area, or None when that could not be told (fail safe).
+    Read only: blkid lists swap signatures, each one is re-probed and its header read."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        own = disk_children(snapshot)
+        code, out = run_tool(('/usr/sbin/blkid', '-c', '/dev/null', '-t', 'TYPE=swap', '-o', 'device'),
+                             min(UNIQUE_TIMEOUT, remaining), output=True)
+        if code == 2 and not out:
+            return []
+        if code != 0 or len(out) > 65536:
+            return None
+        paths = out.decode('utf-8').splitlines()
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if len(paths) > 64:
+        return None
+    found = []
+    for path in paths:
+        if time.monotonic() > deadline:
+            return None
+        try:
+            opened = open_block_device(path)
+            if opened is None:
+                continue
+            fd, number = opened
+            try:
+                if number in swaps or number in own:
+                    continue  # active (holds no image) or this disk's (read above)
+                try:
+                    fields = blkid_fields(run_probe('signature', fd, probe_fds(fd)))
+                except NoSignature:
+                    continue
+                if fields.get('TYPE') == 'swap' and suspend_signature(fd):
+                    found.append(swap_area(fields))
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+            return None
+    return found
+
+
+def hibernated_swap_areas(snapshot, swaps, deadline):
+    """Hibernated swap areas of this disk and of every other one; None when either could not be told."""
+    own = disk_swap_hibernated(snapshot, swaps, deadline)
+    if own is None:
+        return None
+    other = other_swap_hibernated(snapshot, swaps, deadline)
+    return None if other is None else own + other
+
+
+def hibernation_refusals(areas, claims):
+    """Row numbers a hibernated swap area refuses. `claims`: row number -> the swap identities its fstab names,
+    or None when that cannot be told. An area some row names refuses those rows and every row that cannot be told;
+    an area no row names may still be any row's resume device: it refuses every row (fail safe)."""
+    refused = set()
+    for area in areas:
+        keys = {(key, area[key]) for key in ('uuid', 'partuuid') if area[key]}
+        owners = {n for n, refs in claims.items() if refs is not None and refs & keys}
+        refused |= (owners | {n for n, refs in claims.items() if refs is None}) if owners else set(claims)
+    return refused
+
+
+UNREAD = object()
 
 
 def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ctx, esp):
@@ -907,12 +1037,14 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
     linux = kind != 'ntfs'
     resume = facts['state'] == 'resumable'
     if linux:
-        # A hibernated Linux (swap partition of this disk, or a swap file inside the candidate) is refused for both file systems.
+        # A hibernated Linux (a swap partition on any disk, or a swap file inside the candidate) is refused for both
+        # file systems. Swap partitions are attributed after the loop (hibernation_refusals); unknown fails safe.
         if 'swap' not in ctx:
-            ctx['swap'] = disk_swap_hibernated(snapshot, swaps, deadline)
-        if ctx['swap'] is not False:
-            row['reason'] = 'unreadable' if ctx['swap'] is None else 'hibernated'; return True
-    detail = {'system': None, 'linkedBoot': None, 'usedBytes': None, 'releaseIds': set(), 'swapHibernated': False, 'swapUnknown': False}
+            ctx['swap'] = hibernated_swap_areas(snapshot, swaps, deadline)
+        if ctx['swap'] is None:
+            row['reason'] = 'unreadable'; return True
+    detail = {'system': None, 'linkedBoot': None, 'usedBytes': None, 'releaseIds': set(), 'swapHibernated': False, 'swapUnknown': False,
+              'swapRefs': UNREAD}
     if not resume:
         # A volume we half-shrank is dirty by our own doing and is not mounted; everything else is read mounted.
         reason = mount_and_read(snapshot, part, path, device, kind, detail, deadline)
@@ -922,6 +1054,14 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
             row['reason'] = 'hibernated'; return True
         if detail['swapUnknown']:
             row['reason'] = 'unreadable'; return True
+    if linux:
+        refs = detail['swapRefs']
+        if resume:
+            refs = None  # not mounted: whose swap it named is unknown
+        elif refs is UNREAD:
+            # No fstab: a Linux system still could resume (cmdline); anything else boots nothing.
+            refs = None if (detail['system'] or {}).get('kind') == 'linux' else frozenset()
+        ctx.setdefault('claims', {})[number] = refs
     system = detail['system']
     if resume:
         system = {'kind': 'windows'} if not linux else {'kind': 'linux'}  # floor only; a resumed volume is our own work
@@ -967,7 +1107,7 @@ def read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number,
 def probe_shrink_candidates(path, expected, facts_by_number):
     """NTFS, ext4 and Btrfs partitions (and XFS ones, refused) with whether and by how much they can be shrunk.
     Reads only; `facts_by_number` is the root helper's inspection (never gathered here)."""
-    deadline = time.monotonic() + CANDIDATES_TIMEOUT
+    deadline = time.monotonic() + SHRINK_CANDIDATES_TIMEOUT
     snapshot = probe_device(path, expected)
     sector = snapshot['logicalSectorBytes']
     ctx = {'ntfs': ntfs_module()}
@@ -985,8 +1125,12 @@ def probe_shrink_candidates(path, expected, facts_by_number):
             row['reason'] = 'unreadable'
         elif not read_shrink_row(snapshot, part, row, deadline, live, swaps, facts_by_number, ctx, esp):
             continue
-        row['shrinkable'] = row['reason'] is None
         rows.append(row)
+    refused = hibernation_refusals(ctx.get('swap') or [], ctx.get('claims', {}))
+    for row in rows:
+        if row['number'] in refused:
+            row.update(reason='hibernated', roMinBytes=None, roMaxBytes=None, roDefaultBytes=None)
+        row['shrinkable'] = row['reason'] is None
     if probe_device(path, expected) != snapshot:
         raise ValueError('GPT changed during candidate probe')
     return {'tableFingerprint': snapshot['tableFingerprint'], 'candidates': rows}
