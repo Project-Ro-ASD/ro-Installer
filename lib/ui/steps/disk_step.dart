@@ -212,7 +212,9 @@ class _DiskQuestionView extends StatelessWidget {
                     : () {
                         if (flow.isConfirming) return;
                         state.selectDisk(disk);
-                        flow.loadLayout('${disk['name']}');
+                        // Picking a disk again retries a layout that failed
+                        // only for now (helper busy, timed out...).
+                        flow.loadLayout('${disk['name']}', retry: true);
                       },
               ),
           ],
