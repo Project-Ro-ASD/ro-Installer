@@ -162,7 +162,7 @@ class _TopBar extends StatelessWidget {
         children: [
           const RoLogo(size: 40),
           const SizedBox(width: 12),
-          Flexible(
+          Expanded(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -187,7 +187,6 @@ class _TopBar extends StatelessWidget {
               ],
             ),
           ),
-          const Spacer(),
           if (canExit)
             TextButton.icon(
               key: const ValueKey('pre-install-exit'),

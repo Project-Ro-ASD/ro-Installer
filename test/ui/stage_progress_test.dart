@@ -66,6 +66,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(RoLogo), findsOneWidget);
+        // Exit sits at the trailing edge of the top bar.
+        final exit = tester.getRect(
+          find.byKey(const ValueKey('pre-install-exit')),
+        );
+        if (language == 'ar') {
+          expect(exit.left, lessThan(40));
+        } else {
+          expect(exit.right, greaterThan(size.width - 40));
+        }
         expect(find.byType(RoStageProgress), findsOneWidget);
         for (final key in [
           'stage_language',
