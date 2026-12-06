@@ -240,16 +240,15 @@ def fake_suspend(specs):
     return check
 
 
-def lprobe(snapshot, specs, facts, other=(), **setup):
-    """`other`: hibernated swap areas found on other disks (a list), or None when they could not be read."""
+def lprobe(snapshot, specs, facts, other=False, **setup):
+    """`other`: whether a swap partition on another disk holds a hibernation image (None: could not be read)."""
     fake = SwapFake(snapshot, specs)
     for key, value in setup.items():
         setattr(fake, key, value)
     run = lambda path, expected: worker.probe_shrink_candidates(path, expected, facts)
-    found = None if other is None else list(other)
     with mock.patch.object(worker, 'probe_replace_candidates', run), \
          mock.patch.object(worker, 'suspend_signature', fake_suspend(specs)), \
-         mock.patch.object(worker, 'other_swap_hibernated', return_value=found):
+         mock.patch.object(worker, 'other_swap_hibernated', return_value=other):
         result = fake.run()
     fake.result = result
     fake.by = {r['number']: r for r in result['candidates']}
@@ -346,107 +345,51 @@ class LinuxShrinkCandidateTests(unittest.TestCase):
         s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, NTFS, BIG, ZERO))
         specs = {1: ESP_EMPTY, 2: ext4(UBUNTU), 3: btrfs(), 4: dict(NTFS_SIG, tree=WINDOWS_TREE)}
         facts = {2: lfacts('ext4'), 3: lfacts('btrfs'), 4: clean()}
-        area = {'uuid': OTHER_UUID, 'partuuid': None}
-        fake = lprobe(s, specs, facts, other=[area])
+        fake = lprobe(s, specs, facts, other=True)
         self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated', 4: None})
         self.assertEqual((fake.by[2]['shrinkable'], fake.by[2]['roMaxBytes']), (False, None))
         # Other disks unreadable: Linux rows fail safe, NTFS rows are not concerned.
         unknown = lprobe(s, specs, facts, other=None)
         self.assertEqual({n: r['reason'] for n, r in unknown.by.items()}, {2: 'unreadable', 3: 'unreadable', 4: None})
+        # A resumable volume (not mounted, nothing read from it) is refused the same way.
+        resumed = lprobe(s, specs, {**facts, 2: lfacts('ext4', volumeBytes=100 * GIB, state='resumable')}, other=True)
+        self.assertEqual({n: r['reason'] for n, r in resumed.by.items()}, {2: 'hibernated', 3: 'hibernated', 4: None})
 
-    def test_hibernated_swap_spares_only_provably_unrelated_roots(self):
-        swap_uuid = '22222222-3333-4444-8555-666666666666'
-        root2, root3, data4 = (f'{n}{n}{n}{n}{n}{n}{n}{n}-0000-4000-8000-00000000000{n}' for n in (2, 3, 4))
-        def system(fs_uuid, swap_spec=None, extra=b''):
-            fstab = b'UUID=%s / ext4 defaults 0 1\n' % fs_uuid.encode() + extra
-            if swap_spec is not None:
-                fstab += b'%s none swap sw 0 0\n' % swap_spec
-            return {'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': fstab}
-        def sig(fs, uuid):
-            return blkid(fs, uuid=uuid)
-        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, BIG, ZERO), (5, LINUX, 8 * GIB, ZERO))
-        swap = {'signature': blkid('swap', 'other', uuid=swap_uuid), 'suspend': True}
-        facts = {2: lfacts('ext4'), 3: lfacts('ext4'), 4: lfacts('btrfs')}
-        base = {1: ESP_EMPTY, 2: ext4(system(root2, b'UUID=' + swap_uuid.encode()), signature=sig('ext4', root2)),
-                3: ext4(system(root3), signature=sig('ext4', root3)), 4: btrfs(signature=sig('btrfs', data4)), 5: swap}
-        reasons = lambda specs, **kw: {n: r['reason'] for n, r in lprobe(s, specs, facts, **kw).by.items()}
-        # The hibernated root (2) and a data partition (4, no system) are refused; another system's root (3)
-        # that names no hibernated swap and is not mounted by the hibernated system is spared.
-        self.assertEqual(reasons(base), {2: 'hibernated', 3: None, 4: 'hibernated'})
-        # The same swap named by partition GUID or by-* paths.
-        guid = b'00000005-0000-4000-8000-000000000000'
-        for spec in (b'PARTUUID=' + guid, b'/dev/disk/by-partuuid/' + guid, b'/dev/disk/by-uuid/' + swap_uuid.encode()):
-            got = reasons({**base, 2: ext4(system(root2, spec), signature=sig('ext4', root2))})
-            self.assertEqual(got, {2: 'hibernated', 3: None, 4: 'hibernated'})
-        # The hibernated system mounts root 3 (by UUID or PARTUUID): not provably unrelated.
-        for mount in (b'UUID=%s /mnt ext4 defaults 0 2\n' % root3.encode(),
-                      b'PARTUUID=00000003-0000-4000-8000-000000000000 /mnt ext4 defaults 0 2\n'):
-            got = reasons({**base, 2: ext4(system(root2, b'UUID=' + swap_uuid.encode(), mount), signature=sig('ext4', root2))})
-            self.assertEqual(got, {2: 'hibernated', 3: 'hibernated', 4: 'hibernated'})
-        # The hibernated system's fstab cannot be fully matched (LABEL=): nothing is spared.
-        got = reasons({**base, 2: ext4(system(root2, b'UUID=' + swap_uuid.encode(), b'LABEL=d /d ext4 d 0 2\n'), signature=sig('ext4', root2))})
-        self.assertEqual(got, {2: 'hibernated', 3: 'hibernated', 4: 'hibernated'})
-        # Root 3's own swap entry cannot be matched (LABEL=, kernel name): it may be the hibernated one.
-        for spec in (b'LABEL=swap', b'/dev/sda3'):
-            self.assertEqual(reasons({**base, 3: ext4(system(root3, spec), signature=sig('ext4', root3))}),
-                             {2: 'hibernated', 3: 'hibernated', 4: 'hibernated'})
-        # Nobody here names the area: it belongs to a system we cannot read. Every row is refused.
-        self.assertEqual(reasons({**base, 2: ext4(system(root2), signature=sig('ext4', root2))}),
-                         {2: 'hibernated', 3: 'hibernated', 4: 'hibernated'})
-        # An area on another disk is judged the same way.
-        self.assertEqual(reasons({**base, 5: dict(swap, suspend=False)}, other=[{'uuid': swap_uuid, 'partuuid': None}]),
-                         {2: 'hibernated', 3: None, 4: 'hibernated'})
-        # No hibernated area: nothing is refused.
-        self.assertEqual(reasons({**base, 5: dict(swap, suspend=False)}), {2: None, 3: None, 4: None})
+    def test_hibernated_swap_file_refuses_every_linux_row(self):
+        # Ubuntu's default /swap.img holds a hibernation image; its separate Btrfs data partition (no system, no
+        # fstab) may still be mounted by the hibernated kernel: both are refused, NTFS is not concerned.
+        fstab = b'UUID=%s / ext4 defaults 0 1\n/swap.img none swap sw 0 0\n' % FS_UUID.encode()
+        root = {'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': fstab, 'swap.img': SUSPENDED + b'\0' * 100}
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, NTFS, BIG, ZERO), (5, LINUX, BIG, ZERO))
+        specs = {1: ESP_EMPTY, 2: ext4(root), 3: btrfs({'user/notes.txt': b'x'}), 4: dict(NTFS_SIG, tree=WINDOWS_TREE),
+                 5: ext4(FEDORA)}
+        facts = {2: lfacts('ext4'), 3: lfacts('btrfs'), 4: clean(), 5: lfacts('ext4')}
+        fake = lprobe(s, specs, facts)
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated', 4: None, 5: 'hibernated'})
+        for n in (2, 3, 5):
+            self.assertEqual((fake.by[n]['shrinkable'], fake.by[n]['roMaxBytes']), (False, None))
+        # The row order does not matter: a data row listed before the hibernated root is refused too.
+        s2 = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO))
+        early = lprobe(s2, {1: ESP_EMPTY, 2: btrfs({'user/notes.txt': b'x'}), 3: ext4(root)}, {2: lfacts('btrfs'), 3: lfacts('ext4')})
+        self.assertEqual({n: r['reason'] for n, r in early.by.items()}, {2: 'hibernated', 3: 'hibernated'})
+        # A swap file that cannot be checked makes every Linux row unreadable.
+        hidden = b'UUID=x /swap btrfs subvol=@swap 0 0\n/swap/swapfile none swap defaults 0 0\n'
+        arch = {'etc/os-release': b'ID=arch\nNAME="Arch Linux"\n', 'etc/fstab': hidden}
+        unknown = lprobe(s2, {1: ESP_EMPTY, 2: btrfs(arch), 3: ext4(UBUNTU)}, {2: lfacts('btrfs'), 3: lfacts('ext4')})
+        self.assertEqual({n: r['reason'] for n, r in unknown.by.items()}, {2: 'unreadable', 3: 'unreadable'})
 
     def test_hibernated_root_and_its_separate_btrfs_data_partition_are_both_refused(self):
         swap_uuid = '22222222-3333-4444-8555-666666666666'
         home = '99999999-0000-4000-8000-000000000009'
         fstab = (b'UUID=%s / ext4 defaults 0 1\nUUID=%s /home btrfs defaults 0 2\nUUID=%s none swap sw 0 0\n'
                  % (FS_UUID.encode(), home.encode(), swap_uuid.encode()))
-        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, 8 * GIB, ZERO))
+        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO), (4, LINUX, 8 * GIB, ZERO), (5, LINUX, BIG, ZERO))
         specs = {1: ESP_EMPTY, 2: ext4({'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': fstab}),
                  3: btrfs({'user/notes.txt': b'x'}, signature=blkid('btrfs', uuid=home)),
-                 4: {'signature': blkid('swap', 'other', uuid=swap_uuid), 'suspend': True}}
-        fake = lprobe(s, specs, {2: lfacts('ext4'), 3: lfacts('btrfs')})
-        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated'})
-        self.assertFalse(fake.by[3]['shrinkable'])
-
-    def test_resumable_row_cannot_be_attributed_and_is_refused_with_the_owner(self):
-        swap_uuid = '22222222-3333-4444-8555-666666666666'
-        fstab = b'UUID=%s none swap sw 0 0\n' % swap_uuid.encode()
-        s = esp_disk((2, LINUX, BIG, ZERO), (3, LINUX, BIG, ZERO))
-        facts = {2: lfacts('ext4'), 3: lfacts('ext4', volumeBytes=100 * GIB, state='resumable')}
-        specs = {1: ESP_EMPTY, 2: ext4({'etc/os-release': UBUNTU['etc/os-release'], 'etc/fstab': fstab}), 3: ext4()}
-        fake = lprobe(s, specs, facts, other=[{'uuid': swap_uuid, 'partuuid': None}])
-        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated'})
-        self.assertEqual(lprobe(s, specs, facts).by[3]['reason'], None)
-
-    def test_fstab_swap_refs_and_refusal_rule(self):
-        u = '22222222-3333-4444-8555-666666666666'
-        refs = worker.fstab_swap_refs(('# c\nUUID="%s" none swap sw 0 0\n/swap.img none swap sw 0 0\n'
-                                       'PARTUUID=%s none swap sw\nUUID=x / ext4 d 0 1\n' % (u.upper(), OTHER_UUID)).encode())
-        self.assertEqual(refs, frozenset({('uuid', u), ('partuuid', OTHER_UUID)}))
-        self.assertEqual(worker.fstab_swap_refs(b'# none\n'), frozenset())
-        for bad in (b'LABEL=s none swap sw 0 0\n', b'/dev/mapper/swap none swap sw 0 0\n', b'UUID=zz none swap sw 0 0\n'):
-            self.assertIsNone(worker.fstab_swap_refs(bad))
-        self.assertEqual(worker.fstab_mount_refs(('UUID=%s / ext4 d 0 1\ntmpfs /tmp tmpfs d 0 0\nUUID=%s none swap sw\n'
-                                                   '/srv /x none bind 0 0\nPARTUUID=%s /b ext4 d\n' % (u, OTHER_UUID, OTHER_UUID)).encode()),
-                         frozenset({('uuid', u), ('partuuid', OTHER_UUID)}))
-        for bad in (b'LABEL=d /d ext4 d 0 2\n', b'/dev/sdb1 /d ext4 d 0 2\n', b'PARTLABEL=x /d ext4 d 0 2\n'):
-            self.assertIsNone(worker.fstab_mount_refs(bad))
-        area = {'uuid': u, 'partuuid': None}
-        rule = worker.hibernation_refusals
-        claim = lambda root=True, swap=frozenset(), mounts=frozenset(), ids=frozenset(): \
-            {'root': root, 'swap': swap, 'mounts': mounts, 'ids': set(ids)}
-        owner = claim(swap=frozenset({('uuid', u)}))
-        self.assertEqual(rule([], {2: claim(root=False, swap=None, mounts=None)}), set())
-        self.assertEqual(rule([area], {2: owner, 3: claim(), 4: claim(root=False, swap=None, mounts=None)}), {2, 4})
-        self.assertEqual(rule([area], {2: claim(), 3: claim(swap=frozenset({('uuid', OTHER_UUID)}))}), {2, 3})
-        self.assertEqual(rule([area], {2: dict(owner, mounts=None), 3: claim()}), {2, 3})
-        self.assertEqual(rule([area], {2: dict(owner, mounts=frozenset({('uuid', OTHER_UUID)})),
-                                       3: claim(ids={('uuid', OTHER_UUID)})}), {2, 3})
-        self.assertEqual(rule([area, {'uuid': None, 'partuuid': None}], {2: owner, 3: claim()}), {2, 3})
+                 4: {'signature': blkid('swap', 'other', uuid=swap_uuid), 'suspend': True}, 5: ext4(FEDORA)}
+        fake = lprobe(s, specs, {2: lfacts('ext4'), 3: lfacts('btrfs'), 5: lfacts('ext4')})
+        # No attribution: another system's root (5) is refused as well.
+        self.assertEqual({n: r['reason'] for n, r in fake.by.items()}, {2: 'hibernated', 3: 'hibernated', 5: 'hibernated'})
 
     def test_other_disk_swap_scan(self):
         s = rc.Fake(esp_disk((2, LINUX, BIG, ZERO)), {}).snapshot
@@ -473,8 +416,9 @@ class LinuxShrinkCandidateTests(unittest.TestCase):
             self.assertEqual(tool.call_args.args[0], ('/usr/sbin/blkid', '-c', '/dev/null', '-t', 'TYPE=swap', '-o', 'device'))
             return result
         listing = b'/dev/sdb2\n/dev/sdb3\n/dev/zram0\n/dev/vda5\n/dev/gone\n'
-        self.assertEqual(run(listing), [{'uuid': OTHER_UUID, 'partuuid': None}])
-        self.assertEqual(run(b'', code=2), [])
+        self.assertIs(run(listing), True)
+        self.assertIs(run(b'/dev/sdb3\n/dev/zram0\n/dev/vda5\n/dev/gone\n'), False)
+        self.assertIs(run(b'', code=2), False)
         self.assertIsNone(run(b'', code=4))  # the search failed: cannot be told
         self.assertIsNone(run(b'/dev/sdb2\n' * 65))  # too many to read in time
         self.assertIsNone(worker.other_swap_hibernated(s, set(), worker.time.monotonic() - 1))

@@ -565,6 +565,7 @@
   "shrink_reason_busy_fs": "Bu dosya sisteminde bir Btrfs dengeleme (balance) işlemi çalışıyor ya da duraklatılmış (ya da bir aygıt değiştirme sürüyor). O sistemde bitmesini bekleyin, sonra yeniden tarayın.",
   "shrink_reason_shares_boot_dir": "Bu diskin EFI bölümünde Ro-ASD'nin ihtiyaç duyduğu Fedora ailesine ait bir açılış klasörü (EFI/fedora) zaten var. Bunun yerine \"Bir bölümün yerine kur\" ya da tam disk modunu kullanın.",
   "shrink_resume_note": "Önceki bir deneme bu bölümü zaten küçülttü. Açılan alan olduğu gibi kullanılır, bu yüzden boyut değiştirilemez.",
+  "shrink_linux_hibernation_check": "Bu bilgisayardaki hiçbir Linux sisteminin hazırda bekletmede olmadığından emin olun; hazırda bekleyen bir sistem varsa önce açıp tamamen kapatın.",
   "shrink_recovery_note": "Windows kurtarma bölümü olduğu gibi kalır; ileride büyütülmesi gerekirse bunu elle yapmak mümkün olmayabilir.",
   "shrink_backup_check": "{label} üzerindeki önemli dosyaların yedeği var; küçültmenin başarısız olabileceğini ve verileri riske atabileceğini anlıyorum",
   "shrink_ro_size": "Ro-ASD'ye ayrılan: {size}",

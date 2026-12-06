@@ -565,6 +565,7 @@
   "shrink_reason_busy_fs": "此文件系统上有 Btrfs 平衡正在运行或已暂停（或正在更换设备）。请在该系统中等待其完成，然后重新扫描。",
   "shrink_reason_shares_boot_dir": "此磁盘的 EFI 分区中已有 Ro-ASD 需要的 Fedora 系引导文件夹（EFI/fedora）。请改用“安装到某个分区上”或整盘模式。",
   "shrink_resume_note": "之前的尝试已经缩小了此分区。释放出的空间将按原样使用，因此无法更改大小。",
+  "shrink_linux_hibernation_check": "请确认此计算机上没有任何 Linux 系统处于休眠状态；如果有，请先启动它并完全关机。",
   "shrink_recovery_note": "Windows 恢复分区保持不变；如果 Windows 将来需要扩大它，手动可能无法做到。",
   "shrink_backup_check": "我已备份 {label} 上的重要文件，并了解缩小可能失败并使数据面临风险",
   "shrink_ro_size": "Ro-ASD 获得：{size}",

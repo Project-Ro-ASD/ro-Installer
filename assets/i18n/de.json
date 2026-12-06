@@ -565,6 +565,7 @@
   "shrink_reason_busy_fs": "Auf diesem Dateisystem läuft oder pausiert ein Btrfs-Balance (oder ein Geräteaustausch). Lassen Sie ihn in diesem System zu Ende laufen und scannen Sie dann erneut.",
   "shrink_reason_shares_boot_dir": "Die EFI-Partition dieses Datenträgers enthält bereits einen Fedora-Bootordner (EFI/fedora), den Ro-ASD benötigt. Verwenden Sie stattdessen „In einer Partition installieren“ oder den Vollplatten-Modus.",
   "shrink_resume_note": "Ein früherer Versuch hat diese Partition bereits verkleinert. Der freigewordene Platz wird unverändert genutzt, die Größe kann nicht geändert werden.",
+  "shrink_linux_hibernation_check": "Stellen Sie sicher, dass sich kein Linux-System auf diesem Computer im Ruhezustand befindet; falls doch, starten Sie es zuerst und fahren Sie es vollständig herunter.",
   "shrink_recovery_note": "Die Windows-Wiederherstellungspartition bleibt unverändert; falls Windows sie einmal vergrößern müsste, ist das von Hand eventuell nicht möglich.",
   "shrink_backup_check": "Ich habe eine Sicherung der wichtigen Dateien auf {label} und weiß, dass das Verkleinern fehlschlagen und Daten gefährden kann",
   "shrink_ro_size": "Ro-ASD erhält: {size}",

@@ -319,6 +319,8 @@ void main() {
     expect(find.byKey(const ValueKey('shrink-summary')), findsOneWidget);
     expect(find.text(state.t('shrink_chkdsk_note')), findsNothing);
     expect(find.text(state.t('shrink_recovery_note')), findsNothing);
+    // Hibernation the probe cannot see: the user is asked to make sure.
+    expect(find.text(state.t('shrink_linux_hibernation_check')), findsWidgets);
   });
 
   testWidgets('neutral texts name no single system in any language', (
@@ -421,6 +423,7 @@ void main() {
     expect(find.byKey(const ValueKey('shrink-summary')), findsOneWidget);
     expect(find.text(state.t('shrink_chkdsk_note')), findsOneWidget);
     expect(find.text(state.t('shrink_recovery_note')), findsNothing);
+    expect(find.text(state.t('shrink_linux_hibernation_check')), findsNothing);
     expect(
       find.text(state.t('replace_layout_boot', {'size': '2.0 GiB'})),
       findsOneWidget,

@@ -565,6 +565,7 @@
   "shrink_reason_busy_fs": "A Btrfs balance is running or paused on this file system (or a device replacement is in progress). Let it finish in that system, then scan again.",
   "shrink_reason_shares_boot_dir": "This disk's EFI partition already has a Fedora-family boot folder (EFI/fedora) that Ro-ASD needs. Use \"Install in place of one partition\" or full-disk mode instead.",
   "shrink_resume_note": "An earlier attempt already shrank this partition. The space it freed is used as it is, so the size cannot be changed.",
+  "shrink_linux_hibernation_check": "Make sure no Linux system on this computer is hibernated; if one is, start it and shut it down completely first.",
   "shrink_recovery_note": "The Windows recovery partition stays as it is; if Windows ever needs it enlarged, that may not be possible by hand.",
   "shrink_backup_check": "I have a backup of the important files on {label}, and I understand that shrinking can fail and put data at risk",
   "shrink_ro_size": "Ro-ASD gets: {size}",

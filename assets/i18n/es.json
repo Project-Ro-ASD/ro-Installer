@@ -565,6 +565,7 @@
   "shrink_reason_busy_fs": "Hay un balance de Btrfs en ejecución o en pausa en este sistema de archivos (o un reemplazo de dispositivo en curso). Deje que termine en ese sistema y vuelva a buscar.",
   "shrink_reason_shares_boot_dir": "La partición EFI de este disco ya tiene una carpeta de arranque de la familia Fedora (EFI/fedora) que Ro-ASD necesita. Use en su lugar «Instalar en lugar de una partición» o el modo de disco completo.",
   "shrink_resume_note": "Un intento anterior ya redujo esta partición. El espacio liberado se usa tal cual, por lo que no se puede cambiar el tamaño.",
+  "shrink_linux_hibernation_check": "Asegúrese de que ningún sistema Linux de este equipo esté en hibernación; si alguno lo está, inícielo y apáguelo por completo antes.",
   "shrink_recovery_note": "La partición de recuperación de Windows se queda como está; si Windows alguna vez necesita ampliarla, puede que no sea posible hacerlo a mano.",
   "shrink_backup_check": "Tengo una copia de seguridad de los archivos importantes de {label} y entiendo que reducir puede fallar y poner los datos en riesgo",
   "shrink_ro_size": "Ro-ASD recibe: {size}",

@@ -97,6 +97,9 @@ List<String> shrinkNoteLines(InstallerState state, ShrinkSelection s) => [
       shrinkRecoveryFollows(s.plan.snapshot, s.candidate.number))
     state.t('shrink_recovery_note'),
   if (s.candidate.isNtfs) state.t('shrink_chkdsk_note'),
+  // Hibernation the probe cannot see (encrypted swap, a swap file it cannot
+  // read): the user confirms no Linux system is hibernated.
+  if (!s.candidate.isNtfs) state.t('shrink_linux_hibernation_check'),
 ];
 
 /// Lists the NTFS, ext4 and Btrfs partitions, greys out those that cannot be shrunk (with the
@@ -445,6 +448,7 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
             'size': replaceSize(keep),
           }),
           if (candidate.resumable) state.t('shrink_resume_note'),
+          if (!candidate.isNtfs) state.t('shrink_linux_hibernation_check'),
         ]),
         const SizedBox(height: 10),
         NebulaSecondaryButton(

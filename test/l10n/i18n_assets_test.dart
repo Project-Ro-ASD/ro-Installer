@@ -128,6 +128,7 @@ void main() {
             'shrink_recovery_note',
             'shrink_backup_check',
             'shrink_resume_note',
+            'shrink_linux_hibernation_check',
             for (final r in reasons) 'shrink_reason_$r',
           ]) {
             expect(translations[key], isA<String>(), reason: '$code $key');
