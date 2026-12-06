@@ -343,7 +343,8 @@ class DiskFlowController extends ChangeNotifier {
     if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
     isConfirming = false;
     if (!confirmed) return const ConfirmResult(ConfirmOutcome.declined);
-    if (identical(scan, _systems) && state.confirmFreeSpacePlan(plan, revision)) {
+    if (identical(scan, _systems) &&
+        state.confirmFreeSpacePlan(plan, revision)) {
       state.confirmedSystemsFingerprint = scan.fingerprint;
       state.nextStep();
       return const ConfirmResult(ConfirmOutcome.confirmed);
@@ -371,7 +372,8 @@ class DiskFlowController extends ChangeNotifier {
       final accepted = await approve(ManualApproval(plan));
       if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
       if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
-      if (identical(scan, _systems) && state.confirmManualPlan(plan, revision)) {
+      if (identical(scan, _systems) &&
+          state.confirmManualPlan(plan, revision)) {
         state.confirmedSystemsFingerprint = scan.fingerprint;
         state.nextStep();
         return const ConfirmResult(ConfirmOutcome.confirmed);

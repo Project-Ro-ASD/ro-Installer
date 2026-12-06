@@ -1,0 +1,115 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:ro_installer/l10n/installer_translation_catalog.dart';
+import 'package:ro_installer/state/installer_state.dart';
+import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/ui/brand/ro_logo.dart';
+import 'package:ro_installer/ui/motion_policy.dart';
+import 'package:ro_installer/ui/shell/stage_progress.dart';
+import 'package:ro_installer/widgets/installer_layout.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late InstallerTranslationCatalog catalog;
+  setUpAll(() async {
+    catalog = await InstallerTranslationCatalog.loadBundled();
+  });
+
+  test('stageFor maps the wizard steps', () {
+    final state = InstallerState(translations: catalog);
+    expect(stageFor(state), 0);
+    state.nextStep();
+    expect(stageFor(state), 1);
+    state.nextStep();
+    expect(stageFor(state), 2);
+    state.beginInstallation();
+    expect(stageFor(state), 3);
+    state.dispose();
+  });
+
+  for (final language in ['tr', 'ar']) {
+    for (final size in const [
+      Size(800, 600),
+      Size(1280, 720),
+      Size(1280, 800),
+      Size(1600, 1000),
+    ]) {
+      testWidgets('shell renders $language at $size without overflow', (
+        tester,
+      ) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final state = InstallerState(translations: catalog)
+          ..selectedLanguage = language;
+        await tester.pumpWidget(
+          ChangeNotifierProvider.value(
+            value: state,
+            child: MotionScope(
+              policy: MotionPolicy(environment: const {}),
+              child: MaterialApp(
+                theme: AppTheme.darkTheme,
+                builder: (context, child) => Directionality(
+                  textDirection: language == 'ar'
+                      ? TextDirection.rtl
+                      : TextDirection.ltr,
+                  child: child!,
+                ),
+                home: const InstallerLayout(child: SizedBox()),
+              ),
+            ),
+          ),
+        );
+        // Idle shell must settle: no continuous animation.
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(RoLogo), findsOneWidget);
+        expect(find.byType(RoStageProgress), findsOneWidget);
+        for (final key in [
+          'stage_language',
+          'stage_disk',
+          'stage_summary',
+          'stage_install',
+          'stage_done',
+        ]) {
+          expect(find.text(state.t(key)), findsOneWidget, reason: key);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        state.dispose();
+      });
+    }
+  }
+
+  testWidgets('progress fill follows the stage', (tester) async {
+    Future<double> fillFor(int stage) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 600,
+                child: RoStageProgress(
+                  stage: stage,
+                  within: 0.5,
+                  labels: const ['a', 'b', 'c', 'd', 'e'],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return tester.getSize(find.byKey(const ValueKey('stage-fill'))).width;
+    }
+
+    final first = await fillFor(0);
+    final second = await fillFor(1);
+    final last = await fillFor(4);
+    expect(first, greaterThan(0));
+    expect(second, greaterThan(first));
+    expect(last, closeTo(600 - 2 * RoStageProgress.inset, 1));
+  });
+}

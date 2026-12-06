@@ -1,0 +1,174 @@
+import 'package:flutter/material.dart';
+
+import '../../state/installer_state.dart';
+import '../motion_policy.dart';
+import '../tokens.dart';
+
+/// Which of the five stages (Dil, Disk, Özet, Kurulum, Tamam) is current.
+/// Stage 4 ("Tamam") belongs to the finish screen and is set there.
+int stageFor(InstallerState state) {
+  switch (state.steps[state.currentStep]) {
+    case 'Welcome':
+      return 0;
+    case 'Disk':
+      return 1;
+    default:
+      return state.installationActive ? 3 : 2;
+  }
+}
+
+/// The top bar's stage rail: five labels, a gradient fill with a glowing
+/// head that also advances inside the current stage ([within] 0..1).
+class RoStageProgress extends StatelessWidget {
+  const RoStageProgress({
+    super.key,
+    required this.stage,
+    required this.within,
+    required this.labels,
+  });
+
+  final int stage;
+  final double within;
+  final List<String> labels;
+
+  /// Horizontal room kept at both ends for the head dot.
+  static const double inset = 6;
+
+  @override
+  Widget build(BuildContext context) {
+    final target = ((stage + within) / (labels.length - 1)).clamp(0.0, 1.0);
+    final duration = MotionScope.durationOf(context, RoMotion.step);
+    final textStyle = Theme.of(context).textTheme.labelMedium;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: inset),
+          child: Row(
+            children: [
+              for (var i = 0; i < labels.length; i++)
+                Expanded(
+                  child: Row(
+                    children: [
+                      _Mark(done: i < stage, current: i == stage),
+                      const SizedBox(width: 7),
+                      Flexible(
+                        child: Text(
+                          labels[i],
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: textStyle?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: i == stage
+                                ? RoColors.text
+                                : i < stage
+                                ? RoColors.muted
+                                : RoColors.faint,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 12,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final rail = constraints.maxWidth - 2 * inset;
+              return TweenAnimationBuilder<double>(
+                tween: Tween(end: target),
+                duration: duration,
+                curve: RoMotion.enter,
+                builder: (context, value, _) => Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Positioned(
+                      left: inset,
+                      right: inset,
+                      top: 4,
+                      height: 4,
+                      child: const DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Color(0xFF1C1B25),
+                          borderRadius: BorderRadius.all(Radius.circular(2)),
+                        ),
+                      ),
+                    ),
+                    PositionedDirectional(
+                      start: inset,
+                      top: 4,
+                      height: 4,
+                      width: rail * value,
+                      child: const DecoratedBox(
+                        key: ValueKey('stage-fill'),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.all(Radius.circular(2)),
+                          gradient: LinearGradient(
+                            colors: [
+                              Color(0xFF7C5CFF),
+                              RoColors.accentSoft,
+                              RoColors.accent2,
+                            ],
+                            stops: [0, 0.7, 1],
+                          ),
+                        ),
+                      ),
+                    ),
+                    PositionedDirectional(
+                      start: inset + rail * value - 6,
+                      top: 0,
+                      width: 12,
+                      height: 12,
+                      child: const DecoratedBox(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Colors.white,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Color(0x409B7BFF),
+                              spreadRadius: 4,
+                            ),
+                            BoxShadow(color: Color(0xE69B7BFF), blurRadius: 16),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _Mark extends StatelessWidget {
+  const _Mark({required this.done, required this.current});
+  final bool done;
+  final bool current;
+
+  @override
+  Widget build(BuildContext context) {
+    if (done) {
+      return const Icon(Icons.check_rounded, size: 14, color: RoColors.muted);
+    }
+    return Container(
+      width: current ? 10 : 7,
+      height: current ? 10 : 7,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: current ? RoColors.accentSoft : RoColors.faint,
+        boxShadow: current
+            ? const [BoxShadow(color: RoColors.accent, blurRadius: 10)]
+            : null,
+      ),
+    );
+  }
+}

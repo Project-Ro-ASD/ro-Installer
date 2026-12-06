@@ -263,7 +263,10 @@ void main() {
     test('the live boot disk is blocked after a notice', () async {
       final t = make(
         runner: lsblk([
-          {...disk('sdb', rm: true), 'mountpoints': ['/run/initramfs/live']},
+          {
+            ...disk('sdb', rm: true),
+            'mountpoints': ['/run/initramfs/live'],
+          },
         ]),
       );
       await t.flow.loadDisks();
@@ -284,9 +287,7 @@ void main() {
       final t = make();
       await t.flow.loadDisks();
       final result = await t.flow.confirm((_) async {
-        t.client.systemsAnswers.add(
-          Completer()..complete(systems('cd' * 32)),
-        );
+        t.client.systemsAnswers.add(Completer()..complete(systems('cd' * 32)));
         await t.flow.probeSystems();
         return true;
       });
