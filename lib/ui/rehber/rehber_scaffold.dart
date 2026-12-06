@@ -395,6 +395,7 @@ class _EntranceState extends State<_Entrance>
         final t = _t.value.clamp(0.0, 1.0);
         final sigma = _reduced ? 0.0 : 4 * (1 - t);
         return ImageFiltered(
+          enabled: sigma > 0.01,
           imageFilter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
           child: Transform.translate(
             offset: Offset(0, _reduced ? 0 : 8 * (1 - t)),
