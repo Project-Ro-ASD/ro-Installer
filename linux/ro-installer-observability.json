@@ -880,6 +880,16 @@
             "firstBoot"
           ]
         ]
+      ],
+      "leftoverCleanup": [
+        "nullable",
+        [
+          "enum",
+          [
+            "done",
+            "failed"
+          ]
+        ]
       ]
     }
   }

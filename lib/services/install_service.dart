@@ -193,7 +193,8 @@ class InstallService {
     if ((state['partitionMethod'] ?? 'full') != 'full' &&
         !(state['partitionMethod'] == 'free_space' &&
             state.containsKey('_approvedFreeSpacePlan')) &&
-        !(state['partitionMethod'] == 'manual' &&
+        !((state['partitionMethod'] == 'manual' ||
+                state['partitionMethod'] == 'replace') &&
             state.containsKey('_approvedManualPlan'))) {
       log('Desteklenmeyen kurulum modu; disk işlemleri başlatılmadı.');
       lastOutcome = InstallOutcome(
@@ -233,7 +234,10 @@ class InstallService {
         retainedSystems = List.unmodifiable(retained);
         bootMenuHidden = hidden;
       }
-      if (state['partitionMethod'] == 'manual') {
+      // A replace plan is a manual layout plus the replaced entry; its
+      // approval only matches the 'replace' method (and manual only 'manual').
+      if (state['partitionMethod'] == 'manual' ||
+          state['partitionMethod'] == 'replace') {
         approvedManualPlan = ApprovedManualPlan.fromJson(
           state['_approvedManualPlan'],
         );
@@ -620,6 +624,7 @@ class InstallService {
             primaryFailure ?? (stagesSucceeded ? null : 'SESSION_REJECTED'),
         cleanup: cleanup,
         selinuxRelabel: stageContext?.selinuxRelabel,
+        leftoverCleanup: stageContext?.leftoverCleanup,
       );
       await observation.finish(
         success: stagesSucceeded && lastOutcome!.success,
@@ -630,6 +635,7 @@ class InstallService {
                 hidden: bootMenuHidden,
                 otherSystems: retainedSystems.length,
                 selinuxRelabel: stageContext?.selinuxRelabel,
+                leftoverCleanup: stageContext?.leftoverCleanup,
               )
             : null,
         remaining: cleanup.success

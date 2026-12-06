@@ -215,6 +215,48 @@ def manual_choices(snapshot, extent, existing_esp, format_esp=False):
     return choices
 
 
+def describe_replace_request(snapshot):
+    return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'describe-replace-candidates',
+            'disk': require_disk(snapshot['device']['path']),
+            'expectedDevice': expected_device(snapshot['device']),
+            'tableFingerprint': snapshot['tableFingerprint']}
+
+
+def replace_target(snapshot, candidates, number):
+    """(row, identity) of partition NUMBER: the table's GUID, the row's file system UUID."""
+    rows = [row for row in candidates if row.get('number') == number]
+    parts = [part for part in snapshot['partitions'] if part['number'] == number]
+    if len(rows) != 1 or len(parts) != 1:
+        raise DriverError('INVALID_REQUEST', 'partition %d is not in the candidate list' % number)
+    return rows[0], {'number': number, 'partitionGuid': parts[0]['partitionGuid'], 'fsUuid': rows[0].get('fsUuid')}
+
+
+def validate_replace_request(snapshot, identity, systems_fingerprint):
+    return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'validate-replace-plan',
+            'disk': require_disk(snapshot['device']['path']),
+            'expectedDevice': expected_device(snapshot['device']),
+            'tableFingerprint': snapshot['tableFingerprint'],
+            'systemsFingerprint': require_fingerprint(systems_fingerprint),
+            'replace': dict(identity)}
+
+
+def replace_install_request(plan, systems_fingerprint, ui_language='en', copy_progress=True):
+    """confirmedPlan is the validated plan exactly as the helper answered it."""
+    request = free_space_install_request(plan, systems_fingerprint, ui_language, copy_progress)
+    request['operation'] = 'install-replace'
+    return request
+
+
+def parse_expect_leftovers(items):
+    result = {}
+    for item in items or ():
+        name, _, action = item.partition('=')
+        if not name or action not in ('delete', 'hide', 'keep'):
+            raise DriverError('INVALID_REQUEST', 'expect-leftover NAME=delete|hide|keep')
+        result[name] = action
+    return result
+
+
 def check_systems(result, expect, allow_unreadable=False):
     """Result fields of HelperClient.probeSystems plus the scenario expectation."""
     if set(result) != {'protocolVersion', 'type', 'operation', 'ok', 'systems', 'unreadable', 'systemsFingerprint'}:
@@ -272,7 +314,7 @@ def decode_line(raw):
 
 def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
     """One helper process per request, as HelperClient._call."""
-    installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual')
+    installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual', 'install-replace')
     process = spawn(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}, close_fds=True)
     process.stdin.write((json.dumps(request, separators=(',', ':')) + '\n').encode())
@@ -323,6 +365,8 @@ def run(args, out, helper=call):
     fingerprint = check_systems(systems, args.expect_systems, args.allow_unreadable)
     labels = ','.join(s['label'] for s in systems['systems']) or '-'
     out.line('SYSTEMS_OK count=%d labels=%s fingerprint=%s' % (len(systems['systems']), labels, fingerprint))
+    if args.mode == 'replace':
+        return run_replace(args, out, helper, fingerprint)
     if args.mode == 'full':
         probed = helper(probe_disk_request(args.disk), out)
         identity = device_identity(probed.get('device'), args.disk)
@@ -365,9 +409,62 @@ def run(args, out, helper=call):
     out.line('INSTALL_OK operation=%s' % request['operation'])
 
 
+def run_replace(args, out, helper, fingerprint):
+    if args.replace_number < 1:
+        raise DriverError('INVALID_REQUEST', '--replace-number')
+    snapshot = helper(probe_free_space_request(args.disk), out).get('snapshot')
+    if not isinstance(snapshot, dict):
+        raise DriverError('PROTOCOL_ERROR', 'snapshot')
+    device_identity(snapshot.get('device'), args.disk)
+    described = helper(describe_replace_request(snapshot), out)
+    row, identity = replace_target(snapshot, described.get('candidates'), args.replace_number)
+    out.line('CANDIDATES %s' % json.dumps({'candidates': described.get('candidates'), 'esp': described.get('esp'),
+                                           'espReason': described.get('espReason')},
+                                          sort_keys=True, separators=(',', ':')))
+    if args.expect_reason:
+        # A refusal is graded without any write: the row says why and validation agrees.
+        if row.get('replaceable') is not False or row.get('reason') != args.expect_reason:
+            raise DriverError('UNEXPECTED_CANDIDATE', 'partition %d replaceable=%s reason=%s' % (
+                args.replace_number, row.get('replaceable'), row.get('reason')))
+        try:
+            helper(validate_replace_request(snapshot, identity, fingerprint), out)
+        except DriverError as error:
+            if error.code != 'INVALID_REQUEST':
+                raise
+        else:
+            raise DriverError('UNEXPECTED_CANDIDATE', 'validation accepted a refused partition')
+        out.line('DESCRIBE_OK number=%d reason=%s' % (args.replace_number, args.expect_reason))
+        return
+    if row.get('replaceable') is not True:
+        raise DriverError('NOT_REPLACEABLE', 'partition %d reason=%s' % (args.replace_number, row.get('reason')))
+    validated = helper(validate_replace_request(snapshot, identity, fingerprint), out)
+    plan = validated.get('plan')
+    if not isinstance(plan, dict) or not isinstance(plan.get('leftovers'), list):
+        raise DriverError('PROTOCOL_ERROR', 'replace plan')
+    # One row per system folder on the ESP; folder names compare without case (FAT).
+    got = {str(item.get('directory')).lower(): item.get('action') for item in plan['leftovers']}
+    out.line('REPLACE_PLAN %s' % json.dumps({'esp': plan.get('esp'), 'boot': plan.get('boot'), 'root': plan.get('root'),
+                                              'replacedContent': plan.get('replacedContent'),
+                                              'leftovers': plan['leftovers']}, sort_keys=True, separators=(',', ':')))
+    want = {name.lower(): action for name, action in parse_expect_leftovers(args.expect_leftover).items()}
+    if got != want:
+        raise DriverError('UNEXPECTED_LEFTOVERS', 'got %s want %s' % (json.dumps(got, sort_keys=True),
+                                                                    json.dumps(want, sort_keys=True)))
+    request = replace_install_request(plan, fingerprint, args.ui_language)
+    out.line('INSTALL_START operation=%s disk=%s' % (request['operation'], args.disk))
+    result = helper(request, out)
+    if result.get('installed') is not True:
+        raise DriverError('PROTOCOL_ERROR', 'installed flag')
+    out.line('INSTALL_OK operation=%s' % request['operation'])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--mode', choices=('full', 'free-space', 'manual'), required=True)
+    parser.add_argument('--mode', choices=('full', 'free-space', 'manual', 'replace'), required=True)
+    parser.add_argument('--replace-number', type=int, default=0, help='replace mode: GPT slot of the partition')
+    parser.add_argument('--expect-reason', default='', help='replace mode: expect this refusal, write nothing')
+    parser.add_argument('--expect-leftover', action='append', default=[], metavar='NAME=ACTION',
+                        help='replace mode: exact leftover folder actions the helper must plan')
     parser.add_argument('--existing-esp', type=int, default=0)
     parser.add_argument('--format-esp', action='store_true')
     parser.add_argument('--disk', required=True)

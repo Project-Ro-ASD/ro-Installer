@@ -262,8 +262,9 @@ class SystemsBindingTests(unittest.TestCase):
             self.error('AMBIGUOUS_TOPOLOGY',run,'print("{")\n')
             self.error('AMBIGUOUS_TOPOLOGY',run,'print(\'{"a":1,"a":2}\')\n')
     def test_install_requires_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual
-        for data in [dict(V2),free.public_request(),manual.request()]:
+        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace
+        for data in [dict(V2),free.public_request(),manual.request(),replace.install_request(replace.System())]:
+            data={**data,'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT}
             self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).systems_fingerprint,legacy.EMPTY_SYSTEMS_FINGERPRINT)
             missing={k:v for k,v in data.items() if k!='confirmedSystemsFingerprint'}
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps(missing).encode(),2)
@@ -274,8 +275,9 @@ class SystemsBindingTests(unittest.TestCase):
         for op in ['probe-disk','probe-free-space']:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':2,'operation':op,'disk':'/dev/vda','confirmedSystemsFingerprint':'a'*64}).encode(),2)
     def test_install_rejects_changed_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual
-        for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),(manual.request(),manual.System())]:
+        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace
+        for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),(manual.request(),manual.System()),
+                            ({**replace.install_request(replace.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},replace.System())]:
             with self.subTest(operation=data['operation']):
                 system.systems=legacy.systems_output([WINDOWS])
                 system.gpt_snapshot=mock.Mock(side_effect=AssertionError('GPT admission before systems binding'))

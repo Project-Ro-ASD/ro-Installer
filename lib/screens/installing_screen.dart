@@ -262,6 +262,7 @@ class _InstallingScreenState extends State<InstallingScreen>
             'full',
             'free_space',
             'manual',
+            'replace',
           ].contains(state.partitionMethod) ||
           state.fileSystem != 'btrfs') {
         throw const HelperException('MISSING_CONFIRMATION');
@@ -283,7 +284,9 @@ class _InstallingScreenState extends State<InstallingScreen>
       final client = widget.helperClient ?? HelperClient(protocolVersion: 2);
       final isFree = state.partitionMethod == 'free_space';
       final isManual = state.partitionMethod == 'manual';
+      final isReplace = state.partitionMethod == 'replace';
       final manualPlan = state.confirmedManualPlan;
+      final replacePlan = state.confirmedReplacePlan;
       final plan = state.confirmedPlan;
       final freePlan = state.confirmedFreeSpacePlan;
       // Protocol 2 installs are bound to the detected systems the user
@@ -292,7 +295,15 @@ class _InstallingScreenState extends State<InstallingScreen>
       if (client.protocolVersion == 2 && systemsFingerprint == null) {
         throw const HelperException('MISSING_CONFIRMATION');
       }
-      if (isManual) {
+      if (isReplace) {
+        if (client.protocolVersion != 2 ||
+            replacePlan == null ||
+            !identical(replacePlan, state.selectedReplacePlan) ||
+            !samePlanValue(replacePlan.snapshot.device.json, identity.json) ||
+            state.fileSystem != 'btrfs') {
+          throw const HelperException('MISSING_CONFIRMATION');
+        }
+      } else if (isManual) {
         if (client.protocolVersion != 2 ||
             manualPlan == null ||
             !identical(manualPlan, state.selectedManualPlan) ||
@@ -331,7 +342,16 @@ class _InstallingScreenState extends State<InstallingScreen>
         _reportStatus = status;
       }
 
-      if (isManual) {
+      if (isReplace) {
+        await client.installReplace(
+          replacePlan!,
+          progressChanged,
+          systemsFingerprint: systemsFingerprint!,
+          uiLanguage: state.selectedLanguage,
+          onCopyProgress: copyChanged,
+          onReport: reportChanged,
+        );
+      } else if (isManual) {
         await client.installManualPlan(
           manualPlan!,
           progressChanged,
@@ -490,6 +510,13 @@ class _InstallingScreenState extends State<InstallingScreen>
           isFinished: _isFinished,
           success: success,
           isRebooting: _isRebooting,
+          // A replace install whose old boot folder or firmware entry could
+          // not be removed still succeeds; the user is told what is left.
+          warning:
+              success &&
+                  _sessionReport?.json['boot']?['leftoverCleanup'] == 'failed'
+              ? state.t('install_leftover_cleanup_failed')
+              : null,
           rebootLabel: state.t('restart'),
           onReboot: _isFinished && !_isExporting ? _rebootSystem : null,
           onInspectLogs: _showLogsDialog,
@@ -891,7 +918,9 @@ class _VisualStatePanel extends StatelessWidget {
     required this.onRescan,
     required this.slideImage,
     required this.slideCaption,
+    this.warning,
   });
+  final String? warning;
 
   final bool compact;
   final bool startExpansion;
@@ -957,6 +986,7 @@ class _VisualStatePanel extends StatelessWidget {
               child: isFinished
                   ? _FinishedStateCard(
                       success: success,
+                      warning: warning,
                       isRebooting: isRebooting,
                       rebootLabel: rebootLabel,
                       onReboot: onReboot,
@@ -995,7 +1025,9 @@ class _FinishedStateCard extends StatelessWidget {
     required this.onReboot,
     required this.onInspectLogs,
     this.onRescan,
+    this.warning,
   });
+  final String? warning;
 
   final bool success;
   final bool isRebooting;
@@ -1095,6 +1127,7 @@ class _FinishedStateCard extends StatelessWidget {
                               child: _FinishedCardContent(
                                 success: success,
                                 accent: accent,
+                                warning: warning,
                                 title: success
                                     ? state.t('install_finished_success_title')
                                     : state.t('install_finished_failure_title'),
@@ -1136,6 +1169,7 @@ class _FinishedStateCard extends StatelessWidget {
                             _FinishedCardContent(
                               success: success,
                               accent: accent,
+                              warning: warning,
                               title: success
                                   ? state.t('install_finished_success_title')
                                   : state.t('install_finished_failure_title'),
@@ -1188,6 +1222,7 @@ class _FinishedCardContent extends StatelessWidget {
     required this.title,
     required this.body,
     required this.button,
+    this.warning,
   });
 
   final bool success;
@@ -1195,6 +1230,7 @@ class _FinishedCardContent extends StatelessWidget {
   final String title;
   final String body;
   final Widget button;
+  final String? warning;
 
   @override
   Widget build(BuildContext context) {
@@ -1215,6 +1251,16 @@ class _FinishedCardContent extends StatelessWidget {
             height: 1.45,
           ),
         ),
+        if (warning != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            warning!,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: const Color(0xFFFFC46B),
+              height: 1.45,
+            ),
+          ),
+        ],
         const SizedBox(height: 18),
         button,
       ],

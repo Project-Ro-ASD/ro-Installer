@@ -220,6 +220,7 @@ void main() {
         'menu': 'hidden',
         'otherSystems': 0,
         'selinuxRelabel': 'done',
+        'leftoverCleanup': null,
       });
       for (final invalid in [
         {...valid, 'stdout': 'SECRET_SENTINEL'},
@@ -229,7 +230,25 @@ void main() {
         {...valid, 'primaryError': 'SECRET_SENTINEL'},
         {
           ...valid,
-          'boot': {'menu': 'auto', 'otherSystems': 0, 'selinuxRelabel': null},
+          'boot': {
+            'menu': 'auto',
+            'otherSystems': 0,
+            'selinuxRelabel': null,
+            'leftoverCleanup': null,
+          },
+        },
+        {
+          ...valid,
+          'boot': {'menu': 'hidden', 'otherSystems': 0, 'selinuxRelabel': null},
+        },
+        {
+          ...valid,
+          'boot': {
+            'menu': 'hidden',
+            'otherSystems': 0,
+            'selinuxRelabel': null,
+            'leftoverCleanup': 'partial',
+          },
         },
         {
           ...valid,
@@ -237,6 +256,7 @@ void main() {
             'menu': 'hidden',
             'otherSystems': 0,
             'selinuxRelabel': 'yes',
+            'leftoverCleanup': null,
           },
         },
         {
@@ -245,6 +265,7 @@ void main() {
             'menu': 'hidden',
             'otherSystems': '1',
             'selinuxRelabel': null,
+            'leftoverCleanup': null,
           },
         },
         {
@@ -253,6 +274,7 @@ void main() {
             'menu': 'hidden',
             'otherSystems': 1,
             'selinuxRelabel': null,
+            'leftoverCleanup': null,
             'extra': 1,
           },
         },

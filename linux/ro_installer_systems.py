@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -43,6 +44,18 @@ LINUX_NAMES = {
     'arch': 'Arch Linux', 'kali': 'Kali', 'elementary': 'elementary OS', 'zorin': 'Zorin OS',
     'neon': 'KDE neon', 'pop': 'Pop!_OS',
 }
+# Ro-ASD's own ESP folder (the installer copies shim/GRUB to EFI/fedora; see
+# ro_installer_manual.EFI_SOURCE). It, Boot and Microsoft are never leftovers.
+RO_ASD_DIR = 'fedora'
+PROTECTED_DIRS = frozenset({'microsoft', 'boot', RO_ASD_DIR})
+MAX_STUB = 4096
+LITERAL_VALUE = re.compile(r'[A-Za-z0-9_.-]{0,64}')
+SEARCH_HINT = re.compile(r'[A-Za-z0-9_,]{1,64}')
+GRUB_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+VAR_REF = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*')
+VAR_DEVICE = re.compile(r'\((?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)\)')
+SEARCH_KINDS = {'--fs-uuid': 'fs', '-u': 'fs', '--part-uuid': 'part',
+                'search.fs_uuid': 'fs', 'search.part_uuid': 'part'}
 
 
 class LimitError(ValueError):
@@ -139,6 +152,217 @@ def classify_esp_tree(root):
     if len(found) > MAX_SYSTEMS:
         raise LimitError('Too many systems')
     return sorted(found, key=lambda item: item['loaderPath'])
+
+
+def _child_at(dirfd, name):
+    """Real spelling of the case-insensitive child `name` of an open directory;
+    None if absent. Ambiguity or too many entries raise OSError."""
+    match = None
+    with os.scandir(dirfd) as it:
+        for visited, entry in enumerate(it, 1):
+            if visited > MAX_VISITED:
+                raise OSError('too many entries')
+            if entry.name.lower() == name:
+                if match is not None:
+                    raise OSError('ambiguous name')
+                match = entry.name
+    return match
+
+
+def _read_stub(esp_root, directory):
+    """Bytes of EFI/<directory>/grub.cfg, or None. Every step below esp_root is opened
+    with O_NOFOLLOW; only a regular file of at most MAX_STUB bytes is read."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    fds = []
+    try:
+        fds.append(os.open(str(esp_root), dir_flags))
+        for name in ('efi', directory.lower()):
+            real = _child_at(fds[-1], name)
+            if real is None:
+                return None
+            fds.append(os.open(real, dir_flags | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        real = _child_at(fds[-1], 'grub.cfg')
+        if real is None:
+            return None
+        fds.append(os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                           | os.O_CLOEXEC, dir_fd=fds[-1]))
+        info = os.fstat(fds[-1])
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STUB:
+            return None
+        data = b''
+        while len(data) <= MAX_STUB:
+            chunk = os.read(fds[-1], MAX_STUB + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        return None if len(data) > MAX_STUB else data
+    except OSError:
+        return None
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _var_relative(value, trusted):
+    """True when a path/device value starts with a GRUB variable and every variable it
+    uses holds the searched device (set by the search, or derived from it)."""
+    if not value.startswith('$') and not VAR_DEVICE.match(value):
+        return False
+    if any(ref.strip('${}') not in trusted for ref in VAR_REF.findall(value)):
+        return False
+    return '(' not in VAR_DEVICE.sub('', value) and ')' not in VAR_DEVICE.sub('', value)
+
+
+def _search_target(tokens):
+    """(kind, uuid, variable set or None) of one search command, or None if it is not a
+    plain UUID search. search.fs_uuid/part_uuid take `UUID [VAR [HINT...]]` and set
+    `root` without VAR; `search` sets nothing without --set and `root` with a bare --set.
+    Hints only order probing; the target is still the UUID."""
+    command = tokens[0]
+    if command in ('search.fs_uuid', 'search.part_uuid'):
+        if len(tokens) < 2 or (len(tokens) >= 3 and not GRUB_VAR.fullmatch(tokens[2])):
+            return None
+        if any(not SEARCH_HINT.fullmatch(hint) for hint in tokens[3:]):
+            return None
+        kind, args = SEARCH_KINDS[command], [tokens[1]]
+        variable = tokens[2] if len(tokens) >= 3 else 'root'
+    else:
+        kinds, args, variable = set(), [], None
+        for token in tokens[1:]:
+            if token in ('--fs-uuid', '-u', '--part-uuid'):
+                kinds.add(SEARCH_KINDS[token])
+            elif token in ('--no-floppy', '-n', '--root-dev-only', '-r') or token.startswith('--hint'):
+                continue
+            elif token in ('--set', '-s'):
+                variable = 'root'
+            elif token.startswith('--set='):
+                if not GRUB_VAR.fullmatch(token[6:]):
+                    return None
+                variable = token[6:]
+            elif token.startswith('-'):
+                return None
+            else:
+                args.append(token)
+        if len(kinds) != 1:
+            return None
+        kind = kinds.pop()
+    if len(args) != 1 or not SAFE_UUID.fullmatch(args[0]):
+        return None
+    return kind, args[0].lower(), variable
+
+
+def parse_stub(text):
+    """The single (kind, uuid) a GRUB stub config searches for, or None when the text
+    holds anything beyond search/set/export/insmod/configfile/source lines, names a
+    literal device, reaches a device not held by the search's variable, or searches for
+    two different targets."""
+    targets, trusted = set(), set()
+    for line in text.splitlines():
+        if any(ch in line for ch in ';|&<>`\0') or any(ch in VAR_REF.sub('', line) for ch in '{}'):
+            return None
+        try:
+            tokens = shlex.split(line, comments=True)
+        except ValueError:
+            return None
+        if not tokens:
+            continue
+        command = tokens[0]
+        if command == 'search' or command in SEARCH_KINDS:
+            target = _search_target(tokens)
+            if target is None:
+                return None
+            targets.add(target[:2])
+            if target[2] is not None:
+                trusted.add(target[2])
+        elif command == 'set':
+            if len(tokens) != 2 or '=' not in tokens[1]:
+                return None
+            name, value = tokens[1].split('=', 1)
+            if not GRUB_VAR.fullmatch(name):
+                return None
+            if _var_relative(value, trusted):
+                trusted.add(name)
+            elif '$' in value or name in ('root', 'prefix') or not LITERAL_VALUE.fullmatch(value):
+                # A literal may set an option, never a device or path.
+                return None
+            else:
+                trusted.discard(name)
+        elif command in ('export', 'insmod'):
+            if len(tokens) < 2 or any(not GRUB_VAR.fullmatch(t.lstrip('$')) for t in tokens[1:]):
+                return None
+        elif command in ('configfile', 'source'):
+            if len(tokens) != 2 or not _var_relative(tokens[1], trusted):
+                return None
+        else:
+            return None
+    return targets.pop() if len(targets) == 1 else None
+
+
+def stub_target(esp_root, directory):
+    """('fs'|'part', lower-case uuid) proven by EFI/<directory>/grub.cfg on the ESP
+    mounted at esp_root, or None (no stub, unreadable, unsafe, ambiguous). Read-only."""
+    if (not isinstance(directory, str) or not SAFE_DIR.fullmatch(directory)
+            or directory in ('.', '..')):
+        return None
+    data = _read_stub(esp_root, directory)
+    if data is None:
+        return None
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    return parse_stub(text)
+
+
+def system_directory(system):
+    """EFI/<dir> folder name of a detected system (from its loaderPath)."""
+    if not isinstance(system, dict) or system.get('kind') not in ('windows', 'linux'):
+        raise ValueError('Invalid system')
+    path = system.get('loaderPath')
+    parts = path.split('/') if isinstance(path, str) else []
+    if (len(parts) < 4 or parts[0] != '' or parts[1].lower() != 'efi'
+            or not SAFE_DIR.fullmatch(parts[2]) or parts[2] in ('.', '..')):
+        raise ValueError('Invalid loader path')
+    return parts[2]
+
+
+def _same(a, b):
+    return isinstance(a, str) and isinstance(b, str) and a.lower() == b.lower()
+
+
+def classify_leftovers(systems, stubs, replaced, linked_boot, replaced_is_windows,
+                       other_windows_on_disk):
+    """One {'directory','kind','action'} row per system folder, sorted by directory.
+    'delete': the stub proves the folder belongs to the replaced partition.
+    'hide': the system is tied to the replaced partition but not provably only to it
+    (stub on its separate /boot, or the replaced Windows with no other Windows left).
+    'keep': no evidence; the system stays visible. Protected folders never 'delete'."""
+    if not isinstance(replaced, dict) or not isinstance(stubs, dict):
+        raise ValueError('Invalid leftover input')
+    kinds = {}
+    for item in systems:
+        directory = system_directory(item)
+        if kinds.setdefault(directory, item['kind']) != item['kind']:
+            raise ValueError('Conflicting system kinds')
+    rows = []
+    for directory in sorted(kinds):
+        kind = kinds[directory]
+        stub = stubs.get(directory)
+        if stub is not None and (not isinstance(stub, tuple) or len(stub) != 2
+                                 or stub[0] not in ('fs', 'part') or not isinstance(stub[1], str)):
+            raise ValueError('Invalid stub target')
+        proven = stub is not None and (
+            (stub[0] == 'fs' and _same(stub[1], replaced.get('fsUuid')))
+            or (stub[0] == 'part' and _same(stub[1], replaced.get('partitionGuid'))))
+        if proven and directory.lower() not in PROTECTED_DIRS:
+            action = 'delete'
+        elif (proven or (stub is not None and stub[0] == 'fs' and _same(stub[1], linked_boot))
+              or (kind == 'windows' and replaced_is_windows and not other_windows_on_disk)):
+            action = 'hide'
+        else:
+            action = 'keep'
+        rows.append({'directory': directory, 'kind': kind, 'action': action})
+    return rows
 
 
 def _walk(node, disk, out):

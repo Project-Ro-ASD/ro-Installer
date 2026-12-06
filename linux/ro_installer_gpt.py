@@ -517,7 +517,7 @@ def manual_intent_choices(value, expected):
     return choices
 
 
-def manual_plan(snapshot, choices):
+def manual_plan(snapshot, choices, *, esp_floor=True, esp_any_attributes=False):
     s = normalize_snapshot(snapshot)
     if not isinstance(choices, dict) or set(choices) != set(ROLES):
         raise ValueError('Exactly three manual roles required')
@@ -549,7 +549,8 @@ def manual_plan(snapshot, choices):
             if len(rows) != 1:
                 raise ValueError('Missing selected partition')
             part = rows[0]
-            if part['typeGuid'] != type_guid or part['attributesHex'] != '0000000000000000':
+            any_attributes = esp_any_attributes and role == 'esp'  # never modified, only reused
+            if part['typeGuid'] != type_guid or not any_attributes and part['attributesHex'] != '0000000000000000':
                 raise ValueError('Unsupported writable type or attributes')
             number, start, end = part['number'], part['startSector'], part['endSector']
         else:
@@ -562,7 +563,8 @@ def manual_plan(snapshot, choices):
             if number is None:
                 raise ValueError('No unused GPT slot')
             used.add(number)
-        if (end - start + 1) * s['logicalSectorBytes'] < ROLE_MINIMUMS[role]:
+        floor = esp_floor or role != 'esp' or choice['source'] != 'existing'
+        if floor and (end - start + 1) * s['logicalSectorBytes'] < ROLE_MINIMUMS[role]:
             raise ValueError('Manual role below safety floor')
         binding = {'source': choice['source'], 'number': number, 'startSector': start,
                    'endSector': end, 'typeGuid': type_guid,
@@ -578,6 +580,128 @@ def manual_plan(snapshot, choices):
     if any(b[0] <= a[1] for a, b in zip(ranges, ranges[1:])):
         raise ValueError('Manual roles overlap')
     return result
+
+
+MSR_TYPE = 'e3c9e316-0b5c-4db8-817d-f92df00215ae'
+RECOVERY_TYPE = 'de94bba4-06d1-4d40-a16a-bfd50179d6ac'
+NOT_REPLACEABLE_TYPES = (ESP_TYPE, MSR_TYPE, RECOVERY_TYPE)
+REPLACED_KEYS = {'number', 'partitionGuid', 'startSector', 'endSector', 'typeGuid'}
+
+
+def replace_plan(snapshot, number, esp, esp_bytes_ok):
+    """Delete partition `number` and lay out [ESP] -> boot -> root inside its range.
+
+    `esp` is {'number': n} to reuse the only ESP of this table, or None when the
+    table has no ESP and a new 512 MiB one comes first in the range. The ESP
+    budget of a reused ESP is measured by the caller (`esp_bytes_ok`)."""
+    s = normalize_snapshot(snapshot)
+    integer(number, 1, s['entryCount'])
+    if esp is not None and (not isinstance(esp, dict) or set(esp) != {'number'}):
+        raise ValueError('Invalid ESP choice')
+    if esp is not None:
+        integer(esp['number'], 1, s['entryCount'])
+    if type(esp_bytes_ok) is not bool:
+        raise ValueError('Invalid ESP budget verdict')
+    rows = [p for p in s['partitions'] if p['number'] == number]
+    if len(rows) != 1:
+        raise ValueError('Replaced partition missing')
+    target = rows[0]
+    if target['typeGuid'] in NOT_REPLACEABLE_TYPES or int(target['attributesHex'], 16) & 1:
+        raise ValueError('Not replaceable type')
+    esps = [p['number'] for p in s['partitions'] if p['typeGuid'] == ESP_TYPE]
+    if esps != ([] if esp is None else [esp['number']]):
+        raise ValueError('Ambiguous ESP')
+    if esp is not None and not esp_bytes_ok:
+        raise ValueError('Insufficient ESP space')
+    sector = s['logicalSectorBytes']; align = 1048576 // sector
+    start = (target['startSector'] + align - 1) // align * align
+    end = (target['endSector'] + 1) // align * align - 1
+    need = (BOOT_BYTES + MIN_ROOT_BYTES + (ESP_BYTES if esp is None else 0)) // sector
+    if end < start or end - start + 1 < need:
+        raise ValueError('Range too small')
+    used = {p['number'] for p in s['partitions']}
+    created = ['boot'] if esp is not None else ['esp', 'boot']
+    slots = [n for n in range(1, s['entryCount'] + 1) if n not in used][:len(created)]
+    if len(slots) != len(created):
+        raise ValueError('No unused GPT slot')
+    cursor = start; choices = {}
+    if esp is None:
+        choices['esp'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + ESP_BYTES // sector - 1}
+        cursor += ESP_BYTES // sector
+    else:
+        choices['esp'] = {'source': 'existing', 'number': esp['number'], 'formatOnInstall': False}
+    choices['boot'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + BOOT_BYTES // sector - 1}
+    choices['root'] = {'source': 'create', 'startSector': cursor + BOOT_BYTES // sector, 'endSector': end}
+    # The fingerprint stays the real table's: the plan is approved against it.
+    virtual = dict(s, partitions=[p for p in s['partitions'] if p['number'] != number])
+    plan = manual_plan(virtual, choices, esp_floor=False, esp_any_attributes=True)
+    for role, slot in zip(created, slots):
+        plan[role]['number'] = slot
+    plan['root']['number'] = number
+    if len({plan[role]['number'] for role in ROLES}) != len(ROLES):
+        raise ValueError('One partition cannot serve two roles')
+    plan['mode'] = 'replace'
+    plan['replaced'] = {key: target[key] for key in ('number', 'partitionGuid', 'startSector', 'endSector', 'typeGuid')}
+    return plan
+
+
+def replace_slots(plan):
+    """GPT entries the install may change: N (now root) and the new slots, for read_snapshot."""
+    if not isinstance(plan, dict) or plan.get('mode') != 'replace' or not isinstance(plan.get('replaced'), dict):
+        raise ValueError('Invalid replace plan')
+    number = plan['replaced']['number']
+    if type(number) is not int or plan['root']['number'] != number:
+        raise ValueError('Invalid replace plan')
+    slots = [number] + [plan[role]['number'] for role in ('esp', 'boot') if plan[role]['source'] == 'create']
+    if len(set(slots)) != len(slots) or len(slots) > len(ROLES):
+        raise ValueError('Invalid replace plan')
+    return slots
+
+
+def replace_intent_choices(value, expected):
+    """Strict parse of a confirmed replace plan; returns replace_plan's arguments.
+
+    The caller rebuilds the plan from a fresh snapshot and requires equality."""
+    if (not isinstance(value, dict) or set(value) != {'schemaVersion', 'layoutVersion', 'mode', 'device', 'tableFingerprint',
+                                                      'fileSystem', 'diskSwap', 'subvolumes', 'replaced', *ROLES}
+            or type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+            or type(value['layoutVersion']) is not int or value['layoutVersion'] != LAYOUT_VERSION
+            or value['mode'] != 'replace' or value['fileSystem'] != 'btrfs' or value['diskSwap'] is not False
+            or identity(value['device']) != identity(expected)
+            or not isinstance(value['tableFingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', value['tableFingerprint'])
+            or value['subvolumes'] != {'root': '/', 'home': '/home', 'var_log': '/var/log', 'var_cache': '/var/cache', 'var_tmp': '/var/tmp'}):
+        raise ValueError('Invalid replace intent')
+    replaced = value['replaced']
+    if not isinstance(replaced, dict) or set(replaced) != REPLACED_KEYS:
+        raise ValueError('Invalid replace intent')
+    number = integer(replaced['number'], 1, 4096)
+    start = integer(replaced['startSector'], 0, MAX_BYTES); integer(replaced['endSector'], start, MAX_BYTES)
+    guid(replaced['partitionGuid']); guid(replaced['typeGuid'])
+    esp = None
+    for role in ROLES:
+        row = value[role]
+        fields = {'source', 'number', 'startSector', 'endSector', 'typeGuid', 'fileSystem', 'mountPoint', 'formatOnInstall'}
+        if not isinstance(row, dict):
+            raise ValueError('Invalid replace binding')
+        existing = role == 'esp' and row.get('source') == 'existing'
+        if existing:
+            fields |= {'partitionGuid', 'attributesHex'}
+        elif row.get('source') != 'create':
+            raise ValueError('Invalid replace binding')
+        if set(row) != fields or type(row['formatOnInstall']) is not bool:
+            raise ValueError('Invalid replace binding')
+        integer(row['number'], 1, 4096); start = integer(row['startSector'], 0, MAX_BYTES); integer(row['endSector'], start, MAX_BYTES)
+        if (row['typeGuid'] != ROLE_TYPES[role] or row['fileSystem'] != ROLE_FILESYSTEMS[role] or row['mountPoint'] != ROLE_MOUNTS[role]
+                or row['formatOnInstall'] is not (not existing)):
+            raise ValueError('Unsupported replace binding')
+        if existing:
+            guid(row['partitionGuid'])
+            if not isinstance(row['attributesHex'], str) or not re.fullmatch('[0-9a-f]{16}', row['attributesHex']):
+                raise ValueError('Unsupported attributes')
+            esp = {'number': row['number']}
+    if value['root']['number'] != number:
+        raise ValueError('Invalid replace binding')
+    return {'number': number, 'esp': esp}
 
 
 

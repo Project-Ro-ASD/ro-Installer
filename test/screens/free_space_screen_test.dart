@@ -49,7 +49,7 @@ void main() {
     catalog = await InstallerTranslationCatalog.loadBundled();
   });
   Future<InstallerState> show(WidgetTester tester, Probe probe) async {
-    tester.view.physicalSize = const Size(1600, 1100);
+    tester.view.physicalSize = const Size(1600, 1400);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -164,7 +164,7 @@ void main() {
   testWidgets(
     'install screen sends a compact free-space request and requires terminal success',
     (tester) async {
-      tester.view.physicalSize = const Size(1600, 1000);
+      tester.view.physicalSize = const Size(1600, 1300);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);

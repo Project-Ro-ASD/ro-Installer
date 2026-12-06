@@ -43,11 +43,25 @@ STAGE_KEYS = (
     "install_stage_post_validation", "install_stage_cleanup",
 )
 OPERATIONS = frozenset({"audit-live", "probe-disk", "install-full-disk"})
-V2_READ_OPERATIONS = frozenset({'probe-systems','probe-free-space','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink'})
-V2_INSTALL_OPERATIONS = frozenset({'install-free-space','install-manual'})
+V2_READ_OPERATIONS = frozenset({'probe-systems','probe-free-space','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink','describe-replace-candidates','validate-replace-plan'})
+V2_INSTALL_OPERATIONS = frozenset({'install-free-space','install-manual','install-replace'})
+INSTALL_OPERATIONS = ('install-full-disk','install-free-space','install-manual','install-replace')
 GPT_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_gpt.py','--probe')
 MANUAL_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py')
 SYSTEMS_ARGV = ('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_systems.py','--probe')
+# The replace workers mount partitions read-only; in their own mount namespace no mount outlives them.
+REPLACE_ARGV = ('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py')
+REPLACE_OUTPUT_LIMIT = 8192
+FS_UUID = re.compile('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{4}-[0-9a-f]{4}|[0-9a-f]{16}')
+STUB_UUID = re.compile('[a-z0-9-]{1,36}')
+REPLACE_ROW_KEYS = frozenset({'number','sizeBytes','typeGuid','label','fileSystem','fsUuid','usedBytes','system','replaceable','reason','linkedBoot'})
+REPLACE_REASONS = frozenset({'esp','msr','recovery','required','busy','live','encrypted','lvm','raid','multi_device',
+                             'unreadable','hibernated','too_small','no_slot','swap_active'})
+REPLACE_FILESYSTEMS = frozenset({'ext4','xfs','btrfs','ntfs','vfat','swap'})
+REPLACE_PLAN_ERRORS = frozenset({'Range too small','No unused GPT slot','Not replaceable type','Ambiguous ESP',
+                                 'Insufficient ESP space','Replaced partition missing','Manual inventory exceeds probe limit'})
+LEFTOVER_ACTIONS = frozenset({'delete','hide','keep'})
+MAX_LEFTOVERS = 16
 NTFS_ARGV = ('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--check-fd')
 NTFS_PREPARE_ARGV = (*NTFS_ARGV[:-1], '--prepare-fd')
 NTFS_PREPARE_TIMEOUT = 370
@@ -122,6 +136,7 @@ class Request:
     systems_fingerprint: str | None = None
     retained_systems: list | None = None
     boot_menu: str | None = None
+    replace_choices: dict | None = None
 
 
 def full_disk_plan(device):
@@ -140,6 +155,51 @@ def full_disk_plan(device):
 
 def same_plan_value(actual, expected):
     return json.dumps(actual,sort_keys=True,separators=(',',':')) == json.dumps(expected,sort_keys=True,separators=(',',':'))
+
+
+def replace_identity(value):
+    """The partition the user picked: slot, partition GUID and file-system UUID as seen."""
+    if not isinstance(value, dict) or set(value) != {'number','partitionGuid','fsUuid'}:
+        raise ValueError('Invalid replaced partition')
+    gpt_module().integer(value['number'], 1, 4096); gpt_module().guid(value['partitionGuid'])
+    if value['fsUuid'] is not None and (not isinstance(value['fsUuid'], str) or not FS_UUID.fullmatch(value['fsUuid'])):
+        raise ValueError('Invalid replaced file system')
+    return dict(value)
+
+
+def leftover_rows(rows):
+    safe = systems_module().SAFE_DIR
+    if not isinstance(rows, list) or len(rows) > MAX_LEFTOVERS:
+        raise ValueError('Invalid leftovers')
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {'directory','kind','action'}
+                or not isinstance(row['directory'], str) or not safe.fullmatch(row['directory']) or row['directory'] in ('.','..')
+                or row['kind'] not in ('windows','linux') or row['action'] not in LEFTOVER_ACTIONS):
+            raise ValueError('Invalid leftover')
+    names = [row['directory'] for row in rows]
+    if names != sorted(set(names)):
+        raise ValueError('Leftovers must be unique and sorted')
+    return rows
+
+
+def replace_confirmation(value, expected):
+    """Strict parse of a validated replace plan; returns the identity it was validated for."""
+    if (not isinstance(value, dict) or 'leftovers' not in value or 'replacedContent' not in value
+            or 'leftoverBytes' not in value):
+        raise ValueError('Invalid replace plan')
+    layout = {key: item for key, item in value.items() if key not in ('leftovers','replacedContent','leftoverBytes')}
+    choices = gpt_module().replace_intent_choices(layout, expected)
+    content = value['replacedContent']
+    if (not isinstance(content, dict) or set(content) != {'fileSystem','fsUuid'} or content['fileSystem'] not in REPLACE_FILESYSTEMS
+            or content['fsUuid'] is not None and (not isinstance(content['fsUuid'], str) or not FS_UUID.fullmatch(content['fsUuid']))):
+        raise ValueError('Invalid replaced content')
+    leftover_rows(value['leftovers'])
+    credit = value['leftoverBytes']
+    # The ESP credit of deleted folders; none without a deleted folder.
+    if (type(credit) is not int or not 0 <= credit <= gpt_module().MAX_BYTES
+            or credit and not any(row['action'] == 'delete' for row in value['leftovers'])):
+        raise ValueError('Invalid leftover credit')
+    return replace_identity({'number':choices['number'],'partitionGuid':layout['replaced']['partitionGuid'],'fsUuid':content['fsUuid']})
 
 
 def parse_request(raw, version=1):
@@ -166,10 +226,14 @@ def parse_request(raw, version=1):
         allowed.update({'expectedDevice','tableFingerprint'})
     if operation == 'validate-manual-plan':
         allowed.update({'expectedDevice','tableFingerprint','esp','boot','root'})
+    if operation == 'describe-replace-candidates':
+        allowed.update({'expectedDevice','tableFingerprint'})
+    if operation == 'validate-replace-plan':
+        allowed.update({'expectedDevice','tableFingerprint','systemsFingerprint','replace'})
     if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
         allowed.update({'expectedDevice','tableFingerprint','sourceNumber','espNumber','rootBytes'})
     if operation == 'prepare-ntfs-shrink':allowed.add('inspectionFingerprint')
-    if operation in ('install-full-disk','install-free-space','install-manual'):
+    if operation in INSTALL_OPERATIONS:
         allowed.update({"confirmDestructive", "expectedDevice"})
         if operation=='install-full-disk':allowed.update({'partitionMethod','fileSystem'})
         else:allowed.add('confirmedPlan')
@@ -202,7 +266,8 @@ def parse_request(raw, version=1):
         if (data["partitionMethod"] != "full" or data["fileSystem"] != "btrfs"
                 or data["confirmDestructive"] is not True):
             fail("INVALID_REQUEST", "Only explicitly confirmed full/Btrfs installation is supported.")
-    if operation in ('install-full-disk','install-free-space','install-manual','validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink'):
+    if operation in (*INSTALL_OPERATIONS,'validate-free-space-plan','validate-manual-plan','describe-manual-candidates','assess-ntfs-shrink','prepare-ntfs-shrink',
+                     'describe-replace-candidates','validate-replace-plan'):
         expected = data["expectedDevice"]
         if (not isinstance(expected, dict)
                 or set(expected) != {"majorMinor", "size", "diskSequence"}
@@ -216,7 +281,13 @@ def parse_request(raw, version=1):
         expected = dict(expected, majorMinor=number)
     plan = None
     choices = None
-    if operation=='install-free-space':
+    replace_choices = None
+    if operation=='install-replace':
+        if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit replace confirmation required.')
+        plan=data['confirmedPlan']
+        try:replace_choices=replace_confirmation(plan,{'path':disk,**expected})
+        except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Invalid replace plan.')
+    elif operation=='install-free-space':
         if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit free-space confirmation required.')
         plan=data['confirmedPlan']
         try:
@@ -262,10 +333,16 @@ def parse_request(raw, version=1):
                 raise ValueError()
         except (ValueError, TypeError, KeyError):
             fail('INVALID_REQUEST', 'Invalid manual role choices.')
-    if operation == 'describe-manual-candidates':
+    if operation in ('describe-manual-candidates','describe-replace-candidates','validate-replace-plan'):
         fingerprint = data['tableFingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
             fail('INVALID_REQUEST', 'Invalid source fingerprint.')
+    if operation == 'validate-replace-plan':
+        systems_fingerprint = data['systemsFingerprint']
+        if not isinstance(systems_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', systems_fingerprint):
+            fail('INVALID_REQUEST', 'Invalid detected systems confirmation.')
+        try:replace_choices = replace_identity(data['replace'])
+        except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid replaced partition.')
     ntfs_choices = observed_fingerprint = None
     if operation in ('assess-ntfs-shrink','prepare-ntfs-shrink'):
         fingerprint = data['tableFingerprint']
@@ -283,7 +360,7 @@ def parse_request(raw, version=1):
         observed_fingerprint = data['inspectionFingerprint']
         if not isinstance(observed_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', observed_fingerprint):
             fail('INVALID_REQUEST','Invalid NTFS inspection fingerprint.')
-    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, ntfs_choices=ntfs_choices, inspection_fingerprint=observed_fingerprint, systems_fingerprint=systems_fingerprint)
+    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, ntfs_choices=ntfs_choices, inspection_fingerprint=observed_fingerprint, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices)
 
 
 def gpt_module():
@@ -397,9 +474,17 @@ def systems_scan(system):
         fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected systems.')
 
 
-def retained_systems(scan, mode, target_disk):
+def retained_systems(scan, mode, target_disk, plan=None):
     if mode == 'full':return [dict(row) for row in scan['systems'] if row['disk'] != target_disk]
     if mode in ('free_space', 'manual'):return [dict(row) for row in scan['systems']]
+    if mode == 'replace':
+        # A deleted or hidden folder on the reused ESP never reaches the menu.
+        esp = plan['esp']
+        if esp['source'] != 'existing':return [dict(row) for row in scan['systems']]
+        dropped = {row['directory'] for row in plan['leftovers'] if row['action'] in ('delete','hide')}
+        folder = systems_module().system_directory
+        return [dict(row) for row in scan['systems']
+                if not (row['disk'] == target_disk and row['partitionNumber'] == esp['number'] and folder(row) in dropped)]
     raise ValueError('Unknown installation mode')
 
 
@@ -412,7 +497,7 @@ def admitted_systems(request, system):
 
 
 def bind_retained(request, scan, mode):
-    retained = retained_systems(scan, mode, request.disk)
+    retained = retained_systems(scan, mode, request.disk, request.confirmed_plan['intent'] if mode == 'replace' else None)
     # A full-disk install wipes the target, so its unreadable ESPs cannot hold a kept system.
     unknown = [row for row in scan['unreadable'] if mode != 'full' or row['disk'] != request.disk]
     return dataclasses.replace(request, retained_systems=retained,
@@ -454,6 +539,71 @@ def normalize_manual_candidates(value, snapshot):
         else:
             result.append(unknown)
     return result
+
+
+def normalize_replace_candidates(value, snapshot):
+    """Worker rows are untrusted and authorize deletion: exact shapes, one row per GPT
+    entry in slot order, and no row the replace rules refuse may be offered."""
+    module = gpt_module(); characters = manual_module().LABEL_CHARACTERS
+    label = re.compile('[' + characters + ']{1,24}'); name = re.compile('[' + characters + ']{1,64}')
+    if not isinstance(value, dict) or set(value) != {'tableFingerprint','candidates'} or not isinstance(value['candidates'], list):
+        raise ValueError('Invalid replace candidates')
+    parts = sorted(snapshot['partitions'], key=lambda p: p['number'])
+    if len(value['candidates']) != len(parts):
+        raise ValueError('Replace candidates do not match the table')
+    text = lambda item, pattern: item is None or isinstance(item, str) and pattern.fullmatch(item) is not None
+    result = []
+    for row, part in zip(value['candidates'], parts):
+        if not isinstance(row, dict) or set(row) != REPLACE_ROW_KEYS:
+            raise ValueError('Invalid replace candidate')
+        system = row['system']; reason = row['reason']
+        size = (part['endSector'] - part['startSector'] + 1) * snapshot['logicalSectorBytes']
+        if (type(row['number']) is not int or row['number'] != part['number']
+                or type(row['sizeBytes']) is not int or row['sizeBytes'] != size or row['typeGuid'] != part['typeGuid']
+                or not text(row['label'], label) or not text(row['fileSystem'], re.compile(r'[A-Za-z0-9_+.-]{1,20}'))
+                or not text(row['fsUuid'], FS_UUID) or not text(row['linkedBoot'], FS_UUID)
+                or row['usedBytes'] is not None and (type(row['usedBytes']) is not int or not 0 <= row['usedBytes'] <= module.MAX_BYTES)
+                or system is not None and (not isinstance(system, dict) or set(system) != {'kind','name'}
+                                           or system['kind'] not in ('windows','linux') or not isinstance(system['name'], str)
+                                           or not name.fullmatch(system['name']))
+                or type(row['replaceable']) is not bool or reason is not None and reason not in REPLACE_REASONS
+                or row['replaceable'] != (reason is None)):
+            raise ValueError('Invalid replace candidate')
+        if row['replaceable'] and (part['typeGuid'] in module.NOT_REPLACEABLE_TYPES or int(part['attributesHex'], 16) & 1
+                                   or row['fileSystem'] not in REPLACE_FILESYSTEMS):
+            raise ValueError('Worker offered a partition the replace rules refuse')
+        result.append(dict(row, system=None if system is None else dict(system)))
+    return result
+
+
+def normalize_replace_evidence(value, snapshot, request):
+    """ESP budget, stubs, folder sizes and UUID uniqueness for exactly what was asked."""
+    maximum = gpt_module().MAX_BYTES
+    count = lambda item, low=0: type(item) is int and low <= item <= maximum
+    if (not isinstance(value, dict) or set(value) != {'tableFingerprint','replaced','esp'}
+            or not isinstance(value['tableFingerprint'], str) or not re.fullmatch('[0-9a-f]{64}', value['tableFingerprint'])
+            or (value['replaced'] is None) != (request['replaced'] is None) or (value['esp'] is None) != (request['esp'] is None)):
+        raise ValueError('Invalid replace evidence')
+    replaced = value['replaced']
+    if replaced is not None and (not isinstance(replaced, dict) or set(replaced) != {'fsUuid','fsUnique','partUnique'}
+                                 or type(replaced['fsUnique']) is not bool or type(replaced['partUnique']) is not bool
+                                 or replaced['fsUuid'] is not None and (not isinstance(replaced['fsUuid'], str)
+                                                                        or not FS_UUID.fullmatch(replaced['fsUuid']))):
+        raise ValueError('Invalid replaced identity evidence')
+    esp = value['esp']
+    if esp is not None:
+        if (not isinstance(esp, dict) or set(esp) != {'availableBytes','requiredBytes','directories'}
+                or not count(esp['availableBytes']) or not count(esp['requiredBytes'], 16 * 1048576)
+                or not isinstance(esp['directories'], list) or len(esp['directories']) != len(request['directories'])):
+            raise ValueError('Invalid ESP evidence')
+        for row, directory in zip(esp['directories'], request['directories']):
+            stub = row.get('stub') if isinstance(row, dict) else None
+            if (not isinstance(row, dict) or set(row) != {'directory','stub','bytes'} or row['directory'] != directory
+                    or not count(row['bytes'])
+                    or stub is not None and (not isinstance(stub, dict) or set(stub) != {'kind','uuid'} or stub['kind'] not in ('fs','part')
+                                             or not isinstance(stub['uuid'], str) or not STUB_UUID.fullmatch(stub['uuid']))):
+                raise ValueError('Invalid leftover folder evidence')
+    return json.loads(json.dumps(value))
 
 
 def normalize_ntfs_inspection(value, snapshot, source):
@@ -521,6 +671,135 @@ def normalize_ntfs_prepared_plan(value, proposal, fingerprint):
     computed = module.ntfs_shrink_plan({**proposal,'minimumFilesystemBytes':evidence['inspection']['minimumBytes']})
     if not same_plan_value(value['plan'], computed):raise ValueError('NTFS prepared geometry mismatch')
     return {'plan':computed, **evidence}
+
+
+def refuse_live_target(system, disk):
+    removable, internal = live_medium_disks(system)
+    if disk in removable | internal:
+        fail('UNSAFE_DEVICE', 'Target disk holds the running live medium.')
+
+
+def fits_result(operation, result, message):
+    frame = {'protocolVersion':2,'operation':operation,'ok':True,**result,'type':'result'}
+    if len(json.dumps(frame, separators=(',',':')).encode()) + 1 > MAX_MESSAGE_BYTES:
+        fail('AMBIGUOUS_TOPOLOGY', message)
+    return result
+
+
+def replace_rows(system, device, snapshot):
+    described = system.replace_candidates(device)
+    try:
+        if not isinstance(described, dict) or set(described) != {'tableFingerprint','candidates'}:raise ValueError()
+        changed = described['tableFingerprint'] != snapshot['tableFingerprint']
+        rows = None if changed else normalize_replace_candidates(described, snapshot)
+    except (ValueError, TypeError, KeyError):
+        fail('AMBIGUOUS_TOPOLOGY', 'Invalid replace candidates.')
+    if changed:fail('DEVICE_CHANGED', 'Partition table changed during candidate probe.')
+    return rows
+
+
+def replace_evidence(system, device, snapshot, request):
+    value = system.replace_evidence(device, request)
+    try:evidence = normalize_replace_evidence(value, snapshot, request)
+    except (ValueError, TypeError, KeyError, AttributeError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid replace evidence.')
+    if evidence['tableFingerprint'] != snapshot['tableFingerprint']:
+        fail('DEVICE_CHANGED', 'Partition table changed during ESP inspection.')
+    return evidence
+
+
+def replace_esp_choice(snapshot):
+    """(the disk's only ESP or None, None) or (None, 'two_esps'). Same disk only."""
+    esps = [p for p in snapshot['partitions'] if p['typeGuid'] == gpt_module().ESP_TYPE]
+    if len(esps) > 1:return None, 'two_esps'
+    return (esps[0] if esps else None), None
+
+
+def describe_replace(system, device, snapshot):
+    rows = replace_rows(system, device, snapshot)
+    esp, reason = replace_esp_choice(snapshot)
+    found = None
+    if esp is not None:
+        budget = None
+        try:
+            evidence = replace_evidence(system, device, snapshot, {'replaced':None,'esp':esp['number'],'directories':[]})
+            budget = {'availableBytes':evidence['esp']['availableBytes'],'requiredBytes':evidence['esp']['requiredBytes']}
+        except HelperError as error:
+            if error.code == 'DEVICE_CHANGED':raise  # An unreadable ESP only has no budget to show.
+        found = {'number':esp['number'],'sizeBytes':(esp['endSector']-esp['startSector']+1)*snapshot['logicalSectorBytes'],'budget':budget}
+    return {'candidates':rows,'esp':found,'espReason':reason}
+
+
+def replace_plan_for(request, system, device, snapshot, scan):
+    """The validated replace plan: layout, the replaced partition's content and the
+    leftover verdict per folder of the reused ESP. Every input is re-read here."""
+    gpt = gpt_module(); systems = systems_module()
+    wanted = request.replace_choices; number = wanted['number']
+    rows = replace_rows(system, device, snapshot)
+    row = next((item for item in rows if item['number'] == number), None)
+    part = next((item for item in snapshot['partitions'] if item['number'] == number), None)
+    if row is None or part is None or not row['replaceable']:
+        fail('INVALID_REQUEST', 'Partition is not replaceable.')
+    if part['partitionGuid'] != wanted['partitionGuid'] or row['fsUuid'] != wanted['fsUuid']:
+        fail('DEVICE_CHANGED', 'Replaced partition changed since selection.')
+    esp, reason = replace_esp_choice(snapshot)
+    if reason is not None:fail('INVALID_REQUEST', 'Ambiguous ESP')
+    found = [] if esp is None else [item for item in scan['systems']
+                                    if item['disk'] == request.disk and item['partitionNumber'] == esp['number']]
+    try:directories = sorted({systems.system_directory(item) for item in found})
+    except ValueError:fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected system.')
+    evidence = replace_evidence(system, device, snapshot,
+                                {'replaced':number,'esp':None if esp is None else esp['number'],'directories':directories})
+    if evidence['replaced']['fsUuid'] != row['fsUuid']:
+        fail('DEVICE_CHANGED', 'Replaced file system changed during inspection.')
+    folders = {} if evidence['esp'] is None else {item['directory']:item for item in evidence['esp']['directories']}
+    stubs = {name:(item['stub']['kind'], item['stub']['uuid']) for name, item in folders.items() if item['stub'] is not None}
+    windows = lambda item: item['system'] is not None and item['system']['kind'] == 'windows'
+    try:
+        leftovers = systems.classify_leftovers(found, stubs, {'fsUuid':row['fsUuid'],'partitionGuid':part['partitionGuid']},
+                                               row['linkedBoot'], windows(row), any(windows(item) for item in rows if item is not row))
+    except (ValueError, TypeError, KeyError):
+        fail('AMBIGUOUS_TOPOLOGY', 'Leftover folders could not be classified.')
+    # A stub proves its folder only when its UUID is nowhere else; unknown counts as elsewhere.
+    unique = {'fs':evidence['replaced']['fsUnique'], 'part':evidence['replaced']['partUnique']}
+    replaced_ids = {'fs':row['fsUuid'], 'part':part['partitionGuid']}
+    def unique_stub(directory):
+        stub = stubs.get(directory)
+        return (stub is not None and isinstance(stub[1], str) and isinstance(replaced_ids[stub[0]], str)
+                and stub[1].lower() == replaced_ids[stub[0]].lower() and unique[stub[0]] is True)
+    for item in leftovers:
+        if item['action'] == 'delete' and unique[stubs[item['directory']][0]] is not True:
+            item['action'] = 'keep'
+        # 'hide' of Ro-ASD's own folder lets the install rewrite it: only when the
+        # stub points at N's own UUID and that UUID is nowhere else (a linked /boot
+        # or any doubt keeps it, so another living Fedora is never overwritten).
+        if (item['directory'].lower() == systems.RO_ASD_DIR and item['action'] == 'hide'
+                and not unique_stub(item['directory'])):
+            item['action'] = 'keep'
+    space = True; freed = 0
+    if esp is not None:
+        freed = sum(folders[item['directory']]['bytes'] for item in leftovers if item['action'] == 'delete')
+        space = evidence['esp']['availableBytes'] + freed >= evidence['esp']['requiredBytes']
+    try:plan = gpt.replace_plan(snapshot, number, None if esp is None else {'number':esp['number']}, space)
+    except ValueError as error:
+        fail('INVALID_REQUEST', str(error) if str(error) in REPLACE_PLAN_ERRORS else 'Invalid replace allocation.')
+    except (TypeError, KeyError):
+        fail('INVALID_REQUEST', 'Invalid replace allocation.')
+    plan['replacedContent'] = {'fileSystem':row['fileSystem'],'fsUuid':row['fsUuid']}
+    plan['leftovers'] = leftovers
+    plan['leftoverBytes'] = freed
+    return plan
+
+
+def replace_admission(request, system, device, scan, confirmed):
+    """Fresh table, plan and layout proof under the lease; the plan must be the confirmed one."""
+    snapshot = system.gpt_snapshot(device)
+    try:snapshot = gpt_module().normalize_snapshot(snapshot, device.public())
+    except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid GPT snapshot.')
+    plan = replace_plan_for(request, system, device, snapshot, scan)
+    if not same_plan_value(plan, confirmed):fail('DEVICE_CHANGED', 'Replace plan changed since confirmation.')
+    proof = system.gpt_snapshot(device, layout_slots=gpt_module().replace_slots(plan))
+    if not same_plan_value(proof['snapshot'], snapshot):fail('DEVICE_CHANGED', 'GPT changed during replace admission.')
+    return snapshot, plan, proof
 
 
 def read_request(fd):
@@ -715,6 +994,55 @@ class System:
             try:process.wait(timeout=1)
             except subprocess.TimeoutExpired:pass  # An uninterruptible reader retains the inherited lease.
             process.stdout.close();process.stderr.close()
+
+    def replace_worker(self, args, timeout):
+        """Fixed read-only replace worker in a private mount namespace; the whole
+        process group is killed at the deadline (the worker's own hard limit)."""
+        replace_args = (*REPLACE_ARGV, *args)
+        lease = getattr(self, 'lease_fd', None)
+        child_env = CHILD_ENV if lease is None else dict(CHILD_ENV, RO_INSTALLER_LEASE_FD=str(lease))
+        try:
+            process = subprocess.Popen(replace_args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=child_env, close_fds=True, start_new_session=True,
+                                       pass_fds=() if lease is None else (lease,))
+        except OSError:
+            fail('SYSTEM_ERROR', 'Partition inspection could not start.')
+        streams = [process.stdout, process.stderr]; output = bytearray(); total = 0
+        deadline = time.monotonic() + timeout
+        try:
+            while streams:
+                remaining = deadline - time.monotonic()
+                ready = select.select(streams, [], [], max(0, remaining))[0]
+                if remaining <= 0 or not ready:fail('SYSTEM_ERROR', 'Partition inspection exceeded its deadline.')
+                for stream in ready:
+                    chunk = os.read(stream.fileno(), 4096); total += len(chunk)
+                    if total > REPLACE_OUTPUT_LIMIT:fail('AMBIGUOUS_TOPOLOGY', 'Partition inspection output exceeded its safety limit.')
+                    if not chunk:streams.remove(stream)
+                    elif stream is process.stdout:output.extend(chunk)
+            if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
+                fail('AMBIGUOUS_TOPOLOGY', 'Partition inspection could not be verified.')
+            try:
+                return json.loads(output, object_pairs_hook=unique_object,
+                                  parse_constant=lambda _: fail('AMBIGUOUS_TOPOLOGY', 'Invalid partition inspection number.'))
+            except (HelperError, ValueError, UnicodeError, TypeError, RecursionError):
+                fail('AMBIGUOUS_TOPOLOGY', 'Invalid partition inspection result.')
+        except (OSError, subprocess.TimeoutExpired):
+            fail('SYSTEM_ERROR', 'Partition inspection transport failed.')
+        finally:
+            try:os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):pass
+            try:process.wait(timeout=1)
+            except subprocess.TimeoutExpired:pass
+            process.stdout.close(); process.stderr.close()
+
+    def replace_candidates(self, device):
+        public = json.dumps(device.public(), separators=(',',':'))
+        return self.replace_worker(('--replace-candidates', device.path, public), manual_module().REPLACE_CANDIDATES_HARD_LIMIT)
+
+    def replace_evidence(self, device, request):
+        public = json.dumps(device.public(), separators=(',',':'))
+        return self.replace_worker(('--replace-evidence', device.path, public, json.dumps(request, separators=(',',':'))),
+                                   manual_module().ESP_EVIDENCE_HARD_LIMIT)
 
     def swaps(self):
         return Path("/proc/swaps").read_text()
@@ -1274,6 +1602,14 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                                         or not same_plan_value(fresh['snapshot'],request.source_snapshot)
                                         or fresh['preservationFingerprint']!=approval['preservationFingerprint']):
                                     fail('DEVICE_CHANGED','Manual plan changed before mutation.')
+                            elif request.operation=='install-replace':
+                                approval=request.confirmed_plan
+                                refuse_live_target(system,request.disk)
+                                scan=admitted_systems(request,system)
+                                snapshot,_,proof=replace_admission(request,system,confirmed,scan,approval['intent'])
+                                if (not same_plan_value(snapshot,request.source_snapshot)
+                                        or proof['preservationFingerprint']!=approval['preservationFingerprint']):
+                                    fail('DEVICE_CHANGED','Replace plan changed before mutation.')
                             elif request.operation=='install-free-space':
                                 approval=request.confirmed_plan;intent=approval['intent'];slots=[intent[role]['number'] for role in gpt_module().ROLES]
                                 fresh=system.gpt_snapshot(confirmed,preserve_slots=slots)
@@ -1347,6 +1683,10 @@ def handle(request, system, emit=lambda _: None):
             system.lease_fd=lock.fd
             try:
                 if request.operation=='probe-systems':return systems_scan(system)
+                scan=None
+                if request.operation in ('describe-replace-candidates','validate-replace-plan'):
+                    refuse_live_target(system,request.disk)
+                    if request.operation=='validate-replace-plan':scan=admitted_systems(request,system)
                 before=validate_device(system,request.disk)
                 if request.expected_device is not None and before.public()!={'path':request.disk,**request.expected_device}:
                     fail('DEVICE_CHANGED','Target no longer matches the selected device.')
@@ -1356,6 +1696,18 @@ def handle(request, system, emit=lambda _: None):
                 except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid GPT snapshot.')
                 if request.operation=='probe-free-space':return {'snapshot':snapshot}
                 if snapshot['tableFingerprint']!=request.table_fingerprint:fail('DEVICE_CHANGED','Partition table changed since selection.')
+                if request.operation in ('describe-replace-candidates','validate-replace-plan'):
+                    if request.operation=='describe-replace-candidates':
+                        result=describe_replace(system,before,snapshot)
+                        message='Candidate description exceeds the protocol limit.'
+                    else:
+                        result={'plan':replace_plan_for(request,system,before,snapshot,scan)}
+                        message='Replace plan exceeds the protocol limit.'
+                    try:fresh=gpt_module().normalize_snapshot(system.gpt_snapshot(before),before.public())
+                    except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid GPT snapshot.')
+                    if not same_plan_value(fresh,snapshot) or validate_device(system,request.disk)!=before:
+                        fail('DEVICE_CHANGED','Device changed during replace inspection.')
+                    return fits_result(request.operation,result,message)
                 if request.operation=='describe-manual-candidates':
                     described=system.gpt_snapshot(before,candidates=True)
                     try:
@@ -1438,6 +1790,28 @@ def handle(request, system, emit=lambda _: None):
                 effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
                 return run_backend(bind_retained(effective,scan,'manual'),before,system,emit,lock_fd=lock.fd)
+            finally:del system.lease_fd
+    if request.operation=='install-replace':
+        if request.protocol_version!=2:fail('INVALID_REQUEST','Replace installation requires helper v2.')
+        if not system.platform_supported():fail('UNSUPPORTED_PLATFORM','Installation requires x86_64 UEFI.')
+        with InstallerLock() as lock:
+            system.lease_fd=lock.fd
+            try:
+                refuse_live_target(system,request.disk)
+                scan=admitted_systems(request,system)
+                before=validate_device(system,request.disk)
+                if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
+                initial,intent,proof=replace_admission(request,system,before,scan,request.confirmed_plan)
+                used={p['partitionGuid'] for p in initial['partitions']}|{initial['diskGuid']};ids={}
+                for role in gpt_module().ROLES:
+                    if intent[role]['source']=='create':
+                        value=str(uuid.uuid4())
+                        if value in used:fail('SYSTEM_ERROR','Partition identity allocation failed.')
+                        ids[role]=value;used.add(value)
+                approval={'intent':intent,'allocationGuids':ids,'preservationFingerprint':proof['preservationFingerprint']}
+                effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
+                if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during replace admission.')
+                return run_backend(bind_retained(effective,scan,'replace'),before,system,emit,lock_fd=lock.fd)
             finally:del system.lease_fd
     if request.operation=='install-free-space':
         if request.protocol_version!=2:fail('INVALID_REQUEST','Free-space installation requires helper v2.')
@@ -1527,7 +1901,7 @@ def main():
         if request.operation == 'prepare-ntfs-shrink':
             def interrupt(*_):raise KeyboardInterrupt()
             for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):signal.signal(sig,interrupt)
-        if request.operation in ('install-full-disk','install-free-space','install-manual'):
+        if request.operation in INSTALL_OPERATIONS:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)
         result = handle(request, System(), emit)

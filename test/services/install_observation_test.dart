@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:test/test.dart';
 import 'package:ro_installer/services/install_observation.dart';
+import 'package:ro_installer/services/install_stages/leftover_cleanup.dart';
 import 'package:ro_installer/services/install_stages/selinux_relabel.dart';
 import 'package:ro_installer/services/install_service.dart';
 import 'package:ro_installer/services/session_report.dart';
@@ -217,12 +218,14 @@ void main() {
         hidden: false,
         otherSystems: 2,
         selinuxRelabel: SelinuxRelabel.firstBoot,
+        leftoverCleanup: LeftoverCleanup.failed,
       ),
     );
     expect(events.last['outcome']['boot'], {
       'menu': 'visible',
       'otherSystems': 2,
       'selinuxRelabel': 'firstBoot',
+      'leftoverCleanup': 'failed',
     });
   });
   test('finish without stage 8 reports no boot state', () async {

@@ -66,6 +66,26 @@ final class ManualPartitionChoice {
     throw const FormatException('Unsupported manual selection');
   }
 
+  /// The selection an approved intent binding was derived from.
+  factory ManualPartitionChoice.fromBinding(Object? binding) {
+    if (binding is! Map<String, dynamic>) {
+      throw const FormatException('Missing manual role');
+    }
+    return ManualPartitionChoice.fromJson(
+      binding['source'] == 'existing'
+          ? {
+              'source': 'existing',
+              'number': binding['number'],
+              'formatOnInstall': binding['formatOnInstall'],
+            }
+          : {
+              'source': binding['source'],
+              'startSector': binding['startSector'],
+              'endSector': binding['endSector'],
+            },
+    );
+  }
+
   Map<String, dynamic> get json => source == ManualPartitionSource.existing
       ? {
           'source': 'existing',
@@ -153,8 +173,23 @@ final class ManualPlanOperation {
 /// Pure planning input. No helper admission, disk access or legacy-state adapter.
 /// Filesystem type, ESP capacity and safe reuse require fresh privileged probes.
 final class ManualInstallationPlan {
-  ManualInstallationPlan._(this.snapshot, this.esp, this.boot, this.root);
+  ManualInstallationPlan._(
+    this.snapshot,
+    this.esp,
+    this.boot,
+    this.root, [
+    this.replaced,
+  ]);
   static const espTypeGuid = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b';
+  static const msrTypeGuid = 'e3c9e316-0b5c-4db8-817d-f92df00215ae';
+  static const recoveryTypeGuid = 'de94bba4-06d1-4d40-a16a-bfd50179d6ac';
+
+  /// Never the partition a replace install deletes.
+  static const notReplaceableTypes = {
+    espTypeGuid,
+    msrTypeGuid,
+    recoveryTypeGuid,
+  };
   static const rootTypeGuid = '0fc63daf-8483-4772-8e79-3d69d8477de4';
 
   /// Plain Linux filesystem, deliberately not XBOOTLDR: systemd would claim it.
@@ -172,6 +207,10 @@ final class ManualInstallationPlan {
   static const maximumOccupiedPartitions = 32;
   final GptDiskSnapshot snapshot;
   final ManualPartitionBinding esp, boot, root;
+
+  /// Set only by a replace plan: the partition whose range holds the new
+  /// layout and whose slot becomes the root. It is not part of the layout.
+  final GptPartitionSnapshot? replaced;
   List<ManualPartitionBinding> get parts => [esp, boot, root];
 
   factory ManualInstallationPlan.build({
@@ -179,7 +218,36 @@ final class ManualInstallationPlan {
     required ManualPartitionChoice esp,
     required ManualPartitionChoice boot,
     required ManualPartitionChoice root,
+    int? replacedNumber,
   }) {
+    GptPartitionSnapshot? replaced;
+    if (replacedNumber != null) {
+      final rows = snapshot.partitions.where((p) => p.number == replacedNumber);
+      if (rows.length != 1) {
+        throw const FormatException(
+          'Replaced partition is not in the snapshot',
+        );
+      }
+      replaced = rows.single;
+      // Attribute bit 0 (platform required) is the last hex digit's low bit.
+      if (notReplaceableTypes.contains(replaced.typeGuid) ||
+          int.parse(replaced.attributesHex[15], radix: 16) & 1 != 0) {
+        throw const FormatException('Partition type cannot be replaced');
+      }
+      final esps = snapshot.partitions
+          .where((p) => p.typeGuid == espTypeGuid)
+          .map((p) => p.number)
+          .toList();
+      final expectedEsps = esp.source == ManualPartitionSource.existing
+          ? [esp.number]
+          : const <int>[];
+      if (root.source != ManualPartitionSource.create ||
+          boot.source != ManualPartitionSource.create ||
+          esps.length != expectedEsps.length ||
+          (esps.isNotEmpty && esps.single != expectedEsps.single)) {
+        throw const FormatException('Replace needs one ESP and new boot/root');
+      }
+    }
     if (!root.formatOnInstall || !boot.formatOnInstall) {
       throw const FormatException(
         'Manual boot and root require explicit formatting',
@@ -190,7 +258,8 @@ final class ManualInstallationPlan {
       boot,
       root,
     ].where((c) => c.source == ManualPartitionSource.create).length;
-    if (snapshot.partitions.length + additions > maximumOccupiedPartitions) {
+    if (snapshot.partitions.length - (replaced == null ? 0 : 1) + additions >
+        maximumOccupiedPartitions) {
       throw const FormatException('Manual plan exceeds probe inventory limit');
     }
     final used = snapshot.partitions.map((p) => p.number).toSet();
@@ -210,8 +279,11 @@ final class ManualInstallationPlan {
           );
         }
         existing = selected.single;
+        // A reused ESP keeps whatever attributes it has: it is never modified.
+        final anyAttributes =
+            replaced != null && role == ManualPartitionRole.esp;
         if (existing.typeGuid != typeGuidOf(role) ||
-            existing.attributesHex != '0000000000000000') {
+            (!anyAttributes && existing.attributesHex != '0000000000000000')) {
           throw const FormatException(
             'Unsupported writable partition type or attributes',
           );
@@ -231,27 +303,37 @@ final class ManualInstallationPlan {
           snapshot.lastUsableSector,
         );
         final alignment = 1024 * 1024 ~/ snapshot.logicalSectorBytes;
-        if (start % alignment != 0 ||
-            (end + 1) % alignment != 0 ||
-            !snapshot.freeExtents.any(
-              (gap) => start >= gap.startSector && end <= gap.endSector,
-            )) {
+        final inside = replaced != null
+            ? start >= replaced.startSector && end <= replaced.endSector
+            : snapshot.freeExtents.any(
+                (gap) => start >= gap.startSector && end <= gap.endSector,
+              );
+        if (start % alignment != 0 || (end + 1) % alignment != 0 || !inside) {
           throw const FormatException(
             'New partition must be aligned inside a current free extent',
           );
         }
-        var slot = 1;
-        while (used.contains(slot)) {
-          slot++;
+        if (replaced != null && role == ManualPartitionRole.root) {
+          number = replaced.number;
+        } else {
+          var slot = 1;
+          while (used.contains(slot)) {
+            slot++;
+          }
+          if (slot > snapshot.entryCount) {
+            throw const FormatException('No unused GPT slot');
+          }
+          number = slot;
+          used.add(slot);
         }
-        if (slot > snapshot.entryCount) {
-          throw const FormatException('No unused GPT slot');
-        }
-        number = slot;
-        used.add(slot);
       }
-      if ((end - start + 1) * snapshot.logicalSectorBytes <
-          minimumBytesOf(role)) {
+      final reusedEsp =
+          replaced != null &&
+          role == ManualPartitionRole.esp &&
+          existing != null;
+      if (!reusedEsp &&
+          (end - start + 1) * snapshot.logicalSectorBytes <
+              minimumBytesOf(role)) {
         throw const FormatException(
           'Selected partition is below the safety floor',
         );
@@ -286,6 +368,7 @@ final class ManualInstallationPlan {
       resolvedEsp,
       resolvedBoot,
       resolvedRoot,
+      replaced,
     );
   }
 
@@ -315,7 +398,9 @@ final class ManualInstallationPlan {
   /// Only unselected partitions are untouched, including their filesystems.
   List<GptPartitionSnapshot> get untouchedPartitions => List.unmodifiable(
     snapshot.partitions.where(
-      (p) => parts.every((part) => p.number != part.existingPartition?.number),
+      (p) =>
+          p.number != replaced?.number &&
+          parts.every((part) => p.number != part.existingPartition?.number),
     ),
   );
   List<ManualPlanOperation> get operations => List.unmodifiable([
@@ -333,7 +418,7 @@ final class ManualInstallationPlan {
   Map<String, dynamic> get intentJson => {
     'schemaVersion': 1,
     'layoutVersion': StandardStorageLayout.layoutVersion,
-    'mode': 'manual',
+    'mode': replaced == null ? 'manual' : 'replace',
     'device': snapshot.device.json,
     'tableFingerprint': snapshot.tableFingerprint,
     'fileSystem': 'btrfs',
@@ -342,8 +427,22 @@ final class ManualInstallationPlan {
     'esp': esp.json,
     'boot': boot.json,
     'root': root.json,
+    if (replaced != null)
+      'replaced': {
+        'number': replaced!.number,
+        'partitionGuid': replaced!.partitionGuid,
+        'startSector': replaced!.startSector,
+        'endSector': replaced!.endSector,
+        'typeGuid': replaced!.typeGuid,
+      },
   };
-  Map<String, dynamic> get json => {
+  Map<String, dynamic> get json {
+    // The manual wire form cannot carry the replaced partition.
+    if (replaced != null) throw StateError('A replace plan has no manual form');
+    return _manualJson;
+  }
+
+  Map<String, dynamic> get _manualJson => {
     'schemaVersion': 1,
     'mode': 'manual',
     'snapshot': snapshot.json,

@@ -383,6 +383,10 @@ class PostInstallValidationStage {
       ctx.bootPartition,
     ], 'Standart Btrfs, /boot veya ESP mount/fstab sözleşmesi tutarsız.');
     if (failure != null) return failure;
+    if (ctx.state['partitionMethod'] == 'replace') {
+      failure = await _validateSingleSignatures(ctx);
+      if (failure != null) return failure;
+    }
     failure = await _requireCommand(ctx, 'chroot', [
       '/mnt',
       'sh',
@@ -536,6 +540,37 @@ class PostInstallValidationStage {
   StageResult _bootFail(StageContext ctx, String message) {
     ctx.log('HATA: $message');
     return StageResult.fail(message);
+  }
+
+  /// Replace installs reuse a range that held another file system: /boot and
+  /// root must each show exactly their own signature, no old one beside it.
+  Future<StageResult?> _validateSingleSignatures(StageContext ctx) async {
+    for (final (device, type) in [
+      (ctx.bootPartition, 'ext4'),
+      (ctx.rootPartition, 'btrfs'),
+    ]) {
+      final result = await ctx.commandRunner.run(
+        'wipefs',
+        ['--noheadings', '--output', 'TYPE', device],
+        isMock: ctx.isMock,
+        timeout: const Duration(seconds: 30),
+      );
+      final types = result.stdout
+          .split('\n')
+          .map((line) => line.trim())
+          .where((line) => line.isNotEmpty)
+          .toList();
+      if (!result.started ||
+          result.exitCode != 0 ||
+          types.length != 1 ||
+          types.single != type) {
+        ctx.log('HATA: $device üzerinde ${types.length} imza bulundu.');
+        return StageResult.fail(
+          'Yeni bölümlerde eski dosya sistemi imzası kalmış.',
+        );
+      }
+    }
+    return null;
   }
 
   Future<String?> _readFile(StageContext ctx, String path) async {

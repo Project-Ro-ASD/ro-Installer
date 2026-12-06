@@ -18,7 +18,15 @@ set -Eeuo pipefail
 #   m1  manual install, new ESP + /boot + root beside an existing partition
 #   m2  manual install reusing the fake Windows ESP
 #   m3  manual install formatting an existing empty ESP
-# Pre-existing partitions are hashed before and after (the reused ESP differs).
+#   r1  copy of the real Windows disk (as w1) + a fake Ubuntu ext4 partition; its
+#       EFI/ubuntu stub and NVRAM entry exist; "replace one partition" on the Ubuntu
+#       partition: EFI/ubuntu and its entry are gone, Windows stays and starts
+#   r2  blank ESP + a data ext4 partition: replace the data partition
+#   r3  LUKS partition: refused with reason "encrypted", the whole disk unchanged
+#   r4  Ubuntu with an embedded GRUB (EFI/ubuntu without grub.cfg): folder kept, still in the menu
+#   r5  disk without an ESP and one ext4 partition: a new ESP comes first in the range
+# Pre-existing partitions are hashed before and after (the reused ESP differs; in the
+# r scenarios the replaced slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
 #   RO_RUN_TAG        name added to the run directory
 #   RO_KEEP_UNBOOTED  keep a copy of the installed disk before its first boot
@@ -39,10 +47,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|m1..m3 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, m1..m3 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5 (see header of this script).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -98,9 +106,25 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|m1|m2|m3) ;;
-  *) fail "--scenario must be one of t1, t2, t3, t4. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5. Got: ${SCENARIO:-<none>}" ;;
 esac
+# Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
+WINHW=0
+[[ ${SCENARIO} =~ ^(w1|r1)$ ]] && WINHW=1
+# Replace scenarios: the partition slot that is replaced, the expected leftover
+# folder actions and the systems the live probe must find.
+REPL_N=""
+REPL_DRIVER=""
+REPL_SYSTEMS=none
+case "${SCENARIO}" in
+  r1) REPL_N=5; REPL_SYSTEMS=any; REPL_DRIVER="--replace-number 5 --expect-leftover Microsoft=keep --expect-leftover ubuntu=delete" ;;
+  r2) REPL_N=2; REPL_DRIVER="--replace-number 2" ;;
+  r3) REPL_DRIVER="--replace-number 2 --expect-reason encrypted" ;;
+  r4) REPL_N=2; REPL_SYSTEMS=any; REPL_DRIVER="--replace-number 2 --expect-leftover ubuntu=keep" ;;
+  r5) REPL_N=1; REPL_DRIVER="--replace-number 1" ;;
+esac
+UBUNTU_UUID=6d1f0a52-3b7e-4c9a-8d21-9a4c7e5b1f30
 for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
   [[ "${!numeric}" =~ ^[0-9]+$ ]] || fail "${numeric} must be numeric. Got: ${!numeric}"
 done
@@ -122,7 +146,7 @@ if (( SECURE_BOOT )); then CODE_NAME=OVMF_CODE.secboot.fd; VARS_NAME=OVMF_VARS.s
 else CODE_NAME=OVMF_CODE.fd; VARS_NAME=OVMF_VARS.fd; fi
 FW_FORMAT=raw
 # Windows 11 needs the TPM support of the 4 MiB build (and keeps its variables).
-if [[ ${SCENARIO} == w1 ]]; then
+if (( WINHW )); then
   FW_FORMAT=qcow2
   if (( SECURE_BOOT )); then CODE_NAME=OVMF_CODE_4M.secboot.qcow2; VARS_NAME=OVMF_VARS_4M.secboot.qcow2
   else CODE_NAME=OVMF_CODE_4M.qcow2; VARS_NAME=OVMF_VARS_4M.qcow2; fi
@@ -168,6 +192,54 @@ record() {
   # record PASS|FAIL|INFO text
   printf '%s %s\n' "$1" "$2" | tee -a "${RESULT}"
   [[ "$1" != FAIL ]] || FAILURES=$((FAILURES + 1))
+}
+
+part_geom() {
+  # part_geom IMAGE N -> "start size" (sectors) of GPT slot N
+  python3 - "$1" "$2" <<'PY'
+import json, subprocess, sys
+parts = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)['partitiontable']['partitions']
+hit = [p for p in parts if p['node'].endswith('img' + sys.argv[2])]
+if len(hit) != 1: sys.exit(1)
+print(hit[0]['start'], hit[0]['size'])
+PY
+}
+
+mkfs_ext4_in() {
+  # mkfs_ext4_in IMAGE N LABEL UUID DIR: an ext4 filled from DIR inside GPT slot N (no root needed).
+  local img="$1" n="$2" label="$3" uuid="$4" dir="$5" start size
+  read -r start size < <(part_geom "${img}" "${n}") || fail "slot ${n} not in ${img}"
+  mkfs.ext4 -q -F -d "${dir}" -L "${label}" -U "${uuid}" -N 65536 \
+    -E "offset=$((start * 512)),lazy_itable_init=1,lazy_journal_init=1" "${img}" "$((size * 512 / 1024))k"
+}
+
+make_fake_ubuntu() {
+  # make_fake_ubuntu IMAGE N ESP with-cfg|no-cfg: ext4 with etc/os-release in slot N, and
+  # EFI/ubuntu on the ESP. with-cfg is the exact stub real Ubuntu installs write (it names
+  # the root file system by UUID and a hint); no-cfg is an embedded GRUB without grub.cfg.
+  local img="$1" n="$2" esp="$3" cfg="$4" root="${RUN_DIR}/ubuntu-src" estart off
+  mkdir -p "${root}/etc" "${root}/boot/grub"
+  printf 'PRETTY_NAME="Ubuntu 24.04 LTS"\nNAME="Ubuntu"\nID=ubuntu\nVERSION_ID="24.04"\n' > "${root}/etc/os-release"
+  printf 'menuentry "Ubuntu" {\n  linux /boot/vmlinuz root=UUID=%s\n}\n' "${UBUNTU_UUID}" > "${root}/boot/grub/grub.cfg"
+  head -c 65536 /dev/urandom > "${root}/boot/vmlinuz"
+  mkfs_ext4_in "${img}" "${n}" ubuntu-root "${UBUNTU_UUID}" "${root}"
+  read -r estart _ < <(part_geom "${img}" "${esp}")
+  off="${img}@@$((estart * 512))"
+  mkdir -p "${RUN_DIR}/ubuntu-esp"
+  head -c 4096 /dev/urandom > "${RUN_DIR}/ubuntu-esp/shimx64.efi"
+  head -c 8192 /dev/urandom > "${RUN_DIR}/ubuntu-esp/grubx64.efi"
+  MTOOLS_SKIP_CHECK=1 mmd -i "${off}" ::/EFI 2>/dev/null || true
+  MTOOLS_SKIP_CHECK=1 mmd -i "${off}" ::/EFI/ubuntu
+  MTOOLS_SKIP_CHECK=1 mcopy -i "${off}" "${RUN_DIR}/ubuntu-esp/shimx64.efi" "${RUN_DIR}/ubuntu-esp/grubx64.efi" ::/EFI/ubuntu/
+  if [[ ${cfg} == with-cfg ]]; then
+    cat > "${RUN_DIR}/ubuntu-esp/grub.cfg" <<'STUB'
+search.fs_uuid @UUID@ root hd0,gpt@N@
+set prefix=($root)'/boot/grub'
+configfile $prefix/grub.cfg
+STUB
+    sed -i "s/@UUID@/${UBUNTU_UUID}/; s/@N@/${n}/" "${RUN_DIR}/ubuntu-esp/grub.cfg"
+    MTOOLS_SKIP_CHECK=1 mcopy -i "${off}" "${RUN_DIR}/ubuntu-esp/grub.cfg" ::/EFI/ubuntu/
+  fi
 }
 
 keys() { python3 "${REPO_ROOT}/linux/qmp_send_keys.py" --socket "${QMP_SOCKET}" "$@"; }
@@ -218,7 +290,7 @@ start_qemu() {
     -global driver=cfi.pflash01,property=secure,value=on -global ICH9-LPC.disable_s3=1)
   local drives=(-drive "file=${DISK1},format=raw,if=virtio,cache=unsafe")
   # Windows has no virtio driver: its disk stays on SATA, as it was installed.
-  [[ ${SCENARIO} != w1 ]] || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
+  (( ! WINHW )) || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
     -device ide-hd,drive=d1,bus=ide.0,bootindex=1)
   if [[ -d "${RUN_DIR}/tpm" ]]; then
     # A Unix socket path must stay short; the state itself stays in the run directory.
@@ -260,6 +332,11 @@ with socket.socket(socket.AF_UNIX) as s:
 PY
 }
 
+fh_filter() {
+  # The replaced slot changes on purpose: leave it out of every comparison.
+  if [[ -n "${REPL_N}" ]]; then grep -v "^${REPL_N} "; else cat; fi
+}
+
 foreign_hash() {
   # foreign_hash LABEL: sha256 and GPT row of every partition that existed
   # before the install (disk 1) and of the whole second disk.
@@ -281,19 +358,19 @@ for p in json.load(open(keep)):
 PY
   [[ ! -f "${DISK2}" ]] || sha256sum < "${DISK2}" >> "${out}"
   [[ "$1" == before ]] && return 0
-  if [[ "$(cut -d' ' -f1,2 "${out}")" == "$(cut -d' ' -f1,2 "${RUN_DIR}/foreign-before.txt")" ]]; then
+  if [[ "$(fh_filter < "${out}" | cut -d' ' -f1,2)" == "$(fh_filter < "${RUN_DIR}/foreign-before.txt" | cut -d' ' -f1,2)" ]]; then
     record PASS "foreign $1: pre-existing partitions/disk byte-identical"
   else record INFO "foreign $1: pre-existing content DIFFERS (see foreign-*.txt)"; fi
   if [[ $1 == after-install ]]; then
     # Only an ESP that is shared may change (EFI/fedora is added there).
-    if cmp -s <(grep -vi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' "${out}" | cut -d' ' -f1,2) \
-              <(grep -vi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' "${RUN_DIR}/foreign-before.txt" | cut -d' ' -f1,2); then
+    if cmp -s <(fh_filter < "${out}" | grep -vi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' | cut -d' ' -f1,2) \
+              <(fh_filter < "${RUN_DIR}/foreign-before.txt" | grep -vi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' | cut -d' ' -f1,2); then
       record PASS "foreign $1: every pre-existing partition except the ESP is byte-identical"
     else
       record FAIL "foreign $1: a pre-existing partition other than the ESP changed"
     fi
   fi
-  cmp -s <(cut -d' ' -f3- "${out}") <(cut -d' ' -f3- "${RUN_DIR}/foreign-before.txt") &&
+  cmp -s <(fh_filter < "${out}" | cut -d' ' -f3-) <(fh_filter < "${RUN_DIR}/foreign-before.txt" | cut -d' ' -f3-) &&
     record PASS "foreign $1: GPT rows of pre-existing partitions unchanged" ||
     record FAIL "foreign $1: GPT rows of pre-existing partitions changed"
 }
@@ -383,6 +460,8 @@ live_grubenv() {
   local esp_row='RoASD_EFI c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat 512M'
   # m2/m3 use an existing ESP, which keeps its own name and size.
   [[ ! ${SCENARIO} =~ ^m[23]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat ${RO_ESP_MIB:-[0-9]+}M"
+  # The replace scenarios reuse the disk's ESP (any size) except r5, which gets a new one.
+  [[ ! ${SCENARIO} =~ ^r[124]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
   if grep -aqE " ${esp_row}\$" "${out}" &&
       grep -aqE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" &&
       grep -aqE ' RoASD_Root 0fc63daf-8483-4772-8e79-3d69d8477de4 btrfs ' "${out}"; then
@@ -407,12 +486,131 @@ live_grubenv() {
 grubenv_has() { [[ " ${GRUBENV_VALUES} " == *" $1 "* ]]; }
 live_has() { [[ " ${GRUBENV_FILE_VALUES} " == *" $1 "* ]]; }
 
+esp_manifest() {
+  # esp_manifest before|after: sha256 of every file on the disk's ESP (live guest).
+  guest_to "${RUN_DIR}/esp-$1.txt" 120 "t=/run/ro-esp-probe; mkdir -p \$t
+    esp=\$(lsblk -nrpo NAME,PARTTYPE ${LIVE_TARGET} | awk 'tolower(\$2)==\"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"{print \$1}')
+    [ \$(printf '%s\n' \"\$esp\" | grep -c .) -le 1 ] || exit 1
+    if [ -z \"\$esp\" ]; then echo NOESP; exit 0; fi
+    mount -o ro \"\$esp\" \$t || exit 1
+    (cd \$t && find . -type f -print0 | sort -z | xargs -0 -r sha256sum)
+    umount \$t"
+}
+
+check_esp_manifest() {
+  # Only EFI/fedora may be added or changed; r1 also loses EFI/ubuntu, nothing else moves.
+  local line verdict
+  verdict="$(python3 - "${RUN_DIR}/esp-before.txt" "${RUN_DIR}/esp-after.txt" "${SCENARIO}" <<'PY'
+import re, sys
+def load(path):
+    lines = open(path, errors='replace').read().splitlines()
+    if lines == ['NOESP']: return None
+    rows = {}
+    for line in lines:
+        m = re.fullmatch(r'([0-9a-f]{64})  (\./.*)', line)
+        if not m: continue
+        rows[m.group(2)] = m.group(1)
+    return rows
+before, after, scen = load(sys.argv[1]), load(sys.argv[2]), sys.argv[3]
+if after is None:
+    print('FAIL ESP listing unreadable or no ESP after the install (esp-*.txt)'); sys.exit()
+new = lambda n: n.lower().startswith('./efi/fedora/')
+# A new ESP also gets what the shim/grub2 packages ship next to EFI/fedora:
+# the removable-media fallback EFI/BOOT and grub2-efi's Mac stubs.
+ours = lambda n: new(n) or n.lower().startswith(('./efi/boot/', './system/library/coreservices/')) or n.lower() == './mach_kernel'
+if not any(new(n) for n in after): print('FAIL no EFI/fedora file on the ESP after the install')
+else: print('PASS ESP: EFI/fedora is on the ESP')
+if before is None:
+    bad = sorted(n for n in after if not ours(n))
+    print('PASS ESP: the new ESP only holds Ro-ASD files' if not bad else 'FAIL ESP: new ESP holds unexpected files: ' + ' '.join(bad[:6])); sys.exit()
+changed = sorted(n for n in after if before.get(n) != after[n] and not new(n))
+removed = sorted(n for n in before if n not in after)
+want = sorted(n for n in before if n.lower().startswith('./efi/ubuntu/')) if scen == 'r1' else []
+print('PASS ESP: every file outside EFI/fedora is byte-identical (%d files)' % sum(1 for n in before if n in after and not new(n))
+      if not changed else 'FAIL ESP: changed or added outside EFI/fedora: ' + ' '.join(changed[:6]))
+if scen == 'r1':
+    print('PASS ESP: EFI/ubuntu (%d files) is gone and nothing else was removed' % len(want) if removed == want and want
+          else 'FAIL ESP: removed files %s, expected exactly EFI/ubuntu %s' % (removed[:6], want[:6]))
+else:
+    print('PASS ESP: no file was removed' if not removed else 'FAIL ESP: files removed: ' + ' '.join(removed[:6]))
+PY
+)" || { record FAIL "${SCENARIO}: the ESP comparison could not run (esp-before.txt / esp-after.txt missing or unreadable)"; return 0; }
+  while IFS= read -r line; do
+    case "${line}" in
+      PASS*) record PASS "${line#PASS }" ;;
+      *) record FAIL "${line#FAIL }" ;;
+    esac
+  done <<< "${verdict}"
+}
+
+nvram_probe() { guest_to "${RUN_DIR}/nvram-$1.txt" 60 "efibootmgr -v"; }
+
+check_nvram() {
+  local after="${RUN_DIR}/nvram-after.txt" before="${RUN_DIR}/nvram-before.txt"
+  if grep -aqiE '^Boot[0-9A-F]{4}\*? +ubuntu' "${after}"; then
+    record FAIL "r1: the Ubuntu NVRAM entry is still there after the install (nvram-after.txt)"
+  else
+    record PASS "r1: the Ubuntu NVRAM entry was removed"
+  fi
+  if grep -aqE '^Boot[0-9A-F]{4}\*? +Ro-ASD' "${after}"; then
+    record PASS "r1: the Ro-ASD NVRAM entry exists"
+  else
+    record FAIL "r1: no Ro-ASD NVRAM entry after the install (nvram-after.txt)"
+  fi
+  # A fresh variable store (Secure Boot off) has no Windows entry to keep.
+  if grep -aq 'Windows Boot Manager' "${before}"; then
+    grep -aq 'Windows Boot Manager' "${after}" && record PASS "r1: the Windows Boot Manager NVRAM entry remains" ||
+      record FAIL "r1: the Windows Boot Manager NVRAM entry is gone"
+  else
+    record INFO "r1: the variable store had no Windows Boot Manager entry to keep"
+  fi
+}
+
+check_replace_install_log() {
+  # The driver's own plan line: what the helper intended for the leftovers and the layout.
+  if grep -aq 'RO_DRIVER REPLACE_PLAN' "${RUN_DIR}/driver-qga.log"; then record PASS "${SCENARIO}: the helper's replace plan was validated"
+  else record FAIL "${SCENARIO}: no REPLACE_PLAN line in the driver log"; fi
+}
+
+check_replace_range() {
+  # Offline, on the disk image: the new partitions lie inside the replaced range, in order.
+  local line verdict
+  verdict="$(python3 - "${DISK1}" "${RUN_DIR}/foreign-parts.json" "${REPL_N}" "${SCENARIO}" <<'PY'
+import json, subprocess, sys
+img, keep, n = sys.argv[1], sys.argv[2], sys.argv[3]
+now = json.loads(subprocess.run(['sfdisk', '-J', img], capture_output=True, text=True).stdout)['partitiontable']['partitions']
+old = json.load(open(keep))
+repl = [p for p in old if p['node'].endswith('img' + n)]
+if len(repl) != 1: print('FAIL replaced partition %s not in the saved table' % n); sys.exit()
+lo, hi = repl[0]['start'], repl[0]['start'] + repl[0]['size']
+by = {p.get('name'): p for p in now}
+boot, root, esp = by.get('RoASD_Boot'), by.get('RoASD_Root'), by.get('RoASD_EFI')
+if not boot or not root: print('FAIL RoASD_Boot / RoASD_Root missing'); sys.exit()
+new = [p for p in (esp, boot, root) if p]
+print('PASS new partitions lie inside the replaced range' if all(lo <= p['start'] and p['start'] + p['size'] <= hi for p in new)
+      else 'FAIL a new partition lies outside the replaced range')
+print('PASS root keeps the replaced slot' if root['node'].endswith('img' + n) else 'FAIL root is not on slot %s' % n)
+order = [p['start'] for p in new]
+print('PASS order inside the range is ESP, boot, root' if order == sorted(order) and len(set(order)) == len(order)
+      else 'FAIL order inside the range is wrong')
+want = len(old) + (2 if esp else 1)
+print('PASS partition count %d -> %d' % (len(old), len(now)) if len(now) == want
+      else 'FAIL partition count %d -> %d (expected %d)' % (len(old), len(now), want))
+if (sys.argv[4] == 'r5') != bool(esp):
+    print('FAIL a new RoASD_EFI exists only when the disk had no ESP (r5)')
+PY
+)" || { record FAIL "${SCENARIO}: the range check could not run (see ${RUN_DIR}/foreign-parts.json)"; return 0; }
+  while IFS= read -r line; do
+    case "${line}" in PASS*) record PASS "${line#PASS }" ;; *) record FAIL "${line#FAIL }" ;; esac
+  done <<< "${verdict}"
+}
+
 boot_live_and_install() {
   local serial="${RUN_DIR}/serial-live.log"
   info "Booting live ISO (SELinux permissive for the confined guest agent)."
   local live=(-cdrom "${ISO_PATH}" -boot once=d)
   [[ ${SCENARIO} != v1 ]] || LIVE_TARGET=/dev/vdb
-  if [[ ${SCENARIO} == w1 ]]; then
+  if (( WINHW )); then
     LIVE_TARGET=/dev/sda
     # The Windows variable store boots Windows first: the CD needs its own bootindex.
     live=(-drive "file=${ISO_PATH},media=cdrom,if=none,id=cd,readonly=on" -device ide-cd,drive=cd,bus=ide.1,bootindex=0)
@@ -441,6 +639,7 @@ boot_live_and_install() {
     m1) mode=manual ;;
     m3) mode='manual --existing-esp 1 --format-esp' ;;
     m2) mode='manual --existing-esp 1'; expect=windows ;;
+    r?) mode="replace ${REPL_DRIVER}"; expect=${REPL_SYSTEMS} ;;
   esac
   # The helper refuses to run while any mount with unknown backing storage
   # (the 9p share) exists, so stage everything in tmpfs and unmount first.
@@ -477,6 +676,17 @@ while :; do
 done
 WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
+  if [[ ${SCENARIO} =~ ^r[1-5]$ ]]; then
+    esp_manifest before || record FAIL "${SCENARIO}: the ESP could not be listed before the install"
+  fi
+  if [[ ${SCENARIO} == r1 ]]; then
+    # The fake Ubuntu's firmware entry, made from inside the live VM like a real install would.
+    local loader='\EFI\ubuntu\shimx64.efi'
+    guest 60 "efibootmgr -c -d ${LIVE_TARGET} -p 1 -L ubuntu -l '${loader}'" || fail "could not add the fake Ubuntu NVRAM entry."
+    nvram_probe before || record FAIL "r1: efibootmgr -v failed before the install"
+    grep -aqiE '^Boot[0-9A-F]{4}\*? +ubuntu' "${RUN_DIR}/nvram-before.txt" ||
+      record FAIL "r1: the fake Ubuntu NVRAM entry is not there before the install (see nvram-before.txt)"
+  fi
   info "Running the helper driver (${mode}, expect systems: ${expect})."
   local status=0
   if [[ -n "${RO_KILL_COPY:-}" ]]; then
@@ -498,7 +708,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
   record INFO "report selinuxRelabel: $(grep -rhaoE '"selinuxRelabel": ?"?[A-Za-z]+"?' "${RUN_DIR}/guest-records" | sort | uniq -c | tr '\n' ' ')"
   grep -a '^RO_DRIVER' "${QGA_LOG}" > "${RUN_DIR}/driver-qga.log" || true
   if [[ ${status} -eq 0 ]]; then
-    record PASS "install: $(grep -a 'INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+    record PASS "install: $(grep -aE 'INSTALL_OK|DESCRIBE_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
   elif grep -aq 'progress stage=9' "${RUN_DIR}/driver-qga.log" &&
       grep -aq 'RO_DRIVER FAIL' "${RUN_DIR}/driver-qga.log"; then
     # Stages 1-8 (incl. post-install validation) passed and only the cleanup
@@ -517,7 +727,23 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     return 1
   fi
   record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+  if [[ ${SCENARIO} == r3 ]]; then
+    # Refused before any write: nothing else to do in the live system.
+    guest 60 "sync" || true
+    qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || true
+    wait_qemu_exit 180 || fail "Live VM did not power off."
+    return 0
+  fi
   live_grubenv "after-install" || true
+  if [[ ${SCENARIO} =~ ^r[1-5]$ ]]; then
+    esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
+    check_esp_manifest
+    check_replace_install_log
+  fi
+  if [[ ${SCENARIO} == r1 ]]; then
+    nvram_probe after || record FAIL "r1: efibootmgr -v failed after the install"
+    check_nvram
+  fi
   if [[ "${SCENARIO}" == t4 ]]; then
     prepare_session_fixture || return 1
   fi
@@ -573,6 +799,26 @@ boot_installed() {
   start_qemu "${BOOT_SERIAL}" -boot order=c
 }
 
+menu_entries() {
+  # menu_entries LOG: the GRUB menu entry names of the first menu drawn on LOG.
+  # GRUB draws the key hint first, then each entry at column 3 of a row inside the
+  # box (ESC[row;003H name); the countdown line ends the first drawing.
+  python3 - "$1" <<'PY'
+import re, sys
+text = open(sys.argv[1], 'rb').read().decode('utf-8', 'replace')
+i = text.find('Use the ')
+if i >= 0:
+    j = text.find('executed automatically', i)
+    block = text[i:j if j > 0 else len(text)]
+    seen = []
+    for m in re.finditer(r'\x1b\[0*[0-9]+;0*3H([^\x1b]*)', block):
+        name = m.group(1).strip().lstrip('*').strip()
+        if name and name not in seen:
+            seen.append(name)
+    print('\n'.join(seen))
+PY
+}
+
 menu_seen() { grep -aqE 'Press enter to boot the selected OS|Use the .* keys to (select|change the selection)|highlighted' "$1"; }
 
 wait_booted() {
@@ -620,7 +866,8 @@ check_hidden_boot() {
     record FAIL "${label}: ${passes} firmware passes on serial (expected 1)"
   fi
   check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
-  if sed -n 2p "${RUN_DIR}/grubenv-guest-${label}.txt" | grep -qE '^/dev/[sv]da[0-9]+ ext4 /boot$'; then
+  # grep, not a fixed line: grub2-editenv warnings on stderr may come first.
+  if grep -qE '^/dev/[sv]da[0-9]+ ext4 /boot$' "${RUN_DIR}/grubenv-guest-${label}.txt"; then
     record PASS "${label}: /boot is the ext4 partition"
   else
     record FAIL "${label}: /boot is not mounted from an ext4 partition"
@@ -649,10 +896,17 @@ check_windows_entry() {
     record FAIL "${label}: no \"Windows\" entry in the menu text"
   fi
   shot "menu-${label}"
+  if [[ ${SCENARIO} == r1 ]]; then
+    # The replaced Ubuntu was proven a leftover: only Windows may stay in the menu.
+    menu_entries "${BOOT_SERIAL}" > "${RUN_DIR}/menu-entries-${label}.txt"
+    if ! grep -aq 'Windows' "${RUN_DIR}/menu-entries-${label}.txt"; then record FAIL "${label}: the menu entry block does not list Windows (menu-entries-${label}.txt)"
+    elif grep -aiq 'ubuntu' "${RUN_DIR}/menu-entries-${label}.txt"; then record FAIL "${label}: the menu still lists Ubuntu"
+    else record PASS "${label}: the menu lists Windows and no Ubuntu"; fi
+  fi
   # 41_ro_other_systems is the last generator: End selects its entry.
   keys --combo end; sleep 1
   keys --combo ret
-  if [[ ${SCENARIO} == w1 ]]; then
+  if (( WINHW )); then
     # Signed by Microsoft: it must start with Secure Boot on as well.
     if wait_serial "${BOOT_SERIAL}" 'RO_WINDOWS_UP' 420; then
       record PASS "${label}: the \"Windows\" entry started the real Windows (RO_WINDOWS_UP on COM1)"
@@ -738,10 +992,43 @@ info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
 record INFO "scenario=${SCENARIO} secure_boot=${SECURE_BOOT} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 cp -f "${OVMF_VARS}" "${VARS}"
 case "${SCENARIO}" in
-  w1) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "w1 needs RO_DISK1_FROM (an installed Windows disk)."
+  w1|r1) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "${SCENARIO} needs RO_DISK1_FROM (an installed Windows disk)."
     cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; chmod u+w "${DISK1}"
     [[ -z "${RO_VARS_FROM:-}" ]] || cp -f "${RO_VARS_FROM}" "${VARS}"
-    [[ -z "${RO_TPM_FROM:-}" ]] || cp -r "${RO_TPM_FROM}" "${RUN_DIR}/tpm"; chmod -R u+w "${RUN_DIR}/tpm" ;;
+    [[ -z "${RO_TPM_FROM:-}" ]] || cp -r "${RO_TPM_FROM}" "${RUN_DIR}/tpm"; chmod -R u+w "${RUN_DIR}/tpm"
+    if [[ ${SCENARIO} == r1 ]]; then
+      # The copy's free space at the end holds the fake Ubuntu (slot 5, 44 GiB) and its ESP stub.
+      printf 'size=44G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="ubuntu-root"\n' |
+        sfdisk --quiet --append --no-reread --no-tell-kernel "${DISK1}" || fail "no room for the fake Ubuntu partition (grow the copy)."
+      make_fake_ubuntu "${DISK1}" 5 1 with-cfg
+    fi ;;
+  r2|r4) truncate -s "${DISK_SIZE}" "${DISK1}"
+    printf 'label: gpt\nstart=2048, size=614400, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\nsize=44G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="data"\n' |
+      sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+    MTOOLS_SKIP_CHECK=1 mformat -i "${DISK1}@@1048576" -F -T 614400 -h 64 -s 32 -N 5A1E0003 -v OLDESP ::
+    if [[ ${SCENARIO} == r4 ]]; then make_fake_ubuntu "${DISK1}" 2 1 no-cfg
+    else
+      mkdir -p "${RUN_DIR}/data-src"; cp "${REPO_ROOT}/linux/ro-installer-helper" "${RUN_DIR}/data-src/"
+      mkfs_ext4_in "${DISK1}" 2 userdata "$(cat /proc/sys/kernel/random/uuid)" "${RUN_DIR}/data-src"
+    fi ;;
+  r3) truncate -s "${DISK_SIZE}" "${DISK1}"
+    printf 'label: gpt\nstart=2048, size=614400, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\nsize=44G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="secret"\n' |
+      sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+    MTOOLS_SKIP_CHECK=1 mformat -i "${DISK1}@@1048576" -F -T 614400 -h 64 -s 32 -N 5A1E0003 -v OLDESP ::
+    # A real LUKS2 header (throwaway key) written into slot 2 through a scratch file of the same size.
+    read -r start size < <(part_geom "${DISK1}" 2)
+    truncate -s $((size * 512)) "${RUN_DIR}/luks.img"
+    head -c 64 /dev/urandom > "${RUN_DIR}/luks.key"
+    cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+      --key-file "${RUN_DIR}/luks.key" "${RUN_DIR}/luks.img" || fail "cryptsetup luksFormat failed on the scratch file."
+    dd if="${RUN_DIR}/luks.img" of="${DISK1}" bs=1M seek=$((start * 512 / 1048576)) count=32 conv=notrunc status=none
+    rm -f "${RUN_DIR}/luks.img" "${RUN_DIR}/luks.key"
+    sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
+  r5) truncate -s "${DISK_SIZE}" "${DISK1}"
+    printf 'label: gpt\nstart=2048, size=44G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"\n' |
+      sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+    mkdir -p "${RUN_DIR}/data-src"; cp "${REPO_ROOT}/linux/ro-installer-helper" "${RUN_DIR}/data-src/"
+    mkfs_ext4_in "${DISK1}" 1 userdata "$(cat /proc/sys/kernel/random/uuid)" "${RUN_DIR}/data-src" ;;
   t3|m2) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" --esp-mib "${RO_ESP_MIB:-260}"
     # MSR and a data partition with random content, like a Windows disk.
     printf 'size=32768, type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE, name="Microsoft reserved partition"\nsize=8388608, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Basic data partition"\n' |
@@ -771,8 +1058,36 @@ foreign_hash before
 install_ok=0
 boot_live_and_install && install_ok=1
 [[ ${SCENARIO} =~ ^(t[14]|v1)$ ]] || foreign_hash after-install
+if (( install_ok )) && [[ ${SCENARIO} =~ ^r[1245]$ ]]; then check_replace_range; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
+    r3)
+      # Refused: not one byte of the disk may differ.
+      sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
+      cmp -s "${RUN_DIR}/whole-before.txt" "${RUN_DIR}/whole-after.txt" &&
+        record PASS "r3: the whole disk is byte-identical after the refusal" ||
+        record FAIL "r3: the disk changed although the partition was refused" ;;
+    r2|r5)
+      read_grubenv "after-install" || true
+      live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
+        record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
+      check_hidden_boot boot1 && power_off ;;
+    r4)
+      read_grubenv "after-install" || true
+      live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although the Ubuntu folder was kept" ||
+        record PASS "install: no menu_auto_hide (visible policy)"
+      boot_installed boot1
+      if wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then
+        record PASS "boot1: GRUB menu shown on serial"
+        sleep 1; shot menu-boot1
+        menu_entries "${BOOT_SERIAL}" > "${RUN_DIR}/menu-entries-boot1.txt"
+        if grep -aiq 'ubuntu' "${RUN_DIR}/menu-entries-boot1.txt"; then record PASS "boot1: the kept Ubuntu is still listed in the menu"
+        else record FAIL "boot1: the kept Ubuntu is missing from the menu"; fi
+        keys --combo ret
+      else record FAIL "boot1: menu not shown"; fi
+      wait_booted boot1 && { sleep 45; shot screen-boot1; } || true
+      power_off
+      foreign_hash after-boots ;;
     t1|m1|m3)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
@@ -789,17 +1104,18 @@ if (( install_ok )); then
         record PASS "boot1: GRUB menu shown on serial" || record FAIL "boot1: menu not shown"
       wait_booted boot1 || true
       power_off ;;
-    t2|t3|m2|w1)
+    t2|t3|m2|w1|r1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"
-      check_windows_entry boot1
-      # The Ro-ASD entry of the same menu, on a fresh start.
-      boot_installed boot2
-      wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120 || record FAIL "boot2: menu not shown"
-      sleep 1; shot menu-boot2; keys --combo ret
-      wait_booted boot2 && { sleep 45; shot screen-boot2; } || true
+      # Ro-ASD first: a real Windows boot may put "Windows Boot Manager" ahead of
+      # Ro-ASD in the firmware BootOrder (known; left to the user by design).
+      boot_installed boot1
+      wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120 || record FAIL "boot1: menu not shown"
+      sleep 1; shot menu-boot1-roasd; keys --combo ret
+      wait_booted boot1 && { sleep 45; shot screen-boot1; } || true
       power_off
+      check_windows_entry boot2
       foreign_hash after-boots ;;
     t4) scenario_t4 ;;
   esac

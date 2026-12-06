@@ -101,6 +101,7 @@
   "boot": {
     "menu": "hidden",
     "otherSystems": 0,
-    "selinuxRelabel": "done"
+    "selinuxRelabel": "done",
+    "leftoverCleanup": null
   }
 }

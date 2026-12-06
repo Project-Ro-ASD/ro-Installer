@@ -25,7 +25,7 @@ class FormattingStage {
     final selectedDisk = ctx.state['selectedDisk'] as String;
     final partitionMethod = ctx.state['partitionMethod'] as String;
     final String rootFs = ctx.state['fileSystem'] ?? 'btrfs';
-    if (partitionMethod == 'manual') {
+    if (ctx.usesManualLayout) {
       if (!ctx.usesStandardStorage || !await ctx.verifyManualLayoutNow()) {
         return StageResult.fail('Manuel hedefler değişti.');
       }

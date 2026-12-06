@@ -801,8 +801,18 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                     self.assertNotIn(node.func.attr, {"system", "popen", "execv", "execve", "spawnv"})
                     if isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
                         process_calls.append(node)
-        self.assertEqual(len(process_calls), 5)
-        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "ntfs_args", "systems_args"})
+        self.assertEqual(len(process_calls), 6)
+        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "ntfs_args", "systems_args", "replace_args"})
+        replace_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='replace_args' for target in node.targets)]
+        self.assertEqual([ast.unparse(value) for value in replace_args],['(*REPLACE_ARGV, *args)'])
+        self.assertEqual(helper.REPLACE_ARGV,('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py'))
+        replace_call=next(call for call in process_calls if call.args[0].id=='replace_args')
+        keywords={k.arg:ast.unparse(k.value) for k in replace_call.keywords}
+        self.assertEqual((keywords['close_fds'],keywords['start_new_session']),('True','True'))
+        # Only the two fixed read-only worker modes are ever passed as args.
+        modes={node.elts[0].value for node in ast.walk(tree) if isinstance(node,ast.Tuple) and node.elts
+               and isinstance(node.elts[0],ast.Constant) and str(node.elts[0].value).startswith('--replace-')}
+        self.assertEqual(modes,{'--replace-candidates','--replace-evidence'})
         systems_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='systems_args' for target in node.targets)]
         self.assertEqual([ast.unparse(value) for value in systems_args],["(*SYSTEMS_ARGV, json.dumps(sorted(live_disks), separators=(',', ':')))"])
         self.assertEqual(helper.SYSTEMS_ARGV,('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_systems.py','--probe'))

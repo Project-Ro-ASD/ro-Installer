@@ -5,6 +5,7 @@ import '../models/approved_full_disk_plan.dart';
 import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
 import '../models/manual_installation_plan.dart';
+import '../models/replace_installation_plan.dart';
 import '../l10n/installer_translation_catalog.dart';
 
 class InstallerState extends ChangeNotifier {
@@ -57,6 +58,8 @@ class InstallerState extends ChangeNotifier {
     _confirmedFreeSpacePlan = null;
     _manualProposal = null;
     _confirmedManualPlan = null;
+    _replaceProposal = null;
+    _confirmedReplacePlan = null;
   }
 
   /// Fingerprint of the detected systems the user saw and confirmed. The disk
@@ -136,6 +139,36 @@ class InstallerState extends ChangeNotifier {
     return true;
   }
 
+  ReplaceInstallationPlan? _replaceProposal, _confirmedReplacePlan;
+  ReplaceInstallationPlan? get selectedReplacePlan => _replaceProposal;
+  ReplaceInstallationPlan? get confirmedReplacePlan => _confirmedReplacePlan;
+  bool selectReplacePlan(ReplaceInstallationPlan plan) {
+    if (installationActive ||
+        partitionMethod != 'replace' ||
+        selectedDisk != plan.snapshot.device.path ||
+        fileSystem != 'btrfs') {
+      return false;
+    }
+    clearConfirmation();
+    _replaceProposal = plan;
+    notifyListeners();
+    return true;
+  }
+
+  bool confirmReplacePlan(ReplaceInstallationPlan plan, int revision) {
+    if (installationActive ||
+        revision != _diskSelectionRevision ||
+        !identical(plan, _replaceProposal) ||
+        partitionMethod != 'replace' ||
+        selectedDisk != plan.snapshot.device.path ||
+        fileSystem != 'btrfs') {
+      return false;
+    }
+    _confirmedDevice = plan.snapshot.device;
+    _confirmedReplacePlan = plan;
+    return true;
+  }
+
   int _diskSelectionRevision = 0;
   int get diskSelectionRevision => _diskSelectionRevision;
   void clearConfirmation() {
@@ -147,6 +180,8 @@ class InstallerState extends ChangeNotifier {
     _confirmedFreeSpacePlan = null;
     _manualProposal = null;
     _confirmedManualPlan = null;
+    _replaceProposal = null;
+    _confirmedReplacePlan = null;
   }
 
   bool confirmPlan(ApprovedFullDiskPlan plan, int revision) {
@@ -282,7 +317,7 @@ class InstallerState extends ChangeNotifier {
     if (installationActive) return;
     clearConfirmation();
     selectedFreeSpace = {};
-    if (!const ['full', 'free_space', 'manual'].contains(method)) {
+    if (!const ['full', 'free_space', 'manual', 'replace'].contains(method)) {
       notifyListeners();
       return;
     }

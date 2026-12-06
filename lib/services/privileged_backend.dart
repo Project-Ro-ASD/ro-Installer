@@ -48,6 +48,7 @@ Future<int> runPrivilegedBackend(
     final request = decodeProtocolObject(lines.current);
     final isFree = request['operation'] == 'install-free-space';
     final isManual = request['operation'] == 'install-manual';
+    final isReplace = request['operation'] == 'install-replace';
     if (!exactFields(request, {
           'protocolVersion',
           'operation',
@@ -58,7 +59,7 @@ Future<int> runPrivilegedBackend(
           if (request.containsKey('uiLanguage')) 'uiLanguage',
           if (request.containsKey('includeCopyProgress')) 'includeCopyProgress',
           if (request.containsKey('confirmedPlan')) 'confirmedPlan',
-          if (isFree || isManual) 'sourceSnapshot',
+          if (isFree || isManual || isReplace) 'sourceSnapshot',
         }) ||
         request['protocolVersion'] is! int ||
         request['protocolVersion'] != 1 ||
@@ -66,6 +67,7 @@ Future<int> runPrivilegedBackend(
           'install-full-disk',
           'install-free-space',
           'install-manual',
+          'install-replace',
         ].contains(request['operation']) ||
         (request.containsKey('includeCopyProgress') &&
             request['includeCopyProgress'] != true) ||
@@ -107,7 +109,7 @@ Future<int> runPrivilegedBackend(
         !samePlanValue(freePlan.plan.snapshot.device.json, identity.json)) {
       throw const FormatException('Free-space identity mismatch');
     }
-    final manualPlan = isManual
+    final manualPlan = isManual || isReplace
         ? ApprovedManualPlan.fromJson({
             'snapshot': request['sourceSnapshot'],
             'approval': request['confirmedPlan'],
@@ -117,7 +119,15 @@ Future<int> runPrivilegedBackend(
         !samePlanValue(manualPlan.plan.snapshot.device.json, identity.json)) {
       throw const FormatException('Manual identity mismatch');
     }
-    final plan = !isFree && !isManual && request.containsKey('confirmedPlan')
+    // One operation never accepts the other's approval.
+    if (manualPlan != null && (manualPlan.replace != null) != isReplace) {
+      throw const FormatException('Approval does not match the operation');
+    }
+    final plan =
+        !isFree &&
+            !isManual &&
+            !isReplace &&
+            request.containsKey('confirmedPlan')
         ? ApprovedFullDiskPlan.fromJson(request['confirmedPlan'])
         : null;
     if (plan != null && !samePlanValue(plan.device.json, identity.json)) {
@@ -127,7 +137,9 @@ Future<int> runPrivilegedBackend(
     // chroots, boot arguments or environment overrides cross this boundary.
     final state = <String, dynamic>{
       'selectedDisk': identity.path,
-      'partitionMethod': isManual
+      'partitionMethod': isReplace
+          ? 'replace'
+          : isManual
           ? 'manual'
           : isFree
           ? 'free_space'
@@ -179,7 +191,7 @@ Future<int> runPrivilegedBackend(
                 manualPlan?.approval ?? freePlan?.approval ?? plan!.json,
         });
         if (!await authorizationLines.moveNext().timeout(
-          Duration(seconds: isManual ? 45 : 15),
+          backendGateTimeout(request['operation'] as String),
         )) {
           throw const FormatException('Missing authorization');
         }
@@ -234,6 +246,17 @@ Future<int> runPrivilegedBackend(
     await lines?.cancel();
   }
 }
+
+/// How long the backend waits for the helper's answer to its ready message:
+/// the helper re-reads the table, the detected systems, the candidates and the
+/// ESP before it answers. Replace repeats all of that (up to ~170 s).
+Duration backendGateTimeout(String operation) => Duration(
+  seconds: switch (operation) {
+    'install-replace' => 200,
+    'install-manual' => 45,
+    _ => 15,
+  },
+);
 
 Future<bool> _isRoot() async {
   final result = await Process.run(

@@ -1,3 +1,4 @@
+import 'install_stages/leftover_cleanup.dart';
 import 'install_stages/selinux_relabel.dart';
 import 'session_report.dart';
 
@@ -10,10 +11,14 @@ class BootReport {
     required this.hidden,
     required this.otherSystems,
     this.selinuxRelabel,
+    this.leftoverCleanup,
   });
   final bool hidden;
   final int otherSystems;
   final SelinuxRelabel? selinuxRelabel;
+
+  /// Null unless a replace install had proven leftovers to remove.
+  final LeftoverCleanup? leftoverCleanup;
   String get menu => hidden ? 'hidden' : 'visible';
 }
 
@@ -207,6 +212,7 @@ class InstallObservation {
               'menu': boot.menu,
               'otherSystems': boot.otherSystems,
               'selinuxRelabel': boot.selinuxRelabel?.name,
+              'leftoverCleanup': boot.leftoverCleanup?.name,
             },
     };
     if (validSchema(outcome, ['object', 'outcome'])) {

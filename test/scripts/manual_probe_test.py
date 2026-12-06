@@ -535,8 +535,11 @@ class FilesystemTests(unittest.TestCase):
         tree = ast.parse((legacy.ROOT/'linux/ro_installer_manual.py').read_text())
         calls = [n for n in ast.walk(tree) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute)
                  and isinstance(n.func.value,ast.Name) and n.func.value.id == 'subprocess']
-        self.assertEqual(len(calls),1); self.assertEqual(calls[0].func.attr,'Popen')
+        # Popen runs the read-only probes; run is run_tool: read-only mounts and blkid UUID searches of replace.
+        self.assertEqual(sorted(c.func.attr for c in calls),['Popen','run'])
         self.assertEqual(calls[0].args[0].id,'argv')
+        self.assertEqual(worker.MOUNT,'/usr/bin/mount'); self.assertEqual(worker.UMOUNT,'/usr/bin/umount')
+        self.assertTrue(all(not any(k.arg=='shell' for k in c.keywords) for c in calls))
         programs={n.elts[0].value for n in ast.walk(tree) if isinstance(n,ast.Tuple) and n.elts and isinstance(n.elts[0],ast.Constant) and isinstance(n.elts[0].value,str) and n.elts[0].value.startswith('/usr/')}
         self.assertEqual(programs,{'/usr/sbin/blkid','/usr/sbin/fsck.fat','/usr/bin/btrfs'})
         self.assertFalse(any(k.arg=='shell' for k in calls[0].keywords))

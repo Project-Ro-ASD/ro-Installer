@@ -1,4 +1,5 @@
 import '../../models/standard_storage_layout.dart';
+import 'leftover_cleanup.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -69,6 +70,7 @@ class MountingStage {
         }
         return StageResult.ok('Boş alan kurulumu bağlamaları tamamlandı.');
       case 'manual':
+      case 'replace':
         if (!ctx.usesStandardStorage || !await ctx.verifyManualLayoutNow()) {
           return StageResult.fail('Manuel mount hedefleri değişti.');
         }
@@ -78,9 +80,28 @@ class MountingStage {
         if (!await _mountBoot(ctx, ctx.bootPartition)) {
           return StageResult.fail('Manuel /boot bağlanamadı.');
         }
+        // A reused ESP of a replace plan loses the proven leftover folders
+        // while it is mounted writable, before its free space is measured.
+        final session = ctx.mountSession!;
         final esp = ctx.reusesEsp
-            ? await ctx.mountSession!.mountProtectedEsp()
+            ? await session.mountProtectedEsp()
             : await _mountEfi(ctx, ctx.espPartition);
+        if (partitionMethod == 'replace') {
+          ctx.leftoverCleanup = session.leftoverCleanup;
+          if (ctx.leftoverCleanup == LeftoverCleanup.failed) {
+            ctx.log(
+              'UYARI: Eski sistemin EFI klasörlerinden biri silinemedi; '
+              'kurulum devam ediyor.',
+            );
+          }
+          if (!esp && session.espSpaceShort) {
+            return StageResult.fail(
+              ctx.leftoverCleanup == LeftoverCleanup.failed
+                  ? 'EFI bölümünde yer kalmadı; eski sistemin klasörü silinemedi.'
+                  : 'EFI bölümünde yer kalmadı.',
+            );
+          }
+        }
         if (!esp) return StageResult.fail('Manuel EFI güvenli bağlanamadı.');
         return StageResult.ok('Manuel hedefler doğrulanarak bağlandı.');
       default:

@@ -13,6 +13,7 @@ import '../theme/app_theme.dart';
 import '../widgets/nebula_ui.dart';
 import '../widgets/helper_error_text.dart';
 import '../widgets/manual_plan_editor.dart';
+import '../widgets/replace_partition_picker.dart';
 
 class DiskSelectionScreen extends StatefulWidget {
   const DiskSelectionScreen({super.key, this.diskService, this.helperClient});
@@ -32,6 +33,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
   bool _freeLimit = false;
   List<FreeSpaceInstallationPlan> _freePlans = [];
   int? _freeRevision;
+  ReplaceSelection? _replace;
 
   // The one scan the user sees; its fingerprint is what gets confirmed.
   DetectedSystems? _systems;
@@ -42,6 +44,11 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
   Future<void> _probeSystems(InstallerState state) async {
     final token = ++_systemsToken;
     state.confirmedSystemsFingerprint = null;
+    // A replace plan was validated against the scan being replaced.
+    if (state.partitionMethod == 'replace') {
+      state.clearConfirmation();
+      _replace = null;
+    }
     setState(() {
       _systems = null;
       _systemsFailed = false;
@@ -278,6 +285,62 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
     }
   }
 
+  /// The picked plan, ticked, and not blocked by a Fedora folder we may not take.
+  bool _replaceReady(InstallerState state) {
+    final selection = _replace;
+    return selection != null &&
+        identical(selection.plan, state.selectedReplacePlan) &&
+        selection.acknowledged &&
+        !replaceFedoraTaken(selection.plan);
+  }
+
+  Future<void> _confirmReplace(
+    InstallerState state,
+    DetectedSystems scan,
+  ) async {
+    final selection = _replace;
+    final plan = state.selectedReplacePlan;
+    if (selection == null ||
+        plan == null ||
+        !identical(selection.plan, plan) ||
+        !_replaceReady(state) ||
+        _isConfirming) {
+      return;
+    }
+    final revision = state.diskSelectionRevision;
+    setState(() => _isConfirming = true);
+    final candidate = selection.candidate;
+    final message = [
+      state.t('replace_confirm_body', {
+        'disk': plan.snapshot.device.path,
+        'label': replaceLabel(candidate),
+        'size': replaceSize(candidate.sizeBytes),
+      }),
+      replaceLayoutLines(state, plan).join('\n'),
+      ...replaceSystemWarnings(state, candidate),
+      ...replaceNoteLines(state, selection),
+      replaceLeftoverLines(state, plan).join('\n'),
+    ].where((part) => part.isNotEmpty).join('\n\n');
+    final accepted = await _showDecisionDialog(
+      accent: Colors.redAccent,
+      icon: Icons.swap_horiz_rounded,
+      title: state.t('replace_confirm_title'),
+      message: message,
+      confirmLabel: state.t('replace_install'),
+      cancelLabel: state.t('cancel'),
+    );
+    if (!mounted) return;
+    setState(() => _isConfirming = false);
+    if (accepted == true &&
+        identical(scan, _systems) &&
+        _replaceReady(state) &&
+        identical(_replace?.plan, plan) &&
+        state.confirmReplacePlan(plan, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
+      state.nextStep();
+    }
+  }
+
   Future<bool?> _showDecisionDialog({
     required Color accent,
     required IconData icon,
@@ -444,6 +507,10 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
       await _confirmFreeSpace(state, scan);
       return;
     }
+    if (partitionMethod == 'replace') {
+      await _confirmReplace(state, scan);
+      return;
+    }
     if (partitionMethod != 'full') {
       return;
     }
@@ -537,6 +604,19 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                   state: state,
                   helper:
                       widget.helperClient ?? HelperClient(protocolVersion: 2),
+                  enabled: !_isConfirming,
+                )
+              : state.partitionMethod == 'replace'
+              ? ReplacePartitionPicker(
+                  key: ValueKey('replace:${state.selectedDisk}'),
+                  state: state,
+                  helper:
+                      widget.helperClient ?? HelperClient(protocolVersion: 2),
+                  systemsFingerprint: _systemsLoading
+                      ? null
+                      : _systems?.fingerprint,
+                  selection: _replace,
+                  onSelection: (value) => setState(() => _replace = value),
                   enabled: !_isConfirming,
                 )
               : null,
@@ -653,6 +733,9 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                               state.selectedManualPlan == null) ||
                           (state.partitionMethod == 'free_space' &&
                               state.selectedFreeSpacePlan == null) ||
+                          (state.partitionMethod == 'replace' &&
+                              (state.selectedReplacePlan == null ||
+                                  !_replaceReady(state))) ||
                           _isConfirming ||
                           _discovery?.succeeded != true
                       ? null
@@ -1047,6 +1130,8 @@ class _StorageSummaryPanel extends StatelessWidget {
                         value: state.t(
                           state.partitionMethod == 'manual'
                               ? 'manual_method'
+                              : state.partitionMethod == 'replace'
+                              ? 'replace_method'
                               : state.partitionMethod == 'free_space'
                               ? 'disk_free_space_label'
                               : 'install_type_standard',
@@ -1223,6 +1308,16 @@ class _CompactMethodGrid extends StatelessWidget {
           selected: state.partitionMethod == 'manual',
           disabled: false,
           onTap: () => state.updatePartitionMethod('manual'),
+        ),
+        const SizedBox(height: 12),
+        _CompactMethodOption(
+          label: state.t('replace_method'),
+          caption: state.t('replace_caption'),
+          icon: Icons.swap_horiz_rounded,
+          accent: Colors.purpleAccent,
+          selected: state.partitionMethod == 'replace',
+          disabled: false,
+          onTap: () => state.updatePartitionMethod('replace'),
         ),
       ],
     );
