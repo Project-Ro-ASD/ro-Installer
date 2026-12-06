@@ -591,5 +591,20 @@
   "rehber_continue": "Continuer",
   "rehber_back": "Question précédente",
   "rehber_answer_language": "Langue",
-  "rehber_answer_disk": "Disque"
+  "rehber_answer_disk": "Disque",
+  "disk_q_title": "Sur quel disque Ro-ASD doit-il être installé ?",
+  "disk_q_found": "Disques trouvés : {count}",
+  "disk_q_scanning": "Recherche des disques…",
+  "disk_q_none": "Aucun disque d'installation n'a été trouvé.",
+  "disk_q_refresh": "Rechercher à nouveau les disques",
+  "disk_row_systems": "{systems} installé",
+  "disk_row_live": "Le support qui exécute l'installateur ne peut pas être sélectionné",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows et données",
+  "layout_windows_system": "Partitions système de Windows",
+  "layout_linux": "Linux",
+  "layout_other": "Autre",
+  "layout_free": "Espace libre",
+  "layout_loading": "Lecture de la disposition du disque…",
+  "layout_unavailable": "La disposition des partitions de ce disque ne peut pas être affichée."
 }

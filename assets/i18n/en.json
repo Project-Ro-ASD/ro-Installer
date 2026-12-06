@@ -591,5 +591,20 @@
   "rehber_continue": "Continue",
   "rehber_back": "Previous question",
   "rehber_answer_language": "Language",
-  "rehber_answer_disk": "Disk"
+  "rehber_answer_disk": "Disk",
+  "disk_q_title": "Which disk should Ro-ASD be installed on?",
+  "disk_q_found": "Disks found: {count}",
+  "disk_q_scanning": "Looking for disks…",
+  "disk_q_none": "No disk to install on was found.",
+  "disk_q_refresh": "Rescan disks",
+  "disk_row_systems": "{systems} installed",
+  "disk_row_live": "The drive running the installer, cannot be selected",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows and data",
+  "layout_windows_system": "Windows system partitions",
+  "layout_linux": "Linux",
+  "layout_other": "Other",
+  "layout_free": "Free space",
+  "layout_loading": "Reading the disk layout…",
+  "layout_unavailable": "This disk's partition layout cannot be shown."
 }

@@ -28,6 +28,7 @@ class RehberOption extends StatefulWidget {
     required this.title,
     this.subtitle,
     this.leading,
+    this.footer,
     required this.selected,
     this.onTap,
     this.semanticHint,
@@ -36,6 +37,9 @@ class RehberOption extends StatefulWidget {
   final String title;
   final String? subtitle;
   final Widget? leading;
+
+  /// An extra line under the subtitle (e.g. a warning in its own colour).
+  final Widget? footer;
   final bool selected;
   final VoidCallback? onTap;
   final String? semanticHint;
@@ -58,6 +62,7 @@ class _RehberOptionState extends State<RehberOption> {
         : (_hovered && enabled ? _hover : RoColors.surface);
     final subtitle = widget.subtitle;
     final leading = widget.leading;
+    final footer = widget.footer;
 
     final tile = AnimatedContainer(
       duration: duration,
@@ -98,6 +103,11 @@ class _RehberOptionState extends State<RehberOption> {
                       subtitle,
                       style: const TextStyle(fontSize: 13, color: _subtle),
                     ),
+                  ),
+                if (footer != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: footer,
                   ),
               ],
             ),

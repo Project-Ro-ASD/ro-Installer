@@ -591,5 +591,20 @@
   "rehber_continue": "Continuar",
   "rehber_back": "Pregunta anterior",
   "rehber_answer_language": "Idioma",
-  "rehber_answer_disk": "Disco"
+  "rehber_answer_disk": "Disco",
+  "disk_q_title": "¿En qué disco desea instalar Ro-ASD?",
+  "disk_q_found": "Discos encontrados: {count}",
+  "disk_q_scanning": "Buscando discos…",
+  "disk_q_none": "No se encontró ningún disco donde instalar.",
+  "disk_q_refresh": "Buscar discos de nuevo",
+  "disk_row_systems": "{systems} instalado",
+  "disk_row_live": "La unidad desde la que se ejecuta el instalador no se puede seleccionar",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows y datos",
+  "layout_windows_system": "Particiones del sistema de Windows",
+  "layout_linux": "Linux",
+  "layout_other": "Otros",
+  "layout_free": "Espacio libre",
+  "layout_loading": "Leyendo la distribución del disco…",
+  "layout_unavailable": "No se puede mostrar la distribución de particiones de este disco."
 }

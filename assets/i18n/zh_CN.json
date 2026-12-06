@@ -591,5 +591,20 @@
   "rehber_continue": "继续",
   "rehber_back": "上一个问题",
   "rehber_answer_language": "语言",
-  "rehber_answer_disk": "磁盘"
+  "rehber_answer_disk": "磁盘",
+  "disk_q_title": "Ro-ASD 要安装到哪个磁盘？",
+  "disk_q_found": "找到的磁盘：{count}",
+  "disk_q_scanning": "正在查找磁盘…",
+  "disk_q_none": "未找到可安装的磁盘。",
+  "disk_q_refresh": "重新扫描磁盘",
+  "disk_row_systems": "已安装 {systems}",
+  "disk_row_live": "运行安装程序的介质无法选择",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows 和数据",
+  "layout_windows_system": "Windows 系统分区",
+  "layout_linux": "Linux",
+  "layout_other": "其他",
+  "layout_free": "可用空间",
+  "layout_loading": "正在读取磁盘布局…",
+  "layout_unavailable": "无法显示此磁盘的分区布局。"
 }

@@ -14,7 +14,7 @@ import 'ui/motion_policy.dart';
 import 'ui/shell/stage_progress.dart';
 import 'package:flutter/scheduler.dart';
 import 'ui/steps/language_step.dart';
-import 'screens/disk_selection_screen.dart';
+import 'ui/steps/disk_step.dart';
 import 'screens/installing_screen.dart';
 
 void main() async {
@@ -166,7 +166,7 @@ class MainScreenWrapper extends StatelessWidget {
         currentScreen = const LanguageStep();
         break;
       case "Disk":
-        currentScreen = const DiskSelectionScreen();
+        currentScreen = const DiskStep();
         break;
       case "Install":
         currentScreen = const InstallingScreen();

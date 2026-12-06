@@ -591,5 +591,20 @@
   "rehber_continue": "Devam",
   "rehber_back": "Önceki soru",
   "rehber_answer_language": "Dil",
-  "rehber_answer_disk": "Disk"
+  "rehber_answer_disk": "Disk",
+  "disk_q_title": "Ro-ASD hangi diske kurulsun?",
+  "disk_q_found": "Bulunan disk: {count}",
+  "disk_q_scanning": "Diskler aranıyor…",
+  "disk_q_none": "Kurulabilecek bir disk bulunamadı.",
+  "disk_q_refresh": "Diskleri yeniden tara",
+  "disk_row_systems": "{systems} kurulu",
+  "disk_row_live": "Kurulumu çalıştıran bellek, seçilemez",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows ve veri",
+  "layout_windows_system": "Windows sistem bölümleri",
+  "layout_linux": "Linux",
+  "layout_other": "Diğer",
+  "layout_free": "Boş alan",
+  "layout_loading": "Disk düzeni okunuyor…",
+  "layout_unavailable": "Bu diskin bölüm düzeni gösterilemiyor."
 }

@@ -591,5 +591,20 @@
   "rehber_continue": "ادامه",
   "rehber_back": "سؤال قبلی",
   "rehber_answer_language": "زبان",
-  "rehber_answer_disk": "دیسک"
+  "rehber_answer_disk": "دیسک",
+  "disk_q_title": "Ro-ASD روی کدام دیسک نصب شود؟",
+  "disk_q_found": "دیسک‌های پیدا‌شده: {count}",
+  "disk_q_scanning": "در حال جست‌وجوی دیسک‌ها…",
+  "disk_q_none": "دیسکی برای نصب پیدا نشد.",
+  "disk_q_refresh": "اسکن دوباره دیسک‌ها",
+  "disk_row_systems": "{systems} نصب شده است",
+  "disk_row_live": "حافظه‌ای که نصب‌کننده از آن اجرا می‌شود قابل انتخاب نیست",
+  "layout_efi": "EFI",
+  "layout_windows": "ویندوز و داده‌ها",
+  "layout_windows_system": "پارتیشن‌های سیستمی ویندوز",
+  "layout_linux": "Linux",
+  "layout_other": "سایر",
+  "layout_free": "فضای خالی",
+  "layout_loading": "در حال خواندن چیدمان دیسک…",
+  "layout_unavailable": "چیدمان پارتیشن‌های این دیسک قابل نمایش نیست."
 }

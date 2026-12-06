@@ -591,5 +591,20 @@
   "rehber_continue": "続ける",
   "rehber_back": "前の質問",
   "rehber_answer_language": "言語",
-  "rehber_answer_disk": "ディスク"
+  "rehber_answer_disk": "ディスク",
+  "disk_q_title": "Ro-ASDをどのディスクにインストールしますか？",
+  "disk_q_found": "見つかったディスク：{count}",
+  "disk_q_scanning": "ディスクを検索しています…",
+  "disk_q_none": "インストールできるディスクが見つかりませんでした。",
+  "disk_q_refresh": "ディスクを再検索",
+  "disk_row_systems": "{systems}がインストール済み",
+  "disk_row_live": "インストーラーを実行しているメディアは選択できません",
+  "layout_efi": "EFI",
+  "layout_windows": "Windowsとデータ",
+  "layout_windows_system": "Windowsのシステムパーティション",
+  "layout_linux": "Linux",
+  "layout_other": "その他",
+  "layout_free": "空き領域",
+  "layout_loading": "ディスクのレイアウトを読み取り中…",
+  "layout_unavailable": "このディスクのパーティション構成は表示できません。"
 }

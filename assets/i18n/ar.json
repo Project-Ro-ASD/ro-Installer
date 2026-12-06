@@ -591,5 +591,20 @@
   "rehber_continue": "متابعة",
   "rehber_back": "السؤال السابق",
   "rehber_answer_language": "اللغة",
-  "rehber_answer_disk": "القرص"
+  "rehber_answer_disk": "القرص",
+  "disk_q_title": "على أي قرص تريد تثبيت Ro-ASD؟",
+  "disk_q_found": "الأقراص التي تم العثور عليها: {count}",
+  "disk_q_scanning": "جارٍ البحث عن الأقراص…",
+  "disk_q_none": "لم يتم العثور على قرص يمكن التثبيت عليه.",
+  "disk_q_refresh": "إعادة فحص الأقراص",
+  "disk_row_systems": "{systems} مثبّت",
+  "disk_row_live": "الوسيط الذي يشغّل المثبّت لا يمكن اختياره",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows والبيانات",
+  "layout_windows_system": "أقسام نظام Windows",
+  "layout_linux": "Linux",
+  "layout_other": "أخرى",
+  "layout_free": "مساحة فارغة",
+  "layout_loading": "جارٍ قراءة تخطيط القرص…",
+  "layout_unavailable": "تعذّر عرض تخطيط أقسام هذا القرص."
 }

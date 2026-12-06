@@ -591,5 +591,20 @@
   "rehber_continue": "Продолжить",
   "rehber_back": "Предыдущий вопрос",
   "rehber_answer_language": "Язык",
-  "rehber_answer_disk": "Диск"
+  "rehber_answer_disk": "Диск",
+  "disk_q_title": "На какой диск установить Ro-ASD?",
+  "disk_q_found": "Найдено дисков: {count}",
+  "disk_q_scanning": "Поиск дисков…",
+  "disk_q_none": "Диск для установки не найден.",
+  "disk_q_refresh": "Повторить поиск дисков",
+  "disk_row_systems": "Установлено: {systems}",
+  "disk_row_live": "Носитель, с которого запущен установщик, выбрать нельзя",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows и данные",
+  "layout_windows_system": "Системные разделы Windows",
+  "layout_linux": "Linux",
+  "layout_other": "Другое",
+  "layout_free": "Свободное место",
+  "layout_loading": "Чтение разметки диска…",
+  "layout_unavailable": "Не удаётся показать разметку разделов этого диска."
 }

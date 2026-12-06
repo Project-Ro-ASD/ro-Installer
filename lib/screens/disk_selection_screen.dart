@@ -17,9 +17,26 @@ import '../ui/flow/approval.dart';
 import '../ui/flow/disk_flow_controller.dart';
 
 class DiskSelectionScreen extends StatefulWidget {
-  const DiskSelectionScreen({super.key, this.diskService, this.helperClient});
+  const DiskSelectionScreen({
+    super.key,
+    this.diskService,
+    this.helperClient,
+    this.flow,
+    this.showInventory = true,
+    this.onBack,
+  });
   final DiskService? diskService;
   final HelperClient? helperClient;
+
+  /// A controller owned by the caller: the screen uses it, does not call
+  /// `loadDisks` and does not dispose it (it still listens to it).
+  final DiskFlowController? flow;
+
+  /// False hides the disk inventory column (the disk question already chose).
+  final bool showInventory;
+
+  /// Replaces `state.previousStep` on the "prev" button when set.
+  final VoidCallback? onBack;
 
   @override
   State<DiskSelectionScreen> createState() => _DiskSelectionScreenState();
@@ -27,16 +44,22 @@ class DiskSelectionScreen extends StatefulWidget {
 
 class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
   late final DiskFlowController _flow;
+  late final bool _ownsFlow;
 
   @override
   void initState() {
     super.initState();
-    _flow = DiskFlowController(
-      state: Provider.of<InstallerState>(context, listen: false),
-      helperClient: widget.helperClient,
-      diskService: widget.diskService,
-    )..addListener(_onFlow);
-    _flow.loadDisks();
+    final given = widget.flow;
+    _ownsFlow = given == null;
+    _flow =
+        given ??
+        DiskFlowController(
+          state: Provider.of<InstallerState>(context, listen: false),
+          helperClient: widget.helperClient,
+          diskService: widget.diskService,
+        );
+    _flow.addListener(_onFlow);
+    if (_ownsFlow) _flow.loadDisks();
   }
 
   void _onFlow() {
@@ -45,9 +68,8 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
 
   @override
   void dispose() {
-    _flow
-      ..removeListener(_onFlow)
-      ..dispose();
+    _flow.removeListener(_onFlow);
+    if (_ownsFlow) _flow.dispose();
     super.dispose();
   }
 
@@ -472,8 +494,10 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                 child: SingleChildScrollView(
                   child: Column(
                     children: [
-                      diskPanel,
-                      const SizedBox(height: 18),
+                      if (widget.showInventory) ...[
+                        diskPanel,
+                        const SizedBox(height: 18),
+                      ],
                       compactControls,
                     ],
                   ),
@@ -484,8 +508,10 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(flex: 5, child: diskPanel),
-                    const SizedBox(width: 16),
+                    if (widget.showInventory) ...[
+                      Expanded(flex: 5, child: diskPanel),
+                      const SizedBox(width: 16),
+                    ],
                     Expanded(
                       flex: 5,
                       child: SingleChildScrollView(
@@ -522,7 +548,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
                 NebulaSecondaryButton(
                   label: state.t('prev'),
                   icon: Icons.arrow_back_rounded,
-                  onPressed: state.previousStep,
+                  onPressed: widget.onBack ?? state.previousStep,
                 ),
                 const Spacer(),
                 if (!compact)

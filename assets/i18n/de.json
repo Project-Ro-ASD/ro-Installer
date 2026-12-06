@@ -591,5 +591,20 @@
   "rehber_continue": "Weiter",
   "rehber_back": "Vorherige Frage",
   "rehber_answer_language": "Sprache",
-  "rehber_answer_disk": "Datenträger"
+  "rehber_answer_disk": "Datenträger",
+  "disk_q_title": "Auf welcher Festplatte soll Ro-ASD installiert werden?",
+  "disk_q_found": "Gefundene Datenträger: {count}",
+  "disk_q_scanning": "Datenträger werden gesucht …",
+  "disk_q_none": "Es wurde kein Datenträger für die Installation gefunden.",
+  "disk_q_refresh": "Datenträger neu suchen",
+  "disk_row_systems": "{systems} installiert",
+  "disk_row_live": "Der Datenträger, von dem das Installationsprogramm läuft, kann nicht ausgewählt werden",
+  "layout_efi": "EFI",
+  "layout_windows": "Windows und Daten",
+  "layout_windows_system": "Windows-Systempartitionen",
+  "layout_linux": "Linux",
+  "layout_other": "Sonstiges",
+  "layout_free": "Freier Speicher",
+  "layout_loading": "Datenträgerlayout wird gelesen …",
+  "layout_unavailable": "Das Partitionslayout dieses Datenträgers kann nicht angezeigt werden."
 }
