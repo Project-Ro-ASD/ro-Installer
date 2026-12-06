@@ -549,8 +549,12 @@ class BtrfsTests(Base):
     def test_btrfs_shrink_real(self):
         with tempfile.TemporaryDirectory() as td:
             size = 4*GIB; path = btrfs_image(td, size)
-            loop = subprocess.run(['/usr/sbin/losetup', '--find', '--show', str(path)], capture_output=True,
-                                  check=True, text=True, timeout=30).stdout.strip()
+            attached = subprocess.run(['/usr/sbin/losetup', '--find', '--show', str(path)], capture_output=True,
+                                      text=True, timeout=30)
+            if attached.returncode != 0:
+                # Root inside a container (RPM %check in CI) often has no loop devices.
+                self.skipTest('no loop device available: ' + attached.stderr.strip()[:200])
+            loop = attached.stdout.strip()
             try:
                 def cli(*args):
                     done = subprocess.run([sys.executable, '-I', str(ENGINE), *args], capture_output=True, text=True, timeout=600)
