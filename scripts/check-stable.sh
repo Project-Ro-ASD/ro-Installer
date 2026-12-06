@@ -118,6 +118,8 @@ run_check "read-only NTFS metadata and regular-file integrity" \
   python3 -B test/scripts/ntfs_readonly_test.py
 run_check "NTFS shrink engine: facts, resume, trial, write and floors" \
   python3 -B test/scripts/ntfs_shrink_engine_test.py
+run_check "Linux shrink engine: ext4 and single-device Btrfs facts, trial, write, post-check, resume" \
+  python3 -B test/scripts/linuxfs_engine_test.py
 run_check "bounded EFI source budget and descriptor identity" \
   python3 -B test/scripts/esp_budget_test.py
 run_check "manual partition ownership and variable-slot preservation" \
