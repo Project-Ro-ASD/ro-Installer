@@ -36,6 +36,8 @@ final class RingDial {
     this.bigStep = 1 / 10,
     this.semanticIncreasedValue,
     this.semanticDecreasedValue,
+    this.onDragStart,
+    this.onDragEnd,
   });
   final double fraction;
   final ValueChanged<double> onFraction;
@@ -48,6 +50,12 @@ final class RingDial {
   /// both); defaults to [semanticValue].
   final String? semanticIncreasedValue;
   final String? semanticDecreasedValue;
+
+  /// Bracket a drag of the knob: [onFraction] calls in between are a
+  /// preview the owner may commit only at [onDragEnd]. Taps, the wheel and
+  /// the keyboard call [onFraction] alone.
+  final VoidCallback? onDragStart;
+  final VoidCallback? onDragEnd;
 }
 
 // Geometry in units of a 420 px ring (from the approved prototype).
@@ -203,6 +211,12 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
   void _emit(double fraction) =>
       widget.dial?.onFraction(fraction.clamp(0.0, 1.0));
 
+  void _endDrag() {
+    if (!_dragging) return;
+    _dragging = false;
+    widget.dial?.onDragEnd?.call();
+  }
+
   void _nudge(double by) {
     final dial = widget.dial;
     if (dial != null) _emit(dial.fraction + by);
@@ -260,6 +274,7 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
         _dragging = true;
         _dragLast = f;
         _focus.requestFocus();
+        widget.dial?.onDragStart?.call();
         _emit(f);
       },
       onPanUpdate: (details) {
@@ -273,8 +288,8 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
         _dragLast = f;
         _emit(f);
       },
-      onPanEnd: (_) => _dragging = false,
-      onPanCancel: () => _dragging = false,
+      onPanEnd: (_) => _endDrag(),
+      onPanCancel: _endDrag,
       child: ring,
     );
     ring = Listener(

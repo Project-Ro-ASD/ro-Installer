@@ -29,6 +29,12 @@ class _LanguageStepState extends State<LanguageStep> {
   bool _starting = false;
   Timer? _timer;
 
+  // While the ring's knob is dragged the language is only previewed: the
+  // installer's direction flips with it (Arabic, Persian), which would move
+  // the ring under the pointer. The drag commits on release.
+  bool _dragging = false;
+  int? _preview;
+
   @override
   void initState() {
     super.initState();
@@ -59,7 +65,8 @@ class _LanguageStepState extends State<LanguageStep> {
     final selected = locales.indexWhere(
       (l) => l.code == state.selectedLocale.code,
     );
-    final i = selected < 0 ? 0 : selected;
+    final committed = selected < 0 ? 0 : selected;
+    final i = _preview ?? committed;
     String name(int index) => locales[index].nativeName;
 
     final policy = MotionScope.maybeOf(context);
@@ -96,7 +103,22 @@ class _LanguageStepState extends State<LanguageStep> {
         bigStep: 3 / n,
         onFraction: (f) {
           final next = languageIndexAt(f, n);
-          if (next != i) state.updateLanguage(locales[next].code);
+          if (_dragging) {
+            if (next != i) setState(() => _preview = next);
+          } else if (next != committed) {
+            state.updateLanguage(locales[next].code);
+          }
+        },
+        onDragStart: () => _dragging = true,
+        onDragEnd: () {
+          final next = _preview;
+          setState(() {
+            _dragging = false;
+            _preview = null;
+          });
+          if (next != null && next != committed) {
+            state.updateLanguage(locales[next].code);
+          }
         },
         semanticLabel: state.t('stage_language'),
         semanticValue: name(i),
@@ -119,7 +141,7 @@ class _LanguageStepState extends State<LanguageStep> {
                 RehberOption(
                   key: ValueKey('lang-${locale.code}'),
                   title: locale.nativeName,
-                  selected: locale.code == locales[i].code,
+                  selected: locale.code == locales[committed].code,
                   onTap: () => state.updateLanguage(locale.code),
                 ),
             ],
