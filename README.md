@@ -280,6 +280,14 @@ table is written only after the shrunk volume is verified. An interrupted run le
 The QEMU scenarios `s1`..`s6` of `scripts/test-qemu-boot-menu.sh` cover it
 (`scripts/qemu-prepare-windows.sh` makes the Windows disk they start from).
 
+The same shrink works for Linux file systems: an ext4 or a single-device Btrfs partition is
+resized (`e2fsck -f -p` then `resize2fs`, or a private `rw` mount and `btrfs filesystem resize`),
+never with a journal replay, `--repair` or `--force`. A Linux system keeps its used space plus
+10 GiB, a data volume plus 1 GiB. XFS, multi-device or busy Btrfs, a dirty or hibernated volume
+and a system that boots from the `EFI/fedora` folder are refused with the reason shown. The QEMU
+scenarios `l1`..`l5` (ext4 with a fake Ubuntu, Btrfs, XFS and dirty-ext4 refusals, power loss
+after the resize) check the result offline with `e2fsck -fn` and `btrfs check --readonly`.
+
 ### Read-only manual validation (helper v2)
 
 `validate-manual-plan` accepts `disk`, `expectedDevice`, `tableFingerprint` and
