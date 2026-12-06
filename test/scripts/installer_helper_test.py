@@ -852,7 +852,12 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                     if isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
                         process_calls.append(node)
         self.assertEqual(len(process_calls), 6)
-        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "ntfs_args", "systems_args", "replace_args"})
+        self.assertEqual({call.args[0].id for call in process_calls}, {"LSBLK_ARGV", "BACKEND_ARGV", "gpt_args", "fact_args", "systems_args", "replace_args"})
+        # The read-only facts engines: NTFS by descriptor, ext4/Btrfs by kernel node; fixed argv prefixes only.
+        fact_args=sorted(ast.unparse(node.args[0]) for node in ast.walk(tree) if isinstance(node,ast.Call)
+                         and isinstance(node.func,ast.Attribute) and node.func.attr=='fact_worker')
+        self.assertEqual(fact_args,['(*LINUXFS_ARGV, fs, path)','(*NTFS_ARGV, str(fd), str(size), str(sector))'])
+        self.assertEqual(helper.LINUXFS_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_linuxfs.py','--check-dev'))
         replace_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='replace_args' for target in node.targets)]
         self.assertEqual([ast.unparse(value) for value in replace_args],['(*REPLACE_ARGV, *args)'])
         self.assertEqual(helper.REPLACE_ARGV,('/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py'))
@@ -879,14 +884,10 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
         self.assertEqual(helper.GPT_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_gpt.py','--probe'))
         self.assertEqual(helper.MANUAL_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_manual.py'))
         self.assertEqual(helper.NTFS_ARGV,('/usr/bin/python3','-I','/usr/libexec/ro_installer_ntfs.py','--check-fd'))
-        ntfs_args=[node.value for node in ast.walk(tree) if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id=='ntfs_args' for target in node.targets)]
-        self.assertEqual(len(ntfs_args),1)
-        self.assertEqual({ast.unparse(value) for value in ntfs_args}, {
-            '(*NTFS_ARGV, str(fd), str(size), str(sector))',
-        })
-        ntfs_call=next(call for call in process_calls if call.args[0].id=='ntfs_args')
-        keywords={k.arg:ast.unparse(k.value) for k in ntfs_call.keywords}
-        self.assertEqual(keywords['pass_fds'],'(fd, lease)')
+        # One transport for the read-only facts engines (NTFS by descriptor, ext4/Btrfs by kernel node).
+        fact_call=next(call for call in process_calls if call.args[0].id=='fact_args')
+        keywords={k.arg:ast.unparse(k.value) for k in fact_call.keywords}
+        self.assertEqual(keywords['pass_fds'],'fds')
         self.assertEqual(keywords['start_new_session'],'True')
         self.assertEqual(keywords['close_fds'],'True')
 

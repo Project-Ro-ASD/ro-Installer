@@ -145,7 +145,7 @@ class RequestTests(unittest.TestCase):
         facts = {'deviceBytes': size, 'volumeBytes': ((size - 512) // 4096) * 4096 + 512, 'clusterBytes': 4096,
                  'minimumBytes': 5 * 1024**3, 'state': 'clean', 'inspectionFingerprint': 'c' * 64}
         row = {'number': 2, 'roMinBytes': 43 * 1024**3, 'roMaxBytes': 60 * 1024**3, 'roDefaultBytes': 50 * 1024**3,
-               'inspectionFingerprint': 'c' * 64}
+               'inspectionFingerprint': 'c' * 64, 'fileSystem': 'ntfs'}
         return snap, ntfs, facts, row
 
     def test_shrink_requests_are_accepted_by_the_helper(self):
@@ -155,7 +155,11 @@ class RequestTests(unittest.TestCase):
         self.assertEqual((found, part['partitionGuid']), (row, ntfs['partitionGuid']))
         ro = driver.choose_ro_bytes(row, 'min')
         validate = parse(driver.validate_shrink_request(snap, 2, ntfs['partitionGuid'], ro, row['inspectionFingerprint'],
-                                                        FINGERPRINT))
+                                                        FINGERPRINT, row['fileSystem']))
+        self.assertEqual(validate.shrink_choices['fileSystem'], 'ntfs')
+        for fs in ('ext4', 'btrfs'):
+            self.assertEqual(parse(driver.validate_shrink_request(snap, 2, ntfs['partitionGuid'], ro, row['inspectionFingerprint'],
+                                                                  FINGERPRINT, fs)).shrink_choices['fileSystem'], fs)
         self.assertEqual(validate.operation, 'validate-shrink-plan')
         self.assertEqual(validate.shrink_choices['roBytes'], 43 * 1024**3)
         plan = gpt.shrink_plan(snap, 2, ro, facts, 6 * 1024**3, {'number': 1}, True)
@@ -163,6 +167,7 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(install.operation, 'install-shrink')
         self.assertEqual(install.systems_fingerprint, FINGERPRINT)
         self.assertEqual(install.shrink_choices['number'], 2)
+        self.assertEqual(install.shrink_choices['fileSystem'], 'ntfs')
         with self.assertRaises(driver.DriverError):
             driver.shrink_row(snap, [row], 3)
 
