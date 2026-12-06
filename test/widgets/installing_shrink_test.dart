@@ -172,6 +172,50 @@ void main() {
     );
   }
 
+  testWidgets('the confirmed plan outlives the install; Linux never turns '
+      'Windows', (tester) async {
+    final p = plan('ext4');
+    final state = confirmed(p);
+    final process = f.FakeHelperProcess(
+      f.messages([
+        progress(2, 'install_stage_partitioning'),
+        v2.report(
+          v2.fixture()
+            ..['terminalStatus'] = 'failed'
+            ..['primaryError'] = 'SHRINK_INCOMPLETE'
+            ..['failedStage'] = 2
+            ..['lastSuccessfulStage'] = 1,
+        ),
+        {
+          'protocolVersion': 2,
+          'type': 'result',
+          'operation': 'install-shrink',
+          'ok': false,
+          'error': {'code': 'INSTALL_FAILED', 'message': 'failure'},
+        },
+      ]),
+      status: 8,
+    );
+    var exported = false;
+    await pump(tester, state, process, () => exported = true);
+    for (var i = 0; i < 30 && !exported; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    await tester.pump(const Duration(seconds: 1));
+    expect(exported, isTrue);
+    // The finish screen still reads the plan it was started with.
+    expect(identical(state.confirmedShrinkPlan, p), isTrue);
+    expect(state.confirmedShrinkPlan!.shrunk.isNtfs, isFalse);
+    expect(
+      find.text(state.t('shrink_incomplete_linux_table_unchanged')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Windows'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    state.dispose();
+  });
+
   const ntfsTexts = {
     'SHRINK_REFUSED': 'shrink_refused_windows_unchanged',
     'SHRINK_INCOMPLETE': 'shrink_incomplete_table_unchanged',
