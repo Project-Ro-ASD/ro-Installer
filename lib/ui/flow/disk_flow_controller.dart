@@ -9,6 +9,7 @@ import '../../services/helper_protocol.dart';
 import '../../state/installer_state.dart';
 import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
+import '../disk/disk_layout.dart';
 import 'approval.dart';
 
 /// The disk step's flow without any widgets: discovery, the systems scan the
@@ -96,6 +97,8 @@ class DiskFlowController extends ChangeNotifier {
   }
 
   Future<void> loadDisks() async {
+    _layouts.clear();
+    _layoutGeneration++;
     _isLoading = true;
     _changed();
     final result = await (_diskService ?? DiskService.instance).discoverDisks();
@@ -117,6 +120,42 @@ class DiskFlowController extends ChangeNotifier {
       await probeSystems();
     }
   }
+
+  // Per-disk layout cache for the disk question; a rescan clears it and the
+  // generation drops answers that were still in flight.
+  final Map<String, DiskLayoutEntry> _layouts = {};
+  int _layoutGeneration = 0;
+
+  DiskLayoutEntry? layoutOf(String disk) => _layouts[disk];
+
+  Future<void> loadLayout(String disk) async {
+    if (_layouts.containsKey(disk)) return;
+    final generation = _layoutGeneration;
+    _layouts[disk] = const DiskLayoutEntry(LayoutStatus.loading);
+    _changed();
+    DiskLayoutEntry entry;
+    try {
+      final snapshot = await helperV2.probeFreeSpace(disk);
+      entry = DiskLayoutEntry(
+        LayoutStatus.ready,
+        DiskLayout.fromSnapshot(snapshot),
+      );
+    } on HelperException {
+      entry = const DiskLayoutEntry(LayoutStatus.unavailable);
+    } on FormatException {
+      entry = const DiskLayoutEntry(LayoutStatus.unavailable);
+    }
+    if (_disposed || generation != _layoutGeneration) return;
+    _layouts[disk] = entry;
+    _changed();
+  }
+
+  bool get canLeaveDiskQuestion =>
+      !isLoading &&
+      discovery?.succeeded == true &&
+      state.selectedDisk.isNotEmpty &&
+      state.selectedDiskDetails?['isLive'] != true &&
+      !isConfirming;
 
   Future<void> probeSystems() async {
     final token = ++_systemsToken;
