@@ -492,7 +492,7 @@
   "manual_invalid": "选择三个不重叠的目标。新范围必须位于列出的空闲区域内；EFI ≥512 MiB，/boot ≥2 GiB，根分区 ≥40 GiB。",
   "systems_title": "在这台电脑上找到的系统",
   "systems_kept": "将保留并添加到启动菜单",
-  "systems_erased": "因为此磁盘将被清除，所以会被移除",
+  "systems_erased": "将被清除的系统：",
   "systems_none": "没有找到其他系统。启动菜单将被隐藏；如需显示，请在启动时按 Esc。",
   "systems_unreadable": "有些 EFI 分区无法读取；为安全起见，启动菜单将保持可见。",
   "systems_menu_visible": "启动菜单：每次启动时显示（5 秒）",
@@ -572,7 +572,7 @@
   "shrink_resume_note": "之前的尝试已经缩小了此分区。释放出的空间将按原样使用，因此无法更改大小。",
   "shrink_linux_hibernation_check": "请确认此计算机上没有任何 Linux 系统处于休眠状态；如果有，请先启动它并完全关机。",
   "shrink_recovery_note": "Windows 恢复分区保持不变；如果 Windows 将来需要扩大它，手动可能无法做到。",
-  "shrink_backup_check": "我已备份 {label} 上的重要文件，并了解缩小可能失败并使数据面临风险",
+  "shrink_backup_check": "我已备份 {label} 上的重要文件，并了解缩小可能失败并使数据面临风险。",
   "shrink_ro_size": "Ro-ASD 获得：{size}",
   "shrink_keep_size": "{label} 保留：{size}",
   "shrink_field_label": "Ro-ASD 大小 (GiB)",
@@ -656,6 +656,8 @@
   "summary_erase_check": "我明白此磁盘上的所有内容都将被清除。",
   "summary_erase_check_manual": "我明白将要格式化的分区上的所有内容都将被清除。",
   "summary_nothing_written": "在你确认之前，不会向磁盘写入任何内容。",
+  "summary_full_intro": "{disk}上的所有数据将被永久删除。",
+  "summary_full_intro_safe": "{disk}是虚拟测试盘。它不会影响你的物理驱动器。",
   "summary_changed_note": "磁盘信息已更改。请再检查一遍摘要。",
   "summary_disk_gone_note": "此磁盘已更改或已不存在。请回到磁盘问题，重新选择磁盘。"
 }

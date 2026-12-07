@@ -492,7 +492,7 @@
   "manual_invalid": "重ならない対象を3つ選択してください。新規範囲は表示された空き領域内に収めます。EFI ≥512 MiB、/boot ≥2 GiB、ルート ≥40 GiB。",
   "systems_title": "このコンピューターで見つかったシステム",
   "systems_kept": "保持され、起動メニューに追加されます",
-  "systems_erased": "このディスクが消去されるため、削除されます",
+  "systems_erased": "消去されるシステム:",
   "systems_none": "他のシステムは見つかりませんでした。起動メニューは非表示になります。表示するには起動時に Esc キーを押してください。",
   "systems_unreadable": "一部の EFI パーティションを読み取れませんでした。安全のため、起動メニューは表示されたままになります。",
   "systems_menu_visible": "起動メニュー: 起動のたびに表示（5 秒）",
@@ -572,7 +572,7 @@
   "shrink_resume_note": "以前の試行ですでにこのパーティションは縮小されています。空いた領域をそのまま使うため、サイズは変更できません。",
   "shrink_linux_hibernation_check": "このコンピューター上のどの Linux システムも休止状態でないことを確認してください。休止状態のものがあれば、先に起動して完全にシャットダウンしてください。",
   "shrink_recovery_note": "Windows の回復パーティションはそのまま残ります。Windows が将来それを拡大する必要がある場合、手動では拡大できない可能性があります。",
-  "shrink_backup_check": "{label} 上の重要なファイルのバックアップがあり、縮小が失敗してデータが危険にさらされる可能性があることを理解しています",
+  "shrink_backup_check": "{label} 上の重要なファイルのバックアップがあり、縮小が失敗してデータが危険にさらされる可能性があることを理解しています。",
   "shrink_ro_size": "Ro-ASD に割り当て: {size}",
   "shrink_keep_size": "{label} に残る容量: {size}",
   "shrink_field_label": "Ro-ASD のサイズ (GiB)",
@@ -656,6 +656,8 @@
   "summary_erase_check": "このディスク上のすべてが消去されることを理解しました。",
   "summary_erase_check_manual": "フォーマットするパーティション上のすべてが消去されることを理解しました。",
   "summary_nothing_written": "確定するまで、ディスクには何も書き込まれません。",
+  "summary_full_intro": "{disk} 上のすべてのデータは完全に消去されます。",
+  "summary_full_intro_safe": "{disk} は仮想テスト ディスクです。物理ドライブには影響しません。",
   "summary_changed_note": "ディスクの情報が変わりました。概要をもう一度確認して。",
   "summary_disk_gone_note": "このディスクは変わったか、もう見つかりません。ディスクの質問に戻って、ディスクを選び直して。"
 }

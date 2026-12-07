@@ -492,7 +492,7 @@
   "manual_invalid": "Elige tres destinos sin solapamiento. Los rangos nuevos deben caber en un hueco indicado; EFI ≥512 MiB, /boot ≥2 GiB y raíz ≥40 GiB.",
   "systems_title": "Sistemas encontrados en este equipo",
   "systems_kept": "Se conserva y se añade al menú de arranque",
-  "systems_erased": "Se eliminará porque este disco se borrará",
+  "systems_erased": "Sistemas que se borrarán:",
   "systems_none": "No se encontró ningún otro sistema. El menú de arranque estará oculto; pulsa Esc durante el inicio para mostrarlo.",
   "systems_unreadable": "No se pudieron leer algunas particiones EFI; el menú de arranque seguirá visible por seguridad.",
   "systems_menu_visible": "Menú de arranque: visible en cada inicio (5 s)",
@@ -572,7 +572,7 @@
   "shrink_resume_note": "Un intento anterior ya redujo esta partición. El espacio liberado se usa tal cual, por lo que no se puede cambiar el tamaño.",
   "shrink_linux_hibernation_check": "Asegúrate de que ningún sistema Linux de este equipo esté en hibernación; si alguno lo está, inícialo y apágalo por completo antes.",
   "shrink_recovery_note": "La partición de recuperación de Windows se queda como está; si Windows alguna vez necesita ampliarla, puede que no sea posible hacerlo a mano.",
-  "shrink_backup_check": "Tengo una copia de seguridad de los archivos importantes de {label} y entiendo que reducir puede fallar y poner los datos en riesgo",
+  "shrink_backup_check": "Tengo una copia de seguridad de los archivos importantes de {label} y entiendo que reducir puede fallar y poner los datos en riesgo.",
   "shrink_ro_size": "Ro-ASD recibe: {size}",
   "shrink_keep_size": "{label} conserva: {size}",
   "shrink_field_label": "Tamaño de Ro-ASD (GiB)",
@@ -656,6 +656,8 @@
   "summary_erase_check": "Entiendo que se borrará todo lo que hay en este disco.",
   "summary_erase_check_manual": "Entiendo que se borrará todo lo que hay en las particiones que se formatearán.",
   "summary_nothing_written": "No se escribe nada en el disco hasta que confirmes.",
+  "summary_full_intro": "Todos los datos de {disk} se eliminarán de forma permanente.",
+  "summary_full_intro_safe": "{disk} es un disco virtual de prueba. No afectará a tus discos físicos.",
   "summary_changed_note": "La información del disco cambió. Revisa el resumen de nuevo.",
   "summary_disk_gone_note": "Este disco cambió o ya no está. Vuelve a la pregunta del disco y elige el disco de nuevo."
 }

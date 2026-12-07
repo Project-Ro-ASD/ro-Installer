@@ -124,7 +124,7 @@ void main() {
       final v = summaryFor(t.state, t.flow)!;
       const disk = '/dev/vda (256.0 GiB)';
       expect(texts(v), [
-        t.state.t('disk_danger_confirm_body', {'disk': disk}),
+        t.state.t('summary_full_intro', {'disk': disk}),
         t.state.t('disk_full_plan_summary'),
       ]);
       expect(v.erased.map((s) => s.label), ['Windows 11']);

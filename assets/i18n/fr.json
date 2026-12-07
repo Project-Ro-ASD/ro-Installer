@@ -492,7 +492,7 @@
   "manual_invalid": "Choisis trois cibles sans chevauchement. Les nouvelles plages doivent tenir dans un espace indiqué ; EFI ≥512 MiB, /boot ≥2 GiB et racine ≥40 GiB.",
   "systems_title": "Systèmes trouvés sur cet ordinateur",
   "systems_kept": "Conservé et ajouté au menu de démarrage",
-  "systems_erased": "Sera supprimé car ce disque est effacé",
+  "systems_erased": "Systèmes qui seront effacés :",
   "systems_none": "Aucun autre système trouvé. Le menu de démarrage sera masqué ; appuie sur Échap au démarrage pour l'afficher.",
   "systems_unreadable": "Certaines partitions EFI n'ont pas pu être lues ; le menu de démarrage restera visible par sécurité.",
   "systems_menu_visible": "Menu de démarrage : affiché à chaque démarrage (5 s)",
@@ -572,7 +572,7 @@
   "shrink_resume_note": "Une tentative précédente a déjà réduit cette partition. L'espace libéré est utilisé tel quel, la taille ne peut donc pas être modifiée.",
   "shrink_linux_hibernation_check": "Assure-toi qu'aucun système Linux de cet ordinateur n'est en veille prolongée ; si c'est le cas, démarre-le puis éteins-le complètement d'abord.",
   "shrink_recovery_note": "La partition de récupération de Windows reste telle quelle ; si Windows doit un jour l'agrandir, cela pourrait ne pas être possible à la main.",
-  "shrink_backup_check": "J'ai sauvegardé les fichiers importants de {label} et je comprends que la réduction peut échouer et mettre les données en danger",
+  "shrink_backup_check": "J'ai sauvegardé les fichiers importants de {label} et je comprends que la réduction peut échouer et mettre les données en danger.",
   "shrink_ro_size": "Ro-ASD reçoit : {size}",
   "shrink_keep_size": "{label} conserve : {size}",
   "shrink_field_label": "Taille de Ro-ASD (GiB)",
@@ -656,6 +656,8 @@
   "summary_erase_check": "J'ai compris que tout ce qui se trouve sur ce disque sera effacé.",
   "summary_erase_check_manual": "J'ai compris que tout ce qui se trouve sur les partitions à formater sera effacé.",
   "summary_nothing_written": "Rien n'est écrit sur le disque tant que tu n'as pas confirmé.",
+  "summary_full_intro": "Toutes les données sur {disk} seront définitivement effacées.",
+  "summary_full_intro_safe": "{disk} est un disque de test virtuel. Cela n'affectera pas tes disques physiques.",
   "summary_changed_note": "Les informations du disque ont changé. Relis le récapitulatif.",
   "summary_disk_gone_note": "Ce disque a changé ou n'est plus là. Reviens à la question du disque et choisis-le à nouveau."
 }

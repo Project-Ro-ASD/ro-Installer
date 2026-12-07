@@ -69,6 +69,14 @@ final class SummaryView {
   /// i18n key of the destructive button's label.
   final String actionKey;
 
+  /// Whether the button erases something (full disk, replace, shrink, a
+  /// manual plan that formats a kept partition); only then it is red.
+  bool get destructive =>
+      method == 'full' ||
+      method == 'replace' ||
+      method == 'shrink' ||
+      tick != null;
+
   /// The selected disk runs this live session; nothing can be installed.
   final bool liveBlocked;
 
@@ -161,8 +169,8 @@ SummaryView? summaryFor(InstallerState s, DiskFlowController f) {
         line(
           SummaryTone.erase,
           safe
-              ? t('disk_safe_confirm_body', {'disk': disk})
-              : t('disk_danger_confirm_body', {'disk': disk}),
+              ? t('summary_full_intro_safe', {'disk': disk})
+              : t('summary_full_intro', {'disk': disk}),
         ),
       );
       lines.add(line(SummaryTone.ro, t('disk_full_plan_summary')));

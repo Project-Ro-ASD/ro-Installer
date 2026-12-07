@@ -6,6 +6,7 @@ import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
+import 'package:ro_installer/ui/format.dart';
 import 'package:ro_installer/ui/methods/summary_question.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
@@ -125,7 +126,15 @@ void main() {
         await chooseMethod(t, 'full');
         expect(find.byKey(const ValueKey('summary-erased')), findsOneWidget);
         expect(find.text(state.t('systems_erased')), findsOneWidget);
-        expect(find.text('Arch Linux (btrfs, @home)'), findsOneWidget);
+        expect(
+          find.text(
+            isolateLtr(
+              'Arch Linux (btrfs, @home)',
+              rtl: locale.languageCode == 'ar',
+            ),
+          ),
+          findsOneWidget,
+        );
         await _tick(t, 'summary-erase-check');
         _expectFits(
           t,

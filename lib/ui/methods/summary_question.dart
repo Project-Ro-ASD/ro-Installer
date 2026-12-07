@@ -114,6 +114,9 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
     SummaryTone.info => RoColors.muted,
   };
 
+  bool get _rtl => Directionality.of(context) == TextDirection.rtl;
+  String _ltr(String text) => isolateLtr(text, rtl: _rtl);
+
   Widget _line(SummaryLine line, bool compact) => Padding(
     padding: EdgeInsets.only(top: compact ? 3 : 5),
     child: Row(
@@ -133,7 +136,7 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
         const SizedBox(width: 10),
         Expanded(
           child: Text(
-            line.text,
+            _ltr(line.text),
             style: TextStyle(
               fontSize: 13.5,
               height: 1.35,
@@ -157,10 +160,12 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
           key: const ValueKey('summary-erase-check'),
           value: _erase,
           enabled: enabled,
-          label: _state.t(
-            _view.method == 'manual'
-                ? 'summary_erase_check_manual'
-                : 'summary_erase_check',
+          label: _ltr(
+            _state.t(
+              _view.method == 'manual'
+                  ? 'summary_erase_check_manual'
+                  : 'summary_erase_check',
+            ),
           ),
           onChanged: (value) => setState(() => _erase = value),
         );
@@ -171,9 +176,11 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
           key: const ValueKey('shrink-backup-check'),
           value: selection.acknowledged,
           enabled: enabled,
-          label: _state.t('shrink_backup_check', {
-            'label': shrinkLabel(selection.candidate),
-          }),
+          label: _ltr(
+            _state.t('shrink_backup_check', {
+              'label': shrinkLabel(selection.candidate),
+            }),
+          ),
           onChanged: _flow.shrinkFlow.acknowledge,
         );
       case SummaryTick.replace:
@@ -184,10 +191,12 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
           key: const ValueKey('replace-confirm-check'),
           value: selection.acknowledged && !taken,
           enabled: enabled && !taken,
-          label: _state.t('replace_confirm_check', {
-            'label': replaceLabel(selection.candidate),
-            'size': replaceSize(selection.candidate.sizeBytes),
-          }),
+          label: _ltr(
+            _state.t('replace_confirm_check', {
+              'label': replaceLabel(selection.candidate),
+              'size': replaceSize(selection.candidate.sizeBytes),
+            }),
+          ),
           onChanged: _flow.replaceFlow.acknowledge,
         );
     }
@@ -232,7 +241,7 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
           ),
         if (view.intro != null)
           Text(
-            view.intro!,
+            _ltr(view.intro!),
             key: const ValueKey('summary-intro'),
             style: const TextStyle(
               fontSize: 14,
@@ -253,7 +262,7 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
                   style: red.copyWith(fontWeight: FontWeight.w700),
                 ),
                 for (final system in view.erased)
-                  Text(system.label, style: red),
+                  Text(_ltr(system.label), style: red),
               ],
             ),
           ),
@@ -348,7 +357,8 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
         }
         return (
           painted: paintLayout(DiskLayout.fromSnapshot(plan.snapshot), marks),
-          bytes: size(plan.root),
+          // All Ro-ASD roles, as the legend sums them (new + formatted).
+          bytes: made + erased,
           caption: ro,
           legend: [
             if (erased > 0)
@@ -453,7 +463,7 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
       backAutofocus: true,
       primaryLabel: _state.t(view.actionKey),
       primaryKey: const ValueKey('summary-action'),
-      primaryDanger: true,
+      primaryDanger: view.destructive,
       onPrimary: _canAct ? _act : null,
       primaryBusy: confirming,
     );

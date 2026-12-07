@@ -29,6 +29,8 @@ void main() {
     'summary_erase_check',
     'summary_erase_check_manual',
     'summary_nothing_written',
+    'summary_full_intro',
+    'summary_full_intro_safe',
     'summary_changed_note',
     'summary_disk_gone_note',
     'summary_action_erase',

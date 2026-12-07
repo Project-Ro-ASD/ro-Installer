@@ -136,7 +136,7 @@ class RehberScaffold extends StatelessWidget {
             if (i > 0) const SizedBox(height: 8),
             _AnswerRow(key: ValueKey('rehber-answer-$i'), answer: answers[i]),
           ],
-          if (answers.isNotEmpty) SizedBox(height: compact ? 8 : 22),
+          if (answers.isNotEmpty) SizedBox(height: compact ? 14 : 22),
           _Entrance(
             index: 0,
             child: Text(

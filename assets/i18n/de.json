@@ -492,7 +492,7 @@
   "manual_invalid": "Wähle drei überlappungsfreie Ziele. Neue Bereiche müssen in eine angezeigte Lücke passen; EFI ≥512 MiB, /boot ≥2 GiB, Root ≥40 GiB.",
   "systems_title": "Auf diesem Computer gefundene Systeme",
   "systems_kept": "Bleibt erhalten und wird ins Startmenü aufgenommen",
-  "systems_erased": "Wird entfernt, weil dieser Datenträger gelöscht wird",
+  "systems_erased": "Systeme, die gelöscht werden:",
   "systems_none": "Kein anderes System gefunden. Das Startmenü bleibt verborgen; drücke beim Start Esc, um es anzuzeigen.",
   "systems_unreadable": "Einige EFI-Partitionen konnten nicht gelesen werden; das Startmenü bleibt aus Sicherheitsgründen sichtbar.",
   "systems_menu_visible": "Startmenü: bei jedem Start sichtbar (5 s)",
@@ -572,7 +572,7 @@
   "shrink_resume_note": "Ein früherer Versuch hat diese Partition bereits verkleinert. Der freigewordene Platz wird unverändert genutzt, die Größe kann nicht geändert werden.",
   "shrink_linux_hibernation_check": "Stell sicher, dass sich kein Linux-System auf diesem Computer im Ruhezustand befindet; falls doch, starte es zuerst und fahre es vollständig herunter.",
   "shrink_recovery_note": "Die Windows-Wiederherstellungspartition bleibt unverändert; falls Windows sie einmal vergrößern müsste, ist das von Hand eventuell nicht möglich.",
-  "shrink_backup_check": "Ich habe eine Sicherung der wichtigen Dateien auf {label} und weiß, dass das Verkleinern fehlschlagen und Daten gefährden kann",
+  "shrink_backup_check": "Ich habe eine Sicherung der wichtigen Dateien auf {label} und weiß, dass das Verkleinern fehlschlagen und Daten gefährden kann.",
   "shrink_ro_size": "Ro-ASD erhält: {size}",
   "shrink_keep_size": "{label} behält: {size}",
   "shrink_field_label": "Ro-ASD-Größe (GiB)",
@@ -656,6 +656,8 @@
   "summary_erase_check": "Ich habe verstanden, dass alles auf dieser Festplatte gelöscht wird.",
   "summary_erase_check_manual": "Ich habe verstanden, dass alles auf den zu formatierenden Partitionen gelöscht wird.",
   "summary_nothing_written": "Bis du bestätigst, wird nichts auf die Festplatte geschrieben.",
+  "summary_full_intro": "Alle Daten auf {disk} werden dauerhaft gelöscht.",
+  "summary_full_intro_safe": "{disk} ist eine virtuelle Testfestplatte. Das wirkt sich nicht auf deine physischen Laufwerke aus.",
   "summary_changed_note": "Die Festplattendaten haben sich geändert. Sieh dir die Zusammenfassung noch einmal an.",
   "summary_disk_gone_note": "Diese Festplatte hat sich geändert oder ist nicht mehr da. Geh zurück zur Festplattenfrage und wähl die Festplatte neu."
 }

@@ -12,6 +12,9 @@ import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/controls/morph_button.dart';
 import 'package:ro_installer/ui/controls/morph_checkbox.dart';
 import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
+import 'package:ro_installer/ui/format.dart';
+import 'package:ro_installer/ui/methods/layout_ring.dart';
+import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
 
 import 'harness.dart';
@@ -620,5 +623,129 @@ void main() {
     expect(client.probePaths, isEmpty);
     expect(state.confirmedPlan, isNull);
     expect(state.currentStep, 1);
+  });
+
+  bool dangerOf(WidgetTester t) => t.widget<RoMorphButton>(action).danger;
+
+  testWidgets('the button is red only when something is erased', (t) async {
+    // Full disk.
+    await fullHost(t, MethodClient());
+    await chooseMethod(t, 'full');
+    expect(dangerOf(t), isTrue, reason: 'full');
+  });
+
+  testWidgets('free space and a manual plan of new partitions are not red', (
+    t,
+  ) async {
+    final client = MethodClient()..freeValue = oneGapSnapshot();
+    await pumpDiskStep(t, helper: client);
+    await chooseMethod(t, 'free_space');
+    expect(dangerOf(t), isFalse, reason: 'free space');
+  });
+
+  testWidgets('manual: new-only is not red, formatting a kept one is', (
+    t,
+  ) async {
+    final probe = CountingManual()..freeValue = mp.existingSnapshot();
+    final state = await pumpDiskStep(
+      t,
+      helper: probe,
+      size: const Size(1600, 1400),
+    );
+    await chooseMethod(t, 'manual');
+    expect(
+      state.selectedManualPlan!.parts.any((p) => !p.isNew && p.formatOnInstall),
+      isFalse,
+    );
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    expect(eraseCheck, findsNothing);
+    expect(dangerOf(t), isFalse, reason: 'manual new-only');
+    await t.tap(summaryBack);
+    await t.pumpAndSettle();
+    await tapKey(t, find.byType(CheckboxListTile));
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    expect(eraseCheck, findsOneWidget);
+    expect(dangerOf(t), isTrue, reason: 'manual formats a kept partition');
+  });
+
+  testWidgets('replace and shrink are red', (t) async {
+    await pumpDiskStep(t, helper: rp.Probe(), size: const Size(1600, 1400));
+    await chooseMethod(t, 'replace');
+    await tapKey(t, find.byKey(const ValueKey('replace-row-2')));
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    expect(dangerOf(t), isTrue, reason: 'replace');
+  });
+
+  testWidgets('shrink is red', (t) async {
+    await pumpDiskStep(t, helper: sp.Probe(), size: const Size(1600, 1400));
+    await chooseMethod(t, 'shrink');
+    await tapKey(t, find.byKey(const ValueKey('shrink-row-2')));
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    await t.tap(primary); // plan
+    await t.pumpAndSettle();
+    await t.tap(primary); // to the Summary
+    await t.pumpAndSettle();
+    expect(dangerOf(t), isTrue, reason: 'shrink');
+  });
+
+  testWidgets('manual: the ring centre equals the legend total', (t) async {
+    final probe = CountingManual()..freeValue = mp.existingSnapshot();
+    await pumpDiskStep(t, helper: probe, size: const Size(1600, 1400));
+    await chooseMethod(t, 'manual');
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    final ring = t.widget<RoRing>(find.byType(RoRing));
+    final centre = find.descendant(
+      of: find.byType(RoRing),
+      matching: find.byType(Text),
+    );
+    final legend = find.descendant(
+      of: find.byType(LayoutLegend),
+      matching: find.byType(Text),
+    );
+    final centreTexts = [
+      for (final e in centre.evaluate()) (e.widget as Text).data,
+    ];
+    final legendTexts = [
+      for (final e in legend.evaluate()) (e.widget as Text).data,
+    ];
+    expect(ring, isNotNull);
+    final gb = RegExp(r'^[\d.]+ GB$');
+    final c = centreTexts.whereType<String>().where(gb.hasMatch).toList();
+    final l = legendTexts.whereType<String>().where(gb.hasMatch).toList();
+    expect(c, hasLength(1));
+    expect(l, hasLength(1), reason: 'one legend entry for a new-only plan');
+    expect(c.single, l.single);
+  });
+
+  testWidgets('Arabic: device paths and sizes sit in LTR isolates', (t) async {
+    final runner = oneDiskRunner(size: 64 * gib);
+    CommandRunner.setInstance(runner);
+    await pumpDiskStep(
+      t,
+      helper: MethodClient(),
+      disks: DiskService(commandRunner: runner),
+      size: const Size(1600, 1000),
+      locale: const Locale('ar'),
+    );
+    await chooseMethod(t, 'full');
+    expect(
+      find.textContaining('\u2066/dev/vda (64.0 GiB)\u2069'),
+      findsOneWidget,
+    );
+    // Left-to-right languages are left alone.
+    expect(isolateLtr('/dev/vda', rtl: false), '/dev/vda');
+    expect(
+      isolateLtr('/boot: 2.0 GiB ext4', rtl: true),
+      '\u2066/boot: 2.0 GiB ext4\u2069',
+    );
+    expect(
+      isolateLtr('تثبيت (512 MiB) على /dev/vda.', rtl: true),
+      'تثبيت \u2066(512 MiB)\u2069 على \u2066/dev/vda\u2069.',
+    );
   });
 }
