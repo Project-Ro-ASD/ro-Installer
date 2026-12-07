@@ -28,9 +28,21 @@ final class SystemsSummary {
   final bool anyUnreadable, showNone, showMenuVisible, showBitLocker;
 }
 
-SystemsSummary summarizeSystems(DetectedSystems scan, InstallerState state) {
-  final target = state.partitionMethod == 'full' ? state.selectedDisk : '';
-  final erased = erasedSystems(scan, state);
+/// [erasesTarget] overrides whether the selected disk is erased (the
+/// method question before a method is picked shows nothing as erased).
+SystemsSummary summarizeSystems(
+  DetectedSystems scan,
+  InstallerState state, {
+  bool? erasesTarget,
+}) {
+  final full = erasesTarget ?? state.partitionMethod == 'full';
+  final target = full ? state.selectedDisk : '';
+  final erased = erasesTarget == null
+      ? erasedSystems(scan, state)
+      : [
+          for (final system in scan.systems)
+            if (full && system.disk == state.selectedDisk) system,
+        ];
   final kept = [
     for (final system in scan.systems)
       if (!erased.contains(system)) system,

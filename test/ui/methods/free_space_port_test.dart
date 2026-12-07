@@ -231,17 +231,21 @@ void main() {
     final state = await show(tester, MethodClient());
     await tester.tap(primary);
     await tester.pumpAndSettle();
-    expect(state.selectedFreeSpacePlan!.selectedExtent.startSector, _firstGap);
+    // The larger gap (the last one) is offered first.
+    expect(state.selectedFreeSpacePlan!.selectedExtent.startSector, _lastGap);
     final ring = tester.widget<RoRing>(find.byType(RoRing));
     // Slices: efi, windows, free, windows, free.
     ring.onSegmentTap!(0);
     await tester.pump();
     expect(
       state.selectedFreeSpacePlan!.selectedExtent.startSector,
-      _firstGap,
+      _lastGap,
       reason: 'a partition selects nothing',
     );
-    ring.onSegmentTap!(4);
+    ring.onSegmentTap!(2);
+    await tester.pumpAndSettle();
+    expect(state.selectedFreeSpacePlan!.selectedExtent.startSector, _firstGap);
+    tester.widget<RoRing>(find.byType(RoRing)).onSegmentTap!(4);
     await tester.pumpAndSettle();
     expect(state.selectedFreeSpacePlan!.selectedExtent.startSector, _lastGap);
   });

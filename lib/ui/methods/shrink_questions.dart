@@ -78,7 +78,12 @@ LayoutSlice? _sliceOf(DiskLayout layout, int number) {
   return null;
 }
 
+/// The disk as the shrink scan read it (the rows come from that read); the
+/// cached layout only until there is one.
 DiskLayout? _layoutOf(DiskFlowController flow) {
+  final shrink = flow.shrinkFlow;
+  final snapshot = shrink.candidates == null ? null : shrink.snapshot;
+  if (snapshot != null) return DiskLayout.fromSnapshot(snapshot);
   final disk = flow.state.selectedDisk;
   final entry = disk.isEmpty ? null : flow.layoutOf(disk);
   return entry?.status == LayoutStatus.ready ? entry!.layout : null;

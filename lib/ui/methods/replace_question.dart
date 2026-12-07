@@ -268,9 +268,16 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
     final flow = widget.flow;
     final candidates = _replace.candidates;
     final selection = _selection;
+    // The disk as the scan read it (the rows come from that read); the
+    // cached layout only until there is one.
+    final snapshot = candidates == null ? null : _replace.snapshot;
     final disk = _state.selectedDisk;
     final entry = disk.isEmpty ? null : flow.layoutOf(disk);
-    final layout = entry?.status == LayoutStatus.ready ? entry!.layout : null;
+    final layout = snapshot != null
+        ? DiskLayout.fromSnapshot(snapshot)
+        : entry?.status == LayoutStatus.ready
+        ? entry!.layout
+        : null;
 
     LayoutSlice? chosenSlice;
     if (layout != null && selection != null) {

@@ -1,39 +1,72 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../state/installer_state.dart';
 import '../disk/disk_layout.dart';
 import '../format.dart';
+import '../rehber/rehber_scaffold.dart';
 import '../tokens.dart';
 
 /// The text of a ring's centre: a big [top] line over a small [bottom] one.
-Widget ringCenter(String top, String bottom) => SizedBox(
-  width: 420 * .6,
-  child: Column(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Text(
-          top,
-          style: const TextStyle(
-            fontFamily: 'Inter Display',
-            fontFamilyFallback: ['Inter'],
-            fontSize: 52,
-            fontWeight: FontWeight.w800,
-            color: RoColors.text,
+///
+/// The ring is built at 420 px and scaled into its slot, so the sizes are
+/// raised by the [RingScale] to draw the caption at 13 px or more on screen
+/// (the big line at 26 px or more), both inside the ring's hole. Should the
+/// scale be so small that the caption could not fit at 13 px, it is left out.
+Widget ringCenter(String top, String bottom) =>
+    _RingCenter(top: top, bottom: bottom);
+
+class _RingCenter extends StatelessWidget {
+  const _RingCenter({required this.top, required this.bottom});
+  final String top, bottom;
+
+  /// The widest text that fits the hole (inner radius 134) two caption
+  /// lines below the centre line.
+  static const double _width = 230;
+  static const double _maxCaption = 30;
+
+  @override
+  Widget build(BuildContext context) {
+    final scale = RingScale.of(context);
+    final caption = math.max(14.0, 13.5 / scale);
+    final big = math.min(60.0, math.max(52.0, 27 / scale));
+    return SizedBox(
+      width: _width,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              top,
+              style: TextStyle(
+                fontFamily: 'Inter Display',
+                fontFamilyFallback: const ['Inter'],
+                fontSize: big,
+                fontWeight: FontWeight.w800,
+                height: 1.1,
+                color: RoColors.text,
+              ),
+            ),
           ),
-        ),
+          if (caption <= _maxCaption)
+            Text(
+              bottom,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: caption,
+                height: 1.2,
+                color: RoColors.muted,
+              ),
+            ),
+        ],
       ),
-      FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Text(
-          bottom,
-          style: const TextStyle(fontSize: 14, color: RoColors.muted),
-        ),
-      ),
-    ],
-  ),
-);
+    );
+  }
+}
 
 /// What goes under a ring: its [children] at natural size, [width] wide,
 /// centred in the room the scaffold leaves. They are never scaled; should a

@@ -56,7 +56,8 @@ void main() {
       size: const Size(1600, 1100),
     );
     await openMethods(tester);
-    if (method != 'full') await pickMethod(tester, method);
+    // A disk with partitions offers no method until one is tapped.
+    await pickMethod(tester, method);
     return state;
   }
 

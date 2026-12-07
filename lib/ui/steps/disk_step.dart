@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 
+import '../../models/gpt_disk_snapshot.dart';
 import '../../services/disk_service.dart';
 import '../../services/helper_client.dart';
 import '../../state/installer_state.dart';
@@ -66,7 +68,8 @@ class _DiskStepState extends State<DiskStep> {
   @override
   void initState() {
     super.initState();
-    _state = Provider.of<InstallerState>(context, listen: false);
+    _state = Provider.of<InstallerState>(context, listen: false)
+      ..addListener(_onState);
     _flow = DiskFlowController(
       state: _state,
       helperClient: widget.helperClient,
@@ -78,6 +81,7 @@ class _DiskStepState extends State<DiskStep> {
 
   @override
   void dispose() {
+    _state.removeListener(_onState);
     _flow
       ..removeListener(_onFlow)
       ..dispose();
@@ -90,6 +94,45 @@ class _DiskStepState extends State<DiskStep> {
     if (disk.isNotEmpty) _flow.loadLayout(disk);
     setState(() {});
   }
+
+  /// Whether the open sub-question belongs to the method in the state.
+  bool get _methodMatches => switch (_question) {
+    DiskQuestion.disk || DiskQuestion.method => true,
+    DiskQuestion.freeSpace => _state.partitionMethod == 'free_space',
+    DiskQuestion.replacePartition => _state.partitionMethod == 'replace',
+    DiskQuestion.shrinkPartition ||
+    DiskQuestion.shrinkSize => _state.partitionMethod == 'shrink',
+    DiskQuestion.manual => _state.partitionMethod == 'manual',
+  };
+
+  /// The method changed under a sub-question (not by the user on the method
+  /// question): back to the method question, nothing picked, so a Devam
+  /// meant for the old method never confirms the new one.
+  void _onState() {
+    if (!mounted || _methodMatches) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _onState());
+      return;
+    }
+    _methodPicked = false;
+    _ask(DiskQuestion.method);
+  }
+
+  /// A sub-question's Devam, checked again when it runs: a button of a
+  /// question already left (its frame not yet rebuilt) does nothing.
+  VoidCallback? _subContinue(VoidCallback? run) {
+    if (run == null || !_methodMatches) return null;
+    final question = _question;
+    return () {
+      if (_question != question) return;
+      if (!_methodMatches) return _onState();
+      run();
+    };
+  }
+
+  /// The method shown picked on the method question.
+  String? get _shownMethod => _state.partitionMethod;
 
   double get _within => switch (_question) {
     DiskQuestion.disk => .25,
@@ -169,6 +212,9 @@ class _DiskStepState extends State<DiskStep> {
 
   Future<void> _continueFromMethod() async {
     if (_locked) return;
+    final shown = _shownMethod;
+    if (shown == null) return;
+    if (_state.partitionMethod != shown) _state.updatePartitionMethod(shown);
     setState(() {
       _error = null;
       _noFreePlans = false;
@@ -190,6 +236,18 @@ class _DiskStepState extends State<DiskStep> {
           } else if (plans.length == 1) {
             confirmNow = true;
           } else {
+            // The method question named the largest gap: it is the one
+            // offered first.
+            var largest = plans.first;
+            for (final plan in plans) {
+              if (_extentBytes(plan.selectedExtent) >
+                  _extentBytes(largest.selectedExtent)) {
+                largest = plan;
+              }
+            }
+            if (!identical(largest, _state.selectedFreeSpacePlan)) {
+              _flow.selectFreePlan(largest);
+            }
             _ask(DiskQuestion.freeSpace);
           }
           return null;
@@ -228,6 +286,8 @@ class _DiskStepState extends State<DiskStep> {
         }
     }
   }
+
+  static int _extentBytes(FreeSectorExtent e) => e.endSector - e.startSector;
 
   /// Runs a scan with Devam busy; its helper error stays on the question.
   Future<void> _scan(Future<HelperException?> Function() run) async {
@@ -316,12 +376,14 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
+        selected: _shownMethod,
         onPick: _pickMethod,
         onContinue:
             _flow.canLeaveDiskQuestion &&
                 !_flow.systemsLoading &&
                 _flow.systems != null &&
-                !_busy
+                !_busy &&
+                _shownMethod != null
             ? _continueFromMethod
             : null,
         onBack: _onBack,
@@ -334,7 +396,7 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _flow.canContinue ? _confirm : null,
+        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
         onBack: _onBack,
         busy: _working,
       ),
@@ -343,7 +405,7 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _flow.canContinue ? _confirm : null,
+        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
         onBack: _onBack,
         busy: _working,
       ),
@@ -352,7 +414,11 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: () => _ask(DiskQuestion.shrinkSize),
+        onContinue: () {
+          if (_question != DiskQuestion.shrinkPartition) return;
+          if (!_methodMatches) return _onState();
+          _ask(DiskQuestion.shrinkSize);
+        },
         onBack: _onBack,
         busy: _working,
       ),
@@ -361,7 +427,7 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _flow.canContinue ? _confirm : null,
+        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
         onBack: _onBack,
         busy: _working,
       ),
@@ -370,7 +436,7 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _flow.canContinue ? _confirm : null,
+        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
         onBack: _onBack,
         busy: _working,
         error: _error,

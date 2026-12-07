@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
@@ -240,4 +241,22 @@ void expectNaturalSize(WidgetTester tester, Finder text, String reason) {
   expect(matrix.getMaxScaleOnAxis(), closeTo(1.0, 1e-6), reason: reason);
   expect(matrix.getColumn(0).length, closeTo(1.0, 1e-6), reason: reason);
   expect(matrix.getColumn(1).length, closeTo(1.0, 1e-6), reason: reason);
+}
+
+/// The block under the ring (an `OverflowBox` that never scales) lies
+/// inside the room the scaffold gives it: nothing spills over.
+void expectUnderRingInside(WidgetTester tester) {
+  final box = find.descendant(
+    of: find.byKey(const ValueKey('rehber-ring')),
+    matching: find.byType(OverflowBox),
+  );
+  expect(box, findsOneWidget, reason: 'one block under the ring');
+  final outer = tester.renderObject<RenderBox>(box);
+  final child = (outer as RenderObjectWithChildMixin<RenderBox>).child!;
+  final room = outer.localToGlobal(Offset.zero) & outer.size;
+  final block = child.localToGlobal(Offset.zero) & child.size;
+  expect(block.top, greaterThanOrEqualTo(room.top - 0.5), reason: 'top');
+  expect(block.bottom, lessThanOrEqualTo(room.bottom + 0.5), reason: 'bottom');
+  expect(block.left, greaterThanOrEqualTo(room.left - 0.5), reason: 'left');
+  expect(block.right, lessThanOrEqualTo(room.right + 0.5), reason: 'right');
 }

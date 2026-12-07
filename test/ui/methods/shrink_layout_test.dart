@@ -46,6 +46,7 @@ void main() {
             ),
           );
           expect(scrollable.position.maxScrollExtent, 0);
+          expectUnderRingInside(tester);
           final view = Offset.zero & const Size(1280, 720);
           for (final key in [
             'shrink-preset-min',
@@ -120,6 +121,7 @@ void main() {
           ),
         );
         expect(scrollable.position.maxScrollExtent, 0);
+        expectUnderRingInside(tester);
         for (final key in const ['shrink-backup-check', 'rehber-primary']) {
           final rect = tester.getRect(find.byKey(ValueKey(key)));
           expect(view.expandToInclude(rect), view, reason: key);
@@ -169,6 +171,7 @@ void main() {
           ),
         );
         expect(scrollable.position.maxScrollExtent, 0);
+        expectUnderRingInside(tester);
         expect(view.expandToInclude(tester.getRect(primary)), view);
         expect(tester.takeException(), isNull);
       }, skip: !realFontsInstalled);

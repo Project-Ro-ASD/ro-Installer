@@ -45,6 +45,7 @@ void main() {
           ),
         );
         expect(scrollable.position.maxScrollExtent, 0);
+        expectUnderRingInside(tester);
         final view = Offset.zero & const Size(1280, 720);
         for (final key in const ['method-manual', 'rehber-primary']) {
           final rect = tester.getRect(find.byKey(ValueKey(key)));
@@ -82,6 +83,7 @@ void main() {
           chrome: chrome,
         );
         await openMethods(tester);
+        await pickMethod(tester, 'full');
         expect(tester.takeException(), isNull);
         final scrollable = tester.state<ScrollableState>(
           find.descendant(
@@ -90,6 +92,7 @@ void main() {
           ),
         );
         expect(scrollable.position.maxScrollExtent, 0);
+        expectUnderRingInside(tester);
         expect(
           find.text(state.t('systems_more', {'count': '3'})),
           findsOneWidget,

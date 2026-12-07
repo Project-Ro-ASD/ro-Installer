@@ -298,7 +298,10 @@ void main() {
     state.updatePartitionMethod('replace');
     await tester.pumpAndSettle();
     expect(state.selectedReplacePlan, isNull);
-    expect(nextEnabled(tester, state), isFalse);
+    // The method changed under the question: it went back to the method
+    // question, whose Devam scans again.
+    expect(find.byKey(const ValueKey('disk-method')), findsOneWidget);
+    expect(find.byKey(const ValueKey('replace-row-2')), findsNothing);
   });
 
   testWidgets(

@@ -9,8 +9,20 @@ import '../tokens.dart';
 /// What is on the machine, in the Rehber style: muted lines without a panel
 /// and a "Yeniden tara" button.
 class SystemsBlock extends StatelessWidget {
-  const SystemsBlock({super.key, required this.flow});
+  const SystemsBlock({
+    super.key,
+    required this.flow,
+    required this.method,
+    this.busy = false,
+  });
   final DiskFlowController flow;
+
+  /// The method shown picked, or null: nothing is said to be erased or kept
+  /// then, the systems are only listed.
+  final String? method;
+
+  /// A Devam scan or validation runs: no rescan under it.
+  final bool busy;
 
   static const _muted = TextStyle(
     fontSize: 13,
@@ -25,12 +37,12 @@ class SystemsBlock extends StatelessWidget {
   /// line. The approval dialog lists every erased system.
   static List<Widget> _group(
     InstallerState state,
-    String header,
+    String? header,
     List<DetectedSystem> systems,
     TextStyle style, {
     TextStyle? headerStyle,
   }) => [
-    Text(state.t(header), style: headerStyle ?? style),
+    if (header != null) Text(state.t(header), style: headerStyle ?? style),
     for (final system in systems.take(_maxListed))
       Text(
         system.label,
@@ -51,7 +63,11 @@ class SystemsBlock extends StatelessWidget {
     final scan = flow.systems;
     final children = <Widget>[];
     if (scan != null) {
-      final summary = summarizeSystems(scan, state);
+      final summary = summarizeSystems(
+        scan,
+        state,
+        erasesTarget: method == 'full',
+      );
       if (summary.erased.isNotEmpty) {
         children
           ..addAll(
@@ -73,7 +89,7 @@ class SystemsBlock extends StatelessWidget {
           ..addAll(
             _group(
               state,
-              'systems_kept',
+              method == null ? null : 'systems_kept',
               summary.kept,
               const TextStyle(fontSize: 13, height: 1.35, color: RoColors.text),
               headerStyle: _muted,
@@ -97,7 +113,12 @@ class SystemsBlock extends StatelessWidget {
           ..add(Text(state.t('systems_bitlocker_note'), style: _muted));
       }
     } else if (flow.systemsFailed) {
-      children.add(Text(state.t('systems_probe_failed'), style: _muted));
+      children.add(
+        Text(
+          state.t('systems_probe_failed'),
+          style: _muted.copyWith(color: RoColors.warn),
+        ),
+      );
     } else {
       children.add(
         const SizedBox(
@@ -123,7 +144,7 @@ class SystemsBlock extends StatelessWidget {
               ),
             ),
             TextButton.icon(
-              onPressed: flow.systemsLoading || flow.isConfirming
+              onPressed: flow.systemsLoading || flow.isConfirming || busy
                   ? null
                   : flow.probeSystems,
               icon: const Icon(Icons.refresh_rounded, size: 16),

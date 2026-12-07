@@ -44,6 +44,7 @@ void main() {
       expect(state.selectedDisk, '/dev/vda');
       expect(client.probePaths, isEmpty);
       await openMethods(tester);
+      await pickMethod(tester, 'full');
       expect(client.probePaths, isEmpty);
       await tester.tap(primary);
       await tester.pumpAndSettle();
@@ -81,6 +82,7 @@ void main() {
       size: const Size(1600, 1000),
     );
     await openMethods(tester);
+    await pickMethod(tester, 'full');
     await tester.tap(primary);
     await tester.pumpAndSettle();
     state.updateDiskParams('/dev/vdb', 'btrfs', 'full');
@@ -146,6 +148,7 @@ void main() {
     final client = MethodClient()..probeAnswer = Completer();
     final state = await pumpDiskStep(tester, helper: client);
     await openMethods(tester);
+    await pickMethod(tester, 'full');
     await tester.tap(primary);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));

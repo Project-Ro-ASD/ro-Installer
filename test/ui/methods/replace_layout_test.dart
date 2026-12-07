@@ -39,6 +39,7 @@ void main() {
           ),
         );
         expect(scrollable.position.maxScrollExtent, 0);
+        expectUnderRingInside(tester);
         final view = Offset.zero & const Size(1280, 720);
         for (final key in const ['replace-confirm-check', 'rehber-primary']) {
           final rect = tester.getRect(find.byKey(ValueKey(key)));
@@ -122,6 +123,7 @@ void main() {
             ),
           );
           expect(scrollable.position.maxScrollExtent, 0);
+          expectUnderRingInside(tester);
           for (final key in const ['replace-confirm-check', 'rehber-primary']) {
             final rect = tester.getRect(find.byKey(ValueKey(key)));
             expect(view.expandToInclude(rect), view, reason: key);
@@ -140,6 +142,7 @@ void main() {
           expect(tester.getRect(why).height, greaterThanOrEqualTo(13));
           expectNaturalSize(tester, why, 'ring-why');
           expect(scrollable.position.maxScrollExtent, 0);
+          expectUnderRingInside(tester);
           expect(tester.takeException(), isNull);
         }, skip: !realFontsInstalled);
       }

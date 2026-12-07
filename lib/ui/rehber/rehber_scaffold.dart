@@ -41,6 +41,21 @@ class RehberDensity extends InheritedWidget {
   bool updateShouldNotify(RehberDensity old) => compact != old.compact;
 }
 
+/// How much the scaffold scales the ring (built at 420 px) on screen. The
+/// ring's centre reads it to keep its text readable.
+class RingScale extends InheritedWidget {
+  const RingScale({super.key, required this.scale, required super.child});
+
+  final double scale;
+
+  /// The scale of the nearest scaffold's ring (1 without one).
+  static double of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<RingScale>()?.scale ?? 1;
+
+  @override
+  bool updateShouldNotify(RingScale old) => scale != old.scale;
+}
+
 /// "Question on the left, big ring on the right, fixed action bar below".
 ///
 /// [ring] is scaled to the ring region with a `FittedBox` inside a
@@ -149,6 +164,15 @@ class RehberScaffold extends StatelessWidget {
         final diameter = math
             .min(c.maxWidth * .85, c.maxHeight - underRingHeight)
             .clamp(200.0, 420.0);
+        final underWidth = underRingWidth ?? math.max(diameter, 200);
+        // The outer FittedBox shrinks the column further if it is too big.
+        final outer = math.min(
+          1.0,
+          math.min(
+            c.maxWidth / math.max(diameter, underWidth),
+            c.maxHeight / (diameter + underRingHeight),
+          ),
+        );
         return Center(
           child: FittedBox(
             fit: BoxFit.scaleDown,
@@ -158,12 +182,15 @@ class RehberScaffold extends StatelessWidget {
                 SizedBox.square(
                   dimension: diameter,
                   child: FittedBox(
-                    child: SizedBox.square(dimension: 420, child: ring),
+                    child: RingScale(
+                      scale: diameter / 420 * outer,
+                      child: SizedBox.square(dimension: 420, child: ring),
+                    ),
                   ),
                 ),
                 SizedBox(
                   height: underRingHeight,
-                  width: underRingWidth ?? math.max(diameter, 200),
+                  width: underWidth,
                   child: Center(child: underRing),
                 ),
               ],

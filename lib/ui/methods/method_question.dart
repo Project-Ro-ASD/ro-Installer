@@ -23,6 +23,7 @@ class MethodQuestionView extends StatelessWidget {
     required this.flow,
     required this.state,
     required this.answers,
+    required this.selected,
     required this.onPick,
     required this.onContinue,
     required this.onBack,
@@ -34,6 +35,10 @@ class MethodQuestionView extends StatelessWidget {
   final DiskFlowController flow;
   final InstallerState state;
   final List<RehberAnswer> answers;
+
+  /// The method shown picked, or null: none is until the user taps one,
+  /// unless the disk is known to be empty.
+  final String? selected;
   final ValueChanged<String> onPick;
 
   /// Null while Devam is not possible.
@@ -113,7 +118,7 @@ class MethodQuestionView extends StatelessWidget {
                 title: _title(m),
                 subtitle: _sub(m, layout).isEmpty ? null : _sub(m, layout),
                 subtitleMaxLines: 2,
-                selected: state.partitionMethod == m,
+                selected: selected == m,
                 onTap: !enabled || (m == 'free_space' && noFree)
                     ? null
                     : () => onPick(m),
@@ -143,7 +148,7 @@ class MethodQuestionView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final layout = _layout;
-    final method = state.partitionMethod;
+    final method = selected;
     final marks = <LayoutMark>[];
     LayoutSlice? free;
     if (layout != null && layout.slices.isNotEmpty) {
@@ -208,11 +213,11 @@ class MethodQuestionView extends StatelessWidget {
     // The systems list sits under the ring, below the legend, at its natural
     // size (it names what is erased).
     final legend = under;
-    under = Column(
-      mainAxisSize: MainAxisSize.min,
+    under = underRingBlock(
+      width: 440,
       children: [
         if (legend != null) ...[legend, const SizedBox(height: 8)],
-        SystemsBlock(flow: flow),
+        SystemsBlock(flow: flow, method: method, busy: busy),
       ],
     );
 

@@ -277,54 +277,51 @@ class _ManualQuestionViewState extends State<ManualQuestionView> {
     final why = _why;
     // Natural size, no outer scaling: the warnings name what is erased or
     // reused. Only the legend fits itself to the ring's width.
-    final under = SizedBox(
+    final under = underRingBlock(
       width: 440,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (legend.isNotEmpty) ...[
-            LayoutLegend(entries: legend),
-            const SizedBox(height: 4),
-          ],
-          TextButton.icon(
-            key: const ValueKey('manual-guide-button'),
-            onPressed: _openGuide,
-            icon: const Icon(Icons.help_outline_rounded, size: 18),
-            label: Text(_state.t('manual_guide_open')),
-            style: TextButton.styleFrom(
-              foregroundColor: RoColors.accentSoft,
-              visualDensity: VisualDensity.compact,
-            ),
-          ),
-          if (manual.snapshot != null) ...[
-            if (manual.invalid)
-              _text(
-                _state.t('manual_invalid'),
-                key: const ValueKey('manual-invalid'),
-                color: RoColors.danger,
-              ),
-            for (final key in warnings)
-              _text(_state.t(key), color: RoColors.warn),
-            if (why != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: _text(
-                  why,
-                  key: const ValueKey('ring-why'),
-                  color: RoColors.warn,
-                ),
-              )
-            else
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: _text(
-                  _state.t('ring_hint_tap'),
-                  key: const ValueKey('ring-hint'),
-                ),
-              ),
-          ],
+      children: [
+        if (legend.isNotEmpty) ...[
+          LayoutLegend(entries: legend),
+          const SizedBox(height: 4),
         ],
-      ),
+        TextButton.icon(
+          key: const ValueKey('manual-guide-button'),
+          onPressed: _openGuide,
+          icon: const Icon(Icons.help_outline_rounded, size: 18),
+          label: Text(_state.t('manual_guide_open')),
+          style: TextButton.styleFrom(
+            foregroundColor: RoColors.accentSoft,
+            visualDensity: VisualDensity.compact,
+          ),
+        ),
+        if (manual.snapshot != null) ...[
+          if (manual.invalid)
+            _text(
+              _state.t('manual_invalid'),
+              key: const ValueKey('manual-invalid'),
+              color: RoColors.danger,
+            ),
+          for (final key in warnings)
+            _text(_state.t(key), color: RoColors.warn),
+          if (why != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: _text(
+                why,
+                key: const ValueKey('ring-why'),
+                color: RoColors.warn,
+              ),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: _text(
+                _state.t('ring_hint_tap'),
+                key: const ValueKey('ring-hint'),
+              ),
+            ),
+        ],
+      ],
     );
 
     return RehberScaffold(

@@ -911,6 +911,7 @@ void main() {
         }
         final scrollable = leftScroll(tester);
         expect(scrollable.position.maxScrollExtent, 0);
+        expectUnderRingInside(tester);
         // The guide itself, in its dialog.
         await openGuide(tester);
         for (final key in guideKeys) {
@@ -1130,6 +1131,7 @@ void main() {
       }
       final scrollable = leftScroll(tester);
       expect(scrollable.position.maxScrollExtent, 0);
+      expectUnderRingInside(tester);
     }, skip: !realFontsInstalled);
   }
 
@@ -1188,6 +1190,7 @@ void main() {
           }
           expect(tester.takeException(), isNull);
           expect(leftScroll(tester).position.maxScrollExtent, 0);
+          expectUnderRingInside(tester);
           expect(view.expandToInclude(tester.getRect(primary)), view);
           // The guide button opens the dialog; Esc closes it.
           await openGuide(tester);
