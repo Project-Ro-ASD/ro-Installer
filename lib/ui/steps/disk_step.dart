@@ -145,17 +145,15 @@ class _DiskStepState extends State<DiskStep> {
   }
 
   Future<void> _confirm() async {
-    final result = await _flow.confirm(
-      (r) async {
-        if (!mounted) return false;
-        setState(() => _dialogOpen = true);
-        try {
-          return await showApprovalDialog(context, _state, r);
-        } finally {
-          if (mounted) setState(() => _dialogOpen = false);
-        }
-      },
-    );
+    final result = await _flow.confirm((r) async {
+      if (!mounted) return false;
+      setState(() => _dialogOpen = true);
+      try {
+        return await showApprovalDialog(context, _state, r);
+      } finally {
+        if (mounted) setState(() => _dialogOpen = false);
+      }
+    });
     if (!mounted) return;
     reportConfirmResult(context, _state, result);
   }
@@ -174,6 +172,9 @@ class _DiskStepState extends State<DiskStep> {
         await _scan(() async {
           final error = await _flow.scanFreeSpace();
           if (error != null || !mounted) return error;
+          // A scan that was dropped (the disk or method changed meanwhile)
+          // or skipped left nothing to say: only a landed one is acted on.
+          if (_flow.freeRevision != _state.diskSelectionRevision) return null;
           final plans = _flow.freePlans;
           if (plans.isEmpty) {
             setState(() => _noFreePlans = true);

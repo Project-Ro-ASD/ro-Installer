@@ -214,7 +214,10 @@ void main() {
     tester,
   ) async {
     final client = MethodClient(
-      systems: [const HelperException('HELPER_FAILED'), scanOf([], fingerprint: 'bb')],
+      systems: [
+        const HelperException('HELPER_FAILED'),
+        scanOf([], fingerprint: 'bb'),
+      ],
     );
     final state = await show(tester, client);
     expect(find.text(state.t('systems_probe_failed')), findsOneWidget);

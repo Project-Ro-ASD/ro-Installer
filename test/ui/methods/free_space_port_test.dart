@@ -86,6 +86,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(state.selectedFreeSpacePlan, isNull);
     expect(state.confirmedFreeSpacePlan, isNull);
+    expect(find.text(state.t('disk_free_space_empty')), findsNothing);
+    expect(find.byKey(const ValueKey('method-free_space')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     state.dispose();
   });
@@ -187,9 +189,7 @@ void main() {
     },
   );
 
-  testWidgets('the method question names the largest free gap', (
-    tester,
-  ) async {
+  testWidgets('the method question names the largest free gap', (tester) async {
     final state = await show(tester, MethodClient());
     const bytes = (536870878 - _lastGap + 1) * 512;
     expect(
@@ -201,7 +201,8 @@ void main() {
   testWidgets('a scan that finds no usable gap says so and stays', (
     tester,
   ) async {
-    final probe = MethodClient()..freeQueue.add(GptDiskSnapshot.fromJson(snapshotJson()));
+    final probe = MethodClient()
+      ..freeQueue.add(GptDiskSnapshot.fromJson(snapshotJson()));
     final state = await show(tester, probe);
     probe.freeValue = fullSnapshot();
     await tester.tap(primary);
@@ -230,10 +231,7 @@ void main() {
     final state = await show(tester, MethodClient());
     await tester.tap(primary);
     await tester.pumpAndSettle();
-    expect(
-      state.selectedFreeSpacePlan!.selectedExtent.startSector,
-      _firstGap,
-    );
+    expect(state.selectedFreeSpacePlan!.selectedExtent.startSector, _firstGap);
     final ring = tester.widget<RoRing>(find.byType(RoRing));
     // Slices: efi, windows, free, windows, free.
     ring.onSegmentTap!(0);
@@ -245,9 +243,39 @@ void main() {
     );
     ring.onSegmentTap!(4);
     await tester.pumpAndSettle();
-    expect(
-      state.selectedFreeSpacePlan!.selectedExtent.startSector,
-      _lastGap,
-    );
+    expect(state.selectedFreeSpacePlan!.selectedExtent.startSector, _lastGap);
+  });
+
+  group('exactly one free gap goes straight to the approval', () {
+    testWidgets('approving confirms the plan and moves on', (tester) async {
+      final probe = MethodClient()..freeValue = oneGapSnapshot();
+      final state = await show(tester, probe);
+      await tester.tap(primary);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('512 MiB FAT32'), findsOneWidget);
+      expect(find.byKey(const ValueKey('free-$_firstGap')), findsNothing);
+      expect(state.confirmedFreeSpacePlan, isNull);
+      await tester.tap(find.text(state.t('disk_free_space_confirm_action')));
+      await tester.pumpAndSettle();
+      expect(state.confirmedFreeSpacePlan, isNotNull);
+      expect(state.confirmedFreeSpacePlan, same(state.selectedFreeSpacePlan));
+      expect(state.currentStep, 2);
+    });
+
+    testWidgets('declining leaves nothing confirmed on the method question', (
+      tester,
+    ) async {
+      final probe = MethodClient()..freeValue = oneGapSnapshot();
+      final state = await show(tester, probe);
+      await tester.tap(primary);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('512 MiB FAT32'), findsOneWidget);
+      await tester.tap(find.text(state.t('cancel')));
+      await tester.pumpAndSettle();
+      expect(state.confirmedFreeSpacePlan, isNull);
+      expect(state.confirmedDevice, isNull);
+      expect(state.currentStep, 1);
+      expect(find.byKey(const ValueKey('method-free_space')), findsOneWidget);
+    });
   });
 }

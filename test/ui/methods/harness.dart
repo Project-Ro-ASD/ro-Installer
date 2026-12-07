@@ -34,6 +34,13 @@ GptDiskSnapshot fullSnapshot() {
   return GptDiskSnapshot.fromJson(json);
 }
 
+/// The fixture disk with exactly one free gap (partition 7 removed).
+GptDiskSnapshot oneGapSnapshot() {
+  final json = snapshotJson();
+  (json['partitions'] as List).removeLast();
+  return GptDiskSnapshot.fromJson(json);
+}
+
 const _noSystemsFingerprint = 'aa';
 
 String fp(String pair) => pair * 32;
@@ -94,9 +101,10 @@ class MethodClient extends HelperClient {
 
   @override
   Future<DetectedSystems> probeSystems() {
-    final next = systemResults[systemsCalls < systemResults.length
-        ? systemsCalls
-        : systemResults.length - 1];
+    final next =
+        systemResults[systemsCalls < systemResults.length
+            ? systemsCalls
+            : systemResults.length - 1];
     systemsCalls++;
     if (next is HelperException) return Future.error(next);
     return Future.value(next as DetectedSystems);
@@ -150,6 +158,7 @@ Future<InstallerState> pumpDiskStep(
   Size size = const Size(1280, 800),
   Locale? locale,
   void Function(InstallerState state)? prepare,
+  double chrome = 0,
 }) async {
   _catalog ??= await t.runAsync(InstallerTranslationCatalog.loadBundled);
   if (disks == null) {
@@ -182,7 +191,15 @@ Future<InstallerState> pumpDiskStep(
         home: Directionality(
           textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
           child: Scaffold(
-            body: DiskStep(diskService: disks, helperClient: helper),
+            // `chrome` stands in for the shell's header and progress bar.
+            body: Column(
+              children: [
+                SizedBox(height: chrome),
+                Expanded(
+                  child: DiskStep(diskService: disks, helperClient: helper),
+                ),
+              ],
+            ),
           ),
         ),
       ),

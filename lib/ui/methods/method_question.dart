@@ -106,11 +106,7 @@ class MethodQuestionView extends StatelessWidget {
             for (final m in _methods)
               RehberOption(
                 key: ValueKey('method-$m'),
-                leading: Icon(
-                  _icons[m],
-                  size: 24,
-                  color: RoColors.accentSoft,
-                ),
+                leading: Icon(_icons[m], size: 24, color: RoColors.accentSoft),
                 title: _title(m),
                 subtitle: _sub(m, layout).isEmpty ? null : _sub(m, layout),
                 selected: state.partitionMethod == m,
@@ -131,8 +127,6 @@ class MethodQuestionView extends StatelessWidget {
           ),
         if (error != null)
           _line(helperErrorText(state, error!), RoColors.danger),
-        const SizedBox(height: 16),
-        SystemsBlock(flow: flow),
       ],
     );
   }
@@ -207,6 +201,22 @@ class MethodQuestionView extends StatelessWidget {
             ];
       under = LayoutLegend(entries: entries);
     }
+    // The systems list sits under the ring, below the legend.
+    final legend = under;
+    // Scaled down rather than clipped when a long list does not fit.
+    under = FittedBox(
+      fit: BoxFit.scaleDown,
+      child: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (legend != null) ...[legend, const SizedBox(height: 10)],
+            SystemsBlock(flow: flow),
+          ],
+        ),
+      ),
+    );
 
     return RehberScaffold(
       answers: answers,
@@ -215,6 +225,9 @@ class MethodQuestionView extends StatelessWidget {
       body: _body(layout),
       ring: ring,
       underRing: under,
+      underRingHeight: 250,
+      underRingWidth: 440,
+      compactBelow: 700,
       backLabel: state.t('rehber_back'),
       onBack: onBack,
       primaryLabel: state.t('rehber_continue'),

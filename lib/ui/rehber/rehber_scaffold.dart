@@ -60,6 +60,9 @@ class RehberScaffold extends StatelessWidget {
     required this.onPrimary,
     this.primaryBusy = false,
     this.primaryIcon = Icons.arrow_forward_rounded,
+    this.underRingHeight = _underRingHeight,
+    this.underRingWidth,
+    this.compactBelow = _compactBelow,
   });
 
   final List<RehberAnswer> answers;
@@ -74,6 +77,14 @@ class RehberScaffold extends StatelessWidget {
   final VoidCallback? onPrimary;
   final bool primaryBusy;
   final IconData primaryIcon;
+
+  /// Height of the area under the ring (the ring shrinks to leave it), and
+  /// its width (null: the ring's diameter, at least 200).
+  final double underRingHeight;
+  final double? underRingWidth;
+
+  /// The left region switches to the compact density below this height.
+  final double compactBelow;
 
   @override
   Widget build(BuildContext context) {
@@ -136,7 +147,7 @@ class RehberScaffold extends StatelessWidget {
     final right = LayoutBuilder(
       builder: (context, c) {
         final diameter = math
-            .min(c.maxWidth * .85, c.maxHeight - _underRingHeight)
+            .min(c.maxWidth * .85, c.maxHeight - underRingHeight)
             .clamp(200.0, 420.0);
         return Center(
           child: FittedBox(
@@ -151,8 +162,8 @@ class RehberScaffold extends StatelessWidget {
                   ),
                 ),
                 SizedBox(
-                  height: _underRingHeight,
-                  width: math.max(diameter, 200),
+                  height: underRingHeight,
+                  width: underRingWidth ?? math.max(diameter, 200),
                   child: Center(child: underRing),
                 ),
               ],
@@ -232,7 +243,7 @@ class RehberScaffold extends StatelessWidget {
                       flex: 5,
                       child: LayoutBuilder(
                         builder: (context, c) {
-                          final compact = c.maxHeight < _compactBelow;
+                          final compact = c.maxHeight < compactBelow;
                           return RehberDensity(
                             compact: compact,
                             child: KeyedSubtree(

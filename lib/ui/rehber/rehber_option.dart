@@ -73,7 +73,7 @@ class _RehberOptionState extends State<RehberOption> {
       duration: duration,
       padding: EdgeInsets.symmetric(
         horizontal: 16,
-        vertical: RehberDensity.compactOf(context) ? 9 : 14,
+        vertical: RehberDensity.compactOf(context) ? 7 : 14,
       ),
       decoration: BoxDecoration(
         color: background,
