@@ -432,4 +432,198 @@ class SystemsBindingTests(unittest.TestCase):
         response={'protocolVersion':2,'operation':'probe-systems','ok':True,**self.probe(system),'type':'result'}
         self.assertLessEqual(len(json.dumps(response,separators=(',',':')))+1,helper.MAX_MESSAGE_BYTES)
 
+
+READY=legacy.BackendBridgeTests.ready
+FAILED='print(json.dumps({"protocolVersion":1,"type":"result","ok":False,"code":"INSTALL_FAILED"}),flush=True)\n'
+STAGE3='print(json.dumps({"protocolVersion":1,"type":"progress","stage":3,"progress":0.3,"messageKey":"install_stage_formatting"}),flush=True)\n'
+def tail_frame(tool='mkfs.btrfs',stage=3,lines=('ERROR: device busy',),**extra):
+    return {'protocolVersion':1,'type':'failure-tail','tool':tool,'stage':stage,'lines':list(lines),**extra}
+def emit_line(frame):return 'print('+repr(json.dumps(frame))+',flush=True)\n'
+def detail(untouched,tool=None,stage=None,lines=()):
+    return {'protocolVersion':1,'type':'failure-detail','untouched':untouched,'tool':tool,'stage':stage,'lines':list(lines)}
+
+
+class FailureDetailTests(legacy.ErrorAssertions,unittest.TestCase):
+    """Task 6: opt-in failure tail relayed as one failure-detail frame."""
+    error=V2Tests.error;report=V2Tests.report;frame=V2Tests.frame
+    def run_tail(self,body,flag=True,events=None,copy_progress=False):
+        data={**V2}
+        if flag:data['includeFailureTail']=True
+        if copy_progress:data['includeCopyProgress']=True
+        request=helper.parse_request(json.dumps(data).encode(),version=2)
+        system=legacy.FakeSystem();confirmed=helper.validate_device(system,request.disk)
+        with tempfile.TemporaryDirectory(prefix='p4-06-') as td:
+            path=Path(td)/'engine.py';path.write_text(legacy.BackendBridgeTests.prefix+'import os\n'+body)
+            with mock.patch.object(helper,'BACKEND_ARGV',(sys.executable,'-I',str(path))):
+                return helper.run_backend(request,confirmed,system,emit=(events.append if events is not None else lambda _:None))
+    def details(self,events):return [e for e in events if e['type']=='failure-detail']
+
+    def test_opt_in_is_v2_install_only_and_strictly_true(self):
+        self.assertTrue(helper.parse_request(json.dumps({**V2,'includeFailureTail':True}).encode(),2).include_failure_tail)
+        self.assertFalse(helper.parse_request(json.dumps(V2).encode(),2).include_failure_tail)
+        for value in [False,None,1,'true',{},[]]:
+            self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**V2,'includeFailureTail':value}).encode(),version=2)
+        self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**legacy.install_request(),'includeFailureTail':True}).encode(),version=1)
+        for op in ['audit-live','probe-disk','probe-systems']:
+            data={'protocolVersion':2,'operation':op,'includeFailureTail':True}
+            if op=='probe-disk':data['disk']='/dev/vda'
+            self.error('INVALID_REQUEST',helper.parse_request,json.dumps(data).encode(),version=2)
+
+    def test_child_env_carries_the_flag_only_when_opted_in(self):
+        for flag in [True,False]:
+            with self.subTest(flag=flag):
+                body='assert os.environ.get("RO_INSTALLER_FAILURE_TAIL")=='+repr('1' if flag else None)+'\nassert os.environ.get("RO_INSTALLER_SESSION_REPORT")=="2"\n'
+                self.assertEqual(self.run_tail(body+READY+legacy.BackendBridgeTests.success,flag=flag),{'installed':True})
+
+    def test_backend_failure_tail_validation_is_strict_and_opt_in(self):
+        frame=tail_frame()
+        self.assertEqual(helper.backend_message(json.dumps(frame).encode(),allow_report=True,allow_tail=True),frame)
+        self.assertEqual(helper.backend_message(json.dumps(tail_frame(tool='tool',stage=None,lines=[])).encode(),allow_tail=True)['stage'],None)
+        self.error('BACKEND_ERROR',helper.backend_message,json.dumps(frame).encode(),allow_report=True)
+        bad=[{'tool':None},{'tool':''},{'tool':'a'*65},{'tool':'mkfs btrfs'},{'tool':'../sh'},{'tool':1},
+             {'stage':10},{'stage':-1},{'stage':True},{'stage':3.0},{'stage':'3'},
+             {'lines':None},{'lines':'x'},{'lines':['x']*21},{'lines':['x'*201]},{'lines':[1]},{'lines':[None]},{'extra':1}]
+        for change in bad:
+            with self.subTest(change=change):
+                self.error('BACKEND_ERROR',helper.backend_message,json.dumps({**frame,**change}).encode(),allow_tail=True)
+        for missing in ['tool','stage','lines']:
+            self.error('BACKEND_ERROR',helper.backend_message,json.dumps({k:v for k,v in frame.items() if k!=missing}).encode(),allow_tail=True)
+        self.error('BACKEND_ERROR',helper.backend_message,json.dumps({**frame,'protocolVersion':2}).encode(),allow_tail=True)
+
+    def test_no_flag_never_yields_failure_detail_even_on_failure(self):
+        for body in [READY+STAGE3+FAILED+self.frame(self.report()),'sys.exit(1)\n',READY+'sys.exit(3)\n']:
+            with self.subTest(body=body[-60:]):
+                events=[]
+                with self.assertRaises(helper.HelperError):self.run_tail(body,flag=False,events=events)
+                self.assertEqual(self.details(events),[])
+        # An unrequested failure-tail from the backend is a protocol error.
+        events=[];self.error('BACKEND_ERROR',self.run_tail,READY+FAILED+emit_line(tail_frame())+self.frame(self.report()),flag=False,events=events)
+        self.assertEqual(self.details(events),[])
+
+    def test_failure_after_gate_relays_tail_before_session_report(self):
+        events=[]
+        body=READY+STAGE3+FAILED+emit_line(tail_frame(lines=['wipe 0f3c8a2e-9b1d-4c7e-a5f6-1234567890ab','password=hunter2','ERROR: device busy']))+self.frame(self.report())
+        self.error('INSTALL_FAILED',self.run_tail,body,events=events)
+        self.assertEqual([e['type'] for e in events],['progress','failure-detail','session-report'])
+        self.assertEqual(events[1],detail(False,'mkfs.btrfs',3,['wipe <uuid>','password=<redacted>','ERROR: device busy']))
+
+    def test_failure_after_gate_without_tail_is_not_untouched(self):
+        for body in [READY+STAGE3+FAILED+self.frame(self.report()),READY+'sys.exit(5)\n',READY+'print("{",flush=True)\n']:
+            with self.subTest(body=body[-50:]):
+                events=[]
+                with self.assertRaises(helper.HelperError):self.run_tail(body,events=events)
+                self.assertEqual(self.details(events),[detail(False)])
+                self.assertEqual(events[-1]['type'],'session-report')
+
+    def test_failure_before_gate_is_untouched(self):
+        events=[];body=emit_line(tail_frame(tool='lsblk',stage=1,lines=['lsblk: bad']))+'sys.exit(1)\n'
+        self.error('BACKEND_ERROR',self.run_tail,body,events=events)
+        self.assertEqual(self.details(events),[detail(True,'lsblk',1,['lsblk: bad'])])
+        self.assertEqual([e['type'] for e in events],['failure-detail','session-report'])
+        # A protocol error before the gate stops the backend at once.
+        events=[];self.error('BACKEND_ERROR',self.run_tail,'print("nope",flush=True)\nimport time\ntime.sleep(30)\n',events=events)
+        self.assertEqual(self.details(events),[detail(True)])
+
+    def test_success_emits_no_failure_detail(self):
+        events=[];report=self.report()
+        body=READY+STAGE3+legacy.BackendBridgeTests.success+self.frame(report)
+        self.assertEqual(self.run_tail(body,events=events),{'installed':True})
+        self.assertEqual(self.details(events),[])
+
+    def test_duplicate_late_and_oversize_tails_are_backend_errors(self):
+        tail=emit_line(tail_frame());report=self.frame(self.report())
+        for body in [READY+FAILED+tail+tail+report,READY+FAILED+report+tail,
+                     READY+FAILED+emit_line(tail_frame(lines=['x'*201]))+report,
+                     READY+FAILED+emit_line(tail_frame(lines=['x']*21))+report]:
+            with self.subTest(body=body[-80:]):
+                events=[]
+                self.error('BACKEND_ERROR',self.run_tail,body,events=events)
+                self.assertEqual(len(self.details(events)),1)
+                self.assertFalse(self.details(events)[0]['untouched'])
+
+    def test_relayed_frame_stays_under_the_public_line_limit(self):
+        lines=['password '+'\U0001F600'*150]*20
+        frame=tail_frame(lines=[l[:200] for l in lines])
+        while len(json.dumps(frame))>7000:frame['lines']=frame['lines'][1:]
+        events=[];self.error('INSTALL_FAILED',self.run_tail,READY+FAILED+emit_line(frame),events=events)
+        relayed=self.details(events)[0]
+        self.assertLessEqual(len(json.dumps(dict(relayed,protocolVersion=2),separators=(',',':')))+1,helper.MAX_MESSAGE_BYTES)
+        self.assertTrue(all(len(l)<=200 for l in relayed['lines']))
+
+    # main(): the single place an install operation's error result is written.
+    def run_main(self,data,handle):
+        frames=[];previous=sys.dont_write_bytecode
+        self.addCleanup(setattr,sys,'dont_write_bytecode',previous)
+        record=lambda message,version,fd:frames.append(dict(message,protocolVersion=version)) or True
+        with mock.patch.object(helper,'read_request',return_value=json.dumps(data).encode()), \
+             mock.patch.object(helper,'handle',side_effect=handle),mock.patch.object(helper,'System',legacy.FakeSystem), \
+             mock.patch.object(helper,'emit_message',side_effect=record),mock.patch.object(helper.signal,'signal'), \
+             mock.patch.object(helper.os,'chdir'),mock.patch.object(helper.os,'umask'),mock.patch.dict(helper.os.environ), \
+             mock.patch.object(helper.sys,'argv',['ro-installer-helper','--protocol=2']), \
+             mock.patch.object(helper.sys,'stdout',mock.Mock(fileno=lambda:1)),mock.patch.object(helper.sys,'stdin',mock.Mock(fileno=lambda:0)):
+            status=helper.main()
+        return status,frames
+    def backend_handle(self,body):
+        def handle(request,system,emit):
+            confirmed=helper.validate_device(system,request.disk)
+            with tempfile.TemporaryDirectory(prefix='p4-06-main-') as td:
+                path=Path(td)/'engine.py';path.write_text(legacy.BackendBridgeTests.prefix+body)
+                with mock.patch.object(helper,'BACKEND_ARGV',(sys.executable,'-I',str(path))):
+                    return helper.run_backend(request,confirmed,system,emit)
+        return handle
+
+    def test_admission_failure_emits_untouched_detail_before_error_result(self):
+        for code in ['DEVICE_CHANGED','UNSAFE_DEVICE','INVALID_REQUEST','BUSY']:
+            with self.subTest(code=code):
+                status,frames=self.run_main({**V2,'includeFailureTail':True},lambda *a:helper.fail(code,'x'))
+                self.assertEqual([f['type'] for f in frames],['failure-detail','result'])
+                self.assertEqual(frames[0],{**detail(True),'protocolVersion':2})
+                self.assertEqual(frames[1]['error']['code'],code);self.assertEqual(status,helper.EXIT_CODES[code])
+        def crash(*_):raise RuntimeError('boom')
+        status,frames=self.run_main({**V2,'includeFailureTail':True},crash)
+        self.assertEqual([f['type'] for f in frames],['failure-detail','result']);self.assertTrue(frames[0]['untouched'])
+
+    def test_admission_failure_without_flag_or_on_read_operations_has_no_detail(self):
+        status,frames=self.run_main(dict(V2),lambda *a:helper.fail('DEVICE_CHANGED','x'))
+        self.assertEqual([f['type'] for f in frames],['result'])
+        status,frames=self.run_main({'protocolVersion':2,'operation':'probe-systems'},lambda *a:helper.fail('SYSTEM_ERROR','x'))
+        self.assertEqual([f['type'] for f in frames],['result'])
+        status,frames=self.run_main({'protocolVersion':2,'operation':'probe-systems','includeFailureTail':True},lambda *a:{})
+        self.assertEqual([f['type'] for f in frames],['result']);self.assertEqual(frames[0]['error']['code'],'INVALID_REQUEST')
+
+    def test_main_backend_failure_emits_exactly_one_detail_before_report_and_result(self):
+        body=READY+STAGE3+FAILED+emit_line(tail_frame())+self.frame(self.report())
+        status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle(body))
+        self.assertEqual([f['type'] for f in frames],['progress','failure-detail','session-report','result'])
+        self.assertFalse(frames[1]['untouched']);self.assertEqual(frames[1]['tool'],'mkfs.btrfs')
+        self.assertEqual(frames[-1]['error']['code'],'INSTALL_FAILED');self.assertEqual(status,8)
+        # Before the gate the backend's own finally already said untouched.
+        status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle('sys.exit(1)\n'))
+        self.assertEqual([f['type'] for f in frames],['failure-detail','session-report','result']);self.assertTrue(frames[0]['untouched'])
+
+    def test_main_success_has_no_detail(self):
+        body=READY+legacy.BackendBridgeTests.success+self.frame(self.report())
+        status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle(body))
+        self.assertEqual([f['type'] for f in frames],['session-report','result']);self.assertTrue(frames[-1]['ok']);self.assertEqual(status,0)
+
+
+class RedactionCopyTests(unittest.TestCase):
+    """The helper re-redacts relayed lines with an identical copy of the session's function."""
+    BLOCK=__import__('re').compile(r'^_SURROGATE = .*?^    return text\.rstrip\(\)\n',__import__('re').M|__import__('re').S)
+    def test_redaction_source_is_identical(self):
+        session=(legacy.ROOT/'linux/ro-installer-session').read_text()
+        copy=(legacy.ROOT/'linux/ro-installer-helper').read_text()
+        self.assertEqual(self.BLOCK.search(copy).group(0),self.BLOCK.search(session).group(0))
+        self.assertIn('\nimport unicodedata\n',copy)
+    def test_redaction_behaviour_is_identical(self):
+        import installer_session_test as sessiontests
+        import random
+        session=sessiontests.session
+        samples=[raw for raw,_ in sessiontests.RedactionTests.TABLE]
+        rng=random.Random(6)
+        alphabet='abcdefABCDEF0123456789:-=_ /@."\'\\\r\t\x1b[]()‎ \ud800\U0001F600keytokenpasswordhomeUUIDMBR,0x'
+        samples+=[''.join(rng.choice(alphabet) for _ in range(rng.randrange(0,300))) for _ in range(2000)]
+        for raw in samples:
+            self.assertEqual(helper.redact_line(raw),session.redact_line(raw),repr(raw))
+
 if __name__=='__main__':unittest.main(verbosity=2)
