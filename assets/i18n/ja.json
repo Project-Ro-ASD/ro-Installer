@@ -633,5 +633,6 @@
   "method_name_free_space": "空き領域",
   "method_name_shrink": "パーティション縮小",
   "method_name_replace": "パーティション置換",
-  "method_name_manual": "手動"
+  "method_name_manual": "手動",
+  "systems_more": "ほか {count} 件"
 }

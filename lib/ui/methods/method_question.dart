@@ -82,7 +82,10 @@ class MethodQuestionView extends StatelessWidget {
         return labels.isEmpty
             ? state.t('method_full_sub')
             : state.t('method_full_sub_systems', {
-                'systems': labels.join(', '),
+                // Three names at most: the block under the ring counts the rest
+                // and the approval lists every one.
+                'systems':
+                    labels.take(3).join(', ') + (labels.length > 3 ? ' …' : ''),
               });
       case 'free_space':
         final free = layout == null ? null : largestFree(layout);
@@ -109,6 +112,7 @@ class MethodQuestionView extends StatelessWidget {
                 leading: Icon(_icons[m], size: 24, color: RoColors.accentSoft),
                 title: _title(m),
                 subtitle: _sub(m, layout).isEmpty ? null : _sub(m, layout),
+                subtitleMaxLines: 2,
                 selected: state.partitionMethod == m,
                 onTap: !enabled || (m == 'free_space' && noFree)
                     ? null
@@ -201,21 +205,15 @@ class MethodQuestionView extends StatelessWidget {
             ];
       under = LayoutLegend(entries: entries);
     }
-    // The systems list sits under the ring, below the legend.
+    // The systems list sits under the ring, below the legend, at its natural
+    // size (it names what is erased).
     final legend = under;
-    // Scaled down rather than clipped when a long list does not fit.
-    under = FittedBox(
-      fit: BoxFit.scaleDown,
-      child: SizedBox(
-        width: 440,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (legend != null) ...[legend, const SizedBox(height: 10)],
-            SystemsBlock(flow: flow),
-          ],
-        ),
-      ),
+    under = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (legend != null) ...[legend, const SizedBox(height: 8)],
+        SystemsBlock(flow: flow),
+      ],
     );
 
     return RehberScaffold(
@@ -225,7 +223,7 @@ class MethodQuestionView extends StatelessWidget {
       body: _body(layout),
       ring: ring,
       underRing: under,
-      underRingHeight: 250,
+      underRingHeight: 320,
       underRingWidth: 440,
       compactBelow: 700,
       backLabel: state.t('rehber_back'),

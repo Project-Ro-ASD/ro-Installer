@@ -96,9 +96,9 @@ class RehberScaffold extends StatelessWidget {
     Widget leftOf(bool compact) => SingleChildScrollView(
       padding: EdgeInsetsDirectional.fromSTEB(
         40,
-        compact ? 14 : 24,
+        compact ? 10 : 24,
         24,
-        compact ? 14 : 24,
+        compact ? 10 : 24,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -107,7 +107,7 @@ class RehberScaffold extends StatelessWidget {
             if (i > 0) const SizedBox(height: 8),
             _AnswerRow(key: ValueKey('rehber-answer-$i'), answer: answers[i]),
           ],
-          if (answers.isNotEmpty) SizedBox(height: compact ? 12 : 22),
+          if (answers.isNotEmpty) SizedBox(height: compact ? 8 : 22),
           _Entrance(
             index: 0,
             child: Text(
@@ -138,7 +138,7 @@ class RehberScaffold extends StatelessWidget {
                 ),
               ),
             ),
-          SizedBox(height: compact ? 14 : 22),
+          SizedBox(height: compact ? 10 : 22),
           body,
         ],
       ),
@@ -357,7 +357,7 @@ class RehberStagger extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final gap = this.gap ?? (RehberDensity.compactOf(context) ? 8.0 : 10.0);
+    final gap = this.gap ?? (RehberDensity.compactOf(context) ? 6.0 : 10.0);
     final cols = math.max(1, columns);
     final items = [
       for (var i = 0; i < children.length; i++)

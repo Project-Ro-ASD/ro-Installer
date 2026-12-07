@@ -633,5 +633,6 @@
   "method_name_free_space": "Свободное место",
   "method_name_shrink": "Уменьшить раздел",
   "method_name_replace": "Заменить раздел",
-  "method_name_manual": "Вручную"
+  "method_name_manual": "Вручную",
+  "systems_more": "и ещё {count}"
 }

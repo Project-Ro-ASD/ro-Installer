@@ -633,5 +633,6 @@
   "method_name_free_space": "Freier Bereich",
   "method_name_shrink": "Partition verkleinern",
   "method_name_replace": "Partition ersetzen",
-  "method_name_manual": "Manuell"
+  "method_name_manual": "Manuell",
+  "systems_more": "und {count} weitere"
 }

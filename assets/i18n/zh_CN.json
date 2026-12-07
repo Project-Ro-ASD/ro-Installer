@@ -633,5 +633,6 @@
   "method_name_free_space": "可用空间",
   "method_name_shrink": "缩小分区",
   "method_name_replace": "替换分区",
-  "method_name_manual": "手动"
+  "method_name_manual": "手动",
+  "systems_more": "另外还有 {count} 个"
 }

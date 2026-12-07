@@ -633,5 +633,6 @@
   "method_name_free_space": "Spazio libero",
   "method_name_shrink": "Riduci partizione",
   "method_name_replace": "Sostituisci partizione",
-  "method_name_manual": "Manuale"
+  "method_name_manual": "Manuale",
+  "systems_more": "e altri {count}"
 }

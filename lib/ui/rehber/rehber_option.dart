@@ -33,6 +33,7 @@ class RehberOption extends StatefulWidget {
     required this.selected,
     this.onTap,
     this.semanticHint,
+    this.subtitleMaxLines,
   });
 
   final String title;
@@ -44,6 +45,9 @@ class RehberOption extends StatefulWidget {
   final bool selected;
   final VoidCallback? onTap;
   final String? semanticHint;
+
+  /// Longer subtitles end in an ellipsis (null: any number of lines).
+  final int? subtitleMaxLines;
 
   @override
   State<RehberOption> createState() => _RehberOptionState();
@@ -111,6 +115,10 @@ class _RehberOptionState extends State<RehberOption> {
                     padding: const EdgeInsets.only(top: 2),
                     child: Text(
                       subtitle,
+                      maxLines: widget.subtitleMaxLines,
+                      overflow: widget.subtitleMaxLines == null
+                          ? null
+                          : TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 13, color: _subtle),
                     ),
                   ),

@@ -633,5 +633,6 @@
   "method_name_free_space": "مساحة حرة",
   "method_name_shrink": "تصغير قسم",
   "method_name_replace": "استبدال قسم",
-  "method_name_manual": "يدوي"
+  "method_name_manual": "يدوي",
+  "systems_more": "و{count} أخرى"
 }

@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../state/installer_state.dart';
-import '../flow/approval_dialogs.dart';
+import '../../models/detected_systems.dart';
 import '../flow/disk_flow_controller.dart';
 import '../flow/systems_summary.dart';
 import '../tokens.dart';
@@ -14,9 +14,36 @@ class SystemsBlock extends StatelessWidget {
 
   static const _muted = TextStyle(
     fontSize: 13,
-    height: 1.45,
+    height: 1.35,
     color: RoColors.muted,
   );
+
+  /// How many systems of a group are named; the rest is counted.
+  static const _maxListed = 3;
+
+  /// A group's header, its first [_maxListed] systems and a "and N more"
+  /// line. The approval dialog lists every erased system.
+  static List<Widget> _group(
+    InstallerState state,
+    String header,
+    List<DetectedSystem> systems,
+    TextStyle style, {
+    TextStyle? headerStyle,
+  }) => [
+    Text(state.t(header), style: headerStyle ?? style),
+    for (final system in systems.take(_maxListed))
+      Text(
+        system.label,
+        style: style,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    if (systems.length > _maxListed)
+      Text(
+        state.t('systems_more', {'count': '${systems.length - _maxListed}'}),
+        style: style,
+      ),
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -27,20 +54,32 @@ class SystemsBlock extends StatelessWidget {
       final summary = summarizeSystems(scan, state);
       if (summary.erased.isNotEmpty) {
         children
-          ..add(ErasedSystemsList(state: state, systems: summary.erased))
-          ..add(const SizedBox(height: 6));
+          ..addAll(
+            _group(
+              state,
+              'systems_erased',
+              summary.erased,
+              const TextStyle(
+                fontSize: 13,
+                height: 1.35,
+                color: Colors.redAccent,
+              ),
+            ),
+          )
+          ..add(const SizedBox(height: 4));
       }
       if (summary.kept.isNotEmpty) {
-        children.add(Text(state.t('systems_kept'), style: _muted));
-        for (final system in summary.kept) {
-          children.add(
-            Text(
-              system.label,
-              style: const TextStyle(fontSize: 13, color: RoColors.text),
+        children
+          ..addAll(
+            _group(
+              state,
+              'systems_kept',
+              summary.kept,
+              const TextStyle(fontSize: 13, height: 1.35, color: RoColors.text),
+              headerStyle: _muted,
             ),
-          );
-        }
-        children.add(const SizedBox(height: 6));
+          )
+          ..add(const SizedBox(height: 4));
       }
       if (summary.showNone) {
         children.add(Text(state.t('systems_none'), style: _muted));

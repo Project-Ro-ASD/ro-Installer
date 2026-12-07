@@ -37,8 +37,7 @@ final class PaintedLayout {
     if (sector <= _pieces.first.start) return 0;
     for (final p in _pieces) {
       if (sector <= p.end) {
-        return (p.bytesBefore + (sector - p.start) * p.bytesPerSector) /
-            _total;
+        return (p.bytesBefore + (sector - p.start) * p.bytesPerSector) / _total;
       }
     }
     return 1;

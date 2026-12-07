@@ -633,5 +633,6 @@
   "method_name_free_space": "فضای خالی",
   "method_name_shrink": "کوچک‌کردن پارتیشن",
   "method_name_replace": "جایگزینی پارتیشن",
-  "method_name_manual": "دستی"
+  "method_name_manual": "دستی",
+  "systems_more": "و {count} مورد دیگر"
 }

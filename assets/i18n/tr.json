@@ -633,5 +633,6 @@
   "method_name_free_space": "Boş alan",
   "method_name_shrink": "Bölüm küçült",
   "method_name_replace": "Bölüm değiştir",
-  "method_name_manual": "Elle"
+  "method_name_manual": "Elle",
+  "systems_more": "ve {count} sistem daha"
 }
