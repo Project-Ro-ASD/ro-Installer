@@ -35,6 +35,7 @@ BuildRequires:  btrfs-progs
 BuildRequires:  parted
 BuildRequires:  ntfsprogs
 BuildRequires:  ntfs-3g-libs
+BuildRequires:  rsms-inter-fonts
 
 Requires:       gtk3
 Requires:       libX11

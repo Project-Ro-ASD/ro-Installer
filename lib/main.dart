@@ -11,9 +11,10 @@ import 'theme/app_theme.dart';
 import 'state/installer_state.dart';
 import 'widgets/installer_layout.dart';
 import 'ui/motion_policy.dart';
+import 'ui/shell/stage_progress.dart';
 import 'package:flutter/scheduler.dart';
-import 'screens/welcome_screen.dart';
-import 'screens/disk_selection_screen.dart';
+import 'ui/steps/language_step.dart';
+import 'ui/steps/disk_step.dart';
 import 'screens/installing_screen.dart';
 
 void main() async {
@@ -92,12 +93,16 @@ void main() async {
 
   final motion = MotionPolicy(environment: Platform.environment);
   SchedulerBinding.instance.addTimingsCallback(motion.observeFrameTimings);
+  final stageWithin = StageWithin();
   runApp(
     MotionScope(
       policy: motion,
-      child: ChangeNotifierProvider(
-        create: (_) => InstallerState(translations: translationCatalog),
-        child: const RoInstallerApp(),
+      child: StageWithinScope(
+        within: stageWithin,
+        child: ChangeNotifierProvider(
+          create: (_) => InstallerState(translations: translationCatalog),
+          child: const RoInstallerApp(),
+        ),
       ),
     ),
   );
@@ -158,10 +163,10 @@ class MainScreenWrapper extends StatelessWidget {
 
     switch (stepName) {
       case "Welcome":
-        currentScreen = const WelcomeScreen();
+        currentScreen = const LanguageStep();
         break;
       case "Disk":
-        currentScreen = const DiskSelectionScreen();
+        currentScreen = const DiskStep();
         break;
       case "Install":
         currentScreen = const InstallingScreen();

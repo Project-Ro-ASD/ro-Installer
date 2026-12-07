@@ -154,4 +154,68 @@ void main() {
     expect(taps, 1);
     handle.dispose();
   });
+
+  testWidgets('disabled checkbox ignores taps and reports disabled', (
+    tester,
+  ) async {
+    final handle = tester.ensureSemantics();
+    var calls = 0;
+    await tester.pumpWidget(
+      host(
+        RoMorphCheckbox(
+          value: false,
+          enabled: false,
+          onChanged: (_) => calls++,
+          label: 'Kabul ediyorum',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Kabul ediyorum'));
+    await tester.pump();
+    expect(calls, 0);
+    expect(
+      tester.getSemantics(find.byType(RoMorphCheckbox)),
+      matchesSemantics(
+        label: 'Kabul ediyorum',
+        hasEnabledState: true,
+        isEnabled: false,
+        hasCheckedState: true,
+        isChecked: false,
+      ),
+    );
+    handle.dispose();
+  });
+
+  testWidgets('focused checkbox shows a focus ring', (tester) async {
+    await tester.pumpWidget(
+      host(RoMorphCheckbox(value: false, onChanged: (_) {}, label: 'Kabul')),
+    );
+    const ring = ValueKey('morph-checkbox-focus');
+    expect(find.byKey(ring), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(find.byKey(ring), findsOneWidget);
+    expect(tester.getSize(find.byKey(ring)), const Size(26, 26));
+    final box = find.descendant(
+      of: find.byType(RoMorphCheckbox),
+      matching: find.byWidgetPredicate(
+        (w) => w is AnimatedContainer && w.constraints?.maxWidth == 20,
+      ),
+    );
+    expect(tester.getCenter(find.byKey(ring)), tester.getCenter(box));
+  });
+
+  testWidgets('long label does not overflow', (tester) async {
+    await tester.pumpWidget(
+      host(
+        SizedBox(
+          width: 160,
+          child: RoMorphButton(label: 'x' * 80, onPressed: () {}),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }

@@ -95,7 +95,11 @@ class InstallerLayout extends StatelessWidget {
           padding: EdgeInsets.fromLTRB(pad.left, 6, pad.right, 0),
           child: RoStageProgress(
             stage: stageFor(state),
-            within: 0.5,
+            within:
+                StageWithinScope.maybeOf(
+                  context,
+                )?.of(state.steps[state.currentStep]) ??
+                0.5,
             labels: [
               for (final key in const [
                 'stage_language',
@@ -120,14 +124,17 @@ class InstallerLayout extends StatelessWidget {
                   duration: duration,
                   switchInCurve: RoMotion.enter,
                   switchOutCurve: Curves.easeIn,
-                  transitionBuilder: (child, animation) => FadeTransition(
-                    opacity: animation,
-                    child: SlideTransition(
-                      position: Tween(
-                        begin: const Offset(0, 0.02),
-                        end: Offset.zero,
-                      ).animate(animation),
-                      child: child,
+                  transitionBuilder: (child, animation) => IgnoreWhileLeaving(
+                    animation: animation,
+                    child: FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween(
+                          begin: const Offset(0, 0.02),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
                     ),
                   ),
                   child: KeyedSubtree(

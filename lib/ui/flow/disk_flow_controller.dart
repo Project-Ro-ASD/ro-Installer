@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../../models/approved_full_disk_plan.dart';
@@ -9,7 +11,19 @@ import '../../services/helper_protocol.dart';
 import '../../state/installer_state.dart';
 import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
+import '../disk/disk_layout.dart';
 import 'approval.dart';
+
+/// Helper answers that mean "not now" rather than "not possible": a layout
+/// that failed with one of these is not remembered as unavailable for good.
+const _transientCodes = {
+  'BUSY',
+  'TIMEOUT',
+  'REQUEST_TIMEOUT',
+  'TRANSPORT_ERROR',
+  'HELPER_FAILED',
+  'AUTH_CANCELLED',
+};
 
 /// The disk step's flow without any widgets: discovery, the systems scan the
 /// user confirms, the free-space scan and the method selections.
@@ -95,7 +109,32 @@ class DiskFlowController extends ChangeNotifier {
     super.dispose();
   }
 
+  /// How long a read waits before asking again when the helper's lock is
+  /// held, and how often it asks.
+  static const Duration _busyRetryDelay = Duration(milliseconds: 250);
+  static const int _busyRetries = 12;
+
+  /// Runs a read-only helper call, asking again while the helper answers
+  /// BUSY: its lock is non-blocking, so two privileged calls that overlap
+  /// (ours or another process's) fail instead of waiting.
+  Future<T> _read<T>(Future<T> Function() call) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await call();
+      } on HelperException catch (error) {
+        if (error.code != 'BUSY' || attempt >= _busyRetries || _disposed) {
+          rethrow;
+        }
+      }
+      await Future<void>.delayed(_busyRetryDelay);
+    }
+  }
+
   Future<void> loadDisks() async {
+    _layouts.clear();
+    _transientLayouts.clear();
+    _deferredLayouts.clear();
+    _layoutGeneration++;
     _isLoading = true;
     _changed();
     final result = await (_diskService ?? DiskService.instance).discoverDisks();
@@ -111,12 +150,87 @@ class DiskFlowController extends ChangeNotifier {
         state.selectDisk(safeDisks.first);
       }
     }
+    final probe = result.succeeded && diskList.isNotEmpty;
     _isLoading = false;
+    // Said before listeners run, so a layout asked for now waits for the scan
+    // instead of racing it for the helper's lock.
+    if (probe) _systemsLoading = true;
     _changed();
-    if (result.succeeded && diskList.isNotEmpty) {
+    if (probe) {
       await probeSystems();
     }
   }
+
+  // Per-disk layout cache for the disk question; a rescan clears it and the
+  // generation drops answers that were still in flight.
+  final Map<String, DiskLayoutEntry> _layouts = {};
+  int _layoutGeneration = 0;
+  // Unavailable only for now (helper busy, timed out...): asking again with
+  // `retry` (the user picking the disk) tries once more.
+  final Set<String> _transientLayouts = {};
+  // Asked for while the systems scan held the helper; read after it.
+  final List<String> _deferredLayouts = [];
+
+  DiskLayoutEntry? layoutOf(String disk) => _layouts[disk];
+
+  /// Loads [disk]'s layout once. [retry] asks again after a transient
+  /// failure; a permanent one (not GPT, unreadable...) stays cached.
+  Future<void> loadLayout(String disk, {bool retry = false}) async {
+    if (_layouts.containsKey(disk) &&
+        !(retry && _transientLayouts.contains(disk))) {
+      return;
+    }
+    _transientLayouts.remove(disk);
+    final generation = _layoutGeneration;
+    _layouts[disk] = const DiskLayoutEntry(LayoutStatus.loading);
+    _changed();
+    if (_systemsLoading) {
+      if (!_deferredLayouts.contains(disk)) _deferredLayouts.add(disk);
+      return;
+    }
+    await _fetchLayout(disk, generation);
+  }
+
+  Future<void> _fetchLayout(String disk, int generation) async {
+    DiskLayoutEntry entry;
+    var transient = false;
+    try {
+      final snapshot = await _read(() => helperV2.probeFreeSpace(disk));
+      entry = DiskLayoutEntry(
+        LayoutStatus.ready,
+        DiskLayout.fromSnapshot(snapshot),
+      );
+    } on HelperException catch (error) {
+      transient = _transientCodes.contains(error.code);
+      entry = const DiskLayoutEntry(LayoutStatus.unavailable);
+    } catch (_) {
+      entry = const DiskLayoutEntry(LayoutStatus.unavailable);
+    }
+    if (_disposed || generation != _layoutGeneration) return;
+    _layouts[disk] = entry;
+    if (transient) _transientLayouts.add(disk);
+    _changed();
+  }
+
+  /// Reads the layouts asked for during the systems scan, one at a time and
+  /// the selected disk first. A scan that starts meanwhile reads the rest.
+  Future<void> _loadDeferredLayouts() async {
+    while (_deferredLayouts.isNotEmpty) {
+      if (_disposed || _systemsLoading) return;
+      final selected = state.selectedDisk;
+      final disk = _deferredLayouts.remove(selected)
+          ? selected
+          : _deferredLayouts.removeAt(0);
+      await _fetchLayout(disk, _layoutGeneration);
+    }
+  }
+
+  bool get canLeaveDiskQuestion =>
+      !isLoading &&
+      discovery?.succeeded == true &&
+      state.selectedDisk.isNotEmpty &&
+      state.selectedDiskDetails?['isLive'] != true &&
+      !isConfirming;
 
   Future<void> probeSystems() async {
     final token = ++_systemsToken;
@@ -137,7 +251,7 @@ class DiskFlowController extends ChangeNotifier {
     DetectedSystems? scan;
     var failed = false;
     try {
-      scan = await helperV2.probeSystems();
+      scan = await _read(helperV2.probeSystems);
     } on HelperException {
       failed = true;
     }
@@ -146,6 +260,7 @@ class DiskFlowController extends ChangeNotifier {
     _systemsFailed = failed;
     _systemsLoading = false;
     _changed();
+    if (_deferredLayouts.isNotEmpty) unawaited(_loadDeferredLayouts());
   }
 
   /// Returns the helper error the view should report, or null.
@@ -164,7 +279,7 @@ class DiskFlowController extends ChangeNotifier {
     _freeRevision = null;
     _changed();
     try {
-      final snapshot = await helperV2.probeFreeSpace(path);
+      final snapshot = await _read(() => helperV2.probeFreeSpace(path));
       if (_disposed ||
           state.diskSelectionRevision != revision ||
           state.selectedDisk != path ||
@@ -247,6 +362,17 @@ class DiskFlowController extends ChangeNotifier {
         ]
       : const [];
 
+  /// Asks [approve]; if the prompt itself fails (its page is gone), the
+  /// confirmation ends instead of staying "in progress" forever.
+  Future<bool> _ask(ApprovalPrompt approve, ApprovalRequest request) async {
+    try {
+      return await approve(request);
+    } catch (_) {
+      if (!_disposed) isConfirming = false;
+      rethrow;
+    }
+  }
+
   /// Confirms the selected plan exactly as the disk screen always did: the
   /// same guards, the fresh probe (full disk), the helper validation
   /// (manual), the revision and scan-identity checks, then
@@ -308,7 +434,8 @@ class DiskFlowController extends ChangeNotifier {
       isConfirming = false;
       return const ConfirmResult(ConfirmOutcome.stale);
     }
-    final confirmed = await approve(
+    final confirmed = await _ask(
+      approve,
       FullDiskApproval(
         identity: identity,
         isSafe: isSafe,
@@ -339,7 +466,7 @@ class DiskFlowController extends ChangeNotifier {
     }
     final revision = state.diskSelectionRevision;
     isConfirming = true;
-    final confirmed = await approve(FreeSpaceApproval(plan));
+    final confirmed = await _ask(approve, FreeSpaceApproval(plan));
     if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
     isConfirming = false;
     if (!confirmed) return const ConfirmResult(ConfirmOutcome.declined);
@@ -404,7 +531,7 @@ class DiskFlowController extends ChangeNotifier {
     }
     final revision = state.diskSelectionRevision;
     isConfirming = true;
-    final accepted = await approve(ReplaceApproval(selection, plan));
+    final accepted = await _ask(approve, ReplaceApproval(selection, plan));
     if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
     isConfirming = false;
     if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
@@ -434,7 +561,7 @@ class DiskFlowController extends ChangeNotifier {
     }
     final revision = state.diskSelectionRevision;
     isConfirming = true;
-    final accepted = await approve(ShrinkApproval(selection, plan));
+    final accepted = await _ask(approve, ShrinkApproval(selection, plan));
     if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
     isConfirming = false;
     if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);

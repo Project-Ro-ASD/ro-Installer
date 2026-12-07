@@ -88,4 +88,14 @@ void main() {
     ]);
     expect(policy.lowPower, isFalse);
   });
+
+  test('systemReduced ignores the user toggle', () {
+    final env = MotionPolicy(
+      environment: const {'RO_INSTALLER_REDUCED_MOTION': '1'},
+    );
+    expect(env.systemReduced, isTrue);
+    final plain = MotionPolicy(environment: const {})..userReduced = true;
+    expect(plain.reduced, isTrue);
+    expect(plain.systemReduced, isFalse);
+  });
 }

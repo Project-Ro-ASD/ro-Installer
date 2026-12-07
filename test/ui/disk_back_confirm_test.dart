@@ -1,0 +1,292 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:ro_installer/l10n/installer_translation_catalog.dart';
+import 'package:ro_installer/models/detected_systems.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/screens/disk_selection_screen.dart';
+import 'package:ro_installer/services/command_runner.dart';
+import 'package:ro_installer/services/disk_service.dart';
+import 'package:ro_installer/services/fake_command_runner.dart';
+import 'package:ro_installer/services/helper_client.dart';
+import 'package:ro_installer/services/helper_protocol.dart';
+import 'package:ro_installer/state/installer_state.dart';
+import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/ui/controls/morph_button.dart';
+import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
+import 'package:ro_installer/ui/steps/disk_step.dart';
+import 'package:ro_installer/widgets/nebula_ui.dart';
+
+const gib = 1024 * 1024 * 1024;
+
+Map<String, dynamic> readJson(String name) =>
+    jsonDecode(File('test/fixtures/$name').readAsStringSync())
+        as Map<String, dynamic>;
+
+class FakeClient extends HelperClient {
+  FakeClient() : super(protocolVersion: 2);
+  final identity = DeviceIdentity(
+    path: '/dev/vda',
+    majorMinor: '252:0',
+    size: 256 * gib,
+    diskSequence: 11,
+  );
+  Completer<DeviceIdentity>? probeAnswer;
+
+  @override
+  Future<DetectedSystems> probeSystems() => Future.value(
+    DetectedSystems.fromJson({
+      'systems': [],
+      'unreadable': [],
+      'systemsFingerprint': 'ab' * 32,
+    }),
+  );
+
+  @override
+  Future<DeviceIdentity> probe(String disk) =>
+      probeAnswer?.future ?? Future.value(identity);
+
+  @override
+  Future<GptDiskSnapshot> probeFreeSpace(String disk) => Future.value(
+    GptDiskSnapshot.fromJson(readJson('gpt_probe_snapshot_v1.json')),
+  );
+}
+
+FakeCommandRunner oneDisk() {
+  final runner = FakeCommandRunner();
+  runner.addResponseForCommand(
+    'lsblk',
+    stdout: jsonEncode({
+      'blockdevices': [
+        {
+          'name': 'vda',
+          'type': 'disk',
+          'model': 'Fixture SSD',
+          'size': 256 * gib,
+          'rm': false,
+          'mountpoints': [null],
+        },
+      ],
+    }),
+  );
+  return runner;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late InstallerTranslationCatalog catalog;
+  setUpAll(() async {
+    catalog = await InstallerTranslationCatalog.loadBundled();
+  });
+  tearDown(CommandRunner.resetInstance);
+
+  void bigView(WidgetTester tester) {
+    tester.view.physicalSize = const Size(1600, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+  }
+
+  Future<({InstallerState state, FakeClient client})> host(
+    WidgetTester tester,
+  ) async {
+    final runner = oneDisk();
+    CommandRunner.setInstance(runner);
+    final state = InstallerState(translations: catalog)..nextStep();
+    final client = FakeClient();
+    bigView(tester);
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: state,
+        child: MaterialApp(
+          theme: AppTheme.darkTheme,
+          home: Scaffold(
+            body: DiskStep(
+              diskService: DiskService(commandRunner: runner),
+              helperClient: client,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    return (state: state, client: client);
+  }
+
+  NebulaPrimaryButton next(WidgetTester tester, InstallerState state) =>
+      tester.widget<NebulaPrimaryButton>(
+        find.widgetWithText(NebulaPrimaryButton, state.t('next')),
+      );
+  NebulaSecondaryButton prev(WidgetTester tester, InstallerState state) =>
+      tester.widget<NebulaSecondaryButton>(
+        find.widgetWithText(NebulaSecondaryButton, state.t('prev')),
+      );
+  RoMorphButton devam(WidgetTester tester) => tester.widget<RoMorphButton>(
+    find.byKey(const ValueKey('rehber-primary')),
+  );
+
+  group('C2: back during a confirmation', () {
+    testWidgets('back is off while the fresh probe runs', (tester) async {
+      final h = await host(tester);
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
+      h.client.probeAnswer = Completer();
+      await tester.tap(find.text(h.state.t('next')));
+      await tester.pump();
+      expect(prev(tester, h.state).onPressed, isNull);
+      await tester.tap(find.text(h.state.t('prev')), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      // Still on the method page: the dialog belongs to this page.
+      expect(find.text(h.state.t('next')), findsOneWidget);
+      h.client.probeAnswer!.complete(h.client.identity);
+      await tester.pumpAndSettle();
+      expect(
+        find.text(h.state.t('disk_danger_confirm_action')),
+        findsOneWidget,
+      );
+      await tester.tap(find.text(h.state.t('cancel')));
+      await tester.pumpAndSettle();
+      expect(h.state.confirmedDevice, isNull);
+      expect(prev(tester, h.state).onPressed, isNotNull);
+      await tester.tap(find.text(h.state.t('prev')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('disk-/dev/vda')), findsOneWidget);
+      expect(devam(tester).onPressed, isNotNull);
+      expect(h.state.currentStep, 1);
+    });
+
+    testWidgets('back to the disk question invalidates a pending confirm', (
+      tester,
+    ) async {
+      final h = await host(tester);
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
+      final revision = h.state.diskSelectionRevision;
+      await tester.tap(find.text(h.state.t('prev')));
+      await tester.pumpAndSettle();
+      expect(h.state.diskSelectionRevision, greaterThan(revision));
+    });
+
+    testWidgets('an approval asked after the page left resolves to no', (
+      tester,
+    ) async {
+      final runner = oneDisk();
+      CommandRunner.setInstance(runner);
+      final state = InstallerState(translations: catalog)..nextStep();
+      final client = FakeClient();
+      final flow = DiskFlowController(
+        state: state,
+        helperClient: client,
+        diskService: DiskService(commandRunner: runner),
+      );
+      addTearDown(flow.dispose);
+      await flow.loadDisks();
+      final show = ValueNotifier(true);
+      bigView(tester);
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: state,
+          child: MaterialApp(
+            theme: AppTheme.darkTheme,
+            home: Scaffold(
+              body: ValueListenableBuilder<bool>(
+                valueListenable: show,
+                builder: (_, visible, _) => visible
+                    ? DiskSelectionScreen(
+                        flow: flow,
+                        showInventory: false,
+                        onBack: () {},
+                        helperClient: client,
+                      )
+                    : const SizedBox(),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      client.probeAnswer = Completer();
+      await tester.tap(find.text(state.t('next')));
+      await tester.pump();
+      expect(flow.isConfirming, isTrue);
+      show.value = false;
+      await tester.pumpAndSettle();
+      client.probeAnswer!.complete(client.identity);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text(state.t('disk_danger_confirm_action')), findsNothing);
+      expect(flow.isConfirming, isFalse);
+      expect(state.confirmedDevice, isNull);
+      expect(state.currentStep, 1);
+    });
+  });
+
+  test(
+    'C2: an approval prompt that throws does not leave confirming on',
+    () async {
+      final runner = oneDisk();
+      CommandRunner.setInstance(runner);
+      final state = InstallerState(translations: catalog)..nextStep();
+      final flow = DiskFlowController(
+        state: state,
+        helperClient: FakeClient(),
+        diskService: DiskService(commandRunner: runner),
+      );
+      await flow.loadDisks();
+      await expectLater(
+        flow.confirm((_) async => throw StateError('gone')),
+        throwsStateError,
+      );
+      expect(flow.isConfirming, isFalse);
+      expect(state.confirmedPlan, isNull);
+      expect(state.currentStep, 1);
+    },
+  );
+
+  group('I1: back drops proposals that are no longer on screen', () {
+    testWidgets('manual plan', (tester) async {
+      final h = await host(tester);
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
+      h.state.updatePartitionMethod('manual');
+      expect(
+        h.state.selectManualPlan(
+          ManualInstallationPlan.fromJson(
+            readJson('manual_installation_plan_v1.json'),
+          ),
+        ),
+        isTrue,
+      );
+      await tester.pumpAndSettle();
+      expect(next(tester, h.state).onPressed, isNotNull);
+      await tester.tap(find.text(h.state.t('prev')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
+      expect(h.state.selectedManualPlan, isNull);
+      expect(next(tester, h.state).onPressed, isNull);
+    });
+
+    testWidgets('free-space plan', (tester) async {
+      final h = await host(tester);
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
+      h.state.updatePartitionMethod('free_space');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(h.state.t('disk_free_space_probe')));
+      await tester.pumpAndSettle();
+      expect(h.state.selectedFreeSpacePlan, isNotNull);
+      expect(next(tester, h.state).onPressed, isNotNull);
+      await tester.tap(find.text(h.state.t('prev')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
+      expect(h.state.selectedFreeSpacePlan, isNull);
+      expect(next(tester, h.state).onPressed, isNull);
+    });
+  });
+}

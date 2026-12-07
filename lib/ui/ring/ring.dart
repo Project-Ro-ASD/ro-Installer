@@ -36,6 +36,8 @@ final class RingDial {
     this.bigStep = 1 / 10,
     this.semanticIncreasedValue,
     this.semanticDecreasedValue,
+    this.onDragStart,
+    this.onDragEnd,
   });
   final double fraction;
   final ValueChanged<double> onFraction;
@@ -48,6 +50,12 @@ final class RingDial {
   /// both); defaults to [semanticValue].
   final String? semanticIncreasedValue;
   final String? semanticDecreasedValue;
+
+  /// Bracket a drag of the knob: [onFraction] calls in between are a
+  /// preview the owner may commit only at [onDragEnd]. Taps, the wheel and
+  /// the keyboard call [onFraction] alone.
+  final VoidCallback? onDragStart;
+  final VoidCallback? onDragEnd;
 }
 
 // Geometry in units of a 420 px ring (from the approved prototype).
@@ -121,6 +129,19 @@ List<_Arc> _normalise(List<RingSegment> segments) {
   ];
 }
 
+bool _sameArcs(List<_Arc> a, List<_Arc> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if ((a[i].length - b[i].length).abs() > 1e-9 ||
+        a[i].color != b[i].color ||
+        a[i].emphasized != b[i].emphasized ||
+        a[i].hatched != b[i].hatched) {
+      return false;
+    }
+  }
+  return true;
+}
+
 class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(vsync: this)
     ..addListener(() => setState(() {}));
@@ -147,8 +168,10 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
   @override
   void didUpdateWidget(RoRing old) {
     super.didUpdateWidget(old);
+    final next = _normalise(widget.segments);
+    if (_sameArcs(next, _to)) return;
     _from = _current();
-    _to = _normalise(widget.segments);
+    _to = next;
     _animate();
   }
 
@@ -187,6 +210,12 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
 
   void _emit(double fraction) =>
       widget.dial?.onFraction(fraction.clamp(0.0, 1.0));
+
+  void _endDrag() {
+    if (!_dragging) return;
+    _dragging = false;
+    widget.dial?.onDragEnd?.call();
+  }
 
   void _nudge(double by) {
     final dial = widget.dial;
@@ -245,6 +274,7 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
         _dragging = true;
         _dragLast = f;
         _focus.requestFocus();
+        widget.dial?.onDragStart?.call();
         _emit(f);
       },
       onPanUpdate: (details) {
@@ -258,8 +288,8 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
         _dragLast = f;
         _emit(f);
       },
-      onPanEnd: (_) => _dragging = false,
-      onPanCancel: () => _dragging = false,
+      onPanEnd: (_) => _endDrag(),
+      onPanCancel: _endDrag,
       child: ring,
     );
     ring = Listener(
@@ -308,13 +338,17 @@ class _RingPainter extends CustomPainter {
     final centre = size.center(Offset.zero);
     final radius = _radius * scale;
     final rect = Rect.fromCircle(center: centre, radius: radius);
-    canvas.drawCircle(
-      centre,
-      radius,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = _stroke * scale
-        ..color = RoColors.surface,
+    // The track and the slices are drawn as paths, not with drawCircle /
+    // drawArc / drawDRRect: Impeller's GLES backend renders those fast paths
+    // with right-triangle wedges in the corners of the ring's bounding box
+    // (see ring_test.dart, "ring paints no circle or arc primitives").
+    final half = _stroke * scale / 2;
+    canvas.drawPath(
+      Path()
+        ..fillType = PathFillType.evenOdd
+        ..addOval(Rect.fromCircle(center: centre, radius: radius + half))
+        ..addOval(Rect.fromCircle(center: centre, radius: radius - half)),
+      Paint()..color = RoColors.surface,
     );
     final gap = _gap / (2 * math.pi * _radius);
     var start = 0.0;
@@ -339,11 +373,12 @@ class _RingPainter extends CustomPainter {
             TileMode.repeated,
           );
         }
-        canvas.drawArc(
-          rect,
-          -math.pi / 2 + start * 2 * math.pi,
-          length * 2 * math.pi,
-          false,
+        canvas.drawPath(
+          Path()..addArc(
+            rect,
+            -math.pi / 2 + start * 2 * math.pi,
+            length * 2 * math.pi,
+          ),
           paint,
         );
       }
@@ -353,31 +388,29 @@ class _RingPainter extends CustomPainter {
     if (k != null) {
       final angle = k * 2 * math.pi;
       final at = centre + Offset(math.sin(angle), -math.cos(angle)) * radius;
+      // Paths here too, like the track (no drawCircle fast path).
+      Path disc(Offset c, double r) =>
+          Path()..addOval(Rect.fromCircle(center: c, radius: r));
+      Path band(Offset c, double r, double width) => Path()
+        ..fillType = PathFillType.evenOdd
+        ..addOval(Rect.fromCircle(center: c, radius: r + width / 2))
+        ..addOval(Rect.fromCircle(center: c, radius: r - width / 2));
       if (focused) {
-        canvas.drawCircle(
-          at,
-          (_knob + 7) * scale,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 3 * scale
-            ..color = RoColors.accent2,
+        canvas.drawPath(
+          band(at, (_knob + 7) * scale, 3 * scale),
+          Paint()..color = RoColors.accent2,
         );
       }
-      canvas.drawCircle(
-        at + Offset(0, 2 * scale),
-        _knob * scale,
+      canvas.drawPath(
+        disc(at + Offset(0, 2 * scale), _knob * scale),
         Paint()
           ..color = Colors.black54
           ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4 * scale),
       );
-      canvas.drawCircle(at, _knob * scale, Paint()..color = Colors.white);
-      canvas.drawCircle(
-        at,
-        _knob * scale,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 4 * scale
-          ..color = RoColors.accent,
+      canvas.drawPath(disc(at, _knob * scale), Paint()..color = Colors.white);
+      canvas.drawPath(
+        band(at, _knob * scale, 4 * scale),
+        Paint()..color = RoColors.accent,
       );
     }
   }
