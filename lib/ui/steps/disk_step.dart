@@ -97,6 +97,8 @@ class _DiskStepState extends State<DiskStep> {
   int _summaryEpoch = 0;
   // The plan was confirmed from this page, for this step.
   int? _confirmedStep;
+  // The shell's rail, to say the Summary is the "Özet" stage.
+  StageWithin? _stageWithin;
 
   /// The disk flow, for tests that change what a Summary describes.
   @visibleForTesting
@@ -118,6 +120,14 @@ class _DiskStepState extends State<DiskStep> {
 
   @override
   void dispose() {
+    // The rail leaves "Özet" once this step is gone (after the frame: the
+    // rail must not be told to rebuild while the tree is being torn down).
+    final rail = _stageWithin;
+    if (rail != null && rail.stageOverride != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => rail.stageOverride = null,
+      );
+    }
     _state.removeListener(_onState);
     _flow
       ..removeListener(_onFlow)
@@ -278,13 +288,15 @@ class _DiskStepState extends State<DiskStep> {
     DiskQuestion.disk => .25,
     DiskQuestion.method => _methodPicked ? .6 : .45,
     DiskQuestion.shrinkSize => .8,
-    DiskQuestion.summary => .9,
+    DiskQuestion.summary => .4,
     _ => .7,
   };
 
   void _report() {
     if (!mounted) return;
-    StageWithinScope.read(context)?.report('Disk', _within);
+    final rail = _stageWithin = StageWithinScope.read(context);
+    rail?.report('Disk', _within);
+    rail?.stageOverride = _question == DiskQuestion.summary ? 2 : null;
   }
 
   void _ask(DiskQuestion question) {
@@ -594,9 +606,7 @@ class _DiskStepState extends State<DiskStep> {
         _state.t('rehber_answer_method'),
         _state.t('method_name_$method'),
         // Nothing to pick a method for while the disk is gone.
-        onTap: _summaryDiskGone
-            ? null
-            : jump(() => _jump(DiskQuestion.method)),
+        onTap: _summaryDiskGone ? null : jump(() => _jump(DiskQuestion.method)),
       ),
     );
     if (_question == DiskQuestion.shrinkSize ||

@@ -9,6 +9,8 @@ import 'package:ro_installer/ui/motion_policy.dart';
 import 'package:ro_installer/ui/shell/stage_progress.dart';
 import 'package:ro_installer/widgets/installer_layout.dart';
 
+import 'methods/harness.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late InstallerTranslationCatalog catalog;
@@ -26,6 +28,86 @@ void main() {
     state.beginInstallation();
     expect(stageFor(state), 3);
     state.dispose();
+  });
+
+  test('stageFor returns the override while one is set', () {
+    final state = InstallerState(translations: catalog)..nextStep();
+    final within = StageWithin();
+    expect(stageFor(state, within), 1);
+    within.stageOverride = 2;
+    expect(stageFor(state, within), 2);
+    within.stageOverride = null;
+    expect(stageFor(state, within), 1);
+    // The running install is stage 3 whatever an override says.
+    within.stageOverride = 2;
+    state
+      ..nextStep()
+      ..beginInstallation();
+    expect(stageFor(state, within), 3);
+    state.dispose();
+    within.dispose();
+  });
+
+  testWidgets('stage rail shows Özet on summary', (tester) async {
+    final within = StageWithin();
+    addTearDown(within.dispose);
+    final state = await pumpDiskStep(
+      tester,
+      helper: MethodClient(),
+      within: within,
+    );
+    expect(within.stageOverride, isNull);
+    await chooseMethod(tester, 'full');
+    expect(summaryAction, findsOneWidget);
+    expect(within.stageOverride, 2);
+    expect(state.currentStep, 1);
+    await leaveSummary(tester);
+    expect(within.stageOverride, isNull);
+    // Back on the Summary, then the step goes away: the override with it.
+    await tester.tap(primary);
+    await tester.pumpAndSettle();
+    expect(within.stageOverride, 2);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    expect(within.stageOverride, isNull);
+  });
+
+  testWidgets('the shell rail marks Özet while the Summary shows', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final state = InstallerState(translations: catalog)..nextStep();
+    final within = StageWithin();
+    addTearDown(within.dispose);
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: state,
+        child: MotionScope(
+          policy: MotionPolicy(environment: const {}),
+          child: StageWithinScope(
+            within: within,
+            child: MaterialApp(
+              theme: AppTheme.darkTheme,
+              home: const InstallerLayout(child: SizedBox()),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<RoStageProgress>(find.byType(RoStageProgress)).stage,
+      1,
+    );
+    within.stageOverride = 2;
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<RoStageProgress>(find.byType(RoStageProgress)).stage,
+      2,
+    );
   });
 
   test('StageWithin reports per step', () {

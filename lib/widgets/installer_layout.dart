@@ -94,7 +94,7 @@ class InstallerLayout extends StatelessWidget {
         Padding(
           padding: EdgeInsets.fromLTRB(pad.left, 6, pad.right, 0),
           child: RoStageProgress(
-            stage: stageFor(state),
+            stage: stageFor(state, StageWithinScope.maybeOf(context)),
             within:
                 StageWithinScope.maybeOf(
                   context,

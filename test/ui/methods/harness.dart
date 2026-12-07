@@ -17,6 +17,7 @@ import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/ui/controls/morph_checkbox.dart';
+import 'package:ro_installer/ui/shell/stage_progress.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
 
 const gib = 1024 * 1024 * 1024;
@@ -183,6 +184,7 @@ Future<InstallerState> pumpDiskStep(
   Locale? locale,
   void Function(InstallerState state)? prepare,
   double chrome = 0,
+  StageWithin? within,
 }) async {
   _catalog ??= await t.runAsync(InstallerTranslationCatalog.loadBundled);
   if (disks == null) {
@@ -207,22 +209,26 @@ Future<InstallerState> pumpDiskStep(
   addTearDown(t.view.resetPhysicalSize);
   addTearDown(t.view.resetDevicePixelRatio);
   final rtl = locale?.languageCode == 'ar' || locale?.languageCode == 'fa';
+  Widget scoped(Widget child) =>
+      within == null ? child : StageWithinScope(within: within, child: child);
   await t.pumpWidget(
     ChangeNotifierProvider.value(
       value: state,
-      child: MaterialApp(
-        theme: AppTheme.darkTheme,
-        home: Directionality(
-          textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
-          child: Scaffold(
-            // `chrome` stands in for the shell's header and progress bar.
-            body: Column(
-              children: [
-                SizedBox(height: chrome),
-                Expanded(
-                  child: DiskStep(diskService: disks, helperClient: helper),
-                ),
-              ],
+      child: scoped(
+        MaterialApp(
+          theme: AppTheme.darkTheme,
+          home: Directionality(
+            textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+            child: Scaffold(
+              // `chrome` stands in for the shell's header and progress bar.
+              body: Column(
+                children: [
+                  SizedBox(height: chrome),
+                  Expanded(
+                    child: DiskStep(diskService: disks, helperClient: helper),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
