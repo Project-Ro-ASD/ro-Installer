@@ -341,6 +341,40 @@ void main() {
     state.dispose();
   });
 
+  testWidgets('failure-detail is stored and requested', (tester) async {
+    final state = confirmed('shrink');
+    final process = f.FakeHelperProcess(
+      f.messages([
+        {
+          'protocolVersion': 2,
+          'type': 'failure-detail',
+          'untouched': true,
+          'tool': 'sfdisk',
+          'stage': 3,
+          'lines': ['boom'],
+        },
+        {
+          'protocolVersion': 2,
+          'type': 'result',
+          'operation': 'install-shrink',
+          'ok': false,
+          'error': {'code': 'INSTALL_FAILED', 'message': 'failed'},
+        },
+      ]),
+      status: 1,
+    );
+    final c = controller(state, process: process);
+    expect(c.failure, isNull);
+    unawaited(c.start());
+    await finish(tester, c);
+    expect(jsonDecode(process.sent)['includeFailureTail'], true);
+    expect(c.failure?.untouched, isTrue);
+    expect(c.failure?.tool, 'sfdisk');
+    expect(c.failure?.lines, ['boom']);
+    c.dispose();
+    state.dispose();
+  });
+
   testWidgets('start twice runs once', (tester) async {
     final state = confirmed('full');
     final c = controller(state);

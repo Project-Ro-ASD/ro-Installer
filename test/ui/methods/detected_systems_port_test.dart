@@ -321,6 +321,7 @@ class _ChangedClient extends HelperClient {
     void Function(SessionReport? report, String status)? onReport,
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
+    void Function(FailureDetail)? onFailureDetail,
     ApprovedFullDiskPlan? confirmedPlan,
     String? systemsFingerprint,
   }) async {

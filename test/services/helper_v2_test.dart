@@ -414,4 +414,167 @@ void main() {
       );
     },
   );
+
+  group('failure-detail', () {
+    Map<String, dynamic> detail([Map<String, dynamic> extra = const {}]) => {
+      'protocolVersion': 2,
+      'type': 'failure-detail',
+      'untouched': false,
+      'tool': 'mkfs.btrfs',
+      'stage': 4,
+      'lines': ['error: no space'],
+      ...extra,
+    };
+    Future<List<FailureDetail>> run(
+      List<Map<String, dynamic>> frames, {
+      bool opt = true,
+      List<String>? sent,
+    }) async {
+      final got = <FailureDetail>[];
+      final process = f.FakeHelperProcess(f.messages(frames));
+      try {
+        await HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async => process,
+        ).installWithReport(
+          f.identity,
+          (_, _) {},
+          systemsFingerprint: fp,
+          onFailureDetail: opt ? got.add : null,
+        );
+      } finally {
+        sent?.add(process.sent);
+      }
+      return got;
+    }
+
+    test('request has includeFailureTail only with callback', () async {
+      final a = <String>[];
+      await run([terminal()], opt: false, sent: a);
+      expect(jsonDecode(a.single).containsKey('includeFailureTail'), isFalse);
+      final b = <String>[];
+      await run([terminal()], opt: true, sent: b);
+      expect(jsonDecode(b.single)['includeFailureTail'], true);
+    });
+
+    test('valid frame delivered once, before the failed result', () async {
+      final got = <FailureDetail>[];
+      final process = f.FakeHelperProcess(
+        f.messages([
+          detail({'tool': null, 'stage': null}),
+          report(fixture()),
+          terminal(ok: false),
+        ]),
+      );
+      await expectLater(
+        HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async => process,
+        ).installWithReport(
+          f.identity,
+          (_, _) {},
+          systemsFingerprint: fp,
+          onFailureDetail: got.add,
+        ),
+        throwsA(f.helperError('INSTALL_FAILED')),
+      );
+      expect(got, hasLength(1));
+      expect(got.single.tool, isNull);
+      expect(got.single.stage, isNull);
+      expect(got.single.untouched, false);
+      expect(got.single.lines, ['error: no space']);
+    });
+
+    test('failed install without a frame is not an error', () async {
+      final got = <FailureDetail>[];
+      await expectLater(
+        HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async =>
+              f.FakeHelperProcess(f.messages([terminal(ok: false)])),
+        ).installWithReport(
+          f.identity,
+          (_, _) {},
+          systemsFingerprint: fp,
+          onFailureDetail: got.add,
+        ),
+        throwsA(f.helperError('INSTALL_FAILED')),
+      );
+      expect(got, isEmpty);
+    });
+
+    test(
+      'unrequested, duplicate, late, malformed or ok frames are refused',
+      () async {
+        Future<void> refuse(
+          List<Map<String, dynamic>> frames, {
+          bool opt = true,
+        }) => expectLater(
+          run(frames, opt: opt),
+          throwsA(f.helperError('PROTOCOL_ERROR')),
+        );
+        await refuse([detail(), terminal(ok: false)], opt: false);
+        await refuse([detail(), detail(), terminal(ok: false)]);
+        await refuse([report(fixture()), detail(), terminal(ok: false)]);
+        await refuse([detail(), terminal()]);
+        await refuse([
+          detail({'lines': List.filled(21, 'x')}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({
+            'lines': ['x' * 201],
+          }),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({
+            'lines': [1],
+          }),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'tool': 'a b'}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'tool': 'a' * 65}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'stage': 0}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'stage': 10}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'stage': true}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'untouched': 1}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'extra': 1}),
+          terminal(ok: false),
+        ]);
+        await refuse([
+          detail({'protocolVersion': 1}),
+          terminal(ok: false),
+        ]);
+      },
+    );
+
+    test('v1 rejects the callback and the frame', () async {
+      await expectLater(
+        HelperClient(
+          start: (_, _) async => throw StateError('no'),
+        ).installWithReport(f.identity, (_, _) {}, onFailureDetail: (_) {}),
+        throwsA(f.helperError('INVALID_REQUEST')),
+      );
+    });
+  });
 }

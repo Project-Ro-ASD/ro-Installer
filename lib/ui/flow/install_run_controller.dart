@@ -46,6 +46,7 @@ class InstallRunController extends ChangeNotifier {
   bool get _isFinished => _terminal != InstallationTerminalState.running;
   bool _isExporting = false;
   SessionReport? _sessionReport;
+  FailureDetail? _failure;
   CopyProgress? _copyProgress;
   Timer? _copyExpiry;
   String _reportStatus = 'unavailable';
@@ -76,6 +77,10 @@ class InstallRunController extends ChangeNotifier {
   bool get exporting => _isExporting;
   SessionReport? get report => _sessionReport;
   String get reportStatus => _reportStatus;
+
+  /// Redacted failure tail from the helper; null unless the install failed
+  /// and the helper had something to say.
+  FailureDetail? get failure => _failure;
   List<String> get statusHistory => UnmodifiableListView(_statusHistory);
   List<String> get technicalLogs => UnmodifiableListView(_technicalLogs);
 
@@ -250,6 +255,12 @@ class InstallRunController extends ChangeNotifier {
         _reportStatus = status;
       }
 
+      void failureChanged(FailureDetail detail) {
+        if (_disposed) return;
+        _failure = detail;
+        notifyListeners();
+      }
+
       if (isShrink) {
         await client.installShrink(
           shrinkPlan!,
@@ -258,6 +269,7 @@ class InstallRunController extends ChangeNotifier {
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
+          onFailureDetail: failureChanged,
         );
       } else if (isReplace) {
         await client.installReplace(
@@ -267,6 +279,7 @@ class InstallRunController extends ChangeNotifier {
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
+          onFailureDetail: failureChanged,
         );
       } else if (isManual) {
         await client.installManualPlan(
@@ -276,6 +289,7 @@ class InstallRunController extends ChangeNotifier {
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
+          onFailureDetail: failureChanged,
         );
       } else if (isFree) {
         await client.installFreeSpace(
@@ -285,6 +299,7 @@ class InstallRunController extends ChangeNotifier {
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
+          onFailureDetail: failureChanged,
         );
       } else if (client.protocolVersion == 1) {
         await client.install(identity, progressChanged);
@@ -297,6 +312,7 @@ class InstallRunController extends ChangeNotifier {
           systemsFingerprint: systemsFingerprint,
           onCopyProgress: copyChanged,
           onReport: reportChanged,
+          onFailureDetail: failureChanged,
         );
       }
       success = true;

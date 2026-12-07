@@ -51,6 +51,57 @@ const helperStageKeys = [
 bool exactFields(Map<String, dynamic> value, Set<String> keys) =>
     value.length == keys.length && value.keys.every(keys.contains);
 
+/// The one frame a failed, opted-in install may send: redacted tail lines of
+/// the failing tool. Strictly bounded; anything else is a protocol error.
+final class FailureDetail {
+  const FailureDetail({
+    required this.untouched,
+    required this.tool,
+    required this.stage,
+    required this.lines,
+  });
+
+  final bool untouched;
+  final String? tool;
+  final int? stage;
+  final List<String> lines;
+
+  static final RegExp _toolPattern = RegExp(r'^[A-Za-z0-9._+-]{1,64}$');
+
+  /// Parses a whole `failure-detail` frame; throws [FormatException].
+  static FailureDetail parse(Object? json) {
+    if (json is! Map<String, dynamic> ||
+        !exactFields(json, {
+          'protocolVersion',
+          'type',
+          'untouched',
+          'tool',
+          'stage',
+          'lines',
+        }) ||
+        json['type'] != 'failure-detail' ||
+        json['untouched'] is! bool) {
+      throw const FormatException('Invalid failure-detail');
+    }
+    final tool = json['tool'];
+    final stage = json['stage'];
+    final lines = json['lines'];
+    if (tool != null && (tool is! String || !_toolPattern.hasMatch(tool)) ||
+        stage != null && (stage is! int || stage < 1 || stage > 9) ||
+        lines is! List ||
+        lines.length > 20 ||
+        lines.any((line) => line is! String || line.length > 200)) {
+      throw const FormatException('Invalid failure-detail');
+    }
+    return FailureDetail(
+      untouched: json['untouched'] as bool,
+      tool: tool as String?,
+      stage: stage as int?,
+      lines: List.unmodifiable(lines.cast<String>()),
+    );
+  }
+}
+
 Map<String, dynamic> decodeProtocolObject(
   String text, {
   int limit = helperLineLimit,
