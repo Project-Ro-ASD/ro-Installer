@@ -88,6 +88,10 @@ TAIL_CHARS = 200
 TAIL_RAW_CHARS = 4096
 FAILURE_TAIL_MAX_BYTES = 7000
 TOOL_NAME = re.compile(r'[A-Za-z0-9._+-]{1,64}')
+# Stage ids a failure tail may name: the engine's stages 1..9. The helper
+# keeps the same two constants and rejects anything else; a test pins both.
+FAILURE_STAGE_MIN = 1
+FAILURE_STAGE_MAX = 9
 _SURROGATE = re.compile('[\ud800-\udfff]')
 # CSI, OSC, then a two-byte or charset escape. A lone ESC is left for the
 # control filter, which removes only the ESC itself.
@@ -203,8 +207,8 @@ class FailureRecord:
 
     def note(self, command, stage, tail):
         tool = os.path.basename(command) if isinstance(command, str) else ''
-        if not TOOL_NAME.fullmatch(tool):tool = 'tool'
-        if type(stage) is not int or not 1 <= stage <= 99:stage = None
+        if not TOOL_NAME.fullmatch(tool) or redact_line(tool) != tool:tool = 'tool'
+        if type(stage) is not int or not FAILURE_STAGE_MIN <= stage <= FAILURE_STAGE_MAX:stage = None
         with self.lock:self.last = (tool, stage, tail)
 
     def result(self):

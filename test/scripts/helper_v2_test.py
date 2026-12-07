@@ -606,6 +606,59 @@ class FailureDetailTests(legacy.ErrorAssertions,unittest.TestCase):
         status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle(body))
         self.assertEqual([f['type'] for f in frames],['session-report','result']);self.assertTrue(frames[-1]['ok']);self.assertEqual(status,0)
 
+    # Review fixes: untouched only when no backend ever started; never a detail after an ok result.
+    def test_cleanup_raising_after_ok_result_never_claims_untouched(self):
+        body=READY+legacy.BackendBridgeTests.success+self.frame(self.report())
+        real_wait=helper.subprocess.Popen.wait
+        def wait(process,*args,**kwargs):
+            real_wait(process,*args,**kwargs)
+            if not args and not kwargs:raise OSError('wait failed after success')
+            return process.returncode
+        with mock.patch.object(helper.subprocess.Popen,'wait',wait):
+            status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle(body))
+        self.assertNotEqual(status,0)
+        self.assertEqual([f['type'] for f in frames],['result'])
+        self.assertFalse(frames[-1]['ok'])
+    def test_lock_close_raising_after_ok_result_never_claims_untouched(self):
+        body=READY+legacy.BackendBridgeTests.success+self.frame(self.report())
+        inner=self.backend_handle(body)
+        def handle(request,system,emit):
+            inner(request,system,emit)
+            raise OSError('lock close failed')
+        status,frames=self.run_main({**V2,'includeFailureTail':True},handle)
+        self.assertEqual([f['type'] for f in frames],['session-report','result']);self.assertFalse(frames[-1]['ok'])
+    def test_started_backend_without_detail_is_never_untouched(self):
+        # The backend ran and failed, but its own detail was lost (emit raised once):
+        # the main() fallback may then only say untouched False.
+        inner=self.backend_handle(READY+FAILED)
+        def handle(request,system,emit):
+            def flaky(message):
+                if message['type']=='failure-detail':raise RuntimeError('lost')
+                emit(message)
+            inner(request,system,flaky)
+        status,frames=self.run_main({**V2,'includeFailureTail':True},handle)
+        self.assertEqual([f['type'] for f in frames],['failure-detail','result'])
+        self.assertFalse(frames[0]['untouched'])
+    def test_identifier_shaped_tool_is_generic(self):
+        for tool in ['0123456789abcdef0123456789abcdef','1A2B3C4D5E6F7A8B']:
+            events=[];self.error('INSTALL_FAILED',self.run_tail,READY+FAILED+emit_line(tail_frame(tool=tool)),events=events)
+            self.assertEqual(self.details(events)[0]['tool'],'tool')
+            import installer_session_test as sessiontests
+            record=sessiontests.session.FailureRecord();record.note('/usr/bin/'+tool,3,None)
+            self.assertEqual(record.result()['tool'],'tool')
+    def test_stage_bounds_are_shared_with_the_session(self):
+        import installer_session_test as sessiontests
+        session=sessiontests.session
+        self.assertEqual((helper.FAILURE_STAGE_MIN,helper.FAILURE_STAGE_MAX),(session.FAILURE_STAGE_MIN,session.FAILURE_STAGE_MAX))
+        self.assertEqual((helper.FAILURE_STAGE_MIN,helper.FAILURE_STAGE_MAX),(1,len(helper.STAGE_KEYS)-1))
+        record=session.FailureRecord()
+        for stage in range(-1,12):
+            record.note('sh',stage,None)
+            accepted=record.result()['stage']==stage
+            raw=json.dumps(tail_frame(stage=stage)).encode()
+            if accepted:self.assertEqual(helper.backend_message(raw,allow_tail=True)['stage'],stage)
+            else:self.error('BACKEND_ERROR',helper.backend_message,raw,allow_tail=True)
+
 
 class RedactionCopyTests(unittest.TestCase):
     """The helper re-redacts relayed lines with an identical copy of the session's function."""

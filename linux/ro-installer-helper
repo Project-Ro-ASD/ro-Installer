@@ -111,6 +111,10 @@ EXIT_CODES = {
 FAILURE_TAIL_LINES = 20
 FAILURE_TAIL_CHARS = 200
 FAILURE_TOOL = re.compile(r'[A-Za-z0-9._+-]{1,64}')
+# Stage ids a failure tail may name: the engine's stages 1..9 (STAGE_KEYS
+# without the initial 0). The session keeps the same two constants; a test pins both.
+FAILURE_STAGE_MIN = 1
+FAILURE_STAGE_MAX = 9
 # Verbatim copy of the session's redaction (defence in depth); a test keeps
 # the two copies identical.
 _SURROGATE = re.compile('[\ud800-\udfff]')
@@ -1806,7 +1810,7 @@ def backend_message(raw, *, allow_report=False, allow_copy=False, confirmed_plan
         if kind == "failure-tail" and allow_tail:
             if (set(value) != {'protocolVersion','type','tool','stage','lines'}
                     or not isinstance(value['tool'], str) or not FAILURE_TOOL.fullmatch(value['tool'])
-                    or value['stage'] is not None and (type(value['stage']) is not int or not 0 <= value['stage'] <= 9)
+                    or value['stage'] is not None and (type(value['stage']) is not int or not FAILURE_STAGE_MIN <= value['stage'] <= FAILURE_STAGE_MAX)
                     or type(value['lines']) is not list or len(value['lines']) > FAILURE_TAIL_LINES
                     or any(type(line) is not str or len(line) > FAILURE_TAIL_CHARS for line in value['lines'])):
                 raise ValueError()
@@ -1891,12 +1895,19 @@ def failure_detail(untouched, tail):
     """The one public failure-detail frame. Relayed lines are redacted again
     and the frame always fits one public line (oldest lines go first)."""
     lines = [] if tail is None else [line for line in (redact_line(raw)[:FAILURE_TAIL_CHARS] for raw in tail['lines']) if line]
+    # A tool name shaped like an identifier (a 32-hex id passes the charset) is generic.
+    tool = None if tail is None else tail['tool'] if redact_line(tail['tool']) == tail['tool'] else 'tool'
     while True:
         frame = {'protocolVersion':1,'type':'failure-detail','untouched':untouched,
-                 'tool':None if tail is None else tail['tool'],'stage':None if tail is None else tail['stage'],'lines':lines}
+                 'tool':tool,'stage':None if tail is None else tail['stage'],'lines':lines}
         if not lines or len(json.dumps(dict(frame,protocolVersion=2),separators=(',',':')))+1 <= MAX_MESSAGE_BYTES:
             return frame
         lines = lines[1:]
+
+
+# What main() must know when an install fails outside run_backend's own
+# failure-detail: whether a backend was ever spawned, and whether it succeeded.
+BACKEND_RUN = {'started': False, 'succeeded': False}
 
 
 def run_backend(request, confirmed, system, emit, *, lock_fd=None):
@@ -1914,6 +1925,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env=child_env, close_fds=True, start_new_session=True,
                                    pass_fds=() if lock_fd is None else (lock_fd,))
+        BACKEND_RUN['started'] = True
     except OSError:
         fail("BACKEND_ERROR", "Privileged backend could not start.")
     authorized = False
@@ -2076,6 +2088,7 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
         if not final["ok"]:
             fail(final["code"], "Privileged installation failed; inspect the installed-target state before retrying.")
         succeeded = True
+        BACKEND_RUN['succeeded'] = True
         return {"installed": True}
     except (OSError, subprocess.TimeoutExpired):
         fail("BACKEND_ERROR", "Privileged backend transport failed.")
@@ -2312,6 +2325,7 @@ def main():
     output_available = True
     request = None
     detail_sent = False
+    BACKEND_RUN.update(started=False, succeeded=False)
     try:
         os.chdir("/")
         if sys.argv[1:] not in ([], ["--protocol=1"], ["--protocol=2"]):
@@ -2344,10 +2358,11 @@ def main():
     output["protocolVersion"] = version
     output["type"] = "result"
     if (status != 0 and output_available and request is not None and request.include_failure_tail
-            and request.operation in INSTALL_OPERATIONS and not detail_sent):
-        # The install failed in admission, before the backend ran: run_backend
-        # emits the frame itself once it has started, so nothing reached the disk.
-        output_available = emit_message(failure_detail(True, None), version, sys.stdout.fileno())
+            and request.operation in INSTALL_OPERATIONS and not detail_sent and not BACKEND_RUN['succeeded']):
+        # Untouched only when no backend was ever spawned (admission failed);
+        # once one ran, the disk may have changed. After an ok backend result
+        # (cleanup or lock release failed later) no detail is sent at all.
+        output_available = emit_message(failure_detail(not BACKEND_RUN['started'], None), version, sys.stdout.fileno())
     if output_available:
         emit_message(output,version,sys.stdout.fileno())
     return status
