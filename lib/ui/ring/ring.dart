@@ -94,12 +94,17 @@ class RoRing extends StatefulWidget {
     this.center,
     this.dial,
     this.diameter = 420,
+    this.onSegmentTap,
   });
 
   final List<RingSegment> segments;
   final Widget? center;
   final RingDial? dial;
   final double diameter;
+
+  /// Called with the index of the (target) segment under a tap on the band.
+  /// Ignored while a [dial] is set.
+  final ValueChanged<int>? onSegmentTap;
 
   @override
   State<RoRing> createState() => _RoRingState();
@@ -208,6 +213,19 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
     super.dispose();
   }
 
+  int? _segmentAt(double fraction) {
+    var end = 0.0;
+    for (var i = 0; i < _to.length; i++) {
+      end += _to[i].length;
+      if (fraction < end && _to[i].length > 0) return i;
+    }
+    // Rounding at the very end of the circle: last non-empty segment.
+    for (var i = _to.length - 1; i >= 0; i--) {
+      if (_to[i].length > 0) return i;
+    }
+    return null;
+  }
+
   void _emit(double fraction) =>
       widget.dial?.onFraction(fraction.clamp(0.0, 1.0));
 
@@ -258,7 +276,24 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
       ),
     );
     final dial = widget.dial;
-    if (dial == null) return ring;
+    if (dial == null) {
+      final onTap = widget.onSegmentTap;
+      if (onTap == null) return ring;
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          onTapUp: (details) {
+            final f = ringFractionAt(details.localPosition, size);
+            if (f == null) return;
+            final i = _segmentAt(f);
+            if (i != null) onTap(i);
+          },
+          child: ring,
+        ),
+      );
+    }
 
     ring = GestureDetector(
       behavior: HitTestBehavior.opaque,
