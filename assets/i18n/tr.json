@@ -166,7 +166,7 @@
   "disk_tone_live": "Live Medya",
   "disk_tone_live_subtitle": "Aktif önyükleme medyası kurulum hedefi olarak kullanılamaz.",
   "disk_tone_host": "Ana Sistem",
-  "disk_tone_host_subtitle": "Bu sürücü şu anda çalışan sistemi barındırıyor. Dikkatli ilerleyin.",
+  "disk_tone_host_subtitle": "Bu sürücü şu anda çalışan sistemi barındırıyor. Dikkatli ilerle.",
   "disk_tone_safe": "Güvenli Test",
   "disk_tone_safe_subtitle": "Sanal veya kontrollü test ortamı algılandı.",
   "disk_tone_available": "Uygun",

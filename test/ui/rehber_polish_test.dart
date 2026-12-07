@@ -130,19 +130,24 @@ void main() {
   });
 
   group('Task 9: Rehber keyboard polish', () {
-    Widget scaffold({VoidCallback? onPrimary, VoidCallback? onAnswer}) =>
-        MaterialApp(
-          home: Scaffold(
-            body: RehberScaffold(
-              answers: [RehberAnswer('Dil', 'Türkçe', onTap: onAnswer)],
-              title: 'Başlık',
-              body: const SizedBox(height: 10),
-              ring: RoRing(segments: const [RingSegment(1, RoColors.accent)]),
-              primaryLabel: 'Devam',
-              onPrimary: onPrimary,
-            ),
-          ),
-        );
+    Widget scaffold({
+      VoidCallback? onPrimary,
+      VoidCallback? onAnswer,
+      VoidCallback? onBack,
+    }) => MaterialApp(
+      home: Scaffold(
+        body: RehberScaffold(
+          answers: [RehberAnswer('Dil', 'Türkçe', onTap: onAnswer)],
+          title: 'Başlık',
+          body: const SizedBox(height: 10),
+          ring: RoRing(segments: const [RingSegment(1, RoColors.accent)]),
+          primaryLabel: 'Devam',
+          onPrimary: onPrimary,
+          backLabel: 'Önceki soru',
+          onBack: onBack,
+        ),
+      ),
+    );
 
     testWidgets('the switch thumb does not move when it gains focus', (
       tester,
@@ -200,6 +205,19 @@ void main() {
       await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
       await tester.pump();
       expect(primary, 1);
+    });
+
+    testWidgets('holding Esc goes back once', (tester) async {
+      var back = 0;
+      await tester.pumpWidget(scaffold(onPrimary: () {}, onBack: () => back++));
+      await tester.pump(const Duration(milliseconds: 700));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      for (var i = 0; i < 3; i++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.escape);
+      }
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(back, 1);
     });
   });
 }

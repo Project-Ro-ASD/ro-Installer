@@ -194,4 +194,20 @@ void main() {
     expect(t.flow.shrinkFlow.validating, isFalse);
     expect(t.flow.shrinkFlow.picked, isNull);
   });
+
+  test('a systems rescan drops the plan and the tick', () async {
+    final t = await make();
+    await t.flow.shrinkFlow.scan();
+    expect(
+      t.flow.shrinkFlow.pick(t.flow.shrinkFlow.candidates!.candidates.first),
+      isTrue,
+    );
+    expect(await t.flow.shrinkFlow.plan(), isNull);
+    t.flow.shrinkFlow.acknowledge(true);
+    expect(t.flow.shrinkReady, isTrue);
+    await t.flow.probeSystems();
+    expect(t.state.selectedShrinkPlan, isNull);
+    expect(t.flow.shrink, isNull);
+    expect(t.flow.shrinkReady, isFalse);
+  });
 }

@@ -239,7 +239,10 @@ class RehberScaffold extends StatelessWidget {
               includeRepeats: false,
             ): onPrimary,
           },
-          const SingleActivator(LogicalKeyboardKey.escape): ?onBack,
+          const SingleActivator(
+            LogicalKeyboardKey.escape,
+            includeRepeats: false,
+          ): ?onBack,
         },
         // A scope, not a plain Focus: Tab from a plain ancestor node jumps
         // past the answer rows; from a scope it starts at the first control.

@@ -542,7 +542,7 @@
   "replace_linked_boot_missing": "No se encontró en este disco la partición /boot de este sistema.",
   "replace_kept_roasd": "Se conservan particiones antiguas de Ro-ASD: {list}",
   "shrink_do_not_power_off": "No apague el equipo; mantenga el portátil conectado a la corriente. Se está reduciendo la partición de Windows.",
-  "shrink_chkdsk_note": "Windows comprobará su disco una vez en el próximo inicio; es normal.",
+  "shrink_chkdsk_note": "Windows comprobará el disco una vez en el próximo inicio; es normal.",
   "shrink_refused_windows_unchanged": "Windows no se modificó; la tabla de particiones no se modificó. Windows arranca como antes.",
   "shrink_incomplete_table_unchanged": "Es posible que el sistema de archivos de Windows ya sea más pequeño dentro de su partición; la tabla de particiones no se modificó. Windows sigue arrancando. Vuelva a ejecutar el instalador en el mismo disco para continuar (retoma una reducción ya realizada) o vuelva a ampliar C: en Administración de discos de Windows. Si Windows inicia una comprobación de disco, déjela terminar.",
   "shrink_incomplete_table_entry": "El sistema de archivos de Windows se redujo, pero su nuevo tamaño no se pudo escribir en la tabla de particiones: como mucho cambió el final de la entrada de la partición de Windows, y no se creó ninguna partición de Ro-ASD. Windows sigue arrancando. Vuelva a ejecutar el instalador en el mismo disco para continuar o vuelva a ampliar C: en Administración de discos de Windows. Si Windows inicia una comprobación de disco, déjela terminar.",

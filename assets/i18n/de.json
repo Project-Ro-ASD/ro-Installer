@@ -166,7 +166,7 @@
   "disk_tone_live": "Live-Medien",
   "disk_tone_live_subtitle": "Aktive Boot-Medien können nicht als Installationsziel verwendet werden.",
   "disk_tone_host": "Host-Betriebssystem",
-  "disk_tone_host_subtitle": "Dieses Laufwerk hostet derzeit das laufende System. Gehen Sie vorsichtig vor.",
+  "disk_tone_host_subtitle": "Auf diesem Laufwerk läuft gerade das System. Geh vorsichtig vor.",
   "disk_tone_safe": "Sicherer Test",
   "disk_tone_safe_subtitle": "Virtuelle oder kontrollierte Testumgebung erkannt.",
   "disk_tone_available": "Verfügbar",
