@@ -651,5 +651,10 @@
   "size_slider_label": "Ro-ASDの容量(微調整)",
   "ring_hint_drag": "白いつまみをドラッグするか、リングをクリックしてね",
   "summary_action_erase": "消去してインストール",
-  "summary_action_install": "インストール"
+  "summary_action_install": "インストール",
+  "summary_q_title": "概要",
+  "summary_erase_check": "このディスク上のすべてが消去されることを理解しました。",
+  "summary_erase_check_manual": "フォーマットするパーティション上のすべてが消去されることを理解しました。",
+  "summary_nothing_written": "確定するまで、ディスクには何も書き込まれません。",
+  "summary_changed_note": "ディスクの情報が変わりました。概要をもう一度確認して。"
 }

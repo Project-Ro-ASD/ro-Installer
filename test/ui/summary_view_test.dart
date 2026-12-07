@@ -184,6 +184,35 @@ void main() {
       expect(v.planRef, same(selection.plan));
     });
 
+    test('shrink and replace open with the dialog body sentence', () async {
+      final s = await shrink();
+      final ssel = s.flow.shrink!;
+      expect(
+        summaryFor(s.state, s.flow)!.intro,
+        s.state.t('shrink_confirm_body', {
+          'disk': ssel.plan.snapshot.device.path,
+          'label': shrinkLabel(ssel.candidate),
+          'size': replaceSize(ssel.candidate.sizeBytes),
+          'keep': replaceSize(ssel.plan.shrunk.targetBytes),
+          'ro': replaceSize(ssel.roBytes),
+        }),
+      );
+      final r = await replace();
+      final rsel = r.flow.replace!;
+      expect(
+        summaryFor(r.state, r.flow)!.intro,
+        r.state.t('replace_confirm_body', {
+          'disk': rsel.plan.snapshot.device.path,
+          'label': replaceLabel(rsel.candidate),
+          'size': replaceSize(rsel.candidate.sizeBytes),
+        }),
+      );
+      final f = await full();
+      expect(summaryFor(f.state, f.flow)!.intro, isNull);
+      final fr = await free();
+      expect(summaryFor(fr.state, fr.flow)!.intro, isNull);
+    });
+
     test('manual', () async {
       final t = await manual(formatKept: true);
       final plan = t.state.selectedManualPlan!;

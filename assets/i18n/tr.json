@@ -651,5 +651,10 @@
   "size_slider_label": "Ro-ASD alanı, ince ayar",
   "ring_hint_drag": "Beyaz tutamağı sürükle ya da halkaya tıkla",
   "summary_action_erase": "Sil ve kur",
-  "summary_action_install": "Kur"
+  "summary_action_install": "Kur",
+  "summary_q_title": "Özet",
+  "summary_erase_check": "Bu diskteki her şeyin silineceğini anladım.",
+  "summary_erase_check_manual": "Biçimlendirilecek bölümlerdeki her şeyin silineceğini anladım.",
+  "summary_nothing_written": "Onaylayana kadar diske hiçbir şey yazılmaz.",
+  "summary_changed_note": "Disk bilgileri değişti. Özeti yeniden gözden geçir."
 }

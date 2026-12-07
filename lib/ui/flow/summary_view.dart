@@ -41,6 +41,7 @@ String manualRoleLine(
 final class SummaryView {
   const SummaryView._({
     required this.method,
+    required this.intro,
     required this.lines,
     required this.erased,
     required this.tick,
@@ -53,6 +54,11 @@ final class SummaryView {
   }) : _diskPath = diskPath;
 
   final String method;
+
+  /// The facts the old approval dialog opened with (shrink and replace:
+  /// disk, partition, size; shrink also what is kept and what Ro-ASD gets),
+  /// shown before [lines]. Null for the other methods.
+  final String? intro;
 
   /// What the plan does. A full-disk install's erased systems are in
   /// [erased] (the view lists them above the tick), not repeated here.
@@ -133,6 +139,7 @@ SummaryView? summaryFor(InstallerState s, DiskFlowController f) {
   SummaryLine line(SummaryTone tone, String text) => SummaryLine(tone, text);
 
   final lines = <SummaryLine>[];
+  String? intro;
   var erased = const <DetectedSystem>[];
   SummaryTick? tick;
   String actionKey;
@@ -218,6 +225,11 @@ SummaryView? summaryFor(InstallerState s, DiskFlowController f) {
     case 'replace':
       final selection = f.replace!;
       planRef = selection.plan;
+      intro = t('replace_confirm_body', {
+        'disk': selection.plan.snapshot.device.path,
+        'label': replaceLabel(selection.candidate),
+        'size': replaceSize(selection.candidate.sizeBytes),
+      });
       lines
         ..addAll([
           for (final text in replaceLayoutLines(s, selection.plan))
@@ -235,6 +247,13 @@ SummaryView? summaryFor(InstallerState s, DiskFlowController f) {
     case 'shrink':
       final selection = f.shrink!;
       planRef = selection.plan;
+      intro = t('shrink_confirm_body', {
+        'disk': selection.plan.snapshot.device.path,
+        'label': shrinkLabel(selection.candidate),
+        'size': replaceSize(selection.candidate.sizeBytes),
+        'keep': replaceSize(selection.plan.shrunk.targetBytes),
+        'ro': replaceSize(selection.roBytes),
+      });
       lines
         ..addAll([
           for (final text in shrinkLayoutLines(s, selection.plan))
@@ -251,6 +270,7 @@ SummaryView? summaryFor(InstallerState s, DiskFlowController f) {
 
   return SummaryView._(
     method: method,
+    intro: intro,
     lines: List.unmodifiable(lines),
     erased: List.unmodifiable(erased),
     tick: tick,

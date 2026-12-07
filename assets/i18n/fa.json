@@ -651,5 +651,10 @@
   "size_slider_label": "فضای Ro-ASD، تنظیم دقیق",
   "ring_hint_drag": "دستگیرهٔ سفید را بکش یا روی حلقه کلیک کن",
   "summary_action_erase": "پاک کن و نصب کن",
-  "summary_action_install": "نصب کن"
+  "summary_action_install": "نصب کن",
+  "summary_q_title": "خلاصه",
+  "summary_erase_check": "فهمیدم که همه‌چیز روی این دیسک پاک می‌شود.",
+  "summary_erase_check_manual": "فهمیدم که همه‌چیز روی پارتیشن‌هایی که فرمت می‌شوند پاک می‌شود.",
+  "summary_nothing_written": "تا تأیید نکنی، چیزی روی دیسک نوشته نمی‌شود.",
+  "summary_changed_note": "اطلاعات دیسک تغییر کرد. خلاصه را دوباره مرور کن."
 }

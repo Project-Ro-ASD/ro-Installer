@@ -651,5 +651,10 @@
   "size_slider_label": "Espacio de Ro-ASD, ajuste fino",
   "ring_hint_drag": "Arrastra el control blanco o toca el anillo",
   "summary_action_erase": "Borrar e instalar",
-  "summary_action_install": "Instalar"
+  "summary_action_install": "Instalar",
+  "summary_q_title": "Resumen",
+  "summary_erase_check": "Entiendo que se borrará todo lo que hay en este disco.",
+  "summary_erase_check_manual": "Entiendo que se borrará todo lo que hay en las particiones que se formatearán.",
+  "summary_nothing_written": "No se escribe nada en el disco hasta que confirmes.",
+  "summary_changed_note": "La información del disco cambió. Revisa el resumen de nuevo."
 }

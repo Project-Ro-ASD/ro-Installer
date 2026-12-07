@@ -651,5 +651,10 @@
   "size_slider_label": "Spazio di Ro-ASD, regolazione fine",
   "ring_hint_drag": "Trascina la maniglia bianca o tocca l’anello",
   "summary_action_erase": "Cancella e installa",
-  "summary_action_install": "Installa"
+  "summary_action_install": "Installa",
+  "summary_q_title": "Riepilogo",
+  "summary_erase_check": "Ho capito che tutto ciò che è su questo disco verrà cancellato.",
+  "summary_erase_check_manual": "Ho capito che tutto ciò che è sulle partizioni da formattare verrà cancellato.",
+  "summary_nothing_written": "Non viene scritto nulla sul disco finché non confermi.",
+  "summary_changed_note": "Le informazioni del disco sono cambiate. Ricontrolla il riepilogo."
 }

@@ -1,0 +1,452 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/services/command_runner.dart';
+import 'package:ro_installer/services/disk_service.dart';
+import 'package:ro_installer/services/helper_protocol.dart';
+import 'package:ro_installer/state/installer_state.dart';
+import 'package:ro_installer/ui/controls/morph_button.dart';
+import 'package:ro_installer/ui/controls/morph_checkbox.dart';
+import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
+import 'package:ro_installer/ui/steps/disk_step.dart';
+
+import 'harness.dart';
+import 'manual_port_test.dart' as mp;
+import 'replace_port_test.dart' as rp;
+import 'shrink_port_test.dart' as sp;
+
+Finder get action => summaryAction;
+Finder get eraseCheck => find.byKey(const ValueKey('summary-erase-check'));
+Finder get changedNote => find.byKey(const ValueKey('summary-changed-note'));
+
+bool actionEnabled(WidgetTester t) =>
+    t.widget<RoMorphButton>(action).onPressed != null;
+
+DiskFlowController flowOf(WidgetTester t) =>
+    (t.state(find.byType(DiskStep)) as dynamic).flow as DiskFlowController;
+
+Future<void> tapKey(WidgetTester t, Finder f) async {
+  await t.ensureVisible(f);
+  await t.tap(f);
+  await t.pumpAndSettle();
+}
+
+/// A full-disk client whose fresh probe agrees with the listing (64 GiB).
+Future<InstallerState> fullHost(
+  WidgetTester t,
+  MethodClient client, {
+  Size size = const Size(1600, 1000),
+}) async {
+  final runner = oneDiskRunner(size: 64 * gib);
+  CommandRunner.setInstance(runner);
+  return pumpDiskStep(
+    t,
+    helper: client,
+    disks: DiskService(commandRunner: runner),
+    size: size,
+  );
+}
+
+class CountingManual extends mp.Probe {
+  int validations = 0;
+  @override
+  Future<ManualInstallationPlan> validateManualPlan(
+    ManualInstallationPlan plan,
+  ) {
+    validations++;
+    return super.validateManualPlan(plan);
+  }
+}
+
+void main() {
+  testWidgets(
+    'full disk: action disabled until erase tick; probe then confirmPlan then nextStep',
+    (t) async {
+      final client = MethodClient();
+      final state = await fullHost(t, client);
+      await chooseMethod(t, 'full');
+      expect(action, findsOneWidget);
+      expect(client.probePaths, isEmpty, reason: 'nothing probed yet');
+      expect(find.text(state.t('summary_nothing_written')), findsOneWidget);
+      expect(actionEnabled(t), isFalse);
+      await tapKey(t, eraseCheck);
+      expect(actionEnabled(t), isTrue);
+      await t.tap(action);
+      await t.pumpAndSettle();
+      expect(client.probePaths, ['/dev/vda']);
+      expect(state.confirmedPlan!.device.json, client.identity.json);
+      expect(state.currentStep, 2);
+    },
+  );
+
+  testWidgets('full disk lists the erased systems above the tick', (t) async {
+    final client = MethodClient(
+      systems: [
+        scanOf([systemJson('windows', 'Windows 11', '/dev/vda')]),
+      ],
+    );
+    final state = await fullHost(t, client);
+    await chooseMethod(t, 'full');
+    expect(find.text(state.t('systems_erased')), findsOneWidget);
+    expect(find.text('Windows 11'), findsOneWidget);
+    expectNaturalSize(t, find.text('Windows 11'), 'erased system label');
+    expect(
+      t.getTopLeft(find.text('Windows 11')).dy,
+      lessThan(t.getTopLeft(eraseCheck).dy),
+    );
+  });
+
+  testWidgets('shrink: backup tick required; confirmShrinkPlan once', (
+    t,
+  ) async {
+    final probe = sp.Probe();
+    final state = await pumpDiskStep(
+      t,
+      helper: probe,
+      size: const Size(1600, 1400),
+    );
+    await chooseMethod(t, 'shrink');
+    await tapKey(t, find.byKey(const ValueKey('shrink-row-2')));
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    await t.tap(primary); // plan
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('shrink-backup-check')), findsNothing);
+    await t.tap(primary); // to the Summary
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('summary-intro')), findsOneWidget);
+    expect(actionEnabled(t), isFalse);
+    await tapKey(t, find.byKey(const ValueKey('shrink-backup-check')));
+    expect(actionEnabled(t), isTrue);
+    await t.tap(action);
+    await t.pumpAndSettle();
+    expect(
+      identical(state.confirmedShrinkPlan, state.selectedShrinkPlan),
+      isTrue,
+    );
+    expect(state.currentStep, 2);
+    // Another press after the confirmation does nothing.
+    await t.tap(action, warnIfMissed: false);
+    await t.pumpAndSettle();
+    expect(state.currentStep, 2);
+  });
+
+  testWidgets('replace: replace tick required; confirmReplacePlan once', (
+    t,
+  ) async {
+    final probe = rp.Probe();
+    final state = await pumpDiskStep(
+      t,
+      helper: probe,
+      size: const Size(1600, 1400),
+    );
+    await chooseMethod(t, 'replace');
+    await tapKey(t, find.byKey(const ValueKey('replace-row-2')));
+    expect(find.byKey(const ValueKey('replace-confirm-check')), findsNothing);
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('summary-intro')), findsOneWidget);
+    expect(actionEnabled(t), isFalse);
+    await tapKey(t, find.byKey(const ValueKey('replace-confirm-check')));
+    expect(actionEnabled(t), isTrue);
+    await t.tap(action);
+    await t.pumpAndSettle();
+    expect(
+      identical(state.confirmedReplacePlan, state.selectedReplacePlan),
+      isTrue,
+    );
+    expect(state.currentStep, 2);
+  });
+
+  testWidgets('free space: no tick; one press confirms', (t) async {
+    final client = MethodClient()..freeValue = oneGapSnapshot();
+    final state = await pumpDiskStep(t, helper: client);
+    await chooseMethod(t, 'free_space');
+    expect(action, findsOneWidget, reason: 'one gap goes straight to Summary');
+    expect(eraseCheck, findsNothing);
+    expect(actionEnabled(t), isTrue);
+    expect(state.confirmedFreeSpacePlan, isNull);
+    await t.tap(action);
+    await t.pumpAndSettle();
+    expect(
+      identical(state.confirmedFreeSpacePlan, state.selectedFreeSpacePlan),
+      isTrue,
+    );
+    expect(state.currentStep, 2);
+  });
+
+  testWidgets(
+    'manual formatting a kept partition needs erase tick; validateManualPlan called once',
+    (t) async {
+      final probe = CountingManual()..freeValue = mp.existingSnapshot();
+      final state = await pumpDiskStep(
+        t,
+        helper: probe,
+        size: const Size(1600, 1400),
+      );
+      await chooseMethod(t, 'manual');
+      // Format the existing EFI partition, as the manual tests do.
+      final flow = flowOf(t);
+      await tapKey(t, find.byType(CheckboxListTile));
+      final plan = state.selectedManualPlan!;
+      expect(plan.parts.any((p) => !p.isNew && p.formatOnInstall), isTrue);
+      await t.tap(primary);
+      await t.pumpAndSettle();
+      expect(action, findsOneWidget);
+      expect(probe.validations, 0, reason: 'nothing validated before press');
+      expect(actionEnabled(t), isFalse);
+      await tapKey(t, eraseCheck);
+      expect(actionEnabled(t), isTrue);
+      await t.tap(action);
+      await t.pumpAndSettle();
+      expect(probe.validations, 1);
+      expect(identical(state.confirmedManualPlan, plan), isTrue);
+      expect(state.currentStep, 2);
+      expect(flow.isConfirming, isFalse);
+    },
+  );
+
+  testWidgets(
+    'probe size differs -> declined, no nextStep, summary-changed-note, tick cleared',
+    (t) async {
+      final client = MethodClient()
+        ..identity = DeviceIdentity(
+          path: '/dev/vda',
+          majorMinor: '252:0',
+          size: 65 * gib,
+          diskSequence: 11,
+        );
+      final state = await fullHost(t, client);
+      await chooseMethod(t, 'full');
+      await tapKey(t, eraseCheck);
+      await t.tap(action);
+      await t.pumpAndSettle();
+      expect(client.probePaths, ['/dev/vda']);
+      expect(state.confirmedPlan, isNull);
+      expect(state.confirmedDevice, isNull);
+      expect(state.currentStep, 1);
+      expect(changedNote, findsOneWidget);
+      expect(actionEnabled(t), isFalse, reason: 'tick cleared');
+      expect(
+        t.widget<RoMorphCheckbox>(eraseCheck).value,
+        isFalse,
+        reason: 'erase tick cleared',
+      );
+    },
+  );
+
+  testWidgets(
+    'systems rescan with another list between show and press -> stale, nothing confirmed',
+    (t) async {
+      final client = MethodClient(
+        systems: [
+          scanOf([]),
+          scanOf([
+            systemJson('windows', 'Windows 11', '/dev/vda'),
+          ], fingerprint: 'cd'),
+        ],
+      );
+      final state = await fullHost(t, client);
+      await chooseMethod(t, 'full');
+      await tapKey(t, eraseCheck);
+      expect(actionEnabled(t), isTrue);
+      await flowOf(t).probeSystems();
+      await t.pumpAndSettle();
+      expect(changedNote, findsOneWidget);
+      expect(find.text('Windows 11'), findsOneWidget, reason: 'rebuilt');
+      expect(actionEnabled(t), isFalse);
+      await t.tap(action, warnIfMissed: false);
+      await t.pumpAndSettle();
+      expect(client.probePaths, isEmpty);
+      expect(state.confirmedPlan, isNull);
+      expect(state.currentStep, 1);
+    },
+  );
+
+  testWidgets('a rescan landing during the probe confirms nothing', (t) async {
+    final client = MethodClient(
+      systems: [
+        scanOf([]),
+        scanOf([
+          systemJson('windows', 'Windows 11', '/dev/vda'),
+        ], fingerprint: 'cd'),
+      ],
+    )..probeAnswer = Completer();
+    final state = await fullHost(t, client);
+    await chooseMethod(t, 'full');
+    await tapKey(t, eraseCheck);
+    await t.tap(action);
+    await t.pump();
+    await flowOf(t).probeSystems();
+    client.probeAnswer!.complete(client.identity);
+    await t.pumpAndSettle();
+    expect(state.confirmedPlan, isNull);
+    expect(state.currentStep, 1);
+    expect(changedNote, findsOneWidget);
+    expect(actionEnabled(t), isFalse);
+  });
+
+  testWidgets(
+    'back then other size then forward -> ticks cleared, action disabled',
+    (t) async {
+      final probe = sp.Probe();
+      final state = await pumpDiskStep(
+        t,
+        helper: probe,
+        size: const Size(1600, 1400),
+      );
+      await chooseMethod(t, 'shrink');
+      await tapKey(t, find.byKey(const ValueKey('shrink-row-2')));
+      await t.tap(primary);
+      await t.pumpAndSettle();
+      await t.tap(primary);
+      await t.pumpAndSettle();
+      await t.tap(primary);
+      await t.pumpAndSettle();
+      await tapKey(t, find.byKey(const ValueKey('shrink-backup-check')));
+      expect(actionEnabled(t), isTrue);
+      final first = state.selectedShrinkPlan;
+      await tapKey(t, summaryBack);
+      expect(find.byKey(const ValueKey('shrink-slider')), findsOneWidget);
+      expect(flowOf(t).shrink?.acknowledged, isNot(isTrue));
+      await tapKey(t, find.byKey(const ValueKey('shrink-preset-min')));
+      await t.tap(primary); // plan the other size
+      await t.pumpAndSettle();
+      await t.tap(primary);
+      await t.pumpAndSettle();
+      expect(action, findsOneWidget);
+      expect(identical(state.selectedShrinkPlan, first), isFalse);
+      expect(actionEnabled(t), isFalse);
+      expect(state.confirmedShrinkPlan, isNull);
+
+      // The same for the erase tick: back to the method, forward again.
+      await tapKey(t, summaryBack);
+      await tapKey(t, find.byKey(const ValueKey('rehber-back')));
+      await tapKey(t, find.byKey(const ValueKey('rehber-back')));
+      expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
+    },
+  );
+
+  testWidgets('erase tick does not survive back and forward', (t) async {
+    final client = MethodClient();
+    await fullHost(t, client);
+    await chooseMethod(t, 'full');
+    await tapKey(t, eraseCheck);
+    expect(actionEnabled(t), isTrue);
+    await tapKey(t, summaryBack);
+    expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
+    await t.tap(primary);
+    await t.pumpAndSettle();
+    expect(actionEnabled(t), isFalse);
+  });
+
+  testWidgets(
+    'double tap and held Enter -> one confirm; back and answer rows disabled while confirming',
+    (t) async {
+      final client = MethodClient()..probeAnswer = Completer();
+      final state = await fullHost(t, client);
+      await chooseMethod(t, 'full');
+      await tapKey(t, eraseCheck);
+      await t.tap(action);
+      await t.tap(action, warnIfMissed: false);
+      await t.pump();
+      // Held Enter on the button while the probe runs.
+      t
+          .widget<Focus>(
+            find.descendant(of: action, matching: find.byType(Focus)).first,
+          )
+          .focusNode
+          ?.requestFocus();
+      await t.pump();
+      await t.sendKeyDownEvent(LogicalKeyboardKey.enter);
+      for (var i = 0; i < 5; i++) {
+        await t.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+      }
+      await t.sendKeyUpEvent(LogicalKeyboardKey.enter);
+      await t.pump(const Duration(milliseconds: 50));
+      expect(client.probePaths, ['/dev/vda'], reason: 'one confirmation');
+      expect(t.widget<TextButton>(summaryBack).onPressed, isNull);
+      for (var i = 0; i < 3; i++) {
+        final row = find.byKey(ValueKey('rehber-answer-$i'));
+        if (row.evaluate().isEmpty) continue;
+        expect(
+          find.descendant(of: row, matching: find.byType(GestureDetector)),
+          findsNothing,
+          reason: 'answer row $i takes taps',
+        );
+      }
+      client.probeAnswer!.complete(client.identity);
+      await t.pumpAndSettle();
+      expect(client.probePaths, ['/dev/vda']);
+      expect(state.currentStep, 2);
+    },
+  );
+
+  testWidgets('free space: a double tap confirms once', (t) async {
+    final client = MethodClient()..freeValue = oneGapSnapshot();
+    final state = await pumpDiskStep(t, helper: client);
+    await chooseMethod(t, 'free_space');
+    final flow = flowOf(t);
+    var confirms = 0;
+    void count() {
+      if (flow.isConfirming) confirms++;
+    }
+
+    flow.addListener(count);
+    await t.tap(action);
+    await t.tap(action, warnIfMissed: false);
+    await t.sendKeyDownEvent(LogicalKeyboardKey.enter);
+    await t.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    flow.removeListener(count);
+    expect(confirms, 1);
+    expect(state.currentStep, 2);
+  });
+
+  testWidgets('default focus is summary-back; Esc goes back', (t) async {
+    await fullHost(t, MethodClient());
+    await chooseMethod(t, 'full');
+    final focused = FocusManager.instance.primaryFocus;
+    expect(focused?.context, isNotNull);
+    expect(
+      find.ancestor(
+        of: find.byWidgetPredicate(
+          (w) => identical(w, focused!.context!.widget),
+        ),
+        matching: summaryBack,
+      ),
+      findsOneWidget,
+      reason: 'the safe option has the focus',
+    );
+    // Enter on the focused back button goes back, never forward.
+    await tapKey(t, eraseCheck);
+    FocusManager.instance.primaryFocus?.unfocus();
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
+  });
+
+  testWidgets('live disk -> red block, action disabled, no confirm*Plan', (
+    t,
+  ) async {
+    final client = MethodClient();
+    final state = await fullHost(t, client);
+    await chooseMethod(t, 'full');
+    // The selected disk turns out to be the live medium.
+    state.selectedDiskDetails = {...state.selectedDiskDetails!, 'isLive': true};
+    state.notifyListeners();
+    await t.pumpAndSettle();
+    expect(find.text(state.t('disk_live_target_body')), findsOneWidget);
+    expect(eraseCheck, findsNothing);
+    expect(actionEnabled(t), isFalse);
+    await t.tap(action, warnIfMissed: false);
+    await t.pumpAndSettle();
+    expect(client.probePaths, isEmpty);
+    expect(state.confirmedPlan, isNull);
+    expect(state.currentStep, 1);
+  });
+}

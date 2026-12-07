@@ -651,5 +651,10 @@
   "size_slider_label": "مساحة Ro-ASD، ضبط دقيق",
   "ring_hint_drag": "اسحب المقبض الأبيض أو انقر على الحلقة",
   "summary_action_erase": "امسح وثبّت",
-  "summary_action_install": "ثبّت"
+  "summary_action_install": "ثبّت",
+  "summary_q_title": "الملخص",
+  "summary_erase_check": "فهمتُ أن كل ما على هذا القرص سيُمسح.",
+  "summary_erase_check_manual": "فهمتُ أن كل ما على الأقسام التي ستُهيَّأ سيُمسح.",
+  "summary_nothing_written": "لا يُكتب شيء على القرص حتى تؤكد.",
+  "summary_changed_note": "تغيّرت معلومات القرص. راجع الملخص مرة أخرى."
 }

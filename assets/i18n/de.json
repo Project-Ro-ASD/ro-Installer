@@ -651,5 +651,10 @@
   "size_slider_label": "Platz für Ro-ASD, Feineinstellung",
   "ring_hint_drag": "Zieh den weißen Griff oder tipp auf den Ring",
   "summary_action_erase": "Löschen und installieren",
-  "summary_action_install": "Installieren"
+  "summary_action_install": "Installieren",
+  "summary_q_title": "Zusammenfassung",
+  "summary_erase_check": "Ich habe verstanden, dass alles auf dieser Festplatte gelöscht wird.",
+  "summary_erase_check_manual": "Ich habe verstanden, dass alles auf den zu formatierenden Partitionen gelöscht wird.",
+  "summary_nothing_written": "Bis du bestätigst, wird nichts auf die Festplatte geschrieben.",
+  "summary_changed_note": "Die Festplattendaten haben sich geändert. Sieh dir die Zusammenfassung noch einmal an."
 }

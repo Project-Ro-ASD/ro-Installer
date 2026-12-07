@@ -10,6 +10,7 @@ import 'package:ro_installer/models/replace_installation_plan.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/controls/morph_button.dart';
+import 'package:ro_installer/ui/methods/summary_question.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/tokens.dart';
 import 'package:ro_installer/widgets/replace_partition_picker.dart';
@@ -117,6 +118,8 @@ void main() {
   Finder next(InstallerState state) => primary;
   bool nextEnabled(WidgetTester tester, InstallerState state) =>
       tester.widget<RoMorphButton>(primary).onPressed != null;
+  bool summaryEnabled(WidgetTester tester) =>
+      tester.widget<RoMorphButton>(summaryAction).onPressed != null;
 
   Future<void> pick(WidgetTester tester, int number) async {
     final row = find.byKey(ValueKey('replace-row-$number'));
@@ -182,22 +185,26 @@ void main() {
         find.text(state.t('replace_layout_boot', {'size': '2.0 GiB'})),
         findsOneWidget,
       );
-      expect(nextEnabled(tester, state), isFalse);
+      // The tick is on the Summary: its button waits for it.
+      await tester.tap(next(state));
+      await tester.pumpAndSettle();
+      expect(summaryEnabled(tester), isFalse);
       final check = find.byKey(const ValueKey('replace-confirm-check'));
       await tester.ensureVisible(check);
       await tester.tap(check);
       await tester.pumpAndSettle();
-      expect(nextEnabled(tester, state), isTrue);
+      expect(summaryEnabled(tester), isTrue);
       // Choosing again (even the same row) takes the tick away.
+      await leaveSummary(tester);
       await pick(tester, 2);
-      expect(nextEnabled(tester, state), isFalse);
+      await tester.tap(next(state));
+      await tester.pumpAndSettle();
+      expect(summaryEnabled(tester), isFalse);
       await tester.ensureVisible(check);
       await tester.tap(check);
       await tester.pumpAndSettle();
-      await tester.tap(next(state));
-      await tester.pumpAndSettle();
       expect(state.confirmedReplacePlan, isNull);
-      await tester.tap(find.text(state.t('replace_install')));
+      await tester.tap(summaryAction);
       await tester.pumpAndSettle();
       expect(
         identical(state.confirmedReplacePlan, state.selectedReplacePlan),
@@ -210,14 +217,13 @@ void main() {
   testWidgets('cancelling the dialog confirms nothing', (tester) async {
     final state = await show(tester, Probe());
     await pick(tester, 2);
+    await tester.tap(next(state));
+    await tester.pumpAndSettle();
     final check = find.byKey(const ValueKey('replace-confirm-check'));
     await tester.ensureVisible(check);
     await tester.tap(check);
     await tester.pumpAndSettle();
-    await tester.tap(next(state));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text(state.t('cancel')));
-    await tester.pumpAndSettle();
+    await leaveSummary(tester);
     expect(state.confirmedReplacePlan, isNull);
     expect(state.currentStep, 1);
   });
@@ -235,10 +241,8 @@ void main() {
     );
     await pick(tester, 2);
     expect(find.byKey(const ValueKey('replace-fedora-taken')), findsOneWidget);
-    final check = find.byKey(const ValueKey('replace-confirm-check'));
-    await tester.ensureVisible(check);
-    await tester.tap(check, warnIfMissed: false);
-    await tester.pumpAndSettle();
+    // No Summary (and so no tick) for this plan.
+    expect(find.byKey(const ValueKey('replace-confirm-check')), findsNothing);
     expect(nextEnabled(tester, state), isFalse);
   });
 
@@ -254,13 +258,16 @@ void main() {
   testWidgets('a systems rescan drops the pick and the tick', (tester) async {
     final state = await show(tester, Probe());
     await pick(tester, 2);
+    await tester.tap(next(state));
+    await tester.pumpAndSettle();
     final check = find.byKey(const ValueKey('replace-confirm-check'));
     await tester.ensureVisible(check);
     await tester.tap(check);
     await tester.pumpAndSettle();
-    expect(nextEnabled(tester, state), isTrue);
+    expect(summaryEnabled(tester), isTrue);
     // The rescan lives on the method question: go back to it, rescan, and
     // ask again; the earlier pick and tick are gone.
+    await leaveSummary(tester);
     await tester.tap(find.byKey(const ValueKey('rehber-back')));
     await tester.pumpAndSettle();
     final rescan = find.text(state.t('systems_rescan'));
@@ -288,11 +295,13 @@ void main() {
   ) async {
     final state = await show(tester, Probe());
     await pick(tester, 2);
+    await tester.tap(next(state));
+    await tester.pumpAndSettle();
     final check = find.byKey(const ValueKey('replace-confirm-check'));
     await tester.ensureVisible(check);
     await tester.tap(check);
     await tester.pumpAndSettle();
-    expect(nextEnabled(tester, state), isTrue);
+    expect(summaryEnabled(tester), isTrue);
     state.updatePartitionMethod('full');
     await tester.pumpAndSettle();
     state.updatePartitionMethod('replace');
@@ -325,13 +334,10 @@ void main() {
       final old = state.t('replace_kept_roasd', {'list': '#7 RoASD_Root'});
       expect(find.text(linked), findsOneWidget);
       expect(find.text(old), findsOneWidget);
-      final check = find.byKey(const ValueKey('replace-confirm-check'));
-      await tester.ensureVisible(check);
-      await tester.tap(check);
-      await tester.pumpAndSettle();
       await tester.tap(next(state));
       await tester.pumpAndSettle();
-      final dialog = find.byType(Dialog);
+      // What the dialog said is on the Summary now.
+      final dialog = find.byType(SummaryQuestion);
       String inDialog() => tester
           .widgetList<Text>(
             find.descendant(of: dialog, matching: find.byType(Text)),

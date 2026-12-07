@@ -124,12 +124,12 @@ void main() {
       expect(find.text(state.t('systems_bitlocker_note')), findsNothing);
       await tester.tap(primary);
       await tester.pumpAndSettle();
-      expect(find.text(state.t('systems_erased')), findsNWidgets(2));
-      // The full-disk option's own line names the system too.
-      expect(find.textContaining('Windows Boot Manager'), findsNWidgets(3));
+      // The Summary takes the method question's place (the dialog sat over
+      // it): its erased list is the one on screen now.
+      expect(find.text(state.t('systems_erased')), findsOneWidget);
+      expect(find.textContaining('Windows Boot Manager'), findsOneWidget);
       expect(state.confirmedSystemsFingerprint, isNull);
-      await tester.tap(find.text(state.t('disk_danger_confirm_action')));
-      await tester.pumpAndSettle();
+      await approveSummary(tester);
       expect(state.confirmedSystemsFingerprint, fp(_fingerprintA));
       expect(state.currentStep, 2);
       state.dispose();
@@ -143,8 +143,7 @@ void main() {
     final state = await show(tester, client);
     await tester.tap(primary);
     await tester.pumpAndSettle();
-    await tester.tap(find.text(state.t('cancel')));
-    await tester.pumpAndSettle();
+    await leaveSummary(tester);
     expect(state.confirmedSystemsFingerprint, isNull);
     state.dispose();
   });
@@ -168,7 +167,7 @@ void main() {
     expect(find.text(state.t('systems_none')), findsNothing);
     await tester.tap(primary);
     await tester.pumpAndSettle();
-    expect(find.text(state.t('disk_danger_confirm_action')), findsOneWidget);
+    expect(summaryAction, findsOneWidget);
     state.dispose();
   });
 
@@ -224,7 +223,7 @@ void main() {
     expect(find.text(state.t('systems_probe_failed')), findsOneWidget);
     await tester.tap(primary, warnIfMissed: false);
     await tester.pumpAndSettle();
-    expect(find.text(state.t('disk_danger_confirm_action')), findsNothing);
+    expect(summaryAction, findsNothing);
     await tester.ensureVisible(find.text(state.t('systems_rescan')));
     await tester.tap(find.text(state.t('systems_rescan')));
     await tester.pumpAndSettle();
@@ -232,8 +231,7 @@ void main() {
     expect(find.text(state.t('systems_none')), findsOneWidget);
     await tester.tap(primary);
     await tester.pumpAndSettle();
-    await tester.tap(find.text(state.t('disk_danger_confirm_action')));
-    await tester.pumpAndSettle();
+    await approveSummary(tester);
     expect(state.confirmedSystemsFingerprint, fp('bb'));
     state.dispose();
   });

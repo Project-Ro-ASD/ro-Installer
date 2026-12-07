@@ -651,5 +651,10 @@
   "size_slider_label": "Espaço do Ro-ASD, ajuste fino",
   "ring_hint_drag": "Arraste a alça branca ou toque no anel",
   "summary_action_erase": "Apagar e instalar",
-  "summary_action_install": "Instalar"
+  "summary_action_install": "Instalar",
+  "summary_q_title": "Resumo",
+  "summary_erase_check": "Entendi que tudo neste disco será apagado.",
+  "summary_erase_check_manual": "Entendi que tudo nas partições a serem formatadas será apagado.",
+  "summary_nothing_written": "Nada é gravado no disco até você confirmar.",
+  "summary_changed_note": "As informações do disco mudaram. Revise o resumo de novo."
 }

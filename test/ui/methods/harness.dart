@@ -16,6 +16,7 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/ui/controls/morph_checkbox.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
 
 const gib = 1024 * 1024 * 1024;
@@ -259,4 +260,35 @@ void expectUnderRingInside(WidgetTester tester) {
   expect(block.bottom, lessThanOrEqualTo(room.bottom + 0.5), reason: 'bottom');
   expect(block.left, greaterThanOrEqualTo(room.left - 0.5), reason: 'left');
   expect(block.right, lessThanOrEqualTo(room.right + 0.5), reason: 'right');
+}
+
+/// The Summary's destructive button and its "Önceki soru".
+Finder get summaryAction => find.byKey(const ValueKey('summary-action'));
+Finder get summaryBack => find.byKey(const ValueKey('summary-back'));
+
+/// On the Summary: gives the one tick it asks for (if not given yet) and
+/// presses its button; the approval dialog's "confirm" in the old tests.
+Future<void> approveSummary(WidgetTester tester) async {
+  for (final key in const [
+    'summary-erase-check',
+    'shrink-backup-check',
+    'replace-confirm-check',
+  ]) {
+    final check = find.byKey(ValueKey(key));
+    if (check.evaluate().isEmpty) continue;
+    if (!tester.widget<RoMorphCheckbox>(check).value) {
+      await tester.ensureVisible(check);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+    }
+  }
+  await tester.tap(summaryAction);
+  await tester.pumpAndSettle();
+}
+
+/// On the Summary: "Önceki soru"; the approval dialog's "cancel" in the old
+/// tests.
+Future<void> leaveSummary(WidgetTester tester) async {
+  await tester.tap(summaryBack);
+  await tester.pumpAndSettle();
 }

@@ -78,6 +78,10 @@ class RehberScaffold extends StatelessWidget {
     this.underRingHeight = _underRingHeight,
     this.underRingWidth,
     this.compactBelow = _compactBelow,
+    this.primaryKey = const ValueKey('rehber-primary'),
+    this.backKey = const ValueKey('rehber-back'),
+    this.primaryDanger = false,
+    this.backAutofocus = false,
   });
 
   final List<RehberAnswer> answers;
@@ -100,6 +104,16 @@ class RehberScaffold extends StatelessWidget {
 
   /// The left region switches to the compact density below this height.
   final double compactBelow;
+
+  /// Keys of the primary and back buttons.
+  final Key primaryKey, backKey;
+
+  /// The primary action destroys data: drawn in the danger colour.
+  final bool primaryDanger;
+
+  /// The back button takes the focus when the question opens (a destructive
+  /// question's safe default).
+  final bool backAutofocus;
 
   @override
   Widget build(BuildContext context) {
@@ -227,7 +241,8 @@ class RehberScaffold extends StatelessWidget {
                 maintainAnimation: true,
                 maintainState: true,
                 child: TextButton.icon(
-                  key: const ValueKey('rehber-back'),
+                  key: backKey,
+                  autofocus: backAutofocus,
                   onPressed: onBack,
                   icon: const Icon(Icons.arrow_back_rounded, size: 18),
                   label: Text(backLabel ?? ''),
@@ -237,11 +252,12 @@ class RehberScaffold extends StatelessWidget {
             ),
             const Spacer(),
             RoMorphButton(
-              key: const ValueKey('rehber-primary'),
+              key: primaryKey,
               label: primaryLabel,
               icon: primaryIcon,
               onPressed: onPrimary,
               busy: primaryBusy,
+              danger: primaryDanger,
             ),
           ],
         ),

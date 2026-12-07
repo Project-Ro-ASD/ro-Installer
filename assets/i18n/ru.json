@@ -651,5 +651,10 @@
   "size_slider_label": "Место для Ro-ASD, точная настройка",
   "ring_hint_drag": "Перетащи белый ползунок или нажми на кольцо",
   "summary_action_erase": "Стереть и установить",
-  "summary_action_install": "Установить"
+  "summary_action_install": "Установить",
+  "summary_q_title": "Сводка",
+  "summary_erase_check": "Я понимаю, что всё на этом диске будет стёрто.",
+  "summary_erase_check_manual": "Я понимаю, что всё на форматируемых разделах будет стёрто.",
+  "summary_nothing_written": "Пока ты не подтвердишь, на диск ничего не записывается.",
+  "summary_changed_note": "Данные диска изменились. Просмотри сводку ещё раз."
 }

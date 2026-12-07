@@ -268,7 +268,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('rehber-primary')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text(h.state.t('disk_danger_confirm_action')));
+    await tester.tap(find.byKey(const ValueKey('summary-erase-check')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('summary-action')));
     await tester.pumpAndSettle();
     expect(h.state.confirmedDevice!.json, h.client.identity.json);
     expect(h.state.currentStep, 2);
