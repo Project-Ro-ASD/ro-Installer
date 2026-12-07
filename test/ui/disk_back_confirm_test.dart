@@ -164,11 +164,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(h.state.confirmedDevice, isNull);
       expect(summaryBackButton(tester).onPressed, isNotNull);
+      // The disk list was read again after the mismatch: Back goes straight
+      // to the disk question, and the disk is not chosen until tapped.
       await tester.tap(summaryBackFinder);
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('rehber-back')));
-      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('disk-question')), findsOneWidget);
       expect(find.byKey(const ValueKey('disk-/dev/vda')), findsOneWidget);
+      expect(h.state.selectedDisk, isEmpty);
+      expect(devam(tester).onPressed, isNull);
+      await tester.tap(find.byKey(const ValueKey('disk-/dev/vda')));
+      await tester.pumpAndSettle();
       expect(devam(tester).onPressed, isNotNull);
       expect(h.state.currentStep, 1);
     });

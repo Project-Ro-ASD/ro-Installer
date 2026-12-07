@@ -92,6 +92,9 @@ class _DiskStepState extends State<DiskStep> {
   // After that read the disk is gone or still disagrees: the Summary
   // cannot be built for it; the user goes back to the disk question.
   bool _summaryDiskGone = false;
+  // Counts the Summaries opened and left: a reload that started for an
+  // earlier one is dropped when it lands.
+  int _summaryEpoch = 0;
   // The plan was confirmed from this page, for this step.
   int? _confirmedStep;
 
@@ -230,6 +233,7 @@ class _DiskStepState extends State<DiskStep> {
     final view = summaryFor(_state, _flow);
     if (view == null) return;
     _summaryFrom = _question;
+    _summaryEpoch++;
     _freeze(view);
     _summaryChanged = false;
     _summaryGeneration++;
@@ -286,6 +290,7 @@ class _DiskStepState extends State<DiskStep> {
   void _ask(DiskQuestion question) {
     final leaving =
         _question == DiskQuestion.summary && question != DiskQuestion.summary;
+    if (leaving) _summaryEpoch++;
     setState(() {
       _question = question;
       _error = null;
@@ -341,7 +346,8 @@ class _DiskStepState extends State<DiskStep> {
     DiskQuestion.disk => null,
     DiskQuestion.method => DiskQuestion.disk,
     DiskQuestion.shrinkSize => DiskQuestion.shrinkPartition,
-    DiskQuestion.summary => _summaryFrom,
+    // A Summary whose disk is gone has nothing to go back to but the disk.
+    DiskQuestion.summary => _summaryDiskGone ? DiskQuestion.disk : _summaryFrom,
     _ => DiskQuestion.method,
   };
 
@@ -421,13 +427,19 @@ class _DiskStepState extends State<DiskStep> {
   /// still disagrees with the probe, gets no Summary: the user goes back to
   /// the disk question.
   Future<void> _reloadAfterMismatch(String path, int probed) async {
+    final epoch = _summaryEpoch;
     setState(() => _reloading = true);
     try {
       await _flow.loadDisks();
     } finally {
       if (mounted) setState(() => _reloading = false);
     }
-    if (!mounted || _question != DiskQuestion.summary) return;
+    // Dropped when the Summary was left (or left and opened again) meanwhile.
+    if (!mounted ||
+        _question != DiskQuestion.summary ||
+        epoch != _summaryEpoch) {
+      return;
+    }
     Map<String, dynamic>? found;
     for (final disk in _flow.disks) {
       if (disk['name'] == path) found = disk;
@@ -440,6 +452,9 @@ class _DiskStepState extends State<DiskStep> {
         _summaryGeneration++;
       });
       _clearTicks();
+      // The list put another disk in the selection (or the same disk with a
+      // size nobody confirmed): it is not the user's choice, so it goes.
+      _state.clearDiskSelection();
       return;
     }
     if (_state.selectedDisk != path) _state.selectDisk(found);
@@ -578,7 +593,10 @@ class _DiskStepState extends State<DiskStep> {
       RehberAnswer(
         _state.t('rehber_answer_method'),
         _state.t('method_name_$method'),
-        onTap: jump(() => _jump(DiskQuestion.method)),
+        // Nothing to pick a method for while the disk is gone.
+        onTap: _summaryDiskGone
+            ? null
+            : jump(() => _jump(DiskQuestion.method)),
       ),
     );
     if (_question == DiskQuestion.shrinkSize ||

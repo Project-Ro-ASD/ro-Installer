@@ -51,6 +51,31 @@ Future<InstallerState> fullHost(
   );
 }
 
+/// Holds the discovery's lsblk read while [hold] is set.
+class _HeldListing extends FakeCommandRunner {
+  Completer<void>? hold;
+  @override
+  Future<CommandResult> run(
+    String command,
+    List<String> args, {
+    bool isMock = false,
+    CommandLogCallback? onLog,
+    Duration? timeout,
+    String? stdinText,
+  }) async {
+    final wait = hold;
+    if (wait != null && command == 'lsblk') await wait.future;
+    return super.run(
+      command,
+      args,
+      isMock: isMock,
+      onLog: onLog,
+      timeout: timeout,
+      stdinText: stdinText,
+    );
+  }
+}
+
 class CountingManual extends mp.Probe {
   int validations = 0;
   @override
@@ -525,9 +550,57 @@ void main() {
         expect(client.probePaths, ['/dev/vda']);
         expect(state.confirmedPlan, isNull);
         expect(state.currentStep, 1);
+        // The disk the list auto-selected is not the user's choice: it is
+        // dropped, and Back goes straight to the disk question.
+        expect(state.selectedDisk, isEmpty);
+        await t.tap(summaryBack);
+        await t.pumpAndSettle();
+        expect(find.byKey(const ValueKey('disk-question')), findsOneWidget);
+        expect(find.byKey(const ValueKey('disk-method')), findsNothing);
+        expect(state.selectedDisk, isEmpty);
       },
     );
   }
+
+  testWidgets('a reload that lands after the Summary was left is dropped', (
+    t,
+  ) async {
+    final runner = _HeldListing();
+    addListing(runner, [64 * gib]);
+    CommandRunner.setInstance(runner);
+    final client = MethodClient()
+      ..identity = DeviceIdentity(
+        path: '/dev/vda',
+        majorMinor: '252:0',
+        size: 65 * gib,
+        diskSequence: 11,
+      );
+    final state = await pumpDiskStep(
+      t,
+      helper: client,
+      disks: DiskService(commandRunner: runner),
+      size: const Size(1600, 1000),
+    );
+    await chooseMethod(t, 'full');
+    await tapKey(t, eraseCheck);
+    runner.hold = Completer<void>();
+    addListing(runner, const []);
+    await t.tap(action);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 50));
+    // The reload is in flight and the user leaves the Summary. (Devam is off
+    // while the list and the scan run, so a new Summary cannot open before
+    // the result lands; the epoch check covers that case too.)
+    await t.tap(summaryBack);
+    await t.pumpAndSettle();
+    runner.hold!.complete();
+    await t.pumpAndSettle();
+    // The late result belongs to the Summary that was left: it brings no
+    // Summary and no "gone" note back; the user stays on the method question.
+    expect(summaryAction, findsNothing);
+    expect(find.text(state.t('summary_disk_gone_note')), findsNothing);
+    expect(find.byKey(const ValueKey('disk-method')), findsOneWidget);
+  });
 
   testWidgets('live disk -> red block, action disabled, no confirm*Plan', (
     t,
