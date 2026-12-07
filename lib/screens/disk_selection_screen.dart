@@ -187,9 +187,7 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
               : state.partitionMethod == 'manual'
               ? ManualPlanEditor(
                   key: ValueKey('manual:${state.selectedDisk}'),
-                  state: state,
-                  helper:
-                      widget.helperClient ?? HelperClient(protocolVersion: 2),
+                  flow: flow,
                   enabled: !flow.isConfirming,
                 )
               : state.partitionMethod == 'replace'

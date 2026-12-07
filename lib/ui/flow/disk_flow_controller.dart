@@ -13,6 +13,7 @@ import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
 import '../disk/disk_layout.dart';
 import 'approval.dart';
+import 'manual_flow.dart';
 import 'replace_flow.dart';
 import 'shrink_flow.dart';
 
@@ -47,6 +48,7 @@ class DiskFlowController extends ChangeNotifier {
        _diskService = diskService {
     shrinkFlow = ShrinkFlow(this);
     replaceFlow = ReplaceFlow(this);
+    manualFlow = ManualFlow(this);
     _flowMethod = state.partitionMethod;
     _flowDisk = state.selectedDisk;
     state.addListener(_onState);
@@ -60,10 +62,13 @@ class DiskFlowController extends ChangeNotifier {
   /// The replace partition question: its scan and the validated choice.
   late final ReplaceFlow replaceFlow;
 
+  /// The manual question: its scan and the role targets.
+  late final ManualFlow manualFlow;
+
   /// Flows whose answers belong to one method on one disk. The old pickers
   /// were keyed by disk and disposed when the method changed; these are
   /// reset instead, which drops what they read and any answer in flight.
-  List<MethodFlow> get _methodFlows => [shrinkFlow, replaceFlow];
+  List<MethodFlow> get _methodFlows => [shrinkFlow, replaceFlow, manualFlow];
   late String _flowMethod, _flowDisk;
 
   void _onState() {
