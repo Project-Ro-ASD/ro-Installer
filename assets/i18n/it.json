@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "Spazio di Ro-ASD",
   "size_slider_label": "Spazio di Ro-ASD, regolazione fine",
-  "ring_hint_drag": "Trascina la maniglia bianca o tocca l’anello"
+  "ring_hint_drag": "Trascina la maniglia bianca o tocca l’anello",
+  "summary_action_erase": "Cancella e installa",
+  "summary_action_install": "Installa"
 }

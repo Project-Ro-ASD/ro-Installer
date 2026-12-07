@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "Ro-ASD alanı",
   "size_slider_label": "Ro-ASD alanı, ince ayar",
-  "ring_hint_drag": "Beyaz tutamağı sürükle ya da halkaya tıkla"
+  "ring_hint_drag": "Beyaz tutamağı sürükle ya da halkaya tıkla",
+  "summary_action_erase": "Sil ve kur",
+  "summary_action_install": "Kur"
 }

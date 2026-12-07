@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "Ro-ASDの容量",
   "size_slider_label": "Ro-ASDの容量(微調整)",
-  "ring_hint_drag": "白いつまみをドラッグするか、リングをクリックしてね"
+  "ring_hint_drag": "白いつまみをドラッグするか、リングをクリックしてね",
+  "summary_action_erase": "消去してインストール",
+  "summary_action_install": "インストール"
 }

@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "مساحة Ro-ASD",
   "size_slider_label": "مساحة Ro-ASD، ضبط دقيق",
-  "ring_hint_drag": "اسحب المقبض الأبيض أو انقر على الحلقة"
+  "ring_hint_drag": "اسحب المقبض الأبيض أو انقر على الحلقة",
+  "summary_action_erase": "امسح وثبّت",
+  "summary_action_install": "ثبّت"
 }

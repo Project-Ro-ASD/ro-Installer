@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "فضای Ro-ASD",
   "size_slider_label": "فضای Ro-ASD، تنظیم دقیق",
-  "ring_hint_drag": "دستگیرهٔ سفید را بکش یا روی حلقه کلیک کن"
+  "ring_hint_drag": "دستگیرهٔ سفید را بکش یا روی حلقه کلیک کن",
+  "summary_action_erase": "پاک کن و نصب کن",
+  "summary_action_install": "نصب کن"
 }

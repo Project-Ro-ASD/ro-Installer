@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "Место для Ro-ASD",
   "size_slider_label": "Место для Ro-ASD, точная настройка",
-  "ring_hint_drag": "Перетащи белый ползунок или нажми на кольцо"
+  "ring_hint_drag": "Перетащи белый ползунок или нажми на кольцо",
+  "summary_action_erase": "Стереть и установить",
+  "summary_action_install": "Установить"
 }

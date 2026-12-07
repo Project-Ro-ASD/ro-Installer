@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "Espaço do Ro-ASD",
   "size_slider_label": "Espaço do Ro-ASD, ajuste fino",
-  "ring_hint_drag": "Arraste a alça branca ou toque no anel"
+  "ring_hint_drag": "Arraste a alça branca ou toque no anel",
+  "summary_action_erase": "Apagar e instalar",
+  "summary_action_install": "Instalar"
 }

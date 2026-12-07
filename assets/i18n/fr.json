@@ -649,5 +649,7 @@
   "ring_center_ro": "Ro-ASD",
   "size_dial_label": "Espace de Ro-ASD",
   "size_slider_label": "Espace de Ro-ASD, réglage fin",
-  "ring_hint_drag": "Fais glisser la poignée blanche ou touche l’anneau"
+  "ring_hint_drag": "Fais glisser la poignée blanche ou touche l’anneau",
+  "summary_action_erase": "Effacer et installer",
+  "summary_action_install": "Installer"
 }
