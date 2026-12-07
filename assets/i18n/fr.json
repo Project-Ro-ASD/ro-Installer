@@ -622,6 +622,8 @@
   "method_manual_title": "Partitionnement manuel",
   "method_manual_sub": "Tu choisis toi-même EFI, /boot et la racine",
   "free_q_title": "Dans quel espace libre installer ?",
+  "replace_q_title": "À la place de quelle partition installer ?",
+  "ring_hint_tap": "Tu peux aussi choisir en touchant une partition de l'anneau",
   "ring_center_erase": "tout sera effacé",
   "legend_erase": "Sera effacé",
   "legend_ro": "Ro-ASD",

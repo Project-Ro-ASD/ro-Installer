@@ -622,6 +622,8 @@
   "method_manual_title": "Particionamento manual",
   "method_manual_sub": "Você escolhe EFI, /boot e a raiz",
   "free_q_title": "Em qual espaço livre instalamos?",
+  "replace_q_title": "No lugar de qual partição instalamos?",
+  "ring_hint_tap": "Você também pode escolher tocando em uma partição do anel",
   "ring_center_erase": "tudo será apagado",
   "legend_erase": "Será apagado",
   "legend_ro": "Ro-ASD",

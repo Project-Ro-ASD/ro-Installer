@@ -622,6 +622,8 @@
   "method_manual_title": "Ручная разметка",
   "method_manual_sub": "EFI, /boot и корень ты выбираешь сам",
   "free_q_title": "В какое свободное место установить?",
+  "replace_q_title": "На место какого раздела установить?",
+  "ring_hint_tap": "Можешь выбрать и нажатием на раздел на кольце",
   "ring_center_erase": "всё будет стёрто",
   "legend_erase": "Будет стёрто",
   "legend_ro": "Ro-ASD",

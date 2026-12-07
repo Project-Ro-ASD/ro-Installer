@@ -7,11 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 /// questions, until the old page is deleted.
 ///
 /// Old test files whose twins are not written yet. Task 8 empties this.
-const pending = <String>{
-  'replace_screen_test.dart',
-  'shrink_screen_test.dart',
-  'manual_screen_test.dart',
-};
+const pending = <String>{'shrink_screen_test.dart', 'manual_screen_test.dart'};
 
 /// Old tests that are only about the old page's own layout, with the reason.
 const exempt = <String, String>{};

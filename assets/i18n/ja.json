@@ -622,6 +622,8 @@
   "method_manual_title": "手動パーティション分割",
   "method_manual_sub": "EFI、/boot、ルートを自分で選びます",
   "free_q_title": "どの空き領域にインストールしますか？",
+  "replace_q_title": "どのパーティションの代わりにインストールする?",
+  "ring_hint_tap": "リング上のパーティションをクリックして選ぶこともできるよ",
   "ring_center_erase": "すべて消去されます",
   "legend_erase": "消去される",
   "legend_ro": "Ro-ASD",

@@ -10,6 +10,7 @@ import '../flow/disk_flow_controller.dart';
 import '../format.dart';
 import '../methods/free_space_question.dart';
 import '../methods/method_question.dart';
+import '../methods/replace_question.dart';
 import '../motion_policy.dart';
 import '../rehber/rehber_option.dart';
 import '../rehber/rehber_scaffold.dart';
@@ -324,6 +325,15 @@ class _DiskStepState extends State<DiskStep> {
         onBack: _onBack,
         busy: _working,
       ),
+      DiskQuestion.replacePartition => ReplaceQuestionView(
+        key: key,
+        flow: _flow,
+        state: state,
+        answers: _answers(),
+        onContinue: _flow.canContinue ? _confirm : null,
+        onBack: _onBack,
+        busy: _working,
+      ),
       _ => _PendingQuestion(
         key: key,
         state: state,
@@ -344,7 +354,7 @@ class _DiskStepState extends State<DiskStep> {
   }
 }
 
-/// The replace, shrink and manual sub-questions until their own views exist:
+/// The shrink and manual sub-questions until their own views exist:
 /// the method's name over a bare ring, and the way back.
 class _PendingQuestion extends StatelessWidget {
   const _PendingQuestion({

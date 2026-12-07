@@ -622,6 +622,8 @@
   "method_manual_title": "تقسيم يدوي",
   "method_manual_sub": "أنت تختار EFI و/boot والجذر بنفسك",
   "free_q_title": "في أي مساحة حرة نثبّت؟",
+  "replace_q_title": "ما القسم الذي نثبّت مكانه؟",
+  "ring_hint_tap": "يمكنك أيضًا الاختيار بالنقر على قسم في الحلقة",
   "ring_center_erase": "سيُمسح كل شيء",
   "legend_erase": "سيُمسح",
   "legend_ro": "Ro-ASD",
