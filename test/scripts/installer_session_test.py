@@ -635,6 +635,11 @@ class RedactionTests(unittest.TestCase):
         ('ftp://u:p@host/x https://user:pass@example.com/ ssh://user@host',
          'ftp://<redacted>@host/x https://<redacted>@example.com/ ssh://<redacted>@host'),
         ('ali@localhost key comment','<email> key comment'),
+        ('partition 2: 2048-4095 overlaps','partition 2: 2048-4095 overlaps'),
+        ('UUID=1234-5678 UUID="1234-5678" UUID: 1234-5678 UUID 1234-5678','UUID=<uuid> UUID="<uuid>" UUID: <uuid> UUID <uuid>'),
+        ('/dev/disk/by-uuid/1234-5678 ABCD-1234 12ab-3456','/dev/disk/by-uuid/<uuid> <uuid> <uuid>'),
+        ("password='a\\'b c' next",'password=<redacted> next'),
+        ('password="a\\"b c" next','password=<redacted> next'),
     ]
 
     def test_redact_line_table(self):

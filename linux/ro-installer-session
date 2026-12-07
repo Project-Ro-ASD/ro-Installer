@@ -97,7 +97,7 @@ _ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?|
 _DROP_CATEGORIES = frozenset(('Cc', 'Cf', 'Zl', 'Zp'))
 _LEFT = r'(?<![A-Za-z0-9])'
 _NAME_END = r'(?:[_.-][\w.-]{0,32})?(?![A-Za-z0-9])'
-_VALUE = r'(?:(?:Bearer|Basic)\s+[^\s,;]+|"[^"]*"?|\'[^\']*\'?|[^\s,;]+)'
+_VALUE = r'(?:(?:Bearer|Basic)\s+[^\s,;]+|"(?:\\.|[^"\\])*"?|\'(?:\\.|[^\'\\])*\'?|[^\s,;]+)'
 _BEARER = re.compile(_LEFT + r'(Bearer|Basic)\s+(?=[A-Za-z0-9._~+/-]{0,4096}[0-9+/=])[A-Za-z0-9._~+/-]{8,4096}=*', re.I)
 _PROMPT = re.compile(_LEFT + r'((?:passphrase|password|passwd|pin)\s+for\s+[^\s:]{1,255}:\s*)' + _VALUE, re.I)
 _SECRET = re.compile(_LEFT + r'((?:wpa_passphrase|passphrase|password|passwd|credentials?|authorization|token|secret)'
@@ -113,7 +113,10 @@ _HEX_ID = re.compile(r'\b(?:0x)?(?:[0-9a-f]{32}|[0-9a-f]{16})\b', re.I)
 _MBR_ID = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{2}\b', re.I)
 # efibootmgr names an MBR disk by its signature: HD(1,MBR,0x1234abcd,...).
 _MBR_SIGNATURE = re.compile(r'(?<=MBR,)0x[0-9a-f]{1,8}\b', re.I)
-_FAT_ID = re.compile(r'\b[0-9a-f]{4}-[0-9a-f]{4}\b', re.I)
+# A FAT serial is XXXX-XXXX: masked when it has a hex letter or is named as
+# a UUID, so plain number ranges (sectors 2048-4095) stay readable.
+_FAT_ID = re.compile(r'\b(?=[0-9a-f-]{0,8}[a-f])[0-9a-f]{4}-[0-9a-f]{4}\b', re.I)
+_FAT_NAMED = re.compile(r'(\b(?:PART)?UUID(?:="?|: | )|by-uuid/)[0-9a-f]{4}-[0-9a-f]{4}\b', re.I)
 _MAC = re.compile(r'\b[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}\b', re.I)
 _HOME = re.compile(r'(/home|/run/media)/[^/\s\'"<>:;,]{1,255}')
 _LEADING_PIECE = re.compile(r'^\S*')
@@ -124,13 +127,13 @@ def redact_line(text):
     volume ids, MACs, e-mails, URL users, secret values and user names are
     masked; escapes and control characters are dropped. Pure; the helper
     keeps an identical copy."""
-    text = _SURROGATE.sub('�', text).rstrip('\r\n')
+    text = _SURROGATE.sub('\ufffd', text).rstrip('\r\n')
     if '\r' in text:
         # Progress redraws: only the final state of the line.
         text = next((part for part in reversed(text.split('\r')) if part.strip()), '')
     text = _ANSI.sub('', text.replace('\t', ' '))
-    if not text.isprintable() or '͏' in text:
-        text = ''.join(c for c in text if c != '͏' and unicodedata.category(c) not in _DROP_CATEGORIES)
+    if not text.isprintable() or '\u034f' in text:
+        text = ''.join(c for c in text if c != '\u034f' and unicodedata.category(c) not in _DROP_CATEGORIES)
     text = _BEARER.sub(r'\1 <redacted>', text)
     text = _PROMPT.sub(r'\1<redacted>', text)
     text = _SECRET.sub(r'\1\2<redacted>', text)
@@ -144,6 +147,7 @@ def redact_line(text):
     text = _HEX_ID.sub('<uuid>', text)
     text = _MBR_ID.sub('<uuid>', text)
     text = _FAT_ID.sub('<uuid>', text)
+    text = _FAT_NAMED.sub(r'\1<uuid>', text)
     text = _MBR_SIGNATURE.sub('<uuid>', text)
     text = _MAC.sub('<mac>', text)
     text = _HOME.sub(r'\1/<user>', text)
