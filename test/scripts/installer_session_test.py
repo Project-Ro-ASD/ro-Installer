@@ -576,4 +576,224 @@ class TransportLeaseTests(unittest.TestCase):
     def test_native_dart_commands_inherit_original_kernel_lease(self):self.run_fixture()
     def test_engine_crash_kills_owned_command_before_releasing_lock(self):self.run_fixture(crash=True)
 
+class RedactionTests(unittest.TestCase):
+    """Spec 9a: paths and devices stay; identities, secrets and controls go."""
+    TABLE=[
+        ('mount: /dev/nvme0n1p3 on /mnt/boot/efi failed','mount: /dev/nvme0n1p3 on /mnt/boot/efi failed'),
+        ('UUID="0f3c8a2e-9b1d-4c7e-a5f6-1234567890ab" TYPE="ext4"','UUID="<uuid>" TYPE="ext4"'),
+        ('UUID=0F3C8A2E-9B1D-4C7E-A5F6-1234567890AB','UUID=<uuid>'),
+        ('Volume Serial Number is 1A2B3C4D5E6F7A8B','Volume Serial Number is <uuid>'),
+        ('serial 0x1a2b3c4d5e6f7a8b','serial <uuid>'),
+        ('machine-id 0123456789abcdef0123456789abcdef ok','machine-id <uuid> ok'),
+        ('/boot/efi/EFI/0123456789abcdef0123456789abcdef/linux','/boot/efi/EFI/<uuid>/linux'),
+        ('link/ether 52:54:00:ab:CD:ef brd ff:ff:ff:ff:ff:ff','link/ether <mac> brd <mac>'),
+        ('hw 52-54-00-AB-CD-EF','hw <mac>'),
+        ('contact ali.veli+x@example.com.tr now','contact <email> now'),
+        ('password=hunter2 next','password=<redacted> next'),
+        ('PASSWORD: hunter2','PASSWORD: <redacted>'),
+        ('user_passwd hunter2','user_passwd <redacted>'),
+        ('token:abc.def-ghi','token:<redacted>'),
+        ('api_token = "two words" end','api_token = <redacted> end'),
+        ("client_secret='s3cr3t'",'client_secret=<redacted>'),
+        ('luks key=deadbeef slot','luks key=<redacted> slot'),
+        ('recovery_key: 1234-5678','recovery_key: <redacted>'),
+        ('cp /home/ayşe/Belgeler/x /mnt/home/ayşe/','cp /home/<user>/Belgeler/x /mnt/home/<user>/'),
+        ('/var/home/semih/.config','/var/home/<user>/.config'),
+        ('/run/media/semih/USB/file','/run/media/<user>/USB/file'),
+        ('\x1b[31merror:\x1b[0m bad \x1b]0;title\x07end','error: bad end'),
+        ('a\x00b\x07c\x7fd\x9be\u202ef\u2028g','abcdefg'),
+        ('\x1bcreset \x1b(Bplain\x1b7 \x1b[?25lx\x1b','reset plain x'),
+        ('col1\tcol2\n','col1 col2'),
+        ('10%\r20%\r30% done\r\n','30% done'),
+        ('bad \ud800 byte','bad \ufffd byte'),
+        ('bad \ufffd from decoder','bad \ufffd from decoder'),
+    ]
+
+    def test_redact_line_table(self):
+        for raw,expected in self.TABLE:
+            with self.subTest(raw=raw):self.assertEqual(session.redact_line(raw),expected)
+
+    def test_clean_path_line_is_unchanged(self):
+        line='rsync: write failed on "/mnt/usr/lib/modules/6.12.0/vmlinuz": No space left on device (28)'
+        self.assertEqual(session.redact_line(line),line)
+
+    def test_redaction_stays_fast_on_hostile_lines(self):
+        hostile=['a'*4096,'a.'*2048,'password'*512,'/home/'*682,'a@'*2048,'0'*4096,'\x1b['*2048]
+        started=time.monotonic()
+        for line in hostile*3:session.redact_line(line)
+        self.assertLess(time.monotonic()-started,2)
+
+
+class FailureTailTests(unittest.TestCase):
+    def test_tail_keeps_last_20_lines_200_chars_each(self):
+        tail=session.Tail()
+        tail.add('stdout','x'*10000+'\n')
+        for index in range(500):tail.add('stderr' if index%2 else 'stdout',f'line {index} password=p{index}\n')
+        lines=tail.lines()
+        self.assertEqual(len(lines),20)
+        self.assertEqual(lines[0],'line 480 password=<redacted>')
+        self.assertEqual(lines[-1],'line 499 password=<redacted>')
+        tail=session.Tail()
+        for index in range(30):tail.add('stdout',f'{index}\n')
+        tail.add('stdout','y'*10000+'\n')
+        lines=tail.lines()
+        self.assertEqual(len(lines),20)
+        self.assertEqual(lines[-1],'y'*200)
+        self.assertTrue(all(len(line)<=200 for line in lines))
+
+    def test_continuation_of_an_overlong_line_is_dropped_per_stream(self):
+        tail=session.Tail()
+        tail.add('stdout','a'*16384)          # head of one long line
+        tail.add('stderr','err\n')            # other stream is independent
+        tail.add('stdout','ord=hunter2 more\n')  # its continuation: never stored
+        tail.add('stdout','next\n')
+        self.assertEqual(tail.lines(),['a'*200,'err','next'])
+
+    def test_blank_lines_never_evict_real_ones(self):
+        tail=session.Tail()
+        tail.add('stdout','real\n')
+        for _ in range(50):tail.add('stdout','  \n')
+        self.assertEqual(tail.lines(),['real'])
+
+    def test_tool_name_is_basename_or_generic(self):
+        record=session.FailureRecord()
+        record.note('/usr/sbin/mkfs.ext4',None,session.Tail())
+        self.assertEqual(record.result(),{'tool':'mkfs.ext4','stage':None,'lines':[]})
+        for command in ('bad name','x;rm','a'*65,'/usr/bin/','..ç'):
+            record.note(command,3,None)
+            self.assertEqual(record.result()['tool'],'tool',command)
+        for stage,expected in ((7,7),(True,None),('7',None),(0,None),(100,None)):
+            record.note('sh',stage,None)
+            self.assertEqual(record.result()['stage'],expected)
+
+    def frame_lines(self,char):
+        tail={'tool':'sh','stage':4,'lines':[f'{i:02d}'+char*198 for i in range(20)]}
+        encoded=session.failure_tail_frame(tail)
+        self.assertTrue(encoded.endswith('\n'))
+        self.assertLessEqual(len(encoded.encode()),7000)
+        helper_limit=int(__import__('re').search(r'^MAX_MESSAGE_BYTES = (\d+)$',(ROOT/'linux/ro-installer-helper').read_text(),__import__('re').M).group(1))
+        self.assertLess(len(encoded.encode()),helper_limit)
+        frame=json.loads(encoded)
+        self.assertEqual(set(frame),{'protocolVersion','type','tool','stage','lines'})
+        self.assertEqual((frame['protocolVersion'],frame['type'],frame['tool'],frame['stage']),(1,'failure-tail','sh',4))
+        self.assertGreater(len(frame['lines']),0)
+        # Oldest lines are dropped first: whatever is kept ends with the newest.
+        self.assertEqual(frame['lines'][-1],'19'+char*198)
+        self.assertEqual(frame['lines'],tail['lines'][-len(frame['lines']):])
+        return frame
+
+    def test_frame_size_stays_under_helper_line_limit(self):
+        self.assertEqual(len(self.frame_lines('a')['lines']),20)
+        self.assertLess(len(self.frame_lines('\U0001F600')['lines']),20)
+        self.assertLess(len(self.frame_lines('"')['lines']),20)
+        self.assertLess(len(self.frame_lines('\\')['lines']),20)
+        self.assertIsNone(session.failure_tail_frame(None))
+
+
+class FailureTailCommandTests(unittest.TestCase):
+    """Real commands through Supervisor.command, in a subreaper driver."""
+    DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, sys
+from types import SimpleNamespace
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+recorder = SimpleNamespace(current_stage=None, current_operation='x', observe=lambda *a, **k: True)
+sup = module.Supervisor.__new__(module.Supervisor)
+sup.lease = os.open('/dev/null', os.O_RDONLY); sup.engine = SimpleNamespace(pid=-1); sup.recorder = recorder
+sup.failures = module.FailureRecord()
+out = {'emitted': [], 'tails': []}
+def run(command, args, stage, timeout=None):
+    recorder.current_stage = stage
+    emitted = []
+    module.Supervisor.command(sup, {'op': 'command', 'command': command, 'args': args, 'stdin': None, 'timeoutMs': timeout}, emitted.append)
+    out['emitted'].append([e for e in emitted if 'stream' not in e])
+    out['streamed'] = sum(1 for e in emitted if 'stream' in e)
+    out['tails'].append(sup.failed_tail)
+for step in json.loads(sys.argv[2]):run(*step)
+print(json.dumps(out))
+"""
+    NOISY=("i=0; while [ $i -lt 500 ]; do echo \"line $i token=t$i\"; i=$((i+1)); done; "
+           "head -c 10000 /dev/zero | tr '\\0' z; echo; printf 'bad \\377\\376 \\033[1mbold\\033[0m\\n' >&2; "
+           "echo 'UUID=0f3c8a2e-9b1d-4c7e-a5f6-1234567890ab in /home/semih' >&2; exit 3")
+
+    def run_driver(self,steps):
+        result=subprocess.run([sys.executable,'-I','-c',self.DRIVER,str(ROOT/'linux/ro-installer-session'),json.dumps(steps)],
+            capture_output=True,text=True,timeout=60)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_failed_command_tail_is_bounded_and_redacted(self):
+        out=self.run_driver([['sh',['-c',self.NOISY],5]])
+        self.assertEqual(out['emitted'],[[{'started':True,'exitCode':3}]])
+        # The engine still receives every line, unredacted, exactly as before.
+        self.assertEqual(out['streamed'],503)
+        tail=out['tails'][0]
+        self.assertEqual((tail['tool'],tail['stage']),('sh',5))
+        self.assertEqual(len(tail['lines']),20)
+        self.assertTrue(all(len(line)<=200 for line in tail['lines']))
+        self.assertIn('z'*200,tail['lines'])
+        self.assertIn('bad \ufffd\ufffd bold',tail['lines'])
+        self.assertIn('UUID=<uuid> in /home/<user>',tail['lines'])
+        self.assertIn('line 499 token=<redacted>',tail['lines'])
+        self.assertNotIn('t499',json.dumps(tail))
+
+    def test_successful_later_command_does_not_replace_the_failed_tail(self):
+        out=self.run_driver([['true',[],1],['sh',['-c','echo first; exit 2'],2],['sh',['-c','echo fine'],3],['true',[],4]])
+        self.assertEqual(out['tails'][0],None)
+        expected={'tool':'sh','stage':2,'lines':['first']}
+        self.assertEqual(out['tails'][1:],[expected]*3)
+
+    def test_unstarted_and_timed_out_commands_count_as_failed(self):
+        out=self.run_driver([['/nonexistent/ro-missing',[],1],['sleep',['5'],6,200]])
+        self.assertEqual(out['emitted'],[[{'started':False,'exitCode':-1}],[{'started':True,'exitCode':-124}]])
+        self.assertEqual(out['tails'],[{'tool':'ro-missing','stage':1,'lines':[]},{'tool':'sleep','stage':6,'lines':[]}])
+
+
+class FailureTailFrameTests(unittest.TestCase):
+    TAIL={'tool':'mkfs.ext4','stage':4,'lines':['mkfs.ext4: Device size reported to be zero.']}
+
+    def run_main(self,result,env,failed_tail=TAIL,mode='--backend'):
+        gate=mock.MagicMock();record=mock.Mock();record.finish.return_value={'r':1}
+        module=SimpleNamespace(Recorder=mock.Mock(return_value=record),valid_report=lambda _:True)
+        out=__import__('io').StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            gate.LOCK_DIRECTORY=td
+            base={'RO_INSTALLER_SESSION_REPORT':'2'} if mode=='--backend' else {'RO_INSTALLER_AUTO_PROFILE':'fixture'}
+            with mock.patch.object(session.os,'geteuid',return_value=0),mock.patch.object(session.os,'setsid'),mock.patch.object(session.sys,'argv',['session',mode]),mock.patch.dict(session.os.environ,{**base,**env},clear=True),mock.patch.object(session,'helper_module',return_value=gate),mock.patch.object(session,'private_namespace',return_value=('before','after')),mock.patch.object(session,'power_inhibitor',return_value=contextlib.nullcontext()),mock.patch.object(session,'records_module',return_value=module),mock.patch.object(session,'session_lock',return_value=contextlib.nullcontext(41)),mock.patch.object(session,'Supervisor') as supervisor,mock.patch.object(session.sys,'stdout',out):
+                supervisor.return_value.run.return_value=result
+                if isinstance(failed_tail,Exception):
+                    type(supervisor.return_value).failed_tail=mock.PropertyMock(side_effect=failed_tail)
+                else:
+                    supervisor.return_value.failed_tail=failed_tail
+                self.assertEqual(session.main(),result)
+                env_seen=supervisor.return_value.run.call_args.args[1]
+                self.assertNotIn('RO_INSTALLER_FAILURE_TAIL',env_seen)
+        text=out.getvalue()
+        if mode=='--auto':text=text.replace('RO_INSTALLER_SESSION_REPORT ','')
+        return [json.loads(line) for line in text.splitlines()]
+
+    def test_frame_written_before_session_report(self):
+        frames=self.run_main(1,{'RO_INSTALLER_FAILURE_TAIL':'1'})
+        self.assertEqual([frame['type'] for frame in frames],['failure-tail','session-report'])
+        self.assertEqual(frames[0],{'protocolVersion':1,'type':'failure-tail',**self.TAIL})
+
+    def test_frame_only_with_env_and_non_zero_result(self):
+        for result,env in ((0,{'RO_INSTALLER_FAILURE_TAIL':'1'}),(1,{}),(9,{'RO_INSTALLER_FAILURE_TAIL':'true'}),(1,{'RO_INSTALLER_FAILURE_TAIL':'0'})):
+            with self.subTest(result=result,env=env):
+                self.assertEqual([frame['type'] for frame in self.run_main(result,env)],['session-report'])
+        self.assertEqual([frame['type'] for frame in self.run_main(1,{'RO_INSTALLER_FAILURE_TAIL':'1'},mode='--auto')],['session-report'])
+        self.assertEqual([frame['type'] for frame in self.run_main(9,{'RO_INSTALLER_FAILURE_TAIL':'1'},failed_tail=None)],['session-report'])
+
+    def test_broken_tail_never_changes_the_result_or_report(self):
+        frames=self.run_main(1,{'RO_INSTALLER_FAILURE_TAIL':'1'},failed_tail=RuntimeError('boom'))
+        self.assertEqual([frame['type'] for frame in frames],['session-report'])
+
+    def test_pump_survives_a_broken_tail(self):
+        source=(ROOT/'linux/ro-installer-session').read_text()
+        # Collection is guarded inside the pump loop; nothing it raises escapes.
+        self.assertRegex(source,r'try:tail\.add\(name,data\)\n\s+except Exception:pass')
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

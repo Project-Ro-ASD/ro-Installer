@@ -5,6 +5,7 @@ The fixed engine is the only permitted command client (SO_PEERCRED UID/PID).
 All command children are spawned here, after namespace setup, inheriting the
 same kernel lock description. Dart Process.start cannot forward that lease.
 """
+import collections
 import contextlib
 import ctypes
 import fcntl
@@ -14,6 +15,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -74,6 +76,129 @@ def publish_report(recorder, result, mode, enabled, error=None):
     finally:
         try:recorder.close()
         except Exception:pass
+
+
+# Failure tail (spec 9a). Only the last failed command's last lines leave the
+# session, only on request, only after the engine exited, and only redacted.
+# Every other command output still goes to the engine alone.
+FAILURE_TAIL_ENV = 'RO_INSTALLER_FAILURE_TAIL'
+TAIL_LINES = 20
+TAIL_CHARS = 200
+TAIL_RAW_CHARS = 4096
+FAILURE_TAIL_MAX_BYTES = 7000
+TOOL_NAME = re.compile(r'[A-Za-z0-9._+-]{1,64}')
+_SURROGATE = re.compile('[\ud800-\udfff]')
+_ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[ -/]*[0-~]?)')
+# C0/C1 controls, zero-width and bidi format characters, line separators.
+_CONTROL = re.compile('[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]')
+_VALUE = r'(?:"[^"]*"?|\'[^\']*\'?|[^\s,;]+)'
+_SECRET = re.compile(r'(?i)((?:password|passwd|token|secret)[\w.-]{0,32})(\s*[=:]\s*|\s+)' + _VALUE)
+_KEY = re.compile(r'(?i)(key[\w.-]{0,32})(\s*[=:]\s*)' + _VALUE)
+_EMAIL = re.compile(r'[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,8}')
+_UUID = re.compile(r'(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b')
+_HEX_ID = re.compile(r'(?i)\b(?:0x)?(?:[0-9a-f]{32}|[0-9a-f]{16})\b')
+_MAC = re.compile(r'(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}\b')
+_HOME = re.compile(r'(/home|/run/media)/[^/\s\'"<>:;,]{1,255}')
+
+
+def redact_line(text):
+    """One output line, safe to show: paths and device names stay; UUIDs,
+    volume ids, MACs, e-mails, secret values and user names are masked;
+    escapes and control characters are dropped. Pure; the helper keeps an
+    identical copy."""
+    text = _SURROGATE.sub('\ufffd', text).rstrip('\r\n')
+    if '\r' in text:
+        # Progress redraws: only the final state of the line.
+        text = next((part for part in reversed(text.split('\r')) if part.strip()), '')
+    text = _CONTROL.sub('', _ANSI.sub('', text.replace('\t', ' ')))
+    text = _SECRET.sub(r'\1\2<redacted>', text)
+    text = _KEY.sub(r'\1\2<redacted>', text)
+    if '@' in text:text = _EMAIL.sub('<email>', text)
+    text = _UUID.sub('<uuid>', text)
+    text = _HEX_ID.sub('<uuid>', text)
+    text = _MAC.sub('<mac>', text)
+    text = _HOME.sub(r'\1/<user>', text)
+    return text.rstrip()
+
+
+class Tail:
+    """Last lines of one command's merged stdout/stderr, bounded. Raw lines
+    are kept cut; redaction runs only when a tail is read."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.raw = collections.deque(maxlen=TAIL_LINES)
+        self.partial = {}
+
+    def add(self, stream, data):
+        with self.lock:
+            # A line longer than one pipe read arrives in pieces: keep its
+            # head, drop the rest (a cut secret must not start a new line).
+            continued = self.partial.get(stream, False)
+            self.partial[stream] = not data.endswith('\n')
+            if continued or not data.strip():return
+            self.raw.append(data[:TAIL_RAW_CHARS])
+
+    def lines(self):
+        with self.lock:raw = list(self.raw)
+        lines = (redact_line(line)[:TAIL_CHARS] for line in raw)
+        return [line for line in lines if line]
+
+
+class FailureRecord:
+    """The last command that ended with a non-zero status."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.last = None
+
+    def note(self, command, stage, tail):
+        tool = os.path.basename(command) if isinstance(command, str) else ''
+        if not TOOL_NAME.fullmatch(tool):tool = 'tool'
+        if type(stage) is not int or not 1 <= stage <= 99:stage = None
+        with self.lock:self.last = (tool, stage, tail)
+
+    def result(self):
+        with self.lock:last = self.last
+        if last is None:return None
+        tool, stage, tail = last
+        return {'tool':tool,'stage':stage,'lines':tail.lines() if tail is not None else []}
+
+
+def note_failure(supervisor, command, status, tail):
+    # Never affects the command: any error here only loses the tail.
+    if status == 0:return
+    try:
+        failures = getattr(supervisor, 'failures', None)
+        if failures is None:return
+        recorder = getattr(supervisor, 'recorder', None)
+        failures.note(command, recorder.current_stage if recorder is not None else None, tail)
+    except Exception:
+        pass
+
+
+def failure_tail_frame(tail):
+    """Encoded frame line, at most FAILURE_TAIL_MAX_BYTES; the oldest lines
+    go first when escaping makes it longer."""
+    if not tail:return None
+    lines = list(tail['lines'])
+    while True:
+        frame = {'protocolVersion':1,'type':'failure-tail','tool':tail['tool'],'stage':tail['stage'],'lines':lines}
+        encoded = json.dumps(frame, separators=(',',':')) + '\n'
+        if len(encoded.encode()) <= FAILURE_TAIL_MAX_BYTES:return encoded
+        if not lines:return None
+        lines = lines[1:]
+
+
+def publish_failure_tail(supervisor, result, mode):
+    if (mode != '--backend' or result == 0 or supervisor is None
+            or os.environ.get(FAILURE_TAIL_ENV) != '1'):
+        return
+    try:
+        encoded = failure_tail_frame(supervisor.failed_tail)
+        if encoded is None:return
+        sys.stdout.write(encoded)
+        sys.stdout.flush()
+    except Exception:
+        warn('FAILURE_TAIL_UNAVAILABLE')
 
 
 def helper_module():
@@ -462,6 +587,11 @@ class Supervisor:
         self.expected = None
         self.system = gate.System()
         self.system.lease_fd = lease
+        self.failures = FailureRecord()
+
+    @property
+    def failed_tail(self):
+        return self.failures.result()
 
     def serve(self):
         while not self.stop.is_set():
@@ -562,6 +692,7 @@ class Supervisor:
         # A file system write runs to completion: no timeout and no stdin, ever.
         if write and (request['timeoutMs'] is not None or request['stdin'] is not None):
             raise RuntimeError('File system write must run without timeout')
+        tail = Tail()
         measured=time.monotonic_ns()
         try:
             process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None else subprocess.DEVNULL,
@@ -569,6 +700,7 @@ class Supervisor:
                 text=True,encoding='utf-8',errors='replace'))
         except OSError:
             record_event(self.recorder,'command.end',operation='unclassified',status='failed',duration=0,code=-1,error='COMMAND_FAILED')
+            note_failure(self,command,-1,None)
             emit({'started':False,'exitCode':-1})
             return
         follower = WRITES.start(process) if write else None
@@ -577,6 +709,8 @@ class Supervisor:
             lost = False
             try:
                 while data := pipe.readline(16384):
+                    try:tail.add(name,data)
+                    except Exception:pass
                     if lost:continue
                     try:emit({'stream':name,'data':data})
                     except OSError as error:
@@ -612,6 +746,7 @@ class Supervisor:
             if kill_owned_children(exclude=(self.engine.pid,)):
                 status=-125
             for thread in pumps:thread.join()
+            note_failure(self,command,status,tail)
             if errors:raise RuntimeError('command transport lost')
             record_event(self.recorder,'command.end',
                 stage=self.recorder.current_stage if self.recorder else None,
@@ -705,6 +840,7 @@ def main():
         env.update({key:os.environ[key] for key in AUTO_ENV if key in os.environ})
         if not env.get('RO_INSTALLER_AUTO_PROFILE'):return 9
     recorder=None
+    session=None
     result=9
     error=None
     mode_report=mode=='--auto' or os.environ.get('RO_INSTALLER_SESSION_REPORT')=='2'
@@ -736,6 +872,7 @@ def main():
                 error='POWER_INHIBIT_FAILED'
                 warn(error)
                 raise
+            publish_failure_tail(session,result,mode)
             # Checkpoint and publish before optional reboot, with the original
             # installation lease still held. The engine cannot reboot first.
             publish_report(recorder,result,mode,mode_report,error)
