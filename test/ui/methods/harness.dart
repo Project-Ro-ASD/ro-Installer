@@ -1,0 +1,216 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:ro_installer/l10n/installer_translation_catalog.dart';
+import 'package:ro_installer/models/detected_systems.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/services/command_runner.dart';
+import 'package:ro_installer/services/disk_service.dart';
+import 'package:ro_installer/services/fake_command_runner.dart';
+import 'package:ro_installer/services/helper_client.dart';
+import 'package:ro_installer/services/helper_protocol.dart';
+import 'package:ro_installer/state/installer_state.dart';
+import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/ui/steps/disk_step.dart';
+
+const gib = 1024 * 1024 * 1024;
+
+Map<String, dynamic> snapshotJson() =>
+    jsonDecode(
+          File('test/fixtures/gpt_probe_snapshot_v1.json').readAsStringSync(),
+        )
+        as Map<String, dynamic>;
+
+/// The fixture disk with no free space at all (partition 2 runs to the end).
+GptDiskSnapshot fullSnapshot() {
+  final json = snapshotJson();
+  final parts = (json['partitions'] as List).cast<Map<String, dynamic>>();
+  parts.removeLast();
+  parts.last['endSector'] = json['lastUsableSector'];
+  return GptDiskSnapshot.fromJson(json);
+}
+
+const _noSystemsFingerprint = 'aa';
+
+String fp(String pair) => pair * 32;
+
+Map<String, dynamic> systemJson(
+  String kind,
+  String label,
+  String disk, [
+  int number = 1,
+]) => {
+  'kind': kind,
+  'label': label,
+  'disk': disk,
+  'partitionNumber': number,
+  'partitionGuid': '12345678-1234-1234-1234-123456789abc',
+  'espUuid': 'ABCD-1234',
+  'loaderPath': '/EFI/Microsoft/Boot/bootmgfw.efi',
+};
+
+DetectedSystems scanOf(
+  List<Map<String, dynamic>> systems, {
+  List<Map<String, dynamic>> unreadable = const [],
+  String fingerprint = _noSystemsFingerprint,
+}) => DetectedSystems.fromJson({
+  'systems': systems,
+  'unreadable': unreadable,
+  'systemsFingerprint': fp(fingerprint),
+});
+
+/// The helper as the old disk-page tests faked it (their `ProbeClient`,
+/// `Probe` and `_Client` in one): systems scans from a list, the fresh device
+/// probe, and the free-space read.
+class MethodClient extends HelperClient {
+  MethodClient({List<Object>? systems})
+    : systemResults = systems ?? [scanOf([])],
+      super(protocolVersion: 2);
+
+  /// DetectedSystems or HelperException, one per scan (the last repeats).
+  final List<Object> systemResults;
+  int systemsCalls = 0;
+
+  DeviceIdentity identity = DeviceIdentity(
+    path: '/dev/vda',
+    majorMinor: '252:0',
+    size: 64 * gib,
+    diskSequence: 11,
+  );
+  final probePaths = <String>[];
+  Completer<DeviceIdentity>? probeAnswer;
+
+  GptDiskSnapshot freeValue = GptDiskSnapshot.fromJson(snapshotJson());
+
+  /// Answers for the next free-space reads, before [freeValue].
+  final freeQueue = <GptDiskSnapshot>[];
+  Future<GptDiskSnapshot>? freePending;
+  HelperException? freeError;
+  final freePaths = <String>[];
+
+  @override
+  Future<DetectedSystems> probeSystems() {
+    final next = systemResults[systemsCalls < systemResults.length
+        ? systemsCalls
+        : systemResults.length - 1];
+    systemsCalls++;
+    if (next is HelperException) return Future.error(next);
+    return Future.value(next as DetectedSystems);
+  }
+
+  @override
+  Future<DeviceIdentity> probe(String disk) {
+    probePaths.add(disk);
+    return probeAnswer?.future ?? Future.value(identity);
+  }
+
+  @override
+  Future<GptDiskSnapshot> probeFreeSpace(String disk) {
+    freePaths.add(disk);
+    if (freePending != null) return freePending!;
+    if (freeError != null) return Future.error(freeError!);
+    if (freeQueue.isNotEmpty) return Future.value(freeQueue.removeAt(0));
+    return Future.value(freeValue);
+  }
+}
+
+FakeCommandRunner oneDiskRunner({String? model = 'Fixture', int? size}) {
+  final runner = FakeCommandRunner();
+  runner.addResponseForCommand(
+    'lsblk',
+    stdout: jsonEncode({
+      'blockdevices': [
+        {
+          'name': 'vda',
+          'type': 'disk',
+          'model': model,
+          'size': size ?? 256 * gib,
+          'rm': false,
+          'mountpoints': [null],
+        },
+      ],
+    }),
+  );
+  return runner;
+}
+
+InstallerTranslationCatalog? _catalog;
+
+/// Pumps [DiskStep] (the disk question first) in a real-size window and
+/// returns its state; the caller disposes nothing (the widget tree owns it
+/// until the test ends).
+Future<InstallerState> pumpDiskStep(
+  WidgetTester t, {
+  required HelperClient helper,
+  DiskService? disks,
+  Size size = const Size(1280, 800),
+  Locale? locale,
+  void Function(InstallerState state)? prepare,
+}) async {
+  _catalog ??= await t.runAsync(InstallerTranslationCatalog.loadBundled);
+  if (disks == null) {
+    final runner = oneDiskRunner();
+    CommandRunner.setInstance(runner);
+    disks = DiskService(commandRunner: runner);
+  }
+  addTearDown(CommandRunner.resetInstance);
+  final state = InstallerState(translations: _catalog!)
+    ..selectedLanguage = 'en';
+  if (locale != null) {
+    state.updateLanguage(
+      locale.countryCode == null
+          ? locale.languageCode
+          : '${locale.languageCode}_${locale.countryCode}',
+    );
+  }
+  state.nextStep();
+  prepare?.call(state);
+  t.view.physicalSize = size;
+  t.view.devicePixelRatio = 1;
+  addTearDown(t.view.resetPhysicalSize);
+  addTearDown(t.view.resetDevicePixelRatio);
+  final rtl = locale?.languageCode == 'ar' || locale?.languageCode == 'fa';
+  await t.pumpWidget(
+    ChangeNotifierProvider.value(
+      value: state,
+      child: MaterialApp(
+        theme: AppTheme.darkTheme,
+        home: Directionality(
+          textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+          child: Scaffold(
+            body: DiskStep(diskService: disks, helperClient: helper),
+          ),
+        ),
+      ),
+    ),
+  );
+  await t.pumpAndSettle();
+  return state;
+}
+
+Finder get primary => find.byKey(const ValueKey('rehber-primary'));
+
+/// From the disk question to the method question.
+Future<void> openMethods(WidgetTester t) async {
+  await t.tap(primary);
+  await t.pumpAndSettle();
+}
+
+/// Taps a method option (no Devam).
+Future<void> pickMethod(WidgetTester t, String method) async {
+  await t.tap(find.byKey(ValueKey('method-$method')));
+  await t.pumpAndSettle();
+}
+
+/// Picks the first safe disk (already selected by the step), Devam, the
+/// method, Devam.
+Future<void> chooseMethod(WidgetTester t, String method) async {
+  await openMethods(t);
+  await pickMethod(t, method);
+  await t.tap(primary);
+  await t.pumpAndSettle();
+}

@@ -16,7 +16,7 @@ import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/ui/disk/disk_layout.dart';
 import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
-import 'package:ro_installer/widgets/nebula_ui.dart';
+import 'package:ro_installer/ui/controls/morph_button.dart';
 
 const gib = 1024 * 1024 * 1024;
 
@@ -240,9 +240,10 @@ void main() {
     expect(find.text(state.t('layout_free')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('rehber-primary')));
     await tester.pumpAndSettle();
-    final next = tester.widget<NebulaPrimaryButton>(
-      find.widgetWithText(NebulaPrimaryButton, state.t('next')),
+    final devam = tester.widget<RoMorphButton>(
+      find.byKey(const ValueKey('rehber-primary')),
     );
-    expect(next.onPressed, isNotNull);
+    expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
+    expect(devam.onPressed, isNotNull);
   });
 }

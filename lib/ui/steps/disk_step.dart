@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../../screens/disk_selection_screen.dart';
 import '../../services/disk_service.dart';
 import '../../services/helper_client.dart';
 import '../../state/installer_state.dart';
 import '../disk/disk_layout.dart';
+import '../flow/approval_dialogs.dart';
 import '../flow/disk_flow_controller.dart';
 import '../format.dart';
+import '../methods/free_space_question.dart';
+import '../methods/method_question.dart';
 import '../motion_policy.dart';
 import '../rehber/rehber_option.dart';
 import '../rehber/rehber_scaffold.dart';
@@ -15,7 +17,17 @@ import '../ring/ring.dart';
 import '../shell/stage_progress.dart';
 import '../tokens.dart';
 
-enum _DiskQuestion { disk, method }
+/// The questions of the disk step. The sub-questions after the method
+/// depend on the method picked.
+enum DiskQuestion {
+  disk,
+  method,
+  freeSpace,
+  replacePartition,
+  shrinkPartition,
+  shrinkSize,
+  manual,
+}
 
 /// The name a disk is shown under: its model, or the device path.
 @visibleForTesting
@@ -24,8 +36,7 @@ String diskTitle(Map<String, dynamic> disk) {
   return model is String && model.trim().isNotEmpty ? model : '${disk['name']}';
 }
 
-/// Question 2: which disk. The partitioning method that follows keeps the
-/// old disk page (without its inventory), driven by the same flow controller.
+/// Questions 2 and 3: which disk, then what to do on it.
 class DiskStep extends StatefulWidget {
   const DiskStep({super.key, this.diskService, this.helperClient});
 
@@ -39,7 +50,15 @@ class DiskStep extends StatefulWidget {
 class _DiskStepState extends State<DiskStep> {
   late final DiskFlowController _flow;
   late final InstallerState _state;
-  _DiskQuestion _question = _DiskQuestion.disk;
+  DiskQuestion _question = DiskQuestion.disk;
+  // A method was tapped on the method question (moves the stage rail on).
+  bool _methodPicked = false;
+  // A Devam on the method question is reading the disk.
+  bool _busy = false;
+  HelperException? _error;
+  bool _noFreePlans = false;
+  // An approval dialog is open: Devam is not "working" behind it.
+  bool _dialogOpen = false;
 
   @override
   void initState() {
@@ -69,46 +88,248 @@ class _DiskStepState extends State<DiskStep> {
     setState(() {});
   }
 
+  double get _within => switch (_question) {
+    DiskQuestion.disk => .25,
+    DiskQuestion.method => _methodPicked ? .6 : .45,
+    DiskQuestion.shrinkSize => .8,
+    _ => .7,
+  };
+
   void _report() {
     if (!mounted) return;
-    StageWithinScope.read(
-      context,
-    )?.report('Disk', _question == _DiskQuestion.disk ? .25 : .6);
+    StageWithinScope.read(context)?.report('Disk', _within);
   }
 
-  void _ask(_DiskQuestion question) {
-    setState(() => _question = question);
+  void _ask(DiskQuestion question) {
+    setState(() {
+      _question = question;
+      _error = null;
+      _noFreePlans = false;
+      if (question == DiskQuestion.disk) _methodPicked = false;
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) => _report());
   }
 
-  /// Like `previousStep`: proposals made on the method page are dropped and
-  /// the revision moves on, so nothing approved there survives going back.
-  void _backToDiskQuestion() {
+  /// Like `previousStep`: proposals made on the later questions are dropped
+  /// and the revision moves on, so nothing approved there survives going back.
+  void _jump(DiskQuestion question) {
     _state
       ..clearConfirmation()
       ..notifyListeners();
-    _ask(_DiskQuestion.disk);
+    _ask(question);
+  }
+
+  /// Devam shows its spinner: a scan or a probe runs, no dialog is open.
+  bool get _working => _busy || (_flow.isConfirming && !_dialogOpen);
+
+  /// Busy with something that must not be interrupted by a jump.
+  bool get _locked =>
+      _flow.isConfirming ||
+      _busy ||
+      _flow.shrinkFlow.validating ||
+      _flow.replaceFlow.validating != null;
+
+  /// The question before the current one.
+  DiskQuestion? get _previous => switch (_question) {
+    DiskQuestion.disk => null,
+    DiskQuestion.method => DiskQuestion.disk,
+    DiskQuestion.shrinkSize => DiskQuestion.shrinkPartition,
+    _ => DiskQuestion.method,
+  };
+
+  VoidCallback? get _onBack {
+    if (_locked) return null;
+    final previous = _previous;
+    if (previous == null) return null;
+    return () => _jump(previous);
+  }
+
+  Future<void> _confirm() async {
+    final result = await _flow.confirm(
+      (r) async {
+        if (!mounted) return false;
+        setState(() => _dialogOpen = true);
+        try {
+          return await showApprovalDialog(context, _state, r);
+        } finally {
+          if (mounted) setState(() => _dialogOpen = false);
+        }
+      },
+    );
+    if (!mounted) return;
+    reportConfirmResult(context, _state, result);
+  }
+
+  Future<void> _continueFromMethod() async {
+    if (_locked) return;
+    setState(() {
+      _error = null;
+      _noFreePlans = false;
+    });
+    switch (_state.partitionMethod) {
+      case 'full':
+        await _confirm();
+      case 'free_space':
+        var confirmNow = false;
+        await _scan(() async {
+          final error = await _flow.scanFreeSpace();
+          if (error != null || !mounted) return error;
+          final plans = _flow.freePlans;
+          if (plans.isEmpty) {
+            setState(() => _noFreePlans = true);
+          } else if (plans.length == 1) {
+            confirmNow = true;
+          } else {
+            _ask(DiskQuestion.freeSpace);
+          }
+          return null;
+        });
+        if (confirmNow && mounted) await _confirm();
+      case 'shrink':
+        await _scan(() async {
+          final error = await _flow.shrinkFlow.scan();
+          if (error != null || !mounted) return error;
+          final found = _flow.shrinkFlow.candidates?.candidates;
+          if (found == null) return null;
+          if (found.length == 1 &&
+              found.first.selectable &&
+              _flow.shrinkFlow.pick(found.first)) {
+            _ask(DiskQuestion.shrinkSize);
+          } else {
+            _ask(DiskQuestion.shrinkPartition);
+          }
+          return null;
+        });
+      case 'replace':
+        await _scan(() async {
+          final error = await _flow.replaceFlow.scan();
+          if (error != null || !mounted) return error;
+          if (_flow.replaceFlow.candidates != null) {
+            _ask(DiskQuestion.replacePartition);
+          }
+          return null;
+        });
+      case 'manual':
+        _ask(DiskQuestion.manual);
+    }
+  }
+
+  /// Runs a scan with Devam busy; its helper error stays on the question.
+  Future<void> _scan(Future<HelperException?> Function() run) async {
+    setState(() => _busy = true);
+    try {
+      final error = await run();
+      if (mounted && error != null) setState(() => _error = error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _pickMethod(String method) {
+    if (_locked) return;
+    _state.updatePartitionMethod(method);
+    setState(() {
+      _methodPicked = true;
+      _error = null;
+      _noFreePlans = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _report());
+  }
+
+  /// The answers above the current question. Each jumps back to its question;
+  /// none takes a tap while a confirmation or validation runs.
+  List<RehberAnswer> _answers() {
+    final locked = _locked;
+    VoidCallback? jump(VoidCallback f) => locked ? null : f;
+    final disk = _state.selectedDiskDetails;
+    final answers = <RehberAnswer>[
+      RehberAnswer(
+        _state.t('rehber_answer_language'),
+        _state.selectedLocale.nativeName,
+        onTap: jump(() => _state.goToStep(0)),
+      ),
+      RehberAnswer(
+        _state.t('rehber_answer_disk'),
+        disk == null
+            ? _state.selectedDisk
+            : '${diskTitle(disk)} · ${formatGb(_diskBytes(disk))}',
+        onTap: jump(() => _jump(DiskQuestion.disk)),
+      ),
+    ];
+    if (_question == DiskQuestion.method) return answers;
+    final method = _state.partitionMethod;
+    answers.add(
+      RehberAnswer(
+        _state.t('rehber_answer_method'),
+        _state.t('method_name_$method'),
+        onTap: jump(() => _jump(DiskQuestion.method)),
+      ),
+    );
+    if (_question == DiskQuestion.shrinkSize) {
+      final picked = _flow.shrinkFlow.picked;
+      if (picked != null) {
+        answers.add(
+          RehberAnswer(
+            _state.t('rehber_answer_partition'),
+            '#${picked.number}',
+            onTap: jump(() => _jump(DiskQuestion.shrinkPartition)),
+          ),
+        );
+      }
+    }
+    return answers;
+  }
+
+  static int _diskBytes(Map<String, dynamic> disk) {
+    final size = disk['size'];
+    return size is int ? size : int.tryParse('$size') ?? 0;
   }
 
   @override
   Widget build(BuildContext context) {
     final state = context.watch<InstallerState>();
-    final disk = _question == _DiskQuestion.disk;
-    final child = disk
-        ? _DiskQuestionView(
-            key: const ValueKey('disk-question'),
-            flow: _flow,
-            state: state,
-            onContinue: () => _ask(_DiskQuestion.method),
-          )
-        : DiskSelectionScreen(
-            key: const ValueKey('disk-method'),
-            flow: _flow,
-            showInventory: false,
-            onBack: _backToDiskQuestion,
-            helperClient: widget.helperClient,
-            diskService: widget.diskService,
-          );
+    final key = ValueKey('disk-${_question.name}');
+    final Widget child = switch (_question) {
+      DiskQuestion.disk => _DiskQuestionView(
+        key: const ValueKey('disk-question'),
+        flow: _flow,
+        state: state,
+        onContinue: () => _ask(DiskQuestion.method),
+      ),
+      DiskQuestion.method => MethodQuestionView(
+        key: const ValueKey('disk-method'),
+        flow: _flow,
+        state: state,
+        answers: _answers(),
+        onPick: _pickMethod,
+        onContinue:
+            _flow.canLeaveDiskQuestion &&
+                !_flow.systemsLoading &&
+                _flow.systems != null &&
+                !_busy
+            ? _continueFromMethod
+            : null,
+        onBack: _onBack,
+        busy: _working,
+        error: _error,
+        noFreePlans: _noFreePlans,
+      ),
+      DiskQuestion.freeSpace => FreeSpaceQuestionView(
+        key: key,
+        flow: _flow,
+        state: state,
+        answers: _answers(),
+        onContinue: _flow.canContinue ? _confirm : null,
+        onBack: _onBack,
+        busy: _working,
+      ),
+      _ => _PendingQuestion(
+        key: key,
+        state: state,
+        answers: _answers(),
+        onBack: _onBack,
+      ),
+    };
     return AnimatedSwitcher(
       duration: MotionScope.durationOf(context, RoMotion.step),
       switchInCurve: RoMotion.enter,
@@ -120,6 +341,36 @@ class _DiskStepState extends State<DiskStep> {
       child: child,
     );
   }
+}
+
+/// The replace, shrink and manual sub-questions until their own views exist:
+/// the method's name over a bare ring, and the way back.
+class _PendingQuestion extends StatelessWidget {
+  const _PendingQuestion({
+    super.key,
+    required this.state,
+    required this.answers,
+    required this.onBack,
+  });
+
+  final InstallerState state;
+  final List<RehberAnswer> answers;
+  final VoidCallback? onBack;
+
+  @override
+  Widget build(BuildContext context) => RehberScaffold(
+    answers: answers,
+    title: state.t('method_name_${state.partitionMethod}'),
+    body: const SizedBox.shrink(),
+    ring: const RoRing(
+      diameter: 420,
+      segments: [RingSegment(1, RoColors.surface)],
+    ),
+    backLabel: state.t('rehber_back'),
+    onBack: onBack,
+    primaryLabel: state.t('rehber_continue'),
+    onPrimary: null,
+  );
 }
 
 class _DiskQuestionView extends StatelessWidget {
