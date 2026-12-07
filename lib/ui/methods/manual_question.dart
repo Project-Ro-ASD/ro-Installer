@@ -139,6 +139,35 @@ class _ManualQuestionViewState extends State<ManualQuestionView> {
     });
   }
 
+  /// The layout Ro-ASD needs, in a dialog at natural size.
+  Future<void> _openGuide() => showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      key: const ValueKey('manual-guide-dialog'),
+      title: Text(_state.t('manual_guide_title')),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final part in const ['efi', 'boot', 'root', 'warning'])
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Text(_state.t('manual_guide_$part')),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('manual-guide-close'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(_state.t('close')),
+        ),
+      ],
+    ),
+  );
+
   Widget _status() {
     final error = widget.error ?? _scanError;
     if (_manual.loading) {
@@ -246,59 +275,55 @@ class _ManualQuestionViewState extends State<ManualQuestionView> {
         ? const <String>[]
         : manualPlanWarnings(plan);
     final why = _why;
-    final under = FittedBox(
-      fit: BoxFit.scaleDown,
-      child: SizedBox(
-        width: 440,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (legend.isNotEmpty) LayoutLegend(entries: legend),
-            if (legend.isNotEmpty) const SizedBox(height: 8),
-            Text(
-              _state.t('manual_guide_title'),
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                color: RoColors.text,
-              ),
-            ),
-            for (final part in const ['efi', 'boot', 'root', 'warning'])
-              Padding(
-                padding: const EdgeInsets.only(top: 3),
-                child: _text(_state.t('manual_guide_$part')),
-              ),
-            if (manual.snapshot != null) ...[
-              const SizedBox(height: 8),
-              if (manual.invalid)
-                _text(
-                  _state.t('manual_invalid'),
-                  key: const ValueKey('manual-invalid'),
-                  color: RoColors.danger,
-                ),
-              for (final key in warnings)
-                _text(_state.t(key), color: RoColors.warn),
-              if (why != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: _text(
-                    why,
-                    key: const ValueKey('ring-why'),
-                    color: RoColors.warn,
-                  ),
-                )
-              else
-                Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: _text(
-                    _state.t('ring_hint_tap'),
-                    key: const ValueKey('ring-hint'),
-                  ),
-                ),
-            ],
+    // Natural size, no outer scaling: the warnings name what is erased or
+    // reused. Only the legend fits itself to the ring's width.
+    final under = SizedBox(
+      width: 440,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (legend.isNotEmpty) ...[
+            LayoutLegend(entries: legend),
+            const SizedBox(height: 4),
           ],
-        ),
+          TextButton.icon(
+            key: const ValueKey('manual-guide-button'),
+            onPressed: _openGuide,
+            icon: const Icon(Icons.help_outline_rounded, size: 18),
+            label: Text(_state.t('manual_guide_open')),
+            style: TextButton.styleFrom(
+              foregroundColor: RoColors.accentSoft,
+              visualDensity: VisualDensity.compact,
+            ),
+          ),
+          if (manual.snapshot != null) ...[
+            if (manual.invalid)
+              _text(
+                _state.t('manual_invalid'),
+                key: const ValueKey('manual-invalid'),
+                color: RoColors.danger,
+              ),
+            for (final key in warnings)
+              _text(_state.t(key), color: RoColors.warn),
+            if (why != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: _text(
+                  why,
+                  key: const ValueKey('ring-why'),
+                  color: RoColors.warn,
+                ),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: _text(
+                  _state.t('ring_hint_tap'),
+                  key: const ValueKey('ring-hint'),
+                ),
+              ),
+          ],
+        ],
       ),
     );
 

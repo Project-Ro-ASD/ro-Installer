@@ -624,6 +624,7 @@
   "free_q_title": "In welchen freien Bereich installieren wir?",
   "replace_q_title": "An Stelle welcher Partition soll installiert werden?",
   "manual_q_title": "Wähle die Partitionen selbst",
+  "manual_guide_open": "Wie wird partitioniert?",
   "ring_hint_tap": "Du kannst auch eine Partition im Ring antippen",
   "ring_center_erase": "alles wird gelöscht",
   "legend_erase": "Wird gelöscht",

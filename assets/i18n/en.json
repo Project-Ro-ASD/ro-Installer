@@ -624,6 +624,7 @@
   "free_q_title": "Which free space should we use?",
   "replace_q_title": "Which partition should we install in place of?",
   "manual_q_title": "Choose the partitions yourself",
+  "manual_guide_open": "How to partition?",
   "ring_hint_tap": "You can also pick by tapping a partition on the ring",
   "ring_center_erase": "everything will be erased",
   "legend_erase": "Will be erased",

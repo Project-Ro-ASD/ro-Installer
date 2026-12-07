@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
@@ -796,6 +797,11 @@ void main() {
     expect(plan.boot.isNew, true);
     expect(plan.root.startSector, plan.boot.endSector + 1);
   });
+  Future<void> openGuide(WidgetTester tester) async {
+    await tester.tap(find.byKey(const ValueKey('manual-guide-button')));
+    await tester.pumpAndSettle();
+  }
+
   const guideKeys = [
     'manual_guide_title',
     'manual_guide_efi',
@@ -803,9 +809,10 @@ void main() {
     'manual_guide_root',
     'manual_guide_warning',
   ];
-  // Adapted: the guide is under the ring, not above the roles (the left
-  // region keeps the room for the six fields); it is there from the moment the
-  // question opens, in order, and never behind a tooltip.
+  // Adapted: the guide is behind a button under the ring (the left region
+  // keeps the room for the six fields and the warnings stay at natural size);
+  // it is reachable from the moment the question opens, opens at natural size
+  // in a dialog in order, closes with Esc, and is never behind a tooltip.
   testWidgets('the layout guidance is shown above the roles, without hover', (
     tester,
   ) async {
@@ -815,22 +822,23 @@ void main() {
     probe.pending = pending.future;
     await tester.tap(primary);
     await tester.pump();
-    // Before the disk is read.
-    for (final key in guideKeys) {
-      expect(find.text(state.t(key)), findsOneWidget);
-    }
+    // Before the disk is read the guide is already one tap away.
+    expect(find.byKey(const ValueKey('manual-guide-button')), findsOneWidget);
+    expect(find.text(state.t('manual_guide_open')), findsOneWidget);
     pending.complete(probe.value);
     await tester.pumpAndSettle();
-    for (final key in guideKeys) {
-      expect(find.text(state.t(key)), findsOneWidget);
-    }
     final ring = tester.getTopLeft(find.byType(RoRing)).dx;
     final firstRole = tester.getTopLeft(
       find.byKey(const ValueKey('manual-esp')),
     );
     expect(firstRole.dx, lessThan(ring));
+    for (final key in guideKeys) {
+      expect(find.text(state.t(key)), findsNothing);
+    }
+    await openGuide(tester);
     var last = double.negativeInfinity;
     for (final key in guideKeys) {
+      expect(find.text(state.t(key)), findsOneWidget);
       final top = tester.getTopLeft(find.text(state.t(key))).dy;
       expect(top, greaterThan(last));
       last = top;
@@ -842,6 +850,14 @@ void main() {
       }),
       isEmpty,
     );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text(state.t('manual_guide_title')), findsNothing);
+    // The close button closes it too.
+    await openGuide(tester);
+    await tester.tap(find.byKey(const ValueKey('manual-guide-close')));
+    await tester.pumpAndSettle();
+    expect(find.text(state.t('manual_guide_title')), findsNothing);
   });
   test('the guidance states the limits the planner enforces', () {
     const mib = 1048576;
@@ -883,14 +899,11 @@ void main() {
         );
         expect(tester.takeException(), isNull);
         final view = Offset.zero & size;
-        for (final key in guideKeys) {
-          final box = tester.getRect(find.text(state.t(key)));
-          expect(view.expandToInclude(box), view, reason: key);
-        }
         for (final key in const [
           'manual-esp',
           'manual-boot-size',
           'manual-root-size',
+          'manual-guide-button',
           'rehber-primary',
         ]) {
           final rect = tester.getRect(find.byKey(ValueKey(key)));
@@ -898,6 +911,16 @@ void main() {
         }
         final scrollable = leftScroll(tester);
         expect(scrollable.position.maxScrollExtent, 0);
+        // The guide itself, in its dialog.
+        await openGuide(tester);
+        for (final key in guideKeys) {
+          final box = tester.getRect(find.text(state.t(key)));
+          expect(view.expandToInclude(box), view, reason: key);
+        }
+        expect(tester.takeException(), isNull);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.text(state.t('manual_guide_title')), findsNothing);
       }, skip: !realFontsInstalled);
     }
   }
@@ -1108,6 +1131,83 @@ void main() {
       final scrollable = leftScroll(tester);
       expect(scrollable.position.maxScrollExtent, 0);
     }, skip: !realFontsInstalled);
+  }
+
+  // The warnings say what is erased or reused: never scaled down, and the
+  // question still fits without scrolling.
+  for (final locale in const ['en', 'de', 'ar']) {
+    for (final chrome in const [0.0, 120.0]) {
+      for (final existing in const [false, true]) {
+        testWidgets('plan warnings render at natural size at 1280x720 '
+            '($locale, chrome ${chrome.toInt()}, '
+            '${existing ? 'existing partitions' : 'new gaps'})', (
+          tester,
+        ) async {
+          await loadRealFonts();
+          final probe = Probe();
+          if (existing) probe.value = existingSnapshot();
+          final state = await show(
+            tester,
+            probe,
+            viewport: const Size(1280, 720),
+            locale: locale,
+            chrome: chrome,
+          );
+          if (existing) {
+            await choose(tester, 'root', 'existing:2');
+            await tester.ensureVisible(find.byType(CheckboxListTile));
+            await tester.tap(find.byType(CheckboxListTile));
+            await tester.pumpAndSettle();
+          }
+          final keys = manualPlanWarnings(state.selectedManualPlan!);
+          expect(keys, isNotEmpty);
+          expect(
+            keys,
+            existing
+                ? ['manual_root_warning', 'manual_esp_warning']
+                : ['manual_new_only'],
+          );
+          final view = Offset.zero & const Size(1280, 720);
+          for (final key in keys) {
+            final text = find.text(state.t(key));
+            expect(text, findsOneWidget);
+            final rect = tester.getRect(text);
+            expect(view.expandToInclude(rect), view, reason: key);
+            expect(rect.height, greaterThanOrEqualTo(13));
+            final scale = tester
+                .renderObject(text)
+                .getTransformTo(null)
+                .getMaxScaleOnAxis();
+            expect(scale, closeTo(1.0, 1e-6), reason: key);
+          }
+          // The invalid message is natural size as well.
+          final input = find.byKey(const ValueKey('manual-boot-size'));
+          if (!existing) {
+            await tester.enterText(input, '1');
+            await tester.pumpAndSettle();
+            final invalid = find.text(state.t('manual_invalid'));
+            expect(invalid, findsOneWidget);
+            expect(
+              tester
+                  .renderObject(invalid)
+                  .getTransformTo(null)
+                  .getMaxScaleOnAxis(),
+              closeTo(1.0, 1e-6),
+            );
+            expect(view.expandToInclude(tester.getRect(invalid)), view);
+          }
+          expect(tester.takeException(), isNull);
+          expect(leftScroll(tester).position.maxScrollExtent, 0);
+          expect(view.expandToInclude(tester.getRect(primary)), view);
+          // The guide button opens the dialog; Esc closes it.
+          await openGuide(tester);
+          expect(find.text(state.t('manual_guide_title')), findsOneWidget);
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+          await tester.pumpAndSettle();
+          expect(find.text(state.t('manual_guide_title')), findsNothing);
+        }, skip: !realFontsInstalled);
+      }
+    }
   }
 
   testWidgets('the ring colours each chosen role', (tester) async {

@@ -624,6 +624,7 @@
   "free_q_title": "Em qual espaço livre instalamos?",
   "replace_q_title": "No lugar de qual partição instalamos?",
   "manual_q_title": "Escolha você mesmo as partições",
+  "manual_guide_open": "Como particionar?",
   "ring_hint_tap": "Você também pode escolher tocando em uma partição do anel",
   "ring_center_erase": "tudo será apagado",
   "legend_erase": "Será apagado",

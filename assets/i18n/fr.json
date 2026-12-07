@@ -624,6 +624,7 @@
   "free_q_title": "Dans quel espace libre installer ?",
   "replace_q_title": "À la place de quelle partition installer ?",
   "manual_q_title": "Choisis toi-même les partitions",
+  "manual_guide_open": "Comment partitionner ?",
   "ring_hint_tap": "Tu peux aussi choisir en touchant une partition de l'anneau",
   "ring_center_erase": "tout sera effacé",
   "legend_erase": "Sera effacé",
