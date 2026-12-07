@@ -607,6 +607,34 @@ class RedactionTests(unittest.TestCase):
         ('10%\r20%\r30% done\r\n','30% done'),
         ('bad \ud800 byte','bad \ufffd byte'),
         ('bad \ufffd from decoder','bad \ufffd from decoder'),
+        # Review fixes: FAT/MBR ids, wider secret words, boundaries, formats, URLs.
+        ('/dev/sda1: UUID="ABCD-1234" TYPE="vfat" PARTUUID="1234abcd-01"','/dev/sda1: UUID="<uuid>" TYPE="vfat" PARTUUID="<uuid>"'),
+        ('UUID=abcd-ef01  /boot/efi  vfat  umask=0077  0 2','UUID=<uuid>  /boot/efi  vfat  umask=0077  0 2'),
+        ('Boot0001* Ro HD(1,GPT,0f3c8a2e-9b1d-4c7e-a5f6-1234567890ab,0x800,0x100000)/File(\\EFI\\ro\\shimx64.efi)',
+         'Boot0001* Ro HD(1,GPT,<uuid>,0x800,0x100000)/File(\\EFI\\ro\\shimx64.efi)'),
+        ('Boot0002* Win HD(1,MBR,0x1234abcd,0x800,0x32000)','Boot0002* Win HD(1,MBR,<uuid>,0x800,0x32000)'),
+        ('Passphrase: hunter2','Passphrase: <redacted>'),
+        ('Enter passphrase for /dev/sda2: hunter2','Enter passphrase for /dev/sda2: <redacted>'),
+        ('Enter passphrase for /dev/sda2:','Enter passphrase for /dev/sda2:'),
+        ('Authorization: Bearer eyJhbGciOi.J9x','Authorization: <redacted>'),
+        ('Authorization: Basic dXNlcjpwYXNz','Authorization: <redacted>'),
+        ('header Bearer abcdefgh1 sent','header Bearer <redacted> sent'),
+        ("psk='wifi pass'",'psk=<redacted>'),
+        ('wpa_passphrase=abcd','wpa_passphrase=<redacted>'),
+        ('PASS: hunter2','PASS: <redacted>'),
+        ('pwd=hunter2','pwd=<redacted>'),
+        ('credentials: x credential=y auth: z','credentials: <redacted> credential=<redacted> auth: <redacted>'),
+        ('bypass=1 compass: north passive: x','bypass=1 compass: north passive: x'),
+        ('Pass 1: Checking inodes, blocks, and sizes','Pass 1: Checking inodes, blocks, and sizes'),
+        ('Basic configuration done','Basic configuration done'),
+        ('keyboard=tr keymap: trq monkey=1','keyboard=tr keymap: trq monkey=1'),
+        ('key=abc api_key=def --key xyz apikey: q private_key=r',
+         'key=<redacted> api_key=<redacted> --key <redacted> apikey: <redacted> private_key=<redacted>'),
+        ('lone \x1b esc','lone  esc'),
+        ('a\u061cb\u00adc\u180ed\u034fe\U000e0041f','abcdef'),
+        ('ftp://u:p@host/x https://user:pass@example.com/ ssh://user@host',
+         'ftp://<redacted>@host/x https://<redacted>@example.com/ ssh://<redacted>@host'),
+        ('ali@localhost key comment','<email> key comment'),
     ]
 
     def test_redact_line_table(self):
@@ -648,6 +676,31 @@ class FailureTailTests(unittest.TestCase):
         tail.add('stdout','ord=hunter2 more\n')  # its continuation: never stored
         tail.add('stdout','next\n')
         self.assertEqual(tail.lines(),['a'*200,'err','next'])
+
+    def test_id_cut_at_the_raw_edge_never_leaks_in_part(self):
+        uuid='0f3c8a2e-9b1d-4c7e-a5f6-1234567890ab'
+        # A plain line keeps its head: the id cut at 4096 is far past the
+        # 200 chars ever shown.
+        plain='x'*4080+' '+uuid+' tail\n'
+        tail=session.Tail();tail.add('stdout',plain)
+        self.assertEqual(tail.lines(),['x'*200])
+        # A progress line keeps its newest end; an id cut in half at that
+        # edge is dropped, never shown in part.
+        for offset in range(1,len(uuid)):
+            progress='old\r'+'y'*100+' '+uuid+' '+'z'*(4096-len(uuid)-1+offset)+'\n'
+            kept=session.cut_raw(progress)
+            self.assertLessEqual(len(kept),4096)
+            line=session.redact_line(kept)
+            self.assertNotIn(uuid[offset:offset+8],line[:200])
+            self.assertTrue(line.startswith(' ')or line.startswith('z'),line[:40])
+
+    def test_progress_continuation_replaces_the_line_with_its_newest_redraw(self):
+        tail=session.Tail()
+        tail.add('stdout','10%'+' '*16381)            # head piece, no newline
+        tail.add('stdout','ord=hunter2 \r 55% \r 98% token=abc')  # redraws
+        tail.add('stdout','\n')
+        tail.add('stdout','after\n')
+        self.assertEqual(tail.lines(),[' 98% token=<redacted>','after'])
 
     def test_blank_lines_never_evict_real_ones(self):
         tail=session.Tail()
