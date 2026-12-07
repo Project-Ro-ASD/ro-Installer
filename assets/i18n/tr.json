@@ -639,6 +639,7 @@
   "method_name_replace": "Bölüm değiştir",
   "method_name_manual": "Elle",
   "systems_more": "ve {count} sistem daha",
+  "list_more": "ve {count} tane daha",
   "shrink_q_title": "Hangi bölüm küçülsün?",
   "size_q_title": "Ro-ASD'ye ne kadar yer ayıralım?",
   "size_q_sub": "{label} şu an {size}. Küçülse de dosyaların yerinde kalır.",

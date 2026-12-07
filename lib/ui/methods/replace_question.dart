@@ -142,10 +142,26 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
     ],
   );
 
+  /// At most three lines of a list, then "and N more" (the approval dialog
+  /// names every one).
+  List<String> _listed(List<String> lines) => lines.length <= 3
+      ? lines
+      : [
+          ...lines.take(3),
+          _state.t('list_more', {'count': '${lines.length - 3}'}),
+        ];
+
   /// What the helper's plan will do to the partition and its boot folders
   /// (under the ring, where the room is).
   Widget _plan(ReplaceSelection selection) {
     final plan = selection.plan;
+    // The partition its /boot lives on (kept) and old Ro-ASD partitions.
+    final notes = [
+      // Windows' firmware entry stays after the partition is gone.
+      if (selection.candidate.system?.kind == 'windows')
+        _state.t('replace_windows_firmware_note'),
+      ...replaceNoteLines(_state, selection),
+    ];
     return Column(
       key: const ValueKey('replace-plan'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -160,8 +176,12 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
         ),
         _lines(replaceLayoutLines(_state, plan), compact: true),
         if (plan.leftovers.isNotEmpty) ...[
-          const SizedBox(height: 6),
-          _lines(replaceLeftoverLines(_state, plan), compact: true),
+          const SizedBox(height: 4),
+          _lines(_listed(replaceLeftoverLines(_state, plan)), compact: true),
+        ],
+        if (notes.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          _lines(notes, color: RoColors.warn, compact: true),
         ],
       ],
     );
@@ -170,16 +190,14 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
   Widget _summary(ReplaceSelection selection, bool compact) {
     final plan = selection.plan, candidate = selection.candidate;
     final taken = replaceFedoraTaken(plan);
-    final warnings = [
-      ...replaceSystemWarnings(_state, candidate),
-      ...replaceNoteLines(_state, selection),
-    ];
-    final gap = SizedBox(height: compact ? 4 : 10);
+    final warnings = replaceSystemWarnings(_state, candidate)
+      ..remove(_state.t('replace_windows_firmware_note'));
+    final gap = SizedBox(height: compact ? 2 : 10);
     return Column(
       key: const ValueKey('replace-summary'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(height: compact ? 4 : 14),
+        SizedBox(height: compact ? 2 : 14),
         if (warnings.isNotEmpty)
           _lines(warnings, color: RoColors.warn, compact: compact),
         if (taken) ...[
@@ -305,59 +323,57 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
             ),
     );
 
+    // Wider once there is a plan, so its lines do not wrap.
+    final underWidth = selection == null ? 440.0 : 660.0;
     final why = _why;
+    // Natural size, no outer scaling: the plan and the warnings name what is
+    // erased or changed. Only the legend fits itself to the ring's width.
     final under = layout == null
         ? null
-        : FittedBox(
-            fit: BoxFit.scaleDown,
-            child: SizedBox(
-              width: 440,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  LayoutLegend(
-                    entries: [
-                      ...layoutLegend(_state, layout),
-                      if (selection != null)
-                        (
-                          color: RoColors.danger,
-                          name: _state.t('legend_erase'),
-                          bytes: selection.candidate.sizeBytes,
-                        ),
-                    ],
-                  ),
-                  if (selection != null) ...[
-                    const SizedBox(height: 8),
-                    _plan(selection),
-                  ],
-                  if (pickable) ...[
-                    const SizedBox(height: 8),
-                    if (why != null)
-                      Text(
-                        why,
-                        key: const ValueKey('ring-why'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          height: 1.35,
-                          color: RoColors.warn,
-                        ),
-                      )
-                    else
-                      Text(
-                        _state.t('ring_hint_tap'),
-                        key: const ValueKey('ring-hint'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          height: 1.35,
-                          color: RoColors.muted,
-                        ),
-                      ),
-                  ],
+        : underRingBlock(
+            width: underWidth,
+            children: [
+              LayoutLegend(
+                entries: [
+                  ...layoutLegend(_state, layout),
+                  if (selection != null)
+                    (
+                      color: RoColors.danger,
+                      name: _state.t('legend_erase'),
+                      bytes: selection.candidate.sizeBytes,
+                    ),
                 ],
               ),
-            ),
+              if (selection != null) ...[
+                const SizedBox(height: 6),
+                _plan(selection),
+              ],
+              if (pickable && (why != null || selection == null)) ...[
+                const SizedBox(height: 6),
+                if (why != null)
+                  Text(
+                    why,
+                    key: const ValueKey('ring-why'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.35,
+                      color: RoColors.warn,
+                    ),
+                  )
+                else
+                  Text(
+                    _state.t('ring_hint_tap'),
+                    key: const ValueKey('ring-hint'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.35,
+                      color: RoColors.muted,
+                    ),
+                  ),
+              ],
+            ],
           );
 
     return RehberScaffold(
@@ -369,8 +385,8 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
       body: _body(candidates, selection),
       ring: ring,
       underRing: under,
-      underRingHeight: 250,
-      underRingWidth: 440,
+      underRingHeight: selection == null ? 150 : 320,
+      underRingWidth: underWidth,
       compactBelow: 700,
       backLabel: _state.t('rehber_back'),
       onBack: widget.onBack,

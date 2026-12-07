@@ -639,6 +639,7 @@
   "method_name_replace": "替换分区",
   "method_name_manual": "手动",
   "systems_more": "另外还有 {count} 个",
+  "list_more": "另外还有 {count} 个",
   "shrink_q_title": "要缩小哪个分区?",
   "size_q_title": "给 Ro-ASD 分配多少空间?",
   "size_q_sub": "{label}现在是 {size}。即使缩小,你的文件也会留在原处。",

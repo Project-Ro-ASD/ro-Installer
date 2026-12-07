@@ -229,44 +229,40 @@ class _ShrinkPartitionQuestionViewState
     );
 
     final why = _why;
+    // Natural size, no outer scaling: the reason a slice cannot be used says
+    // what to do. Only the legend fits itself to the ring's width.
     final under = layout == null
         ? null
-        : FittedBox(
-            fit: BoxFit.scaleDown,
-            child: SizedBox(
-              width: 440,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  LayoutLegend(entries: layoutLegend(_state, layout)),
-                  if (pickable) ...[
-                    const SizedBox(height: 8),
-                    if (why != null)
-                      Text(
-                        why,
-                        key: const ValueKey('ring-why'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          height: 1.35,
-                          color: RoColors.warn,
-                        ),
-                      )
-                    else
-                      Text(
-                        _state.t('ring_hint_tap'),
-                        key: const ValueKey('ring-hint'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          height: 1.35,
-                          color: RoColors.muted,
-                        ),
-                      ),
-                  ],
-                ],
-              ),
-            ),
+        : underRingBlock(
+            width: 440,
+            children: [
+              LayoutLegend(entries: layoutLegend(_state, layout)),
+              if (pickable) ...[
+                const SizedBox(height: 8),
+                if (why != null)
+                  Text(
+                    why,
+                    key: const ValueKey('ring-why'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.35,
+                      color: RoColors.warn,
+                    ),
+                  )
+                else
+                  Text(
+                    _state.t('ring_hint_tap'),
+                    key: const ValueKey('ring-hint'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.35,
+                      color: RoColors.muted,
+                    ),
+                  ),
+              ],
+            ],
           );
 
     return RehberScaffold(
@@ -552,44 +548,40 @@ class _ShrinkSizeQuestionViewState extends State<ShrinkSizeQuestionView> {
       dial: dial,
     );
 
+    // Natural size, no outer scaling: the notes say what happens to the
+    // other partitions. Only the legend fits itself to the ring's width.
     final under = painted == null
         ? null
-        : FittedBox(
-            fit: BoxFit.scaleDown,
-            child: SizedBox(
-              width: 440,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (selection != null)
-                    _plan_(selection)
-                  else ...[
-                    LayoutLegend(
-                      entries: [
-                        (
-                          color: RoColors.accent,
-                          name: _state.t('legend_ro'),
-                          bytes: ro,
-                        ),
-                      ],
+        : underRingBlock(
+            width: 440,
+            children: [
+              if (selection != null)
+                _plan_(selection)
+              else ...[
+                LayoutLegend(
+                  entries: [
+                    (
+                      color: RoColors.accent,
+                      name: _state.t('legend_ro'),
+                      bytes: ro,
                     ),
-                    if (dial != null) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        _state.t('ring_hint_drag'),
-                        key: const ValueKey('ring-hint'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          height: 1.35,
-                          color: RoColors.muted,
-                        ),
-                      ),
-                    ],
                   ],
+                ),
+                if (dial != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _state.t('ring_hint_drag'),
+                    key: const ValueKey('ring-hint'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.35,
+                      color: RoColors.muted,
+                    ),
+                  ),
                 ],
-              ),
-            ),
+              ],
+            ],
           );
 
     final error = _error;

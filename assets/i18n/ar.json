@@ -639,6 +639,7 @@
   "method_name_replace": "استبدال قسم",
   "method_name_manual": "يدوي",
   "systems_more": "و{count} أخرى",
+  "list_more": "و{count} أخرى",
   "shrink_q_title": "ما القسم الذي نصغّره؟",
   "size_q_title": "كم من المساحة نمنح Ro-ASD؟",
   "size_q_sub": "حجم {label} الآن {size}. حتى بعد التصغير تبقى ملفاتك في مكانها.",

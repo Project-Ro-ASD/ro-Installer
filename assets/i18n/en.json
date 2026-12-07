@@ -639,6 +639,7 @@
   "method_name_replace": "Replace a partition",
   "method_name_manual": "Manual",
   "systems_more": "and {count} more",
+  "list_more": "and {count} more",
   "shrink_q_title": "Which partition should shrink?",
   "size_q_title": "How much space should Ro-ASD get?",
   "size_q_sub": "{label} is {size} right now. Even after shrinking, its files stay where they are.",

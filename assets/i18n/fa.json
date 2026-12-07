@@ -639,6 +639,7 @@
   "method_name_replace": "جایگزینی پارتیشن",
   "method_name_manual": "دستی",
   "systems_more": "و {count} مورد دیگر",
+  "list_more": "و {count} مورد دیگر",
   "shrink_q_title": "کدام پارتیشن کوچک شود؟",
   "size_q_title": "چقدر فضا به Ro-ASD بدهیم؟",
   "size_q_sub": "{label} الان {size} است. حتی بعد از کوچک‌شدن، فایل‌هایت سر جایشان می‌مانند.",

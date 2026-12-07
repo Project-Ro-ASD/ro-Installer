@@ -639,6 +639,7 @@
   "method_name_replace": "パーティション置換",
   "method_name_manual": "手動",
   "systems_more": "ほか {count} 件",
+  "list_more": "ほか {count} 件",
   "shrink_q_title": "どのパーティションを小さくする?",
   "size_q_title": "Ro-ASDにどれくらいの容量をあげる?",
   "size_q_sub": "{label}は今 {size} あるよ。小さくしてもファイルはそのまま残るよ。",

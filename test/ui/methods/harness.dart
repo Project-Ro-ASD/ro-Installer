@@ -231,3 +231,13 @@ Future<void> chooseMethod(WidgetTester t, String method) async {
   await t.tap(primary);
   await t.pumpAndSettle();
 }
+
+/// The text is drawn at its style's size. `getMaxScaleOnAxis` alone is
+/// blind to a 2D shrink (the z axis stays 1), so the x and y axes are
+/// measured too.
+void expectNaturalSize(WidgetTester tester, Finder text, String reason) {
+  final matrix = tester.renderObject(text).getTransformTo(null);
+  expect(matrix.getMaxScaleOnAxis(), closeTo(1.0, 1e-6), reason: reason);
+  expect(matrix.getColumn(0).length, closeTo(1.0, 1e-6), reason: reason);
+  expect(matrix.getColumn(1).length, closeTo(1.0, 1e-6), reason: reason);
+}

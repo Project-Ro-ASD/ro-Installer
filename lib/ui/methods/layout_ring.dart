@@ -35,6 +35,21 @@ Widget ringCenter(String top, String bottom) => SizedBox(
   ),
 );
 
+/// What goes under a ring: its [children] at natural size, [width] wide,
+/// centred in the room the scaffold leaves. They are never scaled; should a
+/// font ever make them taller than that room they spill over instead of
+/// shrinking (the layout tests measure that this does not happen).
+Widget underRingBlock({
+  required double width,
+  required List<Widget> children,
+}) => OverflowBox(
+  maxHeight: double.infinity,
+  child: SizedBox(
+    width: width,
+    child: Column(mainAxisSize: MainAxisSize.min, children: children),
+  ),
+);
+
 String layoutKindName(InstallerState state, LayoutKind kind) =>
     state.t(switch (kind) {
       LayoutKind.efi => 'layout_efi',

@@ -639,6 +639,7 @@
   "method_name_replace": "Заменить раздел",
   "method_name_manual": "Вручную",
   "systems_more": "и ещё {count}",
+  "list_more": "и ещё {count}",
   "shrink_q_title": "Какой раздел уменьшить?",
   "size_q_title": "Сколько места выделить Ro-ASD?",
   "size_q_sub": "Сейчас {label} занимает {size}. Даже после уменьшения твои файлы останутся на месте.",

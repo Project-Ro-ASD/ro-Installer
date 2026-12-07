@@ -639,6 +639,7 @@
   "method_name_replace": "Remplacer une partition",
   "method_name_manual": "Manuel",
   "systems_more": "et {count} de plus",
+  "list_more": "et {count} de plus",
   "shrink_q_title": "Quelle partition réduire ?",
   "size_q_title": "Quelle place donner à Ro-ASD ?",
   "size_q_sub": "{label} fait {size} pour l’instant. Même réduite, tes fichiers restent à leur place.",
