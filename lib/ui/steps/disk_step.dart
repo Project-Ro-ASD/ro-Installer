@@ -11,6 +11,7 @@ import '../format.dart';
 import '../methods/free_space_question.dart';
 import '../methods/method_question.dart';
 import '../methods/replace_question.dart';
+import '../methods/shrink_questions.dart';
 import '../motion_policy.dart';
 import '../rehber/rehber_option.dart';
 import '../rehber/rehber_scaffold.dart';
@@ -114,9 +115,15 @@ class _DiskStepState extends State<DiskStep> {
   /// Like `previousStep`: proposals made on the later questions are dropped
   /// and the revision moves on, so nothing approved there survives going back.
   void _jump(DiskQuestion question) {
-    _state
-      ..clearConfirmation()
-      ..notifyListeners();
+    if (_question == DiskQuestion.shrinkSize &&
+        question == DiskQuestion.shrinkPartition) {
+      // The rows of the scan stay on offer; the plan does not.
+      _flow.shrinkFlow.backToPartitions();
+    } else {
+      _state
+        ..clearConfirmation()
+        ..notifyListeners();
+    }
     _ask(question);
   }
 
@@ -334,6 +341,24 @@ class _DiskStepState extends State<DiskStep> {
         onBack: _onBack,
         busy: _working,
       ),
+      DiskQuestion.shrinkPartition => ShrinkPartitionQuestionView(
+        key: key,
+        flow: _flow,
+        state: state,
+        answers: _answers(),
+        onContinue: () => _ask(DiskQuestion.shrinkSize),
+        onBack: _onBack,
+        busy: _working,
+      ),
+      DiskQuestion.shrinkSize => ShrinkSizeQuestionView(
+        key: key,
+        flow: _flow,
+        state: state,
+        answers: _answers(),
+        onContinue: _flow.canContinue ? _confirm : null,
+        onBack: _onBack,
+        busy: _working,
+      ),
       _ => _PendingQuestion(
         key: key,
         state: state,
@@ -354,7 +379,7 @@ class _DiskStepState extends State<DiskStep> {
   }
 }
 
-/// The shrink and manual sub-questions until their own views exist:
+/// The manual sub-question until its own view exists:
 /// the method's name over a bare ring, and the way back.
 class _PendingQuestion extends StatelessWidget {
   const _PendingQuestion({
@@ -641,11 +666,14 @@ class _DiskQuestionView extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    Text(
-                      _kindName(e.key),
-                      style: const TextStyle(
-                        fontSize: 13,
-                        color: RoColors.muted,
+                    Flexible(
+                      child: Text(
+                        _kindName(e.key),
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: RoColors.muted,
+                        ),
                       ),
                     ),
                     const SizedBox(width: 6),

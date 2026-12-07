@@ -636,5 +636,15 @@
   "method_name_shrink": "تصغير قسم",
   "method_name_replace": "استبدال قسم",
   "method_name_manual": "يدوي",
-  "systems_more": "و{count} أخرى"
+  "systems_more": "و{count} أخرى",
+  "shrink_q_title": "ما القسم الذي نصغّره؟",
+  "size_q_title": "كم من المساحة نمنح Ro-ASD؟",
+  "size_q_sub": "حجم {label} الآن {size}. حتى بعد التصغير تبقى ملفاتك في مكانها.",
+  "size_min": "الحد الأدنى",
+  "size_default": "الموصى به",
+  "size_max": "الحد الأقصى",
+  "ring_center_ro": "Ro-ASD",
+  "size_dial_label": "مساحة Ro-ASD",
+  "size_slider_label": "مساحة Ro-ASD، ضبط دقيق",
+  "ring_hint_drag": "اسحب المقبض الأبيض أو انقر على الحلقة"
 }

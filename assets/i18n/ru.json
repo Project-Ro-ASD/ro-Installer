@@ -636,5 +636,15 @@
   "method_name_shrink": "Уменьшить раздел",
   "method_name_replace": "Заменить раздел",
   "method_name_manual": "Вручную",
-  "systems_more": "и ещё {count}"
+  "systems_more": "и ещё {count}",
+  "shrink_q_title": "Какой раздел уменьшить?",
+  "size_q_title": "Сколько места выделить Ro-ASD?",
+  "size_q_sub": "Сейчас {label} занимает {size}. Даже после уменьшения твои файлы останутся на месте.",
+  "size_min": "минимум",
+  "size_default": "рекомендуется",
+  "size_max": "максимум",
+  "ring_center_ro": "Ro-ASD",
+  "size_dial_label": "Место для Ro-ASD",
+  "size_slider_label": "Место для Ro-ASD, точная настройка",
+  "ring_hint_drag": "Перетащи белый ползунок или нажми на кольцо"
 }

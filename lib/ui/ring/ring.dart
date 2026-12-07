@@ -38,6 +38,7 @@ final class RingDial {
     this.semanticDecreasedValue,
     this.onDragStart,
     this.onDragEnd,
+    this.onStep,
   });
   final double fraction;
   final ValueChanged<double> onFraction;
@@ -56,6 +57,13 @@ final class RingDial {
   /// the keyboard call [onFraction] alone.
   final VoidCallback? onDragStart;
   final VoidCallback? onDragEnd;
+
+  /// For an owner whose values do not sit at even fractions: when set, the
+  /// arrow keys, PageUp/PageDown, the wheel and the screen reader's
+  /// increase/decrease call this ([direction] is 1 or -1, [big] for the page
+  /// keys) instead of moving [fraction] by [step]/[bigStep]. Drags and taps
+  /// still call [onFraction].
+  final void Function(int direction, {bool big})? onStep;
 }
 
 // Geometry in units of a 420 px ring (from the approved prototype).
@@ -235,9 +243,15 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
     widget.dial?.onDragEnd?.call();
   }
 
-  void _nudge(double by) {
+  void _nudge(int direction, {bool big = false}) {
     final dial = widget.dial;
-    if (dial != null) _emit(dial.fraction + by);
+    if (dial == null) return;
+    final onStep = dial.onStep;
+    if (onStep != null) {
+      onStep(direction, big: big);
+    } else {
+      _emit(dial.fraction + direction * (big ? dial.bigStep : dial.step));
+    }
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
@@ -246,14 +260,14 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowRight ||
         key == LogicalKeyboardKey.arrowUp) {
-      _nudge(dial.step);
+      _nudge(1);
     } else if (key == LogicalKeyboardKey.arrowLeft ||
         key == LogicalKeyboardKey.arrowDown) {
-      _nudge(-dial.step);
+      _nudge(-1);
     } else if (key == LogicalKeyboardKey.pageUp) {
-      _nudge(dial.bigStep);
+      _nudge(1, big: true);
     } else if (key == LogicalKeyboardKey.pageDown) {
-      _nudge(-dial.bigStep);
+      _nudge(-1, big: true);
     } else {
       return KeyEventResult.ignored;
     }
@@ -333,11 +347,8 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
         // Claim the wheel so a scrollable behind the ring does not move too.
         GestureBinding.instance.pointerSignalResolver.register(
           event,
-          (event) => _nudge(
-            (event as PointerScrollEvent).scrollDelta.dy > 0
-                ? -dial.step
-                : dial.step,
-          ),
+          (event) =>
+              _nudge((event as PointerScrollEvent).scrollDelta.dy > 0 ? -1 : 1),
         );
       },
       child: ring,
@@ -349,8 +360,8 @@ class _RoRingState extends State<RoRing> with SingleTickerProviderStateMixin {
       value: dial.semanticValue,
       increasedValue: dial.semanticIncreasedValue ?? dial.semanticValue,
       decreasedValue: dial.semanticDecreasedValue ?? dial.semanticValue,
-      onIncrease: () => _nudge(dial.step),
-      onDecrease: () => _nudge(-dial.step),
+      onIncrease: () => _nudge(1),
+      onDecrease: () => _nudge(-1),
       child: Focus(
         focusNode: _focus,
         onKeyEvent: _onKey,

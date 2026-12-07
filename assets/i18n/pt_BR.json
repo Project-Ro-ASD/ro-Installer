@@ -636,5 +636,15 @@
   "method_name_shrink": "Reduzir partição",
   "method_name_replace": "Substituir partição",
   "method_name_manual": "Manual",
-  "systems_more": "e mais {count}"
+  "systems_more": "e mais {count}",
+  "shrink_q_title": "Qual partição vamos reduzir?",
+  "size_q_title": "Quanto espaço damos ao Ro-ASD?",
+  "size_q_sub": "{label} tem {size} agora. Mesmo reduzida, seus arquivos continuam onde estão.",
+  "size_min": "mínimo",
+  "size_default": "recomendado",
+  "size_max": "máximo",
+  "ring_center_ro": "Ro-ASD",
+  "size_dial_label": "Espaço do Ro-ASD",
+  "size_slider_label": "Espaço do Ro-ASD, ajuste fino",
+  "ring_hint_drag": "Arraste a alça branca ou toque no anel"
 }

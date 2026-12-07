@@ -76,9 +76,12 @@ class LayoutLegend extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 6),
-                Text(
-                  e.name,
-                  style: const TextStyle(fontSize: 13, color: RoColors.muted),
+                Flexible(
+                  child: Text(
+                    e.name,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13, color: RoColors.muted),
+                  ),
                 ),
                 const SizedBox(width: 6),
                 Text(

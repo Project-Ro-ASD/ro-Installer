@@ -636,5 +636,15 @@
   "method_name_shrink": "Shrink a partition",
   "method_name_replace": "Replace a partition",
   "method_name_manual": "Manual",
-  "systems_more": "and {count} more"
+  "systems_more": "and {count} more",
+  "shrink_q_title": "Which partition should shrink?",
+  "size_q_title": "How much space should Ro-ASD get?",
+  "size_q_sub": "{label} is {size} right now. Even after shrinking, its files stay where they are.",
+  "size_min": "at least",
+  "size_default": "recommended",
+  "size_max": "at most",
+  "ring_center_ro": "Ro-ASD",
+  "size_dial_label": "Ro-ASD space",
+  "size_slider_label": "Ro-ASD space, fine adjustment",
+  "ring_hint_drag": "Drag the white knob or tap the ring"
 }

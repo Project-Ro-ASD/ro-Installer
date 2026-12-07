@@ -636,5 +636,15 @@
   "method_name_shrink": "کوچک‌کردن پارتیشن",
   "method_name_replace": "جایگزینی پارتیشن",
   "method_name_manual": "دستی",
-  "systems_more": "و {count} مورد دیگر"
+  "systems_more": "و {count} مورد دیگر",
+  "shrink_q_title": "کدام پارتیشن کوچک شود؟",
+  "size_q_title": "چقدر فضا به Ro-ASD بدهیم؟",
+  "size_q_sub": "{label} الان {size} است. حتی بعد از کوچک‌شدن، فایل‌هایت سر جایشان می‌مانند.",
+  "size_min": "کمترین",
+  "size_default": "پیشنهادی",
+  "size_max": "بیشترین",
+  "ring_center_ro": "Ro-ASD",
+  "size_dial_label": "فضای Ro-ASD",
+  "size_slider_label": "فضای Ro-ASD، تنظیم دقیق",
+  "ring_hint_drag": "دستگیرهٔ سفید را بکش یا روی حلقه کلیک کن"
 }

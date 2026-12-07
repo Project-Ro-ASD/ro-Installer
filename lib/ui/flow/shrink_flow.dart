@@ -118,6 +118,18 @@ class ShrinkFlow implements MethodFlow {
     }
   }
 
+  /// A jump back from the size question to the partition question: whatever
+  /// was planned or confirmed is void, but the scan is still the disk's, so
+  /// the rows stay on offer (like [pick] and [setSize], this keeps the
+  /// scan's revision in step with the one the void moved on). A scan that
+  /// was no longer current stays stale.
+  void backToPartitions() {
+    final wasCurrent = _current;
+    _void();
+    if (wasCurrent) _revision = state.diskSelectionRevision;
+    _flow.changed();
+  }
+
   /// Picks [candidate] at its default size; false when nothing was picked.
   bool pick(ShrinkCandidate candidate) {
     if (!_current ||

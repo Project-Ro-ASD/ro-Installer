@@ -636,5 +636,15 @@
   "method_name_shrink": "缩小分区",
   "method_name_replace": "替换分区",
   "method_name_manual": "手动",
-  "systems_more": "另外还有 {count} 个"
+  "systems_more": "另外还有 {count} 个",
+  "shrink_q_title": "要缩小哪个分区?",
+  "size_q_title": "给 Ro-ASD 分配多少空间?",
+  "size_q_sub": "{label}现在是 {size}。即使缩小,你的文件也会留在原处。",
+  "size_min": "最少",
+  "size_default": "推荐",
+  "size_max": "最多",
+  "ring_center_ro": "Ro-ASD",
+  "size_dial_label": "Ro-ASD 的空间",
+  "size_slider_label": "Ro-ASD 的空间(微调)",
+  "ring_hint_drag": "拖动白色旋钮,或点击圆环"
 }

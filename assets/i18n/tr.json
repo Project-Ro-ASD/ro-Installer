@@ -636,5 +636,15 @@
   "method_name_shrink": "Bölüm küçült",
   "method_name_replace": "Bölüm değiştir",
   "method_name_manual": "Elle",
-  "systems_more": "ve {count} sistem daha"
+  "systems_more": "ve {count} sistem daha",
+  "shrink_q_title": "Hangi bölüm küçülsün?",
+  "size_q_title": "Ro-ASD'ye ne kadar yer ayıralım?",
+  "size_q_sub": "{label} şu an {size}. Küçülse de dosyaların yerinde kalır.",
+  "size_min": "en az",
+  "size_default": "önerilen",
+  "size_max": "en çok",
+  "ring_center_ro": "Ro-ASD",
+  "size_dial_label": "Ro-ASD alanı",
+  "size_slider_label": "Ro-ASD alanı, ince ayar",
+  "ring_hint_drag": "Beyaz tutamağı sürükle ya da halkaya tıkla"
 }
