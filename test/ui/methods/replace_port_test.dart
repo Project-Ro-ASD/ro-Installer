@@ -302,6 +302,8 @@ void main() {
     // question, whose Devam scans again.
     expect(find.byKey(const ValueKey('disk-method')), findsOneWidget);
     expect(find.byKey(const ValueKey('replace-row-2')), findsNothing);
+    // Nothing is picked there on a disk with partitions.
+    expect(nextEnabled(tester, state), isFalse);
   });
 
   testWidgets(

@@ -128,6 +128,8 @@ void main() {
       final h = await host(tester);
       await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('method-full')));
+      await tester.pumpAndSettle();
       h.client.probeAnswer = Completer();
       await tester.tap(devamFinder);
       await tester.pump();

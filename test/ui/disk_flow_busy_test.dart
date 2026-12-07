@@ -240,6 +240,8 @@ void main() {
     expect(find.text(state.t('layout_free')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('rehber-primary')));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('method-full')));
+    await tester.pumpAndSettle();
     final devam = tester.widget<RoMorphButton>(
       find.byKey(const ValueKey('rehber-primary')),
     );

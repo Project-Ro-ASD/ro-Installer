@@ -131,8 +131,26 @@ class _DiskStepState extends State<DiskStep> {
     };
   }
 
-  /// The method shown picked on the method question.
-  String? get _shownMethod => _state.partitionMethod;
+  /// The selected disk is known to hold nothing: its layout is read and has
+  /// only free space, and no system was found on it.
+  bool get _diskKnownEmpty {
+    final disk = _state.selectedDisk;
+    if (disk.isEmpty) return false;
+    final entry = _flow.layoutOf(disk);
+    if (entry?.status != LayoutStatus.ready) return false;
+    if (!entry!.layout!.slices.every((s) => s.kind == LayoutKind.free)) {
+      return false;
+    }
+    return !(_flow.systems?.systems.any((s) => s.disk == disk) ?? false);
+  }
+
+  /// The method shown picked on the method question. On a disk with
+  /// anything on it none is until the user taps one; an empty disk offers
+  /// "full".
+  String? get _shownMethod {
+    if (_methodPicked) return _state.partitionMethod;
+    return _diskKnownEmpty ? 'full' : null;
+  }
 
   double get _within => switch (_question) {
     DiskQuestion.disk => .25,

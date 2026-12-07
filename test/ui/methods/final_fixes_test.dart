@@ -9,6 +9,7 @@ import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/controls/morph_button.dart';
 import 'package:ro_installer/ui/disk/disk_layout.dart';
 import 'package:ro_installer/ui/disk/layout_marks.dart';
+import 'package:ro_installer/ui/rehber/rehber_option.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/tokens.dart';
 
@@ -17,7 +18,18 @@ import 'replace_port_test.dart' show Probe;
 import 'replace_port_test.dart' as rp;
 import 'shrink_port_test.dart' as sp;
 
+const _methods = ['shrink', 'full', 'free_space', 'replace', 'manual'];
 const _lastGap = 356515840; // start sector of the fixture's larger gap
+
+/// The fixture disk with no partitions at all.
+GptDiskSnapshot emptySnapshot() {
+  final json = snapshotJson();
+  json['partitions'] = <Object>[];
+  return GptDiskSnapshot.fromJson(json);
+}
+
+bool _selected(WidgetTester t, String method) =>
+    t.widget<RehberOption>(find.byKey(ValueKey('method-$method'))).selected;
 
 bool _devam(WidgetTester t) =>
     t.widget<RoMorphButton>(primary).onPressed != null;
@@ -66,6 +78,82 @@ List<double> _values(WidgetTester t) => [
 Finder get _methodQuestion => find.byKey(const ValueKey('disk-method'));
 
 void main() {
+  group('method preselection', () {
+    testWidgets('a disk with a system shows no method picked', (t) async {
+      final client = MethodClient(
+        systems: [
+          scanOf([systemJson('windows', 'Windows Boot Manager', '/dev/vda')]),
+        ],
+      );
+      await pumpDiskStep(t, helper: client, size: const Size(1600, 1400));
+      await openMethods(t);
+      for (final m in _methods) {
+        expect(_selected(t, m), isFalse, reason: m);
+      }
+      expect(_devam(t), isFalse);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pumpAndSettle();
+      expect(_methodQuestion, findsOneWidget);
+      expect(find.byType(Dialog), findsNothing);
+      expect(client.probePaths, isEmpty);
+
+      await pickMethod(t, 'full');
+      expect(_selected(t, 'full'), isTrue);
+      expect(_devam(t), isTrue);
+    });
+
+    testWidgets('a disk with partitions and no system shows no method '
+        'picked', (t) async {
+      await pumpDiskStep(
+        t,
+        helper: MethodClient(),
+        size: const Size(1600, 1400),
+      );
+      await openMethods(t);
+      for (final m in _methods) {
+        expect(_selected(t, m), isFalse, reason: m);
+      }
+      expect(_devam(t), isFalse);
+    });
+
+    testWidgets('an empty disk shows "full" picked', (t) async {
+      final client = MethodClient()..freeValue = emptySnapshot();
+      await pumpDiskStep(t, helper: client, size: const Size(1600, 1400));
+      await openMethods(t);
+      expect(_selected(t, 'full'), isTrue);
+      expect(_devam(t), isTrue);
+    });
+
+    testWidgets('a layout still loading is not known empty', (t) async {
+      final client = MethodClient()
+        ..freePending = Completer<GptDiskSnapshot>().future;
+      await pumpDiskStep(t, helper: client, size: const Size(1600, 1400));
+      await openMethods(t);
+      for (final m in _methods) {
+        expect(_selected(t, m), isFalse, reason: m);
+      }
+      expect(_devam(t), isFalse);
+    });
+
+    testWidgets('going back to the disk question resets the pick', (t) async {
+      await pumpDiskStep(
+        t,
+        helper: MethodClient(),
+        size: const Size(1600, 1400),
+      );
+      await openMethods(t);
+      await pickMethod(t, 'replace');
+      expect(_devam(t), isTrue);
+      await t.tap(_back);
+      await t.pumpAndSettle();
+      await openMethods(t);
+      for (final m in _methods) {
+        expect(_selected(t, m), isFalse, reason: m);
+      }
+      expect(_devam(t), isFalse);
+    });
+  });
+
   testWidgets('while a replace validation runs nothing jumps', (t) async {
     final probe = Probe()..hold = Completer<void>();
     final state = await pumpDiskStep(
@@ -167,6 +255,7 @@ void main() {
       state.updatePartitionMethod('full');
       await t.pumpAndSettle();
       expect(_methodQuestion, findsOneWidget);
+      expect(_devam(t), isFalse);
     });
 
     testWidgets('free space: back to the method question', (t) async {
