@@ -9,13 +9,12 @@ import '../services/command_runner.dart';
 import '../services/install_log_export_service.dart';
 import '../services/helper_client.dart';
 import '../services/copy_progress.dart';
-import '../models/approved_full_disk_plan.dart';
-import '../services/session_report.dart';
 import '../state/installer_state.dart';
 import '../theme/app_theme.dart';
+import '../ui/flow/install_run_controller.dart';
 import '../widgets/nebula_ui.dart';
 
-enum InstallationTerminalState { running, succeeded, failed }
+export '../ui/flow/install_run_controller.dart' show InstallationTerminalState;
 
 class InstallingScreen extends StatefulWidget {
   const InstallingScreen({super.key, this.helperClient, this.exportSession});
@@ -26,32 +25,22 @@ class InstallingScreen extends StatefulWidget {
   State<InstallingScreen> createState() => _InstallingScreenState();
 }
 
+/// A thin view over one [InstallRunController], which starts and runs the
+/// installation; this state keeps only presentation (slides, reboot, logs
+/// dialog) and the window-close guard.
 class _InstallingScreenState extends State<InstallingScreen>
     with SingleTickerProviderStateMixin {
-  static const int _maxStatusHistoryEntries = 1500;
-  static const int _maxTechnicalLogEntries = 3000;
   static const Duration _autoScrollMinInterval = Duration(milliseconds: 120);
 
-  double _progress = 0.0;
-  String _statusText = '';
-  InstallationTerminalState _terminal = InstallationTerminalState.running;
-  bool get _isFinished => _terminal != InstallationTerminalState.running;
+  late final InstallRunController _run;
+  int _seenLogRevision = 0;
+  bool get _isFinished => _run.terminal != InstallationTerminalState.running;
   bool _isRebooting = false;
-  bool _isExporting = false;
-  SessionReport? _sessionReport;
-  CopyProgress? _copyProgress;
-  Timer? _copyExpiry;
-  String _reportStatus = 'unavailable';
-  bool _systemsChanged = false;
 
-  /// A shrink install is in its partitioning stage: a resize may be writing
-  /// the shrunk partition's file system. The window may not close meanwhile (the
+  /// While a shrink install is partitioning the window may not close (the
   /// helper never cancels an authorized install; this keeps the warning up).
-  bool _shrinkRunning = false;
   late final AppLifecycleListener _exitGuard;
 
-  final List<String> _statusHistory = [];
-  final List<String> _technicalLogs = [];
   final ScrollController _scrollController = ScrollController();
 
   bool _startExpansion = false;
@@ -70,9 +59,14 @@ class _InstallingScreenState extends State<InstallingScreen>
   @override
   void initState() {
     super.initState();
+    _run = InstallRunController(
+      state: Provider.of<InstallerState>(context, listen: false),
+      helperClient: widget.helperClient,
+      exportSession: widget.exportSession,
+    );
     _exitGuard = AppLifecycleListener(
       onExitRequested: () async =>
-          _shrinkRunning ? AppExitResponse.cancel : AppExitResponse.exit,
+          _run.shrinkRunning ? AppExitResponse.cancel : AppExitResponse.exit,
     );
 
     Future.delayed(const Duration(seconds: 1), () {
@@ -89,46 +83,29 @@ class _InstallingScreenState extends State<InstallingScreen>
       }
     });
 
-    _startRealInstallation();
+    _run.addListener(_runChanged);
+    _run.start();
+  }
+
+  void _runChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (_isFinished) _slideTimer?.cancel();
+    });
+    if (_run.logRevision != _seenLogRevision) {
+      _seenLogRevision = _run.logRevision;
+      _scrollTechnicalLogsToEnd();
+    }
   }
 
   @override
   void dispose() {
     _exitGuard.dispose();
-    _copyExpiry?.cancel();
+    _run.removeListener(_runChanged);
+    _run.dispose();
     _slideTimer?.cancel();
     _scrollController.dispose();
     super.dispose();
-  }
-
-  void _pushLog(String logMsg) {
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      _technicalLogs.add(SecretRedactor.redactText(logMsg));
-      final overflow = _technicalLogs.length - _maxTechnicalLogEntries;
-      if (overflow > 0) {
-        _technicalLogs.removeRange(0, overflow);
-      }
-    });
-
-    _scrollTechnicalLogsToEnd();
-  }
-
-  void _pushStatus(String status) {
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      _statusHistory.add(status);
-      final overflow = _statusHistory.length - _maxStatusHistoryEntries;
-      if (overflow > 0) {
-        _statusHistory.removeRange(0, overflow);
-      }
-    });
   }
 
   void _scrollTechnicalLogsToEnd() {
@@ -182,7 +159,7 @@ class _InstallingScreenState extends State<InstallingScreen>
                   ),
                   const SizedBox(height: 18),
                   Expanded(
-                    child: _technicalLogs.isEmpty
+                    child: _run.technicalLogs.isEmpty
                         ? Center(
                             child: Text(
                               state.t('install_logs_empty'),
@@ -195,7 +172,7 @@ class _InstallingScreenState extends State<InstallingScreen>
                             ),
                           )
                         : _TerminalPanel(
-                            logs: _technicalLogs,
+                            logs: _run.technicalLogs,
                             controller: _scrollController,
                           ),
                   ),
@@ -209,17 +186,13 @@ class _InstallingScreenState extends State<InstallingScreen>
   }
 
   Future<void> _rebootSystem() async {
-    if (_isRebooting || _isExporting) {
+    if (_isRebooting || _run.exporting) {
       return;
     }
 
-    final state = Provider.of<InstallerState>(context, listen: false);
-    setState(() {
-      _isRebooting = true;
-      _statusText = state.t('install_rebooting_status');
-    });
-    _pushStatus(_statusText);
-    _pushLog('[REBOOT] systemctl reboot çağrılıyor...');
+    setState(() => _isRebooting = true);
+    _run.showStatus('install_rebooting_status');
+    _run.pushLog('[REBOOT] systemctl reboot çağrılıyor...');
 
     final result = await CommandRunner.instance.run('systemctl', ['reboot']);
     if (!mounted) {
@@ -227,276 +200,21 @@ class _InstallingScreenState extends State<InstallingScreen>
     }
 
     if (!result.started) {
-      _pushLog('[REBOOT] systemctl reboot başlatılamadı: ${result.stderr}');
-      setState(() {
-        _isRebooting = false;
-        _statusText = state.t('install_reboot_start_failed');
-      });
-      _pushStatus(_statusText);
+      _run.pushLog('[REBOOT] systemctl reboot başlatılamadı: ${result.stderr}');
+      setState(() => _isRebooting = false);
+      _run.showStatus('install_reboot_start_failed');
       return;
     }
 
     if (result.exitCode != 0) {
       final detail = result.stderr.isNotEmpty ? result.stderr : result.stdout;
-      _pushLog('[REBOOT] systemctl reboot başarısız: $detail');
-      setState(() {
-        _isRebooting = false;
-        _statusText = state.t('install_reboot_failed');
-      });
-      _pushStatus(_statusText);
+      _run.pushLog('[REBOOT] systemctl reboot başarısız: $detail');
+      setState(() => _isRebooting = false);
+      _run.showStatus('install_reboot_failed');
       return;
     }
 
-    _pushLog('[REBOOT] Yeniden başlatma komutu başarıyla gönderildi.');
-  }
-
-  Future<void> _startRealInstallation() async {
-    final state = Provider.of<InstallerState>(context, listen: false);
-    final startedAt = DateTime.now();
-
-    if (_statusText.isEmpty) {
-      setState(() {
-        _statusText = state.t('install_progress_initial');
-      });
-    }
-
-    await Future.delayed(const Duration(seconds: 1));
-
-    if (!mounted) return;
-    state.beginInstallation();
-    _pushStatus(_statusText);
-    var success = false;
-    try {
-      final identity = state.confirmedDevice;
-      if (identity == null ||
-          identity.path != state.selectedDisk ||
-          !const [
-            'full',
-            'free_space',
-            'manual',
-            'replace',
-            'shrink',
-          ].contains(state.partitionMethod) ||
-          state.fileSystem != 'btrfs') {
-        throw const HelperException('MISSING_CONFIRMATION');
-      }
-      final isShrink = state.partitionMethod == 'shrink';
-      void progressChanged(double progress, String messageKey) {
-        if (!mounted) return;
-        final status = state.t(messageKey);
-        setState(() {
-          _shrinkRunning =
-              isShrink && messageKey == 'install_stage_partitioning';
-          if (messageKey != 'install_stage_file_copy') {
-            _copyProgress = null;
-            _copyExpiry?.cancel();
-          }
-          _progress = progress;
-          _statusText = status;
-        });
-        _pushStatus(status);
-      }
-
-      final client = widget.helperClient ?? HelperClient(protocolVersion: 2);
-      final isFree = state.partitionMethod == 'free_space';
-      final isManual = state.partitionMethod == 'manual';
-      final isReplace = state.partitionMethod == 'replace';
-      final manualPlan = state.confirmedManualPlan;
-      final replacePlan = state.confirmedReplacePlan;
-      final shrinkPlan = state.confirmedShrinkPlan;
-      final plan = state.confirmedPlan;
-      final freePlan = state.confirmedFreeSpacePlan;
-      // Protocol 2 installs are bound to the detected systems the user
-      // confirmed; without that confirmation nothing may start.
-      final systemsFingerprint = state.confirmedSystemsFingerprint;
-      if (client.protocolVersion == 2 && systemsFingerprint == null) {
-        throw const HelperException('MISSING_CONFIRMATION');
-      }
-      if (isShrink) {
-        if (client.protocolVersion != 2 ||
-            shrinkPlan == null ||
-            !identical(shrinkPlan, state.selectedShrinkPlan) ||
-            !samePlanValue(shrinkPlan.snapshot.device.json, identity.json) ||
-            state.fileSystem != 'btrfs') {
-          throw const HelperException('MISSING_CONFIRMATION');
-        }
-      } else if (isReplace) {
-        if (client.protocolVersion != 2 ||
-            replacePlan == null ||
-            !identical(replacePlan, state.selectedReplacePlan) ||
-            !samePlanValue(replacePlan.snapshot.device.json, identity.json) ||
-            state.fileSystem != 'btrfs') {
-          throw const HelperException('MISSING_CONFIRMATION');
-        }
-      } else if (isManual) {
-        if (client.protocolVersion != 2 ||
-            manualPlan == null ||
-            !identical(manualPlan, state.selectedManualPlan) ||
-            !samePlanValue(manualPlan.snapshot.device.json, identity.json) ||
-            state.fileSystem != 'btrfs') {
-          throw const HelperException('MISSING_CONFIRMATION');
-        }
-      } else if (isFree) {
-        if (client.protocolVersion != 2 ||
-            freePlan == null ||
-            !samePlanValue(freePlan.snapshot.device.json, identity.json) ||
-            state.fileSystem != 'btrfs') {
-          throw const HelperException('MISSING_CONFIRMATION');
-        }
-      } else if (client.protocolVersion == 2 &&
-          (plan == null ||
-              !plan.matchesState({
-                'selectedDisk': state.selectedDisk,
-                'partitionMethod': state.partitionMethod,
-                'fileSystem': state.fileSystem,
-              }) ||
-              !samePlanValue(plan.device.json, identity.json))) {
-        throw const HelperException('MISSING_CONFIRMATION');
-      }
-      void copyChanged(CopyProgress value) {
-        if (!mounted || _isFinished) return;
-        _copyExpiry?.cancel();
-        setState(() => _copyProgress = value);
-        _copyExpiry = Timer(const Duration(seconds: 3), () {
-          if (mounted) setState(() => _copyProgress = null);
-        });
-      }
-
-      void reportChanged(SessionReport? report, String status) {
-        _sessionReport = report;
-        _reportStatus = status;
-      }
-
-      if (isShrink) {
-        await client.installShrink(
-          shrinkPlan!,
-          progressChanged,
-          systemsFingerprint: systemsFingerprint!,
-          uiLanguage: state.selectedLanguage,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-        );
-      } else if (isReplace) {
-        await client.installReplace(
-          replacePlan!,
-          progressChanged,
-          systemsFingerprint: systemsFingerprint!,
-          uiLanguage: state.selectedLanguage,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-        );
-      } else if (isManual) {
-        await client.installManualPlan(
-          manualPlan!,
-          progressChanged,
-          systemsFingerprint: systemsFingerprint!,
-          uiLanguage: state.selectedLanguage,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-        );
-      } else if (isFree) {
-        await client.installFreeSpace(
-          freePlan!,
-          progressChanged,
-          systemsFingerprint: systemsFingerprint!,
-          uiLanguage: state.selectedLanguage,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-        );
-      } else if (client.protocolVersion == 1) {
-        await client.install(identity, progressChanged);
-      } else {
-        await client.installWithReport(
-          identity,
-          progressChanged,
-          uiLanguage: state.selectedLanguage,
-          confirmedPlan: plan,
-          systemsFingerprint: systemsFingerprint,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-        );
-      }
-      success = true;
-    } on HelperException catch (error) {
-      if (error.code == 'DEVICE_CHANGED') {
-        // Admission refused the install because the disks differ from the
-        // scan the user confirmed; offer a rescan instead of a dead end.
-        _systemsChanged = true;
-        _pushLog('${state.t('systems_changed')} (${error.code})');
-      } else {
-        _pushLog('${state.t('helper_error')} (${error.code})');
-      }
-    } catch (_) {
-      _pushLog(state.t('helper_error'));
-    }
-    if (!mounted) return;
-    setState(() {
-      _shrinkRunning = false;
-      _isExporting = true;
-      _copyExpiry?.cancel();
-      _copyProgress = null;
-      _terminal = success
-          ? InstallationTerminalState.succeeded
-          : InstallationTerminalState.failed;
-      if (success) _progress = 1.0;
-      _statusText = state.t(
-        success ? 'install_ready_reboot_status' : 'install_failed_log_hint',
-      );
-      _slideTimer?.cancel();
-    });
-
-    _pushLog(state.t('install_backend_report_$_reportStatus'));
-    if (_sessionReport != null) {
-      _pushLog(
-        state.t(
-          _sessionReport!.logStatus == 'complete'
-              ? 'install_backend_record_complete'
-              : 'install_backend_record_incomplete',
-        ),
-      );
-    }
-    final finishedAt = DateTime.now();
-    try {
-      final exportResult =
-          await (widget.exportSession ??
-              InstallLogExportService.instance.exportSession)(
-            startedAt: startedAt,
-            finishedAt: finishedAt,
-            success: success,
-            finalStatus: _statusText,
-            statusHistory: _statusHistory,
-            technicalLogs: _technicalLogs,
-            installContext: {
-              if (_sessionReport != null) 'sessionReport': _sessionReport!.json,
-              'reportStatus': _reportStatus,
-              'selectedDisk': state.selectedDisk,
-              'partitionMethod': state.partitionMethod,
-              'fileSystem': state.fileSystem,
-              'selectedFreeSpace': state.selectedFreeSpace,
-              'selectedLanguage': state.selectedLanguage,
-              'linuxDiskSizeGB': state.linuxDiskSizeGB,
-              'hasExistingEfi': state.hasExistingEfi,
-              'shrinkCandidatePartition': state.shrinkCandidatePartition,
-              'shrinkCandidateFs': state.shrinkCandidateFs,
-              'unsupportedStorageBlockers': state.unsupportedStorageBlockers,
-              'unsupportedStorageDetails': state.unsupportedStorageDetails,
-            },
-          );
-
-      if (exportResult.success) {
-        _pushLog('[LOG] Oturum kaydı yazıldı: ${exportResult.logPath}');
-        _pushLog('[LOG] Oturum özeti yazıldı: ${exportResult.summaryPath}');
-        _pushLog(
-          '[LOG] Oturum manifesti yazıldı: ${exportResult.manifestPath}',
-        );
-      } else {
-        _pushLog('[LOG] Oturum dışa aktarımı başarısız: ${exportResult.error}');
-      }
-    } catch (_) {
-      _pushLog('[LOG] Oturum dışa aktarımı tamamlanamadı.');
-    } finally {
-      if (mounted) setState(() => _isExporting = false);
-    }
+    _run.pushLog('[REBOOT] Yeniden başlatma komutu başarıyla gönderildi.');
   }
 
   @override
@@ -505,16 +223,16 @@ class _InstallingScreenState extends State<InstallingScreen>
     final state = Provider.of<InstallerState>(context);
     // Windows is named only when an NTFS volume is shrunk.
     final linuxShrink = state.confirmedShrinkPlan?.shrunk.isNtfs == false;
-    final visibleStatusText = _shrinkRunning
+    final visibleStatusText = _run.shrinkRunning
         ? state.t(
             linuxShrink
                 ? 'shrink_do_not_power_off_linux'
                 : 'shrink_do_not_power_off',
           )
-        : _statusText.isEmpty
+        : _run.statusText.isEmpty
         ? state.t('install_progress_initial')
-        : _statusText;
-    final success = _terminal == InstallationTerminalState.succeeded;
+        : _run.statusText;
+    final success = _run.terminal == InstallationTerminalState.succeeded;
     final failed = _isFinished && !success;
     final statusColor = failed
         ? Colors.redAccent
@@ -537,11 +255,11 @@ class _InstallingScreenState extends State<InstallingScreen>
         final compact = constraints.maxWidth < 1180;
 
         final progressPanel = _ProgressOverviewPanel(
-          copyProgress: _copyProgress,
-          progress: _progress,
+          copyProgress: _run.copy,
+          progress: _run.progress,
           statusText: visibleStatusText,
           statusColor: statusColor,
-          technicalLogs: _technicalLogs,
+          technicalLogs: _run.technicalLogs,
           isFinished: _isFinished,
           success: success,
           onShowLogs: _showLogsDialog,
@@ -557,14 +275,14 @@ class _InstallingScreenState extends State<InstallingScreen>
           // not be removed still succeeds; the user is told what is left.
           warning:
               success &&
-                  _sessionReport?.json['boot']?['leftoverCleanup'] == 'failed'
+                  _run.report?.json['boot']?['leftoverCleanup'] == 'failed'
               ? state.t('install_leftover_cleanup_failed')
               // Only Windows checks its disk after an NTFS shrink.
               : success && state.partitionMethod == 'shrink'
               ? (linuxShrink ? null : state.t('shrink_chkdsk_note'))
               // A failed shrink says exactly what it touched.
               : failed
-              ? switch (_sessionReport?.json['primaryError']) {
+              ? switch (_run.report?.json['primaryError']) {
                   'SHRINK_REFUSED' => state.t(
                     linuxShrink
                         ? 'shrink_refused_linux_unchanged'
@@ -584,9 +302,9 @@ class _InstallingScreenState extends State<InstallingScreen>
                 }
               : null,
           rebootLabel: state.t('restart'),
-          onReboot: _isFinished && !_isExporting ? _rebootSystem : null,
+          onReboot: _isFinished && !_run.exporting ? _rebootSystem : null,
           onInspectLogs: _showLogsDialog,
-          onRescan: _systemsChanged && !success
+          onRescan: _run.systemsChanged && !success
               ? () => state.returnToDiskSelection()
               : null,
           slideImage: _slideImages[_currentSlide],
