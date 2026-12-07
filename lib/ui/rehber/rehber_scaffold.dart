@@ -41,6 +41,21 @@ class RehberDensity extends InheritedWidget {
   bool updateShouldNotify(RehberDensity old) => compact != old.compact;
 }
 
+/// How much the scaffold scales the ring (built at 420 px) on screen. The
+/// ring's centre reads it to keep its text readable.
+class RingScale extends InheritedWidget {
+  const RingScale({super.key, required this.scale, required super.child});
+
+  final double scale;
+
+  /// The scale of the nearest scaffold's ring (1 without one).
+  static double of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<RingScale>()?.scale ?? 1;
+
+  @override
+  bool updateShouldNotify(RingScale old) => scale != old.scale;
+}
+
 /// "Question on the left, big ring on the right, fixed action bar below".
 ///
 /// [ring] is scaled to the ring region with a `FittedBox` inside a
@@ -60,6 +75,9 @@ class RehberScaffold extends StatelessWidget {
     required this.onPrimary,
     this.primaryBusy = false,
     this.primaryIcon = Icons.arrow_forward_rounded,
+    this.underRingHeight = _underRingHeight,
+    this.underRingWidth,
+    this.compactBelow = _compactBelow,
   });
 
   final List<RehberAnswer> answers;
@@ -75,6 +93,14 @@ class RehberScaffold extends StatelessWidget {
   final bool primaryBusy;
   final IconData primaryIcon;
 
+  /// Height of the area under the ring (the ring shrinks to leave it), and
+  /// its width (null: the ring's diameter, at least 200).
+  final double underRingHeight;
+  final double? underRingWidth;
+
+  /// The left region switches to the compact density below this height.
+  final double compactBelow;
+
   @override
   Widget build(BuildContext context) {
     final onPrimary = this.onPrimary;
@@ -85,9 +111,9 @@ class RehberScaffold extends StatelessWidget {
     Widget leftOf(bool compact) => SingleChildScrollView(
       padding: EdgeInsetsDirectional.fromSTEB(
         40,
-        compact ? 14 : 24,
+        compact ? 10 : 24,
         24,
-        compact ? 14 : 24,
+        compact ? 10 : 24,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -96,7 +122,7 @@ class RehberScaffold extends StatelessWidget {
             if (i > 0) const SizedBox(height: 8),
             _AnswerRow(key: ValueKey('rehber-answer-$i'), answer: answers[i]),
           ],
-          if (answers.isNotEmpty) SizedBox(height: compact ? 12 : 22),
+          if (answers.isNotEmpty) SizedBox(height: compact ? 8 : 22),
           _Entrance(
             index: 0,
             child: Text(
@@ -127,7 +153,7 @@ class RehberScaffold extends StatelessWidget {
                 ),
               ),
             ),
-          SizedBox(height: compact ? 14 : 22),
+          SizedBox(height: compact ? 10 : 22),
           body,
         ],
       ),
@@ -136,8 +162,17 @@ class RehberScaffold extends StatelessWidget {
     final right = LayoutBuilder(
       builder: (context, c) {
         final diameter = math
-            .min(c.maxWidth * .85, c.maxHeight - _underRingHeight)
+            .min(c.maxWidth * .85, c.maxHeight - underRingHeight)
             .clamp(200.0, 420.0);
+        final underWidth = underRingWidth ?? math.max(diameter, 200);
+        // The outer FittedBox shrinks the column further if it is too big.
+        final outer = math.min(
+          1.0,
+          math.min(
+            c.maxWidth / math.max(diameter, underWidth),
+            c.maxHeight / (diameter + underRingHeight),
+          ),
+        );
         return Center(
           child: FittedBox(
             fit: BoxFit.scaleDown,
@@ -147,12 +182,15 @@ class RehberScaffold extends StatelessWidget {
                 SizedBox.square(
                   dimension: diameter,
                   child: FittedBox(
-                    child: SizedBox.square(dimension: 420, child: ring),
+                    child: RingScale(
+                      scale: diameter / 420 * outer,
+                      child: SizedBox.square(dimension: 420, child: ring),
+                    ),
                   ),
                 ),
                 SizedBox(
-                  height: _underRingHeight,
-                  width: math.max(diameter, 200),
+                  height: underRingHeight,
+                  width: underWidth,
                   child: Center(child: underRing),
                 ),
               ],
@@ -211,18 +249,32 @@ class RehberScaffold extends StatelessWidget {
     );
 
     return FocusTraversalGroup(
-      policy: WidgetOrderTraversalPolicy(),
+      // Explicit order: the left region is built inside a LayoutBuilder, i.e.
+      // after the action bar, so plain widget order would put the action
+      // bar first.
+      policy: OrderedTraversalPolicy(secondary: WidgetOrderTraversalPolicy()),
       child: CallbackShortcuts(
         bindings: {
           if (canPrimary) ...{
-            const SingleActivator(LogicalKeyboardKey.enter): onPrimary,
-            const SingleActivator(LogicalKeyboardKey.numpadEnter): onPrimary,
+            // Key-down only: holding Enter must not repeat the action.
+            const SingleActivator(
+              LogicalKeyboardKey.enter,
+              includeRepeats: false,
+            ): onPrimary,
+            const SingleActivator(
+              LogicalKeyboardKey.numpadEnter,
+              includeRepeats: false,
+            ): onPrimary,
           },
-          const SingleActivator(LogicalKeyboardKey.escape): ?onBack,
+          const SingleActivator(
+            LogicalKeyboardKey.escape,
+            includeRepeats: false,
+          ): ?onBack,
         },
-        child: Focus(
+        // A scope, not a plain Focus: Tab from a plain ancestor node jumps
+        // past the answer rows; from a scope it starts at the first control.
+        child: FocusScope(
           autofocus: true,
-          skipTraversal: true,
           child: Column(
             children: [
               Expanded(
@@ -232,12 +284,15 @@ class RehberScaffold extends StatelessWidget {
                       flex: 5,
                       child: LayoutBuilder(
                         builder: (context, c) {
-                          final compact = c.maxHeight < _compactBelow;
+                          final compact = c.maxHeight < compactBelow;
                           return RehberDensity(
                             compact: compact,
-                            child: KeyedSubtree(
-                              key: const ValueKey('rehber-left'),
-                              child: leftOf(compact),
+                            child: FocusTraversalOrder(
+                              order: const NumericFocusOrder(0),
+                              child: KeyedSubtree(
+                                key: const ValueKey('rehber-left'),
+                                child: leftOf(compact),
+                              ),
                             ),
                           );
                         },
@@ -245,15 +300,21 @@ class RehberScaffold extends StatelessWidget {
                     ),
                     Expanded(
                       flex: 6,
-                      child: KeyedSubtree(
-                        key: const ValueKey('rehber-ring'),
-                        child: right,
+                      child: FocusTraversalOrder(
+                        order: const NumericFocusOrder(1),
+                        child: KeyedSubtree(
+                          key: const ValueKey('rehber-ring'),
+                          child: right,
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
-              actionBar,
+              FocusTraversalOrder(
+                order: const NumericFocusOrder(2),
+                child: actionBar,
+              ),
             ],
           ),
         ),
@@ -262,12 +323,20 @@ class RehberScaffold extends StatelessWidget {
   }
 }
 
-class _AnswerRow extends StatelessWidget {
+class _AnswerRow extends StatefulWidget {
   const _AnswerRow({super.key, required this.answer});
   final RehberAnswer answer;
 
   @override
+  State<_AnswerRow> createState() => _AnswerRowState();
+}
+
+class _AnswerRowState extends State<_AnswerRow> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
+    final answer = widget.answer;
     final onTap = answer.onTap;
     final row = Row(
       mainAxisSize: MainAxisSize.min,
@@ -301,18 +370,41 @@ class _AnswerRow extends StatelessWidget {
       child: row,
     );
     if (onTap == null) return aligned;
+    final ringed = DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(6),
+        border: _focused ? Border.all(color: RoColors.accent2, width: 2) : null,
+      ),
+      child: aligned,
+    );
     return Semantics(
       button: true,
       container: true,
       label: '${answer.label}: ${answer.value}',
       onTap: onTap,
       child: ExcludeSemantics(
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onTap,
-            child: aligned,
+        child: Focus(
+          onFocusChange: (f) => setState(() => _focused = f),
+          onKeyEvent: (_, event) {
+            // Enter and Space jump back (key-down only); Enter must not
+            // reach the scaffold's primary action.
+            if (event is KeyDownEvent &&
+                (event.logicalKey == LogicalKeyboardKey.enter ||
+                    event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+                    event.logicalKey == LogicalKeyboardKey.space)) {
+              onTap();
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onTap,
+              child: ringed,
+            ),
           ),
         ),
       ),
@@ -346,7 +438,7 @@ class RehberStagger extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final gap = this.gap ?? (RehberDensity.compactOf(context) ? 8.0 : 10.0);
+    final gap = this.gap ?? (RehberDensity.compactOf(context) ? 6.0 : 10.0);
     final cols = math.max(1, columns);
     final items = [
       for (var i = 0; i < children.length; i++)

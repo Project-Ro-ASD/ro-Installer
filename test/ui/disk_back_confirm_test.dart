@@ -20,7 +20,6 @@ import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/ui/controls/morph_button.dart';
 import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
-import 'package:ro_installer/widgets/nebula_ui.dart';
 
 const gib = 1024 * 1024 * 1024;
 
@@ -117,14 +116,9 @@ void main() {
     return (state: state, client: client);
   }
 
-  NebulaPrimaryButton next(WidgetTester tester, InstallerState state) =>
-      tester.widget<NebulaPrimaryButton>(
-        find.widgetWithText(NebulaPrimaryButton, state.t('next')),
-      );
-  NebulaSecondaryButton prev(WidgetTester tester, InstallerState state) =>
-      tester.widget<NebulaSecondaryButton>(
-        find.widgetWithText(NebulaSecondaryButton, state.t('prev')),
-      );
+  final devamFinder = find.byKey(const ValueKey('rehber-primary'));
+  TextButton backButton(WidgetTester tester) =>
+      tester.widget<TextButton>(find.byKey(const ValueKey('rehber-back')));
   RoMorphButton devam(WidgetTester tester) => tester.widget<RoMorphButton>(
     find.byKey(const ValueKey('rehber-primary')),
   );
@@ -134,14 +128,20 @@ void main() {
       final h = await host(tester);
       await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
-      h.client.probeAnswer = Completer();
-      await tester.tap(find.text(h.state.t('next')));
-      await tester.pump();
-      expect(prev(tester, h.state).onPressed, isNull);
-      await tester.tap(find.text(h.state.t('prev')), warnIfMissed: false);
+      await tester.tap(find.byKey(const ValueKey('method-full')));
       await tester.pumpAndSettle();
-      // Still on the method page: the dialog belongs to this page.
-      expect(find.text(h.state.t('next')), findsOneWidget);
+      h.client.probeAnswer = Completer();
+      await tester.tap(devamFinder);
+      await tester.pump();
+      expect(backButton(tester).onPressed, isNull);
+      await tester.tap(
+        find.byKey(const ValueKey('rehber-back')),
+        warnIfMissed: false,
+      );
+      // Devam's spinner runs while the probe is held: pump, do not settle.
+      await tester.pump(const Duration(milliseconds: 100));
+      // Still on the method question: the dialog belongs to this page.
+      expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
       h.client.probeAnswer!.complete(h.client.identity);
       await tester.pumpAndSettle();
       expect(
@@ -151,8 +151,8 @@ void main() {
       await tester.tap(find.text(h.state.t('cancel')));
       await tester.pumpAndSettle();
       expect(h.state.confirmedDevice, isNull);
-      expect(prev(tester, h.state).onPressed, isNotNull);
-      await tester.tap(find.text(h.state.t('prev')));
+      expect(backButton(tester).onPressed, isNotNull);
+      await tester.tap(find.byKey(const ValueKey('rehber-back')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('disk-/dev/vda')), findsOneWidget);
       expect(devam(tester).onPressed, isNotNull);
@@ -166,7 +166,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
       final revision = h.state.diskSelectionRevision;
-      await tester.tap(find.text(h.state.t('prev')));
+      await tester.tap(find.byKey(const ValueKey('rehber-back')));
       await tester.pumpAndSettle();
       expect(h.state.diskSelectionRevision, greaterThan(revision));
     });
@@ -262,31 +262,31 @@ void main() {
         isTrue,
       );
       await tester.pumpAndSettle();
-      expect(next(tester, h.state).onPressed, isNotNull);
-      await tester.tap(find.text(h.state.t('prev')));
+      expect(h.state.selectedManualPlan, isNotNull);
+      await tester.tap(find.byKey(const ValueKey('rehber-back')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
       expect(h.state.selectedManualPlan, isNull);
-      expect(next(tester, h.state).onPressed, isNull);
     });
 
     testWidgets('free-space plan', (tester) async {
       final h = await host(tester);
       await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
-      h.state.updatePartitionMethod('free_space');
+      await tester.tap(find.byKey(const ValueKey('method-free_space')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text(h.state.t('disk_free_space_probe')));
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
       expect(h.state.selectedFreeSpacePlan, isNotNull);
-      expect(next(tester, h.state).onPressed, isNotNull);
-      await tester.tap(find.text(h.state.t('prev')));
+      expect(devam(tester).onPressed, isNotNull);
+      await tester.tap(find.byKey(const ValueKey('rehber-back')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('rehber-back')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
       expect(h.state.selectedFreeSpacePlan, isNull);
-      expect(next(tester, h.state).onPressed, isNull);
     });
   });
 }

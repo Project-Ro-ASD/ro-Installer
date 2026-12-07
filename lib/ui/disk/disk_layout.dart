@@ -35,10 +35,20 @@ Color layoutColor(LayoutKind kind) => switch (kind) {
 };
 
 final class LayoutSlice {
-  const LayoutSlice(this.kind, this.bytes, [this.partitionNumber]);
+  const LayoutSlice(
+    this.kind,
+    this.bytes, {
+    this.partitionNumber,
+    required this.startSector,
+    required this.endSector,
+  });
   final LayoutKind kind;
   final int bytes;
   final int? partitionNumber;
+
+  /// First and last (inclusive) logical sector of the slice.
+  final int startSector;
+  final int endSector;
 }
 
 /// Free gaps smaller than this are alignment padding, not usable space.
@@ -47,9 +57,17 @@ const _minFreeBytes = 16 * 1024 * 1024;
 final class DiskLayout {
   DiskLayout.fromSnapshot(GptDiskSnapshot s)
     : sizeBytes = s.device.size,
+      sectorBytes = s.logicalSectorBytes,
       slices = _slices(s);
 
+  const DiskLayout({
+    required this.sizeBytes,
+    required this.sectorBytes,
+    required this.slices,
+  });
+
   final int sizeBytes;
+  final int sectorBytes;
   final List<LayoutSlice> slices;
 
   bool get hasPartitions => slices.any((s) => s.kind != LayoutKind.free);
@@ -74,7 +92,9 @@ final class DiskLayout {
           slice: LayoutSlice(
             layoutKindFor(p.typeGuid),
             (p.endSector - p.startSector + 1) * sector,
-            p.number,
+            partitionNumber: p.number,
+            startSector: p.startSector,
+            endSector: p.endSector,
           ),
         ),
       for (final f in s.freeExtents)
@@ -84,6 +104,8 @@ final class DiskLayout {
             slice: LayoutSlice(
               LayoutKind.free,
               (f.endSector - f.startSector + 1) * sector,
+              startSector: f.startSector,
+              endSector: f.endSector,
             ),
           ),
     ]..sort((a, b) => a.start.compareTo(b.start));

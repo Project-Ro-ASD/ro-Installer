@@ -1,4 +1,7 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/tokens.dart';
@@ -100,5 +103,66 @@ void main() {
         ..path()
         ..path(),
     );
+  });
+
+  // Task 7 (ruling 2): an owner with its own stops gets the key presses
+  // themselves, not fractions to turn back into stops.
+  testWidgets('onStep gets arrows, pages, the wheel and the semantics actions '
+      'instead of fraction arithmetic', (tester) async {
+    final handle = tester.ensureSemantics();
+    final steps = <String>[];
+    var fractions = 0;
+    await tester.pumpWidget(
+      host(
+        RoRing(
+          segments: const [RingSegment(1, RoColors.accent)],
+          dial: RingDial(
+            fraction: .5,
+            onFraction: (_) => fractions++,
+            onStep: (direction, {bool big = false}) =>
+                steps.add('${big ? 'big' : 'one'}$direction'),
+            semanticLabel: 'Alan',
+            semanticValue: '40 GB',
+          ),
+        ),
+      ),
+    );
+    tester
+        .widget<Focus>(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('ro-ring-dial')),
+                matching: find.byType(Focus),
+              )
+              .first,
+        )
+        .focusNode!
+        .requestFocus();
+    await tester.pump();
+    Future<void> press(LogicalKeyboardKey key) async {
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+    }
+
+    await press(LogicalKeyboardKey.arrowUp);
+    await press(LogicalKeyboardKey.arrowRight);
+    await press(LogicalKeyboardKey.arrowDown);
+    await press(LogicalKeyboardKey.arrowLeft);
+    await press(LogicalKeyboardKey.pageUp);
+    await press(LogicalKeyboardKey.pageDown);
+    expect(steps, ['one1', 'one1', 'one-1', 'one-1', 'big1', 'big-1']);
+    // The wheel: down is smaller, up is bigger.
+    final center = tester.getCenter(find.byType(RoRing));
+    final pointer = TestPointer(1, PointerDeviceKind.mouse)..hover(center);
+    await tester.sendEventToBinding(pointer.scroll(const Offset(0, 20)));
+    await tester.sendEventToBinding(pointer.scroll(const Offset(0, -20)));
+    expect(steps.sublist(6), ['one-1', 'one1']);
+    // Screen readers.
+    final dial = find.semantics.byLabel('Alan');
+    tester.semantics.performAction(dial, SemanticsAction.increase);
+    tester.semantics.performAction(dial, SemanticsAction.decrease);
+    expect(steps.sublist(8), ['one1', 'one-1']);
+    expect(fractions, 0);
+    handle.dispose();
   });
 }

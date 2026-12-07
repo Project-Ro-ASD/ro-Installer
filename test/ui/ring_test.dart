@@ -349,4 +349,41 @@ void main() {
       }
     });
   });
+
+  testWidgets('tapping a slice reports its index; the centre does nothing', (
+    tester,
+  ) async {
+    final taps = <int>[];
+    Widget build({RingDial? dial}) => host(
+      RoRing(
+        segments: const [
+          RingSegment(1, RoColors.accent),
+          RingSegment(1, RoColors.data),
+          RingSegment(1, RoColors.efi),
+          RingSegment(1, RoColors.free),
+        ],
+        dial: dial,
+        onSegmentTap: taps.add,
+      ),
+    );
+    await tester.pumpWidget(build());
+    await tester.pumpAndSettle();
+    final box = tester.getRect(find.byType(RoRing));
+    await tester.tapAt(box.topLeft + const Offset(375, 210));
+    expect(taps, [1]);
+    await tester.tapAt(box.topLeft + const Offset(210, 210));
+    expect(taps, [1]);
+    await tester.pumpWidget(
+      build(
+        dial: RingDial(
+          fraction: 0,
+          onFraction: (_) {},
+          semanticLabel: 'x',
+          semanticValue: 'y',
+        ),
+      ),
+    );
+    await tester.tapAt(box.topLeft + const Offset(375, 210));
+    expect(taps, [1]);
+  });
 }

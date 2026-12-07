@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
-import '../models/gpt_disk_snapshot.dart';
 import '../models/replace_candidate.dart';
 import '../models/replace_installation_plan.dart';
 import '../services/helper_client.dart';
 import '../state/installer_state.dart';
 import '../theme/app_theme.dart';
+import '../ui/flow/disk_flow_controller.dart';
+import '../ui/flow/replace_flow.dart';
 import 'helper_error_text.dart';
 import 'nebula_ui.dart';
 
@@ -131,144 +132,42 @@ List<String> replaceNoteLines(InstallerState state, ReplaceSelection s) {
 class ReplacePartitionPicker extends StatefulWidget {
   const ReplacePartitionPicker({
     super.key,
-    required this.state,
-    required this.helper,
-    required this.systemsFingerprint,
-    required this.selection,
-    required this.onSelection,
+    required this.flow,
     this.enabled = true,
   });
-  final InstallerState state;
-  final HelperClient helper;
 
-  /// The scan the user sees; null while it is not available.
-  final String? systemsFingerprint;
-  final ReplaceSelection? selection;
-  final ValueChanged<ReplaceSelection?> onSelection;
+  /// Owns the scan and the validated choice (its `replaceFlow`).
+  final DiskFlowController flow;
   final bool enabled;
   @override
   State<ReplacePartitionPicker> createState() => _ReplacePartitionPickerState();
 }
 
 class _ReplacePartitionPickerState extends State<ReplacePartitionPicker> {
-  GptDiskSnapshot? _snapshot;
-  ReplaceCandidates? _candidates;
-  int? _revision, _validating;
-  bool _loading = false;
-  InstallerState get state => widget.state;
-  bool get _current =>
-      _candidates != null && _revision == state.diskSelectionRevision;
+  ReplaceFlow get _replace => widget.flow.replaceFlow;
+  InstallerState get state => widget.flow.state;
 
   /// The ticked plan must be the one the state currently holds.
   ReplaceSelection? get _selection {
-    final selection = widget.selection;
+    final selection = widget.flow.replace;
     return selection != null &&
             identical(selection.plan, state.selectedReplacePlan)
         ? selection
         : null;
   }
 
-  Future<void> _scan() async {
-    final fingerprint = widget.systemsFingerprint;
-    if (_loading ||
-        _validating != null ||
-        !widget.enabled ||
-        fingerprint == null ||
-        state.selectedDisk.isEmpty) {
-      return;
-    }
-    state.clearConfirmation();
-    state.notifyListeners();
-    widget.onSelection(null);
-    final revision = state.diskSelectionRevision, path = state.selectedDisk;
-    setState(() {
-      _loading = true;
-      _candidates = null;
-      _snapshot = null;
-    });
-    try {
-      final snapshot = await widget.helper.probeFreeSpace(path);
-      if (!mounted ||
-          state.diskSelectionRevision != revision ||
-          state.partitionMethod != 'replace' ||
-          state.selectedDisk != path) {
-        return;
-      }
-      if (snapshot.device.path != path) {
-        throw const HelperException('DEVICE_CHANGED');
-      }
-      final candidates = await widget.helper.describeReplaceCandidates(
-        snapshot,
-      );
-      if (!mounted ||
-          state.diskSelectionRevision != revision ||
-          state.partitionMethod != 'replace' ||
-          state.selectedDisk != path) {
-        return;
-      }
-      _snapshot = snapshot;
-      _candidates = candidates;
-      _revision = revision;
-    } on HelperException catch (error) {
-      if (mounted && state.diskSelectionRevision == revision) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(helperErrorText(state, error))));
-      }
-    } finally {
-      if (mounted) setState(() => _loading = false);
+  void _error(HelperException? error) {
+    if (error != null && mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(helperErrorText(state, error))));
     }
   }
 
-  Future<void> _choose(ReplaceCandidate candidate) async {
-    final fingerprint = widget.systemsFingerprint;
-    final snapshot = _snapshot;
-    if (!_current ||
-        snapshot == null ||
-        fingerprint == null ||
-        !widget.enabled ||
-        _validating != null ||
-        !candidate.selectable ||
-        state.installationActive) {
-      return;
-    }
-    // Any earlier choice is void from here on, whatever the answer is.
-    state.clearConfirmation();
-    state.notifyListeners();
-    widget.onSelection(null);
-    final revision = state.diskSelectionRevision;
-    _revision = revision;
-    setState(() => _validating = candidate.number);
-    try {
-      final plan = await widget.helper.validateReplacePlan(
-        snapshot,
-        candidate,
-        systemsFingerprint: fingerprint,
-      );
-      if (!mounted ||
-          state.diskSelectionRevision != revision ||
-          state.partitionMethod != 'replace' ||
-          !state.selectReplacePlan(plan)) {
-        return;
-      }
-      _revision = state.diskSelectionRevision;
-      widget.onSelection(
-        ReplaceSelection(
-          candidate,
-          plan,
-          others: _candidates?.candidates ?? const [],
-        ),
-      );
-    } on HelperException catch (error) {
-      if (mounted && state.diskSelectionRevision == revision) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(helperErrorText(state, error))));
-      }
-    } finally {
-      if (mounted) setState(() => _validating = null);
-    }
-  }
+  Future<void> _scan() async => _error(await _replace.scan());
+
+  Future<void> _choose(ReplaceCandidate candidate) async =>
+      _error(await _replace.choose(candidate));
 
   Widget _row(ReplaceCandidate candidate, ReplaceSelection? selection) {
     final theme = Theme.of(context);
@@ -346,7 +245,7 @@ class _ReplacePartitionPickerState extends State<ReplacePartitionPicker> {
                   ],
                 ),
               ),
-              if (_validating == candidate.number)
+              if (_replace.validating == candidate.number)
                 const SizedBox(
                   width: 18,
                   height: 18,
@@ -427,9 +326,7 @@ class _ReplacePartitionPickerState extends State<ReplacePartitionPicker> {
             ),
             onChanged: !widget.enabled || taken
                 ? null
-                : (value) => widget.onSelection(
-                    selection.withAcknowledged(value == true),
-                  ),
+                : (value) => _replace.acknowledge(value == true),
           ),
         ),
       ],
@@ -438,7 +335,7 @@ class _ReplacePartitionPickerState extends State<ReplacePartitionPicker> {
 
   @override
   Widget build(BuildContext context) {
-    final candidates = _candidates;
+    final candidates = _replace.candidates;
     final selection = _selection;
     final theme = Theme.of(context);
     return Column(
@@ -449,18 +346,20 @@ class _ReplacePartitionPickerState extends State<ReplacePartitionPicker> {
         const SizedBox(height: 12),
         NebulaSecondaryButton(
           label: state.t(
-            _loading ? 'disk_free_space_loading' : 'disk_free_space_probe',
+            _replace.loading
+                ? 'disk_free_space_loading'
+                : 'disk_free_space_probe',
           ),
           icon: Icons.search_rounded,
           onPressed:
-              _loading ||
-                  _validating != null ||
+              _replace.loading ||
+                  _replace.validating != null ||
                   !widget.enabled ||
-                  widget.systemsFingerprint == null
+                  widget.flow.systemsFingerprint == null
               ? null
               : _scan,
         ),
-        if (_current && candidates != null) ...[
+        if (candidates != null) ...[
           if (candidates.espReason != null)
             Padding(
               padding: const EdgeInsets.only(top: 12),

@@ -248,10 +248,10 @@ void main() {
     final h = await host(tester);
     await tester.tap(find.byKey(const ValueKey('rehber-primary')));
     await tester.pumpAndSettle();
-    expect(find.text(h.state.t('next')), findsOneWidget);
+    expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
     expect(find.byKey(const ValueKey('disk-/dev/vda')), findsNothing);
     expect(h.state.currentStep, 1);
-    await tester.tap(find.text(h.state.t('prev')));
+    await tester.tap(find.byKey(const ValueKey('rehber-back')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('disk-/dev/vda')), findsOneWidget);
     expect(h.client.systemsCalls, 1);
@@ -264,7 +264,9 @@ void main() {
     final h = await host(tester);
     await tester.tap(find.byKey(const ValueKey('rehber-primary')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text(h.state.t('next')));
+    await tester.tap(find.byKey(const ValueKey('method-full')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('rehber-primary')));
     await tester.pumpAndSettle();
     await tester.tap(find.text(h.state.t('disk_danger_confirm_action')));
     await tester.pumpAndSettle();

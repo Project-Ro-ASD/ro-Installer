@@ -5,6 +5,8 @@ import '../models/shrink_installation_plan.dart';
 import '../services/helper_client.dart';
 import '../state/installer_state.dart';
 import '../theme/app_theme.dart';
+import '../ui/flow/disk_flow_controller.dart';
+import '../ui/flow/shrink_flow.dart';
 import 'helper_error_text.dart';
 import 'nebula_ui.dart';
 import 'replace_partition_picker.dart' show replaceSize;
@@ -108,36 +110,30 @@ List<String> shrinkNoteLines(InstallerState state, ShrinkSelection s) => [
 class ShrinkPartitionPicker extends StatefulWidget {
   const ShrinkPartitionPicker({
     super.key,
-    required this.state,
-    required this.helper,
-    required this.systemsFingerprint,
-    required this.selection,
-    required this.onSelection,
+    required this.flow,
     this.enabled = true,
   });
-  final InstallerState state;
-  final HelperClient helper;
 
-  /// The scan the user sees; null while it is not available.
-  final String? systemsFingerprint;
-  final ShrinkSelection? selection;
-  final ValueChanged<ShrinkSelection?> onSelection;
+  /// Owns the scan, the pick, the size and the plan (its `shrinkFlow`).
+  final DiskFlowController flow;
   final bool enabled;
   @override
   State<ShrinkPartitionPicker> createState() => _ShrinkPartitionPickerState();
 }
 
 class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
-  GptDiskSnapshot? _snapshot;
-  ShrinkCandidates? _candidates;
-  ShrinkCandidate? _picked;
-  int _roBytes = 0;
-  int? _revision;
-  bool _loading = false, _validating = false;
   final _field = TextEditingController();
-  InstallerState get state => widget.state;
-  bool get _current =>
-      _candidates != null && _revision == state.diskSelectionRevision;
+  ShrinkFlow get _shrink => widget.flow.shrinkFlow;
+  InstallerState get state => widget.flow.state;
+  int get _roBytes => _shrink.roBytes;
+  bool get _validating => _shrink.validating;
+
+  @override
+  void initState() {
+    super.initState();
+    // The flow outlives this widget: show the size it already holds.
+    if (_shrink.picked != null) _field.text = _gib(_roBytes);
+  }
 
   @override
   void dispose() {
@@ -147,100 +143,31 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
 
   /// The ticked plan must be the one the state currently holds.
   ShrinkSelection? get _selection {
-    final selection = widget.selection;
+    final selection = widget.flow.shrink;
     return selection != null &&
             identical(selection.plan, state.selectedShrinkPlan)
         ? selection
         : null;
   }
 
-  void _void() {
-    state.clearConfirmation();
-    state.notifyListeners();
-    widget.onSelection(null);
-  }
-
-  void _error(HelperException error, int revision) {
-    if (mounted && state.diskSelectionRevision == revision) {
+  void _error(HelperException? error) {
+    if (error != null && mounted) {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text(helperErrorText(state, error))));
     }
   }
 
-  Future<void> _scan() async {
-    final fingerprint = widget.systemsFingerprint;
-    if (_loading ||
-        _validating ||
-        !widget.enabled ||
-        fingerprint == null ||
-        state.selectedDisk.isEmpty) {
-      return;
-    }
-    _void();
-    final revision = state.diskSelectionRevision, path = state.selectedDisk;
-    setState(() {
-      _loading = true;
-      _candidates = null;
-      _snapshot = null;
-      _picked = null;
-    });
-    bool stale() =>
-        !mounted ||
-        state.diskSelectionRevision != revision ||
-        state.partitionMethod != 'shrink' ||
-        state.selectedDisk != path;
-    try {
-      final snapshot = await widget.helper.probeFreeSpace(path);
-      if (stale()) return;
-      if (snapshot.device.path != path) {
-        throw const HelperException('DEVICE_CHANGED');
-      }
-      final candidates = await widget.helper.describeShrinkCandidates(snapshot);
-      if (stale()) return;
-      _snapshot = snapshot;
-      _candidates = candidates;
-      _revision = revision;
-    } on HelperException catch (error) {
-      _error(error, revision);
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
+  Future<void> _scan() async => _error(await _shrink.scan());
 
   void _pick(ShrinkCandidate candidate) {
-    if (!_current ||
-        !widget.enabled ||
-        _validating ||
-        !candidate.selectable ||
-        state.installationActive) {
-      return;
-    }
-    // Any earlier choice is void from here on.
-    _void();
-    _revision = state.diskSelectionRevision;
-    setState(() {
-      _picked = candidate;
-      _roBytes = clampRoBytes(candidate, candidate.roDefaultBytes!);
-      _field.text = _gib(_roBytes);
-    });
+    if (_shrink.pick(candidate)) _field.text = _gib(_roBytes);
   }
 
   String _gib(int bytes) => (bytes / _gibibyte).toStringAsFixed(1);
 
-  /// A new size makes any plan made for the old one void.
   void _setSize(int bytes, {bool rewriteField = true}) {
-    final candidate = _picked;
-    if (candidate == null) return;
-    final clamped = clampRoBytes(candidate, bytes);
-    if (clamped != _roBytes && widget.selection != null) {
-      _void();
-      _revision = state.diskSelectionRevision;
-    }
-    setState(() {
-      _roBytes = clamped;
-      if (rewriteField) _field.text = _gib(clamped);
-    });
+    if (_shrink.setSize(bytes) && rewriteField) _field.text = _gib(_roBytes);
   }
 
   void _typed(String text) {
@@ -252,50 +179,13 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
     );
   }
 
-  Future<void> _plan() async {
-    final fingerprint = widget.systemsFingerprint;
-    final snapshot = _snapshot, candidate = _picked;
-    if (!_current ||
-        snapshot == null ||
-        candidate == null ||
-        fingerprint == null ||
-        !widget.enabled ||
-        _validating ||
-        state.installationActive) {
-      return;
-    }
-    _void();
-    final revision = state.diskSelectionRevision;
-    _revision = revision;
-    final ro = clampRoBytes(candidate, _roBytes);
-    setState(() => _validating = true);
-    try {
-      final plan = await widget.helper.validateShrinkPlan(
-        snapshot,
-        candidate,
-        ro,
-        systemsFingerprint: fingerprint,
-      );
-      if (!mounted ||
-          state.diskSelectionRevision != revision ||
-          state.partitionMethod != 'shrink' ||
-          !state.selectShrinkPlan(plan)) {
-        return;
-      }
-      _revision = state.diskSelectionRevision;
-      widget.onSelection(ShrinkSelection(candidate, plan, roBytes: ro));
-    } on HelperException catch (error) {
-      _error(error, revision);
-    } finally {
-      if (mounted) setState(() => _validating = false);
-    }
-  }
+  Future<void> _plan() async => _error(await _shrink.plan());
 
   Widget _row(ShrinkCandidate candidate) {
     final theme = Theme.of(context);
     final muted = context.installerVisuals.mutedForeground;
     final selectable = candidate.selectable && widget.enabled;
-    final chosen = _picked?.number == candidate.number;
+    final chosen = _shrink.picked?.number == candidate.number;
     final name = candidate.system?.name ?? candidate.label;
     final used = candidate.usedBytes == null
         ? state.t('replace_used_unreadable')
@@ -455,7 +345,9 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
           key: const ValueKey('shrink-plan-button'),
           label: state.t('shrink_plan_button'),
           icon: Icons.fact_check_rounded,
-          onPressed: busy || widget.systemsFingerprint == null ? null : _plan,
+          onPressed: busy || widget.flow.systemsFingerprint == null
+              ? null
+              : _plan,
         ),
         if (_validating)
           const Padding(
@@ -498,9 +390,7 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
             ),
             onChanged: !widget.enabled
                 ? null
-                : (value) => widget.onSelection(
-                    selection.withAcknowledged(value == true),
-                  ),
+                : (value) => _shrink.acknowledge(value == true),
           ),
         ),
       ],
@@ -509,10 +399,10 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
 
   @override
   Widget build(BuildContext context) {
-    final candidates = _candidates;
+    final candidates = _shrink.candidates;
     final selection = _selection;
     final theme = Theme.of(context);
-    final picked = _picked;
+    final picked = _shrink.picked;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -521,18 +411,20 @@ class _ShrinkPartitionPickerState extends State<ShrinkPartitionPicker> {
         const SizedBox(height: 12),
         NebulaSecondaryButton(
           label: state.t(
-            _loading ? 'disk_free_space_loading' : 'disk_free_space_probe',
+            _shrink.loading
+                ? 'disk_free_space_loading'
+                : 'disk_free_space_probe',
           ),
           icon: Icons.search_rounded,
           onPressed:
-              _loading ||
+              _shrink.loading ||
                   _validating ||
                   !widget.enabled ||
-                  widget.systemsFingerprint == null
+                  widget.flow.systemsFingerprint == null
               ? null
               : _scan,
         ),
-        if (_current && candidates != null) ...[
+        if (candidates != null) ...[
           if (candidates.espReason != null)
             Padding(
               padding: const EdgeInsets.only(top: 12),

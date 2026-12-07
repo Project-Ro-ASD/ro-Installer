@@ -36,6 +36,18 @@ void main() {
     expect(layout.slices.map((s) => s.partitionNumber), [1, 2, null, 7, null]);
   });
 
+  test('slices carry their sector range', () {
+    final layout = DiskLayout.fromSnapshot(
+      GptDiskSnapshot.fromJson(snapshotJson()),
+    );
+    var last = -1;
+    for (final s in layout.slices) {
+      expect((s.endSector - s.startSector + 1) * layout.sectorBytes, s.bytes);
+      expect(s.startSector, greaterThan(last));
+      last = s.startSector;
+    }
+  });
+
   test('totals group by kind', () {
     final layout = DiskLayout.fromSnapshot(
       GptDiskSnapshot.fromJson(snapshotJson()),
