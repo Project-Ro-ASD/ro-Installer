@@ -656,5 +656,6 @@
   "summary_erase_check": "Bu diskteki her şeyin silineceğini anladım.",
   "summary_erase_check_manual": "Biçimlendirilecek bölümlerdeki her şeyin silineceğini anladım.",
   "summary_nothing_written": "Onaylayana kadar diske hiçbir şey yazılmaz.",
-  "summary_changed_note": "Disk bilgileri değişti. Özeti yeniden gözden geçir."
+  "summary_changed_note": "Disk bilgileri değişti. Özeti yeniden gözden geçir.",
+  "summary_disk_gone_note": "Bu disk değişti ya da artık yok. Disk sorusuna dönüp diski yeniden seç."
 }

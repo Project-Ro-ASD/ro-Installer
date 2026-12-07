@@ -87,6 +87,11 @@ class _DiskStepState extends State<DiskStep> {
   bool _summaryChanged = false;
   // The Summary's button is running a confirmation.
   bool _confirmRunning = false;
+  // The disk list is read again after a fresh probe disagreed with it.
+  bool _reloading = false;
+  // After that read the disk is gone or still disagrees: the Summary
+  // cannot be built for it; the user goes back to the disk question.
+  bool _summaryDiskGone = false;
   // The plan was confirmed from this page, for this step.
   int? _confirmedStep;
 
@@ -198,6 +203,8 @@ class _DiskStepState extends State<DiskStep> {
   void _checkSummary() {
     if (_question != DiskQuestion.summary ||
         _confirmRunning ||
+        _reloading ||
+        _summaryDiskGone ||
         _flow.isConfirming ||
         _confirmedStep != null) {
       return;
@@ -288,6 +295,7 @@ class _DiskStepState extends State<DiskStep> {
         _summary = null;
         _summaryStale = false;
         _summaryChanged = false;
+        _summaryDiskGone = false;
       }
     });
     // Leaving the Summary takes its ticks: a tick never carries to the plan
@@ -365,10 +373,13 @@ class _DiskStepState extends State<DiskStep> {
     }
     _confirmRunning = true;
     ConfirmResult result;
+    // The size the fresh probe read (full disk), for a disagreement below.
+    int? probed;
     try {
-      result = await _flow.confirm(
-        (request) async => mounted && view.matches(request),
-      );
+      result = await _flow.confirm((request) async {
+        if (request is FullDiskApproval) probed = request.identity.size;
+        return mounted && view.matches(request);
+      });
     } finally {
       _confirmRunning = false;
     }
@@ -394,6 +405,50 @@ class _DiskStepState extends State<DiskStep> {
       _clearTicks();
     }
     reportConfirmResult(context, _state, result);
+    final size = probed;
+    if (result.outcome == ConfirmOutcome.declined &&
+        view.method == 'full' &&
+        size != null &&
+        size != view.diskBytes &&
+        _question == DiskQuestion.summary) {
+      await _reloadAfterMismatch(_state.selectedDisk, size);
+    }
+  }
+
+  /// The fresh probe read another size than the disk list showed: the list
+  /// is read again (as the disk question's refresh does), so the Summary is
+  /// built from what is there now. A disk that is gone, or whose listing
+  /// still disagrees with the probe, gets no Summary: the user goes back to
+  /// the disk question.
+  Future<void> _reloadAfterMismatch(String path, int probed) async {
+    setState(() => _reloading = true);
+    try {
+      await _flow.loadDisks();
+    } finally {
+      if (mounted) setState(() => _reloading = false);
+    }
+    if (!mounted || _question != DiskQuestion.summary) return;
+    Map<String, dynamic>? found;
+    for (final disk in _flow.disks) {
+      if (disk['name'] == path) found = disk;
+    }
+    if (found == null || _diskBytes(found) != probed) {
+      setState(() {
+        _summaryDiskGone = true;
+        _summaryStale = true;
+        _summaryChanged = true;
+        _summaryGeneration++;
+      });
+      _clearTicks();
+      return;
+    }
+    if (_state.selectedDisk != path) _state.selectDisk(found);
+    setState(() {
+      _summaryStale = true;
+      _summaryChanged = true;
+      _summaryGeneration++;
+      _checkSummary();
+    });
   }
 
   Future<void> _continueFromMethod() async {
@@ -658,8 +713,11 @@ extension on _DiskStepState {
       answers: _answers(),
       onBack: _onBack,
       changed: _summaryChanged,
+      diskGone: _summaryDiskGone,
       onAction:
           _summaryStale ||
+              _summaryDiskGone ||
+              _reloading ||
               _confirmRunning ||
               _confirmedStep != null ||
               !_flow.summaryReady

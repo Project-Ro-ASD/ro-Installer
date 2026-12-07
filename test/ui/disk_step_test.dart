@@ -258,7 +258,7 @@ void main() {
     expect(h.state.confirmedDevice, isNull);
   });
 
-  testWidgets('full-disk confirmation still goes through the old dialog', (
+  testWidgets('full-disk confirmation goes through the Summary', (
     tester,
   ) async {
     final h = await host(tester);

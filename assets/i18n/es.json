@@ -656,5 +656,6 @@
   "summary_erase_check": "Entiendo que se borrará todo lo que hay en este disco.",
   "summary_erase_check_manual": "Entiendo que se borrará todo lo que hay en las particiones que se formatearán.",
   "summary_nothing_written": "No se escribe nada en el disco hasta que confirmes.",
-  "summary_changed_note": "La información del disco cambió. Revisa el resumen de nuevo."
+  "summary_changed_note": "La información del disco cambió. Revisa el resumen de nuevo.",
+  "summary_disk_gone_note": "Este disco cambió o ya no está. Vuelve a la pregunta del disco y elige el disco de nuevo."
 }

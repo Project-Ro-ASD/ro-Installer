@@ -149,7 +149,16 @@ void main() {
     tester,
   ) async {
     final client = MethodClient()..probeAnswer = Completer();
-    final state = await pumpDiskStep(tester, helper: client);
+    // The list says 256 GiB, the probe 64 GiB; read again, the list agrees.
+    final runner = FakeCommandRunner();
+    addListing(runner, [256 * gib]);
+    addListing(runner, [64 * gib]);
+    CommandRunner.setInstance(runner);
+    final state = await pumpDiskStep(
+      tester,
+      helper: client,
+      disks: DiskService(commandRunner: runner),
+    );
     await openMethods(tester);
     await pickMethod(tester, 'full');
     await tester.tap(primary);

@@ -656,5 +656,6 @@
   "summary_erase_check": "I understand that everything on this disk will be erased.",
   "summary_erase_check_manual": "I understand that everything on the partitions to be formatted will be erased.",
   "summary_nothing_written": "Nothing is written to the disk until you confirm.",
-  "summary_changed_note": "The disk information changed. Look over the summary again."
+  "summary_changed_note": "The disk information changed. Look over the summary again.",
+  "summary_disk_gone_note": "This disk changed or is no longer there. Go back to the disk question and choose the disk again."
 }

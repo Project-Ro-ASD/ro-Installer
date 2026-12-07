@@ -277,7 +277,8 @@ void main() {
     await tester.tap(primary);
     await tester.pumpAndSettle();
     await approveSummary(tester);
-    expect(find.text(state.t('manual_confirm')), findsNothing);
+    // The press reached the helper's validation, which refused.
+    expect(probe.calls.last, 'validate');
     expect(state.currentStep, 1);
     expect(state.confirmedManualPlan, isNull);
   });

@@ -58,21 +58,26 @@ class FakeClient extends HelperClient {
 
 FakeCommandRunner oneDisk() {
   final runner = FakeCommandRunner();
-  runner.addResponseForCommand(
-    'lsblk',
-    stdout: jsonEncode({
-      'blockdevices': [
-        {
-          'name': 'vda',
-          'type': 'disk',
-          'model': 'Fixture SSD',
-          'size': 256 * gib,
-          'rm': false,
-          'mountpoints': [null],
-        },
-      ],
-    }),
-  );
+  // The discovery's own read, twice: a Summary whose probe disagrees with
+  // the list reads it again (a disk's analysis keeps the default answer).
+  for (var read = 0; read < 2; read++) {
+    runner.addResponse(
+      'lsblk',
+      const ['-J', '-b', '-o', 'NAME,MODEL,SIZE,TYPE,RM,MOUNTPOINTS'],
+      stdout: jsonEncode({
+        'blockdevices': [
+          {
+            'name': 'vda',
+            'type': 'disk',
+            'model': 'Fixture SSD',
+            'size': 256 * gib,
+            'rm': false,
+            'mountpoints': [null],
+          },
+        ],
+      }),
+    );
+  }
   return runner;
 }
 

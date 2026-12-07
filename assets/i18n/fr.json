@@ -656,5 +656,6 @@
   "summary_erase_check": "J'ai compris que tout ce qui se trouve sur ce disque sera effacé.",
   "summary_erase_check_manual": "J'ai compris que tout ce qui se trouve sur les partitions à formater sera effacé.",
   "summary_nothing_written": "Rien n'est écrit sur le disque tant que tu n'as pas confirmé.",
-  "summary_changed_note": "Les informations du disque ont changé. Relis le récapitulatif."
+  "summary_changed_note": "Les informations du disque ont changé. Relis le récapitulatif.",
+  "summary_disk_gone_note": "Ce disque a changé ou n'est plus là. Reviens à la question du disque et choisis-le à nouveau."
 }

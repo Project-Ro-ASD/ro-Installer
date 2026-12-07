@@ -148,6 +148,28 @@ FakeCommandRunner oneDiskRunner({String? model = 'Fixture', int? size}) {
   return runner;
 }
 
+/// Queues one disk-list read (the discovery's own lsblk call, so a disk's
+/// analysis does not take it) listing `vda` with [sizes] (empty: no disk).
+void addListing(FakeCommandRunner runner, List<int> sizes) {
+  runner.addResponse(
+    'lsblk',
+    const ['-J', '-b', '-o', 'NAME,MODEL,SIZE,TYPE,RM,MOUNTPOINTS'],
+    stdout: jsonEncode({
+      'blockdevices': [
+        for (final size in sizes)
+          {
+            'name': 'vda',
+            'type': 'disk',
+            'model': 'Fixture',
+            'size': size,
+            'rm': false,
+            'mountpoints': [null],
+          },
+      ],
+    }),
+  );
+}
+
 InstallerTranslationCatalog? _catalog;
 
 /// Pumps [DiskStep] (the disk question first) in a real-size window and

@@ -656,5 +656,6 @@
   "summary_erase_check": "Entendi que tudo neste disco será apagado.",
   "summary_erase_check_manual": "Entendi que tudo nas partições a serem formatadas será apagado.",
   "summary_nothing_written": "Nada é gravado no disco até você confirmar.",
-  "summary_changed_note": "As informações do disco mudaram. Revise o resumo de novo."
+  "summary_changed_note": "As informações do disco mudaram. Revise o resumo de novo.",
+  "summary_disk_gone_note": "Este disco mudou ou não está mais aqui. Volte à pergunta do disco e escolha o disco de novo."
 }

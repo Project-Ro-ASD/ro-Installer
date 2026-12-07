@@ -33,6 +33,7 @@ class SummaryQuestion extends StatefulWidget {
     this.answers = const [],
     this.onAction,
     this.changed = false,
+    this.diskGone = false,
   });
 
   final DiskFlowController flow;
@@ -48,6 +49,10 @@ class SummaryQuestion extends StatefulWidget {
 
   /// The disk changed since the user last saw a Summary: say so.
   final bool changed;
+
+  /// The disk is gone or still not what the Summary showed: say to go back
+  /// to the disk question (in place of the [changed] note).
+  final bool diskGone;
 
   @override
   State<SummaryQuestion> createState() => _SummaryQuestionState();
@@ -207,11 +212,15 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
             ),
             child: Text(_state.t('disk_live_target_body'), style: red),
           ),
-        if (widget.changed)
+        if (widget.changed || widget.diskGone)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
-              _state.t('summary_changed_note'),
+              _state.t(
+                widget.diskGone
+                    ? 'summary_disk_gone_note'
+                    : 'summary_changed_note',
+              ),
               key: const ValueKey('summary-changed-note'),
               style: const TextStyle(
                 fontSize: 14,

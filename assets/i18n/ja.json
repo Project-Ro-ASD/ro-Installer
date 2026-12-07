@@ -656,5 +656,6 @@
   "summary_erase_check": "このディスク上のすべてが消去されることを理解しました。",
   "summary_erase_check_manual": "フォーマットするパーティション上のすべてが消去されることを理解しました。",
   "summary_nothing_written": "確定するまで、ディスクには何も書き込まれません。",
-  "summary_changed_note": "ディスクの情報が変わりました。概要をもう一度確認して。"
+  "summary_changed_note": "ディスクの情報が変わりました。概要をもう一度確認して。",
+  "summary_disk_gone_note": "このディスクは変わったか、もう見つかりません。ディスクの質問に戻って、ディスクを選び直して。"
 }

@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/disk_service.dart';
+import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/controls/morph_button.dart';
@@ -321,12 +322,6 @@ void main() {
       expect(identical(state.selectedShrinkPlan, first), isFalse);
       expect(actionEnabled(t), isFalse);
       expect(state.confirmedShrinkPlan, isNull);
-
-      // The same for the erase tick: back to the method, forward again.
-      await tapKey(t, summaryBack);
-      await tapKey(t, find.byKey(const ValueKey('rehber-back')));
-      await tapKey(t, find.byKey(const ValueKey('rehber-back')));
-      expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
     },
   );
 
@@ -408,7 +403,8 @@ void main() {
   });
 
   testWidgets('default focus is summary-back; Esc goes back', (t) async {
-    await fullHost(t, MethodClient());
+    final client = MethodClient();
+    final state = await fullHost(t, client);
     await chooseMethod(t, 'full');
     final focused = FocusManager.instance.primaryFocus;
     expect(focused?.context, isNotNull);
@@ -422,13 +418,116 @@ void main() {
       findsOneWidget,
       reason: 'the safe option has the focus',
     );
-    // Enter on the focused back button goes back, never forward.
+    // Enter on the focused back button goes back, never forward, even
+    // with the tick given.
+    await tapKey(t, eraseCheck);
+    expect(actionEnabled(t), isTrue);
+    focused!.requestFocus();
+    await t.pump();
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
+    expect(client.probePaths, isEmpty);
+    expect(state.confirmedPlan, isNull);
+    expect(state.currentStep, 1);
+    // Esc goes back too.
+    await t.tap(primary);
+    await t.pumpAndSettle();
     await tapKey(t, eraseCheck);
     FocusManager.instance.primaryFocus?.unfocus();
     await t.sendKeyEvent(LogicalKeyboardKey.escape);
     await t.pumpAndSettle();
     expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
+    expect(client.probePaths, isEmpty);
+    expect(state.confirmedPlan, isNull);
   });
+
+  testWidgets(
+    'probe disagrees with the listing: the list is read again, then one press confirms',
+    (t) async {
+      final runner = FakeCommandRunner();
+      addListing(runner, [64 * gib]);
+      addListing(runner, [65 * gib]);
+      CommandRunner.setInstance(runner);
+      final client = MethodClient()
+        ..identity = DeviceIdentity(
+          path: '/dev/vda',
+          majorMinor: '252:0',
+          size: 65 * gib,
+          diskSequence: 11,
+        );
+      final state = await pumpDiskStep(
+        t,
+        helper: client,
+        disks: DiskService(commandRunner: runner),
+        size: const Size(1600, 1000),
+      );
+      await chooseMethod(t, 'full');
+      await tapKey(t, eraseCheck);
+      await t.tap(action);
+      await t.pumpAndSettle();
+      expect(client.probePaths, ['/dev/vda']);
+      expect(state.confirmedPlan, isNull);
+      // The list was read once more (one discovery read, not a loop).
+      expect(
+        runner.commandLog
+            .where((c) => c.command == 'lsblk' && c.args.length == 4)
+            .length,
+        2,
+      );
+      // Rebuilt from the list read again: the new size, the note, no tick.
+      expect(changedNote, findsOneWidget);
+      expect(find.text(state.t('summary_changed_note')), findsOneWidget);
+      expect(find.textContaining('/dev/vda (65.0 GiB)'), findsOneWidget);
+      expect(actionEnabled(t), isFalse);
+      await tapKey(t, eraseCheck);
+      expect(actionEnabled(t), isTrue);
+      await t.tap(action);
+      await t.pumpAndSettle();
+      expect(client.probePaths, ['/dev/vda', '/dev/vda']);
+      expect(state.confirmedPlan!.device.json, client.identity.json);
+      expect(state.currentStep, 2);
+    },
+  );
+
+  for (final gone in [true, false]) {
+    testWidgets(
+      'probe disagrees and the disk is ${gone ? 'gone' : 'still different'}: '
+      'no confirm, go back to the disk question',
+      (t) async {
+        final runner = FakeCommandRunner();
+        addListing(runner, [64 * gib]);
+        addListing(runner, gone ? const [] : [64 * gib]);
+        CommandRunner.setInstance(runner);
+        final client = MethodClient()
+          ..identity = DeviceIdentity(
+            path: '/dev/vda',
+            majorMinor: '252:0',
+            size: 65 * gib,
+            diskSequence: 11,
+          );
+        final state = await pumpDiskStep(
+          t,
+          helper: client,
+          disks: DiskService(commandRunner: runner),
+          size: const Size(1600, 1000),
+        );
+        await chooseMethod(t, 'full');
+        await tapKey(t, eraseCheck);
+        await t.tap(action);
+        await t.pumpAndSettle();
+        expect(find.text(state.t('summary_disk_gone_note')), findsOneWidget);
+        expect(actionEnabled(t), isFalse);
+        await tapKey(t, eraseCheck);
+        expect(actionEnabled(t), isFalse);
+        await t.tap(action, warnIfMissed: false);
+        await t.pumpAndSettle();
+        expect(client.probePaths, ['/dev/vda']);
+        expect(state.confirmedPlan, isNull);
+        expect(state.currentStep, 1);
+      },
+    );
+  }
 
   testWidgets('live disk -> red block, action disabled, no confirm*Plan', (
     t,

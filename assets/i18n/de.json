@@ -656,5 +656,6 @@
   "summary_erase_check": "Ich habe verstanden, dass alles auf dieser Festplatte gelöscht wird.",
   "summary_erase_check_manual": "Ich habe verstanden, dass alles auf den zu formatierenden Partitionen gelöscht wird.",
   "summary_nothing_written": "Bis du bestätigst, wird nichts auf die Festplatte geschrieben.",
-  "summary_changed_note": "Die Festplattendaten haben sich geändert. Sieh dir die Zusammenfassung noch einmal an."
+  "summary_changed_note": "Die Festplattendaten haben sich geändert. Sieh dir die Zusammenfassung noch einmal an.",
+  "summary_disk_gone_note": "Diese Festplatte hat sich geändert oder ist nicht mehr da. Geh zurück zur Festplattenfrage und wähl die Festplatte neu."
 }
