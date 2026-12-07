@@ -623,6 +623,7 @@
   "method_manual_sub": "EFI、/boot 和根分区由你自己选择",
   "free_q_title": "要安装到哪块可用空间？",
   "replace_q_title": "要替换掉哪个分区?",
+  "manual_q_title": "自己选择分区",
   "ring_hint_tap": "你也可以点击圆环上的分区来选择",
   "ring_center_erase": "全部将被清除",
   "legend_erase": "将被清除",

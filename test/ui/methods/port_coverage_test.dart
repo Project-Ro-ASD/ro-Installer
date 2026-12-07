@@ -6,8 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 /// with the same name under test/ui/methods, driven through the new
 /// questions, until the old page is deleted.
 ///
-/// Old test files whose twins are not written yet. Task 8 empties this.
-const pending = <String>{'manual_screen_test.dart'};
+/// Old test files whose twins are not written yet. Empty now: every old test has its twin.
+const pending = <String>{};
 
 /// Old tests that are only about the old page's own layout, with the reason.
 const exempt = <String, String>{};

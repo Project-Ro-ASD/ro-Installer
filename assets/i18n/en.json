@@ -623,6 +623,7 @@
   "method_manual_sub": "You choose EFI, /boot and the root yourself",
   "free_q_title": "Which free space should we use?",
   "replace_q_title": "Which partition should we install in place of?",
+  "manual_q_title": "Choose the partitions yourself",
   "ring_hint_tap": "You can also pick by tapping a partition on the ring",
   "ring_center_erase": "everything will be erased",
   "legend_erase": "Will be erased",

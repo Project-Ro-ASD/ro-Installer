@@ -623,6 +623,7 @@
   "method_manual_sub": "Tú eliges EFI, /boot y la raíz",
   "free_q_title": "¿En qué espacio libre instalamos?",
   "replace_q_title": "¿En lugar de qué partición instalamos?",
+  "manual_q_title": "Elige tú las particiones",
   "ring_hint_tap": "También puedes elegir tocando una partición del anillo",
   "ring_center_erase": "se borrará todo",
   "legend_erase": "Se borrará",

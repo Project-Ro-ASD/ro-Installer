@@ -9,6 +9,7 @@ import '../flow/approval_dialogs.dart';
 import '../flow/disk_flow_controller.dart';
 import '../format.dart';
 import '../methods/free_space_question.dart';
+import '../methods/manual_question.dart';
 import '../methods/method_question.dart';
 import '../methods/replace_question.dart';
 import '../methods/shrink_questions.dart';
@@ -220,6 +221,11 @@ class _DiskStepState extends State<DiskStep> {
         });
       case 'manual':
         _ask(DiskQuestion.manual);
+        // The question scans the disk as it opens; a failure stays on it.
+        final error = await _flow.manualFlow.scan();
+        if (mounted && error != null && _question == DiskQuestion.manual) {
+          setState(() => _error = error);
+        }
     }
   }
 
@@ -359,11 +365,15 @@ class _DiskStepState extends State<DiskStep> {
         onBack: _onBack,
         busy: _working,
       ),
-      _ => _PendingQuestion(
+      DiskQuestion.manual => ManualQuestionView(
         key: key,
+        flow: _flow,
         state: state,
         answers: _answers(),
+        onContinue: _flow.canContinue ? _confirm : null,
         onBack: _onBack,
+        busy: _working,
+        error: _error,
       ),
     };
     return AnimatedSwitcher(
@@ -377,36 +387,6 @@ class _DiskStepState extends State<DiskStep> {
       child: child,
     );
   }
-}
-
-/// The manual sub-question until its own view exists:
-/// the method's name over a bare ring, and the way back.
-class _PendingQuestion extends StatelessWidget {
-  const _PendingQuestion({
-    super.key,
-    required this.state,
-    required this.answers,
-    required this.onBack,
-  });
-
-  final InstallerState state;
-  final List<RehberAnswer> answers;
-  final VoidCallback? onBack;
-
-  @override
-  Widget build(BuildContext context) => RehberScaffold(
-    answers: answers,
-    title: state.t('method_name_${state.partitionMethod}'),
-    body: const SizedBox.shrink(),
-    ring: const RoRing(
-      diameter: 420,
-      segments: [RingSegment(1, RoColors.surface)],
-    ),
-    backLabel: state.t('rehber_back'),
-    onBack: onBack,
-    primaryLabel: state.t('rehber_continue'),
-    onPrimary: null,
-  );
 }
 
 class _DiskQuestionView extends StatelessWidget {

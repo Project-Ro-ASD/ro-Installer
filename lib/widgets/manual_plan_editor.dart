@@ -4,6 +4,8 @@ import '../models/manual_installation_plan.dart';
 import '../state/installer_state.dart';
 import '../ui/flow/disk_flow_controller.dart';
 import '../ui/flow/manual_flow.dart';
+import '../ui/rehber/rehber_scaffold.dart';
+import '../ui/tokens.dart';
 import 'nebula_ui.dart';
 
 /// What a manual plan does to existing partitions, as text keys.
@@ -24,6 +26,7 @@ class ManualPlanEditor extends StatefulWidget {
     required this.flow,
     this.enabled = true,
     this.showGuide = true,
+    this.showWarnings = true,
   });
 
   /// Owns the scan and the role targets (its `manualFlow`).
@@ -33,6 +36,10 @@ class ManualPlanEditor extends StatefulWidget {
   /// The guide and the scan button; the Rehber question scans on entry and
   /// shows the guide under the ring.
   final bool showGuide;
+
+  /// The plan's warnings (or "invalid") under the roles; the Rehber question
+  /// shows them under its ring instead.
+  final bool showWarnings;
   @override
   State<ManualPlanEditor> createState() => _ManualPlanEditorState();
 }
@@ -98,77 +105,157 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
     }
   }
 
+  /// The two number fields of a role placed in a gap.
+  List<Widget> _fields(
+    String role, {
+    required double width,
+    bool dense = false,
+  }) {
+    return [
+      for (final entry in {
+        'start': _start[role]!,
+        'size': _size[role]!,
+      }.entries)
+        SizedBox(
+          width: width,
+          child: TextField(
+            key: ValueKey('manual-$role-${entry.key}'),
+            enabled: widget.enabled,
+            controller: entry.value,
+            keyboardType: TextInputType.number,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(10),
+            ],
+            decoration: InputDecoration(
+              labelText: state.t('manual_${entry.key}'),
+              isDense: dense,
+            ),
+            onChanged: (text) => _manual.type(role, entry.key, text),
+          ),
+        ),
+    ];
+  }
+
+  Widget _dropdown(
+    String role,
+    Map<String, ({String text, bool usable})> options, {
+    required bool rehber,
+  }) {
+    final dropdown = DropdownButton<String>(
+      key: ValueKey('manual-$role'),
+      isExpanded: true,
+      itemHeight: null, // Wrap: the end of the line says why not.
+      value: _manual.selected(role),
+      hint: Text(state.t('manual_choose_target')),
+      underline: rehber ? const SizedBox.shrink() : null,
+      dropdownColor: rehber ? RoColors.surface : null,
+      borderRadius: rehber ? BorderRadius.circular(12) : null,
+      items: options.entries
+          .map(
+            (entry) => DropdownMenuItem(
+              value: entry.key,
+              enabled: entry.value.usable,
+              child: Text(
+                entry.value.text,
+                style: entry.value.usable
+                    ? null
+                    : TextStyle(color: Theme.of(context).disabledColor),
+              ),
+            ),
+          )
+          .toList(),
+      onChanged: !widget.enabled
+          ? null
+          : (value) => _manual.choose(role, value),
+    );
+    if (!rehber) return dropdown;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: RoColors.surface,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: dropdown,
+      ),
+    );
+  }
+
   Widget _role(String role) {
     final options = _manual.options(role);
+    final density = context.dependOnInheritedWidgetOfExactType<RehberDensity>();
+    final rehber = density != null;
+    final compact = density?.compact ?? false;
+    final inGap = _manual.selected(role)?.startsWith('gap:') == true;
+    final heading = switch (role) {
+      'esp' => 'EFI · /boot/efi · FAT32',
+      'boot' => 'Boot · /boot · ext4',
+      _ => 'Root · / · Btrfs',
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SizedBox(height: 12),
-        Text(switch (role) {
-          'esp' => 'EFI · /boot/efi · FAT32',
-          'boot' => 'Boot · /boot · ext4',
-          _ => 'Root · / · Btrfs',
-        }),
+        SizedBox(height: rehber ? (compact ? 8 : 14) : 12),
+        Text(
+          heading,
+          style: rehber
+              ? const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: RoColors.text,
+                )
+              : null,
+        ),
+        if (rehber) SizedBox(height: compact ? 4 : 6),
         // Without candidates a dropdown cannot open; say what to do instead.
         if (options.values.every((option) => !option.usable))
           Text(state.t('manual_no_target'), key: ValueKey('manual-$role-none')),
         if (role == 'esp' && _manual.unreadEsp != null)
           Text(_manual.unreadEsp!, key: const ValueKey('manual-esp-unread')),
-        if (options.isNotEmpty)
-          DropdownButton<String>(
-            key: ValueKey('manual-$role'),
-            isExpanded: true,
-            itemHeight: null, // Wrap: the end of the line says why not.
-            value: _manual.selected(role),
-            hint: Text(state.t('manual_choose_target')),
-            items: options.entries
-                .map(
-                  (entry) => DropdownMenuItem(
-                    value: entry.key,
-                    enabled: entry.value.usable,
-                    child: Text(
-                      entry.value.text,
-                      style: entry.value.usable
-                          ? null
-                          : TextStyle(color: Theme.of(context).disabledColor),
-                    ),
+        if (options.isNotEmpty && rehber && inGap)
+          // The gap's range sits beside the dropdown while the room allows.
+          LayoutBuilder(
+            builder: (context, c) {
+              final dropdown = _dropdown(role, options, rehber: true);
+              if (c.maxWidth >= 480) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(child: dropdown),
+                    for (final field in _fields(role, width: 140, dense: true))
+                      Padding(
+                        padding: const EdgeInsetsDirectional.only(start: 8),
+                        child: field,
+                      ),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  dropdown,
+                  SizedBox(height: compact ? 6 : 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: _fields(role, width: 140, dense: true),
                   ),
-                )
-                .toList(),
-            onChanged: !widget.enabled
-                ? null
-                : (value) => _manual.choose(role, value),
-          ),
-        if (_manual.selected(role)?.startsWith('gap:') == true) ...[
-          // Room for the floating field labels below the dropdown's line.
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 12,
-            runSpacing: 8,
-            children: [
-              for (final entry in {
-                'start': _start[role]!,
-                'size': _size[role]!,
-              }.entries)
-                SizedBox(
-                  width: 155,
-                  child: TextField(
-                    key: ValueKey('manual-$role-${entry.key}'),
-                    enabled: widget.enabled,
-                    controller: entry.value,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [
-                      FilteringTextInputFormatter.digitsOnly,
-                      LengthLimitingTextInputFormatter(10),
-                    ],
-                    decoration: InputDecoration(
-                      labelText: state.t('manual_${entry.key}'),
-                    ),
-                    onChanged: (text) => _manual.type(role, entry.key, text),
-                  ),
-                ),
-            ],
-          ),
+                ],
+              );
+            },
+          )
+        else ...[
+          if (options.isNotEmpty) _dropdown(role, options, rehber: rehber),
+          if (inGap) ...[
+            // Room for the floating field labels below the dropdown's line.
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              children: _fields(role, width: 155),
+            ),
+          ],
         ],
         if (role == 'esp' &&
             _manual.selected(role)?.startsWith('existing:') == true)
@@ -176,6 +263,7 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
             type: MaterialType.transparency,
             child: CheckboxListTile(
               contentPadding: EdgeInsets.zero,
+              dense: rehber,
               value: _manual.formatEsp,
               title: Text(state.t('manual_format_esp')),
               onChanged: !widget.enabled
@@ -219,13 +307,15 @@ class _ManualPlanEditorState extends State<ManualPlanEditor> {
         if (manual.snapshot != null) ...[
           for (final role in ManualFlow.roles) _role(role),
           const SizedBox(height: 8),
-          if (!manual.invalid && state.selectedManualPlan != null)
+          if (widget.showWarnings &&
+              !manual.invalid &&
+              state.selectedManualPlan != null)
             Text(
               manualPlanWarnings(
                 state.selectedManualPlan!,
               ).map(state.t).join('\n'),
             ),
-          if (manual.invalid)
+          if (widget.showWarnings && manual.invalid)
             Text(
               state.t('manual_invalid'),
               style: TextStyle(color: Theme.of(context).colorScheme.error),

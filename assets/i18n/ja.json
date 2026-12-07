@@ -623,6 +623,7 @@
   "method_manual_sub": "EFI、/boot、ルートを自分で選びます",
   "free_q_title": "どの空き領域にインストールしますか？",
   "replace_q_title": "どのパーティションの代わりにインストールする?",
+  "manual_q_title": "パーティションを自分で選ぶ",
   "ring_hint_tap": "リング上のパーティションをクリックして選ぶこともできるよ",
   "ring_center_erase": "すべて消去されます",
   "legend_erase": "消去される",
