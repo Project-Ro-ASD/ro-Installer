@@ -195,27 +195,13 @@ class _DiskSelectionScreenState extends State<DiskSelectionScreen> {
               : state.partitionMethod == 'replace'
               ? ReplacePartitionPicker(
                   key: ValueKey('replace:${state.selectedDisk}'),
-                  state: state,
-                  helper:
-                      widget.helperClient ?? HelperClient(protocolVersion: 2),
-                  systemsFingerprint: flow.systemsLoading
-                      ? null
-                      : flow.systems?.fingerprint,
-                  selection: flow.replace,
-                  onSelection: (value) => flow.replace = value,
+                  flow: flow,
                   enabled: !flow.isConfirming,
                 )
               : state.partitionMethod == 'shrink'
               ? ShrinkPartitionPicker(
                   key: ValueKey('shrink:${state.selectedDisk}'),
-                  state: state,
-                  helper:
-                      widget.helperClient ?? HelperClient(protocolVersion: 2),
-                  systemsFingerprint: flow.systemsLoading
-                      ? null
-                      : flow.systems?.fingerprint,
-                  selection: flow.shrink,
-                  onSelection: (value) => flow.shrink = value,
+                  flow: flow,
                   enabled: !flow.isConfirming,
                 )
               : null,

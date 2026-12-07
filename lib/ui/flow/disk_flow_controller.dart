@@ -13,6 +13,8 @@ import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
 import '../disk/disk_layout.dart';
 import 'approval.dart';
+import 'replace_flow.dart';
+import 'shrink_flow.dart';
 
 /// Helper answers that mean "not now" rather than "not possible": a layout
 /// that failed with one of these is not remembered as unavailable for good.
@@ -25,6 +27,12 @@ const _transientCodes = {
   'AUTH_CANCELLED',
 };
 
+/// A question's flow that belongs to one partition method on one disk.
+abstract interface class MethodFlow {
+  /// Forgets what was read and drops any answer still in flight.
+  void reset();
+}
+
 /// The disk step's flow without any widgets: discovery, the systems scan the
 /// user confirms, the free-space scan and the method selections.
 ///
@@ -36,9 +44,40 @@ class DiskFlowController extends ChangeNotifier {
     HelperClient? helperClient,
     DiskService? diskService,
   }) : _helperClient = helperClient,
-       _diskService = diskService;
+       _diskService = diskService {
+    shrinkFlow = ShrinkFlow(this);
+    replaceFlow = ReplaceFlow(this);
+    _flowMethod = state.partitionMethod;
+    _flowDisk = state.selectedDisk;
+    state.addListener(_onState);
+  }
 
   final InstallerState state;
+
+  /// The shrink partition question: its scan, pick, size and plan.
+  late final ShrinkFlow shrinkFlow;
+
+  /// The replace partition question: its scan and the validated choice.
+  late final ReplaceFlow replaceFlow;
+
+  /// Flows whose answers belong to one method on one disk. The old pickers
+  /// were keyed by disk and disposed when the method changed; these are
+  /// reset instead, which drops what they read and any answer in flight.
+  List<MethodFlow> get _methodFlows => [shrinkFlow, replaceFlow];
+  late String _flowMethod, _flowDisk;
+
+  void _onState() {
+    if (state.partitionMethod == _flowMethod &&
+        state.selectedDisk == _flowDisk) {
+      return;
+    }
+    _flowMethod = state.partitionMethod;
+    _flowDisk = state.selectedDisk;
+    for (final flow in _methodFlows) {
+      flow.reset();
+    }
+  }
+
   final HelperClient? _helperClient;
   final DiskService? _diskService;
 
@@ -64,6 +103,10 @@ class DiskFlowController extends ChangeNotifier {
   DetectedSystems? get systems => _systems;
   bool _systemsLoading = false;
   bool get systemsLoading => _systemsLoading;
+
+  /// The scan the user sees; null while it is not available.
+  String? get systemsFingerprint =>
+      systemsLoading ? null : systems?.fingerprint;
   bool _systemsFailed = false;
   bool get systemsFailed => _systemsFailed;
   int _systemsToken = 0;
@@ -81,14 +124,14 @@ class DiskFlowController extends ChangeNotifier {
   ReplaceSelection? get replace => _replace;
   set replace(ReplaceSelection? value) {
     _replace = value;
-    _changed();
+    changed();
   }
 
   ShrinkSelection? _shrink;
   ShrinkSelection? get shrink => _shrink;
   set shrink(ShrinkSelection? value) {
     _shrink = value;
-    _changed();
+    changed();
   }
 
   bool _isConfirming = false;
@@ -96,16 +139,19 @@ class DiskFlowController extends ChangeNotifier {
   @protected
   set isConfirming(bool value) {
     _isConfirming = value;
-    _changed();
+    changed();
   }
 
-  void _changed() {
+  /// Tells listeners something changed, unless disposed. Internal: for the
+  /// method flows of this controller.
+  void changed() {
     if (!_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    state.removeListener(_onState);
     super.dispose();
   }
 
@@ -116,8 +162,9 @@ class DiskFlowController extends ChangeNotifier {
 
   /// Runs a read-only helper call, asking again while the helper answers
   /// BUSY: its lock is non-blocking, so two privileged calls that overlap
-  /// (ours or another process's) fail instead of waiting.
-  Future<T> _read<T>(Future<T> Function() call) async {
+  /// (ours or another process's) fail instead of waiting. Internal: for the
+  /// method flows of this controller.
+  Future<T> read<T>(Future<T> Function() call) async {
     for (var attempt = 0; ; attempt++) {
       try {
         return await call();
@@ -136,7 +183,7 @@ class DiskFlowController extends ChangeNotifier {
     _deferredLayouts.clear();
     _layoutGeneration++;
     _isLoading = true;
-    _changed();
+    changed();
     final result = await (_diskService ?? DiskService.instance).discoverDisks();
     final diskList = result.disks;
     if (_disposed) return;
@@ -155,7 +202,7 @@ class DiskFlowController extends ChangeNotifier {
     // Said before listeners run, so a layout asked for now waits for the scan
     // instead of racing it for the helper's lock.
     if (probe) _systemsLoading = true;
-    _changed();
+    changed();
     if (probe) {
       await probeSystems();
     }
@@ -183,7 +230,7 @@ class DiskFlowController extends ChangeNotifier {
     _transientLayouts.remove(disk);
     final generation = _layoutGeneration;
     _layouts[disk] = const DiskLayoutEntry(LayoutStatus.loading);
-    _changed();
+    changed();
     if (_systemsLoading) {
       if (!_deferredLayouts.contains(disk)) _deferredLayouts.add(disk);
       return;
@@ -195,7 +242,7 @@ class DiskFlowController extends ChangeNotifier {
     DiskLayoutEntry entry;
     var transient = false;
     try {
-      final snapshot = await _read(() => helperV2.probeFreeSpace(disk));
+      final snapshot = await read(() => helperV2.probeFreeSpace(disk));
       entry = DiskLayoutEntry(
         LayoutStatus.ready,
         DiskLayout.fromSnapshot(snapshot),
@@ -209,7 +256,7 @@ class DiskFlowController extends ChangeNotifier {
     if (_disposed || generation != _layoutGeneration) return;
     _layouts[disk] = entry;
     if (transient) _transientLayouts.add(disk);
-    _changed();
+    changed();
   }
 
   /// Reads the layouts asked for during the systems scan, one at a time and
@@ -247,11 +294,11 @@ class DiskFlowController extends ChangeNotifier {
     _systems = null;
     _systemsFailed = false;
     _systemsLoading = true;
-    _changed();
+    changed();
     DetectedSystems? scan;
     var failed = false;
     try {
-      scan = await _read(helperV2.probeSystems);
+      scan = await read(helperV2.probeSystems);
     } on HelperException {
       failed = true;
     }
@@ -259,7 +306,7 @@ class DiskFlowController extends ChangeNotifier {
     _systems = scan;
     _systemsFailed = failed;
     _systemsLoading = false;
-    _changed();
+    changed();
     if (_deferredLayouts.isNotEmpty) unawaited(_loadDeferredLayouts());
   }
 
@@ -277,9 +324,9 @@ class DiskFlowController extends ChangeNotifier {
     _freePlans = [];
     _freeLimit = false;
     _freeRevision = null;
-    _changed();
+    changed();
     try {
-      final snapshot = await _read(() => helperV2.probeFreeSpace(path));
+      final snapshot = await read(() => helperV2.probeFreeSpace(path));
       if (_disposed ||
           state.diskSelectionRevision != revision ||
           state.selectedDisk != path ||
@@ -307,7 +354,7 @@ class DiskFlowController extends ChangeNotifier {
     } finally {
       if (!_disposed) {
         _scanningFree = false;
-        _changed();
+        changed();
       }
     }
   }
@@ -315,7 +362,7 @@ class DiskFlowController extends ChangeNotifier {
   bool selectFreePlan(FreeSpaceInstallationPlan plan) {
     if (_isConfirming || !state.selectFreeSpacePlan(plan)) return false;
     _freeRevision = state.diskSelectionRevision;
-    _changed();
+    changed();
     return true;
   }
 
