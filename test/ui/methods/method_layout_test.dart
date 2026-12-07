@@ -106,13 +106,8 @@ void main() {
           final rect = tester.getRect(text);
           expect(view.expandToInclude(rect), view);
           expect(rect.height, greaterThanOrEqualTo(13));
-          // No ancestor scales the text down: its transform to the screen
-          // is a plain translation.
-          final scale = tester
-              .renderObject(text)
-              .getTransformTo(null)
-              .getMaxScaleOnAxis();
-          expect(scale, closeTo(1.0, 1e-6));
+          // No ancestor scales the text down (x and y axes measured).
+          expectNaturalSize(tester, text, 'systems text');
         }
         expect(tester.takeException(), isNull);
       }, skip: !realFontsInstalled);

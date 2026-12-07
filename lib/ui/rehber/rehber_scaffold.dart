@@ -222,18 +222,29 @@ class RehberScaffold extends StatelessWidget {
     );
 
     return FocusTraversalGroup(
-      policy: WidgetOrderTraversalPolicy(),
+      // Explicit order: the left region is built inside a LayoutBuilder, i.e.
+      // after the action bar, so plain widget order would put the action
+      // bar first.
+      policy: OrderedTraversalPolicy(secondary: WidgetOrderTraversalPolicy()),
       child: CallbackShortcuts(
         bindings: {
           if (canPrimary) ...{
-            const SingleActivator(LogicalKeyboardKey.enter): onPrimary,
-            const SingleActivator(LogicalKeyboardKey.numpadEnter): onPrimary,
+            // Key-down only: holding Enter must not repeat the action.
+            const SingleActivator(
+              LogicalKeyboardKey.enter,
+              includeRepeats: false,
+            ): onPrimary,
+            const SingleActivator(
+              LogicalKeyboardKey.numpadEnter,
+              includeRepeats: false,
+            ): onPrimary,
           },
           const SingleActivator(LogicalKeyboardKey.escape): ?onBack,
         },
-        child: Focus(
+        // A scope, not a plain Focus: Tab from a plain ancestor node jumps
+        // past the answer rows; from a scope it starts at the first control.
+        child: FocusScope(
           autofocus: true,
-          skipTraversal: true,
           child: Column(
             children: [
               Expanded(
@@ -246,9 +257,12 @@ class RehberScaffold extends StatelessWidget {
                           final compact = c.maxHeight < compactBelow;
                           return RehberDensity(
                             compact: compact,
-                            child: KeyedSubtree(
-                              key: const ValueKey('rehber-left'),
-                              child: leftOf(compact),
+                            child: FocusTraversalOrder(
+                              order: const NumericFocusOrder(0),
+                              child: KeyedSubtree(
+                                key: const ValueKey('rehber-left'),
+                                child: leftOf(compact),
+                              ),
                             ),
                           );
                         },
@@ -256,15 +270,21 @@ class RehberScaffold extends StatelessWidget {
                     ),
                     Expanded(
                       flex: 6,
-                      child: KeyedSubtree(
-                        key: const ValueKey('rehber-ring'),
-                        child: right,
+                      child: FocusTraversalOrder(
+                        order: const NumericFocusOrder(1),
+                        child: KeyedSubtree(
+                          key: const ValueKey('rehber-ring'),
+                          child: right,
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
-              actionBar,
+              FocusTraversalOrder(
+                order: const NumericFocusOrder(2),
+                child: actionBar,
+              ),
             ],
           ),
         ),
@@ -273,12 +293,20 @@ class RehberScaffold extends StatelessWidget {
   }
 }
 
-class _AnswerRow extends StatelessWidget {
+class _AnswerRow extends StatefulWidget {
   const _AnswerRow({super.key, required this.answer});
   final RehberAnswer answer;
 
   @override
+  State<_AnswerRow> createState() => _AnswerRowState();
+}
+
+class _AnswerRowState extends State<_AnswerRow> {
+  bool _focused = false;
+
+  @override
   Widget build(BuildContext context) {
+    final answer = widget.answer;
     final onTap = answer.onTap;
     final row = Row(
       mainAxisSize: MainAxisSize.min,
@@ -312,18 +340,41 @@ class _AnswerRow extends StatelessWidget {
       child: row,
     );
     if (onTap == null) return aligned;
+    final ringed = DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(6),
+        border: _focused ? Border.all(color: RoColors.accent2, width: 2) : null,
+      ),
+      child: aligned,
+    );
     return Semantics(
       button: true,
       container: true,
       label: '${answer.label}: ${answer.value}',
       onTap: onTap,
       child: ExcludeSemantics(
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onTap,
-            child: aligned,
+        child: Focus(
+          onFocusChange: (f) => setState(() => _focused = f),
+          onKeyEvent: (_, event) {
+            // Enter and Space jump back (key-down only); Enter must not
+            // reach the scaffold's primary action.
+            if (event is KeyDownEvent &&
+                (event.logicalKey == LogicalKeyboardKey.enter ||
+                    event.logicalKey == LogicalKeyboardKey.numpadEnter ||
+                    event.logicalKey == LogicalKeyboardKey.space)) {
+              onTap();
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onTap,
+              child: ringed,
+            ),
           ),
         ),
       ),

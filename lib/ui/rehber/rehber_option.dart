@@ -275,10 +275,15 @@ class _RehberSwitchRowState extends State<RehberSwitchRow> {
       decoration: BoxDecoration(
         color: on ? RoColors.accent : const Color(0xFF2A2935),
         borderRadius: BorderRadius.circular(11),
-        border: _focused
-            ? Border.all(color: RoColors.accentSoft, width: 1.5)
-            : null,
       ),
+      // The focus ring is drawn over the track: a border in `decoration`
+      // would shrink the content box and nudge the thumb.
+      foregroundDecoration: _focused
+          ? BoxDecoration(
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: RoColors.accentSoft, width: 1.5),
+            )
+          : null,
       child: Stack(
         clipBehavior: Clip.none,
         children: [

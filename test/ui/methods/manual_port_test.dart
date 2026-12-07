@@ -1174,11 +1174,7 @@ void main() {
             final rect = tester.getRect(text);
             expect(view.expandToInclude(rect), view, reason: key);
             expect(rect.height, greaterThanOrEqualTo(13));
-            final scale = tester
-                .renderObject(text)
-                .getTransformTo(null)
-                .getMaxScaleOnAxis();
-            expect(scale, closeTo(1.0, 1e-6), reason: key);
+            expectNaturalSize(tester, text, key);
           }
           // The invalid message is natural size as well.
           final input = find.byKey(const ValueKey('manual-boot-size'));
@@ -1187,13 +1183,7 @@ void main() {
             await tester.pumpAndSettle();
             final invalid = find.text(state.t('manual_invalid'));
             expect(invalid, findsOneWidget);
-            expect(
-              tester
-                  .renderObject(invalid)
-                  .getTransformTo(null)
-                  .getMaxScaleOnAxis(),
-              closeTo(1.0, 1e-6),
-            );
+            expectNaturalSize(tester, invalid, 'manual_invalid');
             expect(view.expandToInclude(tester.getRect(invalid)), view);
           }
           expect(tester.takeException(), isNull);
