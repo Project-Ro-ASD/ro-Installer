@@ -15,6 +15,7 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/flow/install_run_controller.dart';
+import 'package:ro_installer/ui/install/install_lines.dart';
 
 import '../services/helper_client_test.dart' as f;
 import '../services/helper_v2_test.dart' as v2;
@@ -427,6 +428,54 @@ void main() {
     expect(c.terminal, InstallationTerminalState.running);
     expect(exports, isEmpty, reason: 'old screen returned before export');
     expect(tester.takeException(), isNull);
+    state.dispose();
+  });
+
+  testWidgets('records stage and copy events', (tester) async {
+    final state = confirmed('full');
+    final process = f.FakeHelperProcess(
+      f.messages([
+        {
+          'protocolVersion': 2,
+          'type': 'progress',
+          'stage': 1,
+          'progress': 0.1,
+          'messageKey': 'install_stage_disk_preparation',
+        },
+        {
+          'protocolVersion': 2,
+          'type': 'progress',
+          'stage': 5,
+          'progress': 0.5,
+          'messageKey': 'install_stage_file_copy',
+        },
+        const CopyProgress(
+          phase: 'main',
+          bytesProcessed: 1000,
+        ).toJson(version: 2),
+        const CopyProgress(
+          phase: 'main',
+          bytesProcessed: 2000,
+        ).toJson(version: 2),
+        v2.terminal(),
+      ]),
+    );
+    final c = controller(state, process: process);
+    expect(c.events, isEmpty);
+    unawaited(c.start());
+    await finish(tester, c);
+    expect(c.terminal, InstallationTerminalState.succeeded);
+    final events = c.events;
+    expect(events[0], isA<StageStarted>().having((e) => e.stage, 's', 1));
+    expect(events[1], isA<StageDone>().having((e) => e.stage, 's', 1));
+    expect(events[2], isA<StageStarted>().having((e) => e.stage, 's', 5));
+    // A run of copy measurements keeps the latest one.
+    expect(events, hasLength(4));
+    expect(
+      events[3],
+      isA<Copy>().having((e) => e.progress.bytesProcessed, 'bytes', 2000),
+    );
+    c.dispose();
     state.dispose();
   });
 }

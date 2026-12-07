@@ -50,6 +50,16 @@ void main() {
     'shrink_install',
     'manual_esp_warning',
     'manual_root_warning',
+    // The install screen (Phase 4).
+    'install_step_title',
+    'install_do_not_power_off',
+    'install_success_title',
+    'install_failed_title',
+    'install_failed_at',
+    'install_failed_hint',
+    'install_untouched',
+    'install_copy_all',
+    'install_restart',
   ];
   final formalMarkers = <String, RegExp>{
     'tr': RegExp(r'(nız|niz|nuz|nüz|sunuz|siniz|sünüz|sınız)\b|\bsizin\b'),

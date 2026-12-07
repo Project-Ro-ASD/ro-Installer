@@ -11,6 +11,7 @@ import '../../services/helper_protocol.dart';
 import '../../services/install_log_export_service.dart';
 import '../../services/session_report.dart';
 import '../../state/installer_state.dart';
+import '../install/install_lines.dart';
 
 enum InstallationTerminalState { running, succeeded, failed }
 
@@ -56,6 +57,11 @@ class InstallRunController extends ChangeNotifier {
 
   final List<String> _statusHistory = [];
   final List<String> _technicalLogs = [];
+  final List<InstallEvent> _events = [];
+
+  /// What the helper reported, for the screen's short activity list: stage
+  /// changes and (the latest of a run of) copy measurements.
+  List<InstallEvent> get events => UnmodifiableListView(_events);
 
   double get progress => _progress;
 
@@ -127,7 +133,6 @@ class InstallRunController extends ChangeNotifier {
     if (_disposed) return;
     _statusKey = key;
     _statusText = state.t(key);
-    notifyListeners();
     _pushStatus(_statusText);
   }
 
@@ -174,6 +179,10 @@ class InstallRunController extends ChangeNotifier {
         }
         _progress = progress;
         final stage = helperStageKeys.indexOf(messageKey);
+        if (stage >= 0 && stage != _stage) {
+          if (_stage > 0) _events.add(StageDone(_stage));
+          _events.add(StageStarted(stage));
+        }
         if (stage >= 0) _stage = stage;
         _statusKey = messageKey;
         _statusText = status;
@@ -241,6 +250,8 @@ class InstallRunController extends ChangeNotifier {
         if (_disposed || _isFinished) return;
         _copyExpiry?.cancel();
         _copyProgress = value;
+        if (_events.isNotEmpty && _events.last is Copy) _events.removeLast();
+        _events.add(Copy(value));
         notifyListeners();
         _copyExpiry = Timer(const Duration(seconds: 3), () {
           if (!_disposed) {
