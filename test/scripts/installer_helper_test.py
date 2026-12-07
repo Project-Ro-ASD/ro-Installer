@@ -758,10 +758,12 @@ class LauncherSessionTests(unittest.TestCase):
         main = (ROOT / "lib/main.dart").read_text()
         runner = (ROOT / "lib/services/command_runner.dart").read_text()
         installing = (ROOT / "lib/screens/installing_screen.dart").read_text()
+        # The GUI install run moved out of the screen into its controller.
+        run = (ROOT / "lib/ui/flow/install_run_controller.dart").read_text()
         self.assertNotIn("RO_INSTALLER_COMMAND_SUDO", main + runner)
         self.assertNotIn("pkexec", main)
-        self.assertNotIn("InstallService.instance.runInstall", installing)
-        self.assertIn("client.installWithReport", installing)
+        self.assertNotIn("InstallService.instance.runInstall", installing + run)
+        self.assertIn("client.installWithReport", run)
 
 
 class PackagingTests(unittest.TestCase):
