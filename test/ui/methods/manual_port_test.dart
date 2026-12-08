@@ -862,6 +862,33 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(state.t('manual_guide_title')), findsNothing);
   });
+  test('no signature is never called empty, unconfirmed never damaged', () {
+    const words = {
+      'en': (['empty', 'blank'], ['damaged', 'spans']),
+      'tr': (['boş'], ['hasarlı', 'yayılmış']),
+      'de': (['leer'], ['beschädigt']),
+    };
+    for (final MapEntry(key: code, value: (empty, damaged)) in words.entries) {
+      for (final word in empty) {
+        expect(
+          catalog.translate(code, 'manual_fs_none'),
+          isNot(contains(word)),
+        );
+      }
+      for (final word in damaged) {
+        expect(
+          catalog.translate(code, 'manual_fs_btrfs'),
+          isNot(contains(word)),
+        );
+      }
+    }
+    for (final locale in catalog.locales) {
+      expect(
+        catalog.translate(locale.code, 'manual_fs_btrfs'),
+        contains('Btrfs'),
+      );
+    }
+  });
   test('the guidance states the limits the planner enforces', () {
     const mib = 1048576;
     final limits = {

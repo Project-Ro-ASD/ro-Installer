@@ -80,3 +80,7 @@ shrink_screen_test.dart	two ESPs make the whole option unavailable with its text
 shrink_screen_test.dart	a refused validation leaves nothing selected
 shrink_screen_test.dart	a systems rescan drops the plan and the tick
 shrink_screen_test.dart	leaving the method and coming back leaves next disabled
+manual_screen_test.dart	no signature is never called empty, unconfirmed never damaged
+manual_screen_test.dart	the guidance states the limits the planner enforces
+manual_screen_test.dart	manual approval is immutable across language changes and blocked while installing
+detected_systems_test.dart	manual ESP refusals map to their own texts

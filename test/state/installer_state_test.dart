@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/helper_client.dart';
@@ -9,6 +12,8 @@ import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/theme/app_theme.dart';
@@ -160,6 +165,39 @@ void main() {
       expect(runner.wasCommandCalled('nmcli'), isFalse);
     });
 
+  test(
+    'manual approval is immutable across language changes and blocked while installing',
+    () {
+      final state = InstallerState(translations: _catalog())
+        ..selectedDisk = '/dev/vda'
+        ..partitionMethod = 'manual';
+      final plan = ManualInstallationPlan.build(
+        snapshot: _existingSnapshot(),
+        esp: const ManualPartitionChoice.existing(
+          number: 1,
+          formatOnInstall: false,
+        ),
+        boot: const ManualPartitionChoice.existing(
+          number: 8,
+          formatOnInstall: true,
+        ),
+        root: const ManualPartitionChoice.existing(
+          number: 2,
+          formatOnInstall: true,
+        ),
+      );
+      expect(state.selectManualPlan(plan), true);
+      final revision = state.diskSelectionRevision;
+      state.updateLanguage('tr');
+      expect(state.confirmManualPlan(plan, revision), true);
+      state.beginInstallation();
+      expect(state.selectManualPlan(plan), false);
+      state.updatePartitionMethod('full');
+      expect(state.confirmedManualPlan, same(plan));
+      expect(state.partitionMethod, 'manual');
+    },
+  );
+
     test('navigation follows the shortened wizard and stops at Install', () {
       for (final step in expectedSteps) {
         expect(state.steps[state.currentStep], step);
@@ -277,3 +315,8 @@ class _NoSystemsClient extends HelperClient {
     'systemsFingerprint': 'ab' * 32,
   });
 }
+
+GptDiskSnapshot _existingSnapshot() => GptDiskSnapshot.fromJson(
+  (jsonDecode(File('test/fixtures/manual_ownership_v1.json').readAsStringSync())
+      as List)[0]['snapshot'],
+);
