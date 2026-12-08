@@ -12,7 +12,12 @@ that holds the disk's current GPT metadata (a new table: an empty image), in a p
 the helper's run directory, never on a device; the proof there must show the state after step k. Only
 then is the same script written to the disk (a new table first zeroes the disk's first and last MiB and
 wipes its signatures), the kernel re-reads the table and the proof on the disk must show the state after
-step k. Answer: {"step": k, "state": "after"}; {"step": k, "refusal": "unchanged"} when it stopped before
+step k. The disk writes (zeroing, wipefs, sfdisk) all go through one descriptor opened O_EXCL and checked
+(identity, size, disk sequence) before and after them; the tools reach it as /proc/self/fd/N (pass_fds),
+never by the /dev name, and they are never killed (the session runs --table as a protected write, like the
+resize CLIs). wipefs gets --force because our own exclusive hold would make its exclusive open fail; sfdisk
+(libfdisk) falls back to a shared open when its exclusive one is busy. partprobe and udevadm run after the
+descriptor is closed, by name (they only make the kernel re-read; they write nothing to the disk). Answer: {"step": k, "state": "after"}; {"step": k, "refusal": "unchanged"} when it stopped before
 its first write; exit 2 without an answer when the disk may have changed.
 
 --node <k>: for a file-system step (shrink, grow, format) only: the disk is in the state before step k
@@ -34,6 +39,7 @@ it before anything is created through it). A missing component is created 0755 (
 an existing last component must be an empty directory (a mount would hide its data). Answer:
 {"created": bool}; exit 2 without an answer on any refusal.
 """
+import contextlib
 import importlib.util
 import json
 import os
@@ -55,8 +61,8 @@ RUN_DIRECTORY = '/run/ro-installer'
 INPUT_LIMIT = gpt.V2_MAX_BACKEND_BYTES
 APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps'}
 TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
-SFDISK_TIMEOUT = 60
-WIPEFS_TIMEOUT = 60
+SFDISK_TIMEOUT = 60          # the dry run on the image only
+WRITE_TIMEOUT = None         # sfdisk / wipefs on the disk: never killed half way
 RESCAN_TIMEOUT = 30
 PROOF_ATTEMPTS = 10
 PROOF_PAUSE = 0.5
@@ -151,21 +157,29 @@ class Device:
         finally:
             os.close(fd)
 
-    def zero_ends(self, span):
+    @contextlib.contextmanager
+    def exclusive(self):
+        """The disk read-write and exclusive (nothing mounts or claims it while held), its identity checked on
+        the descriptor before and after the body. Tools reach it as /proc/self/fd/N."""
         fd = self._open(os.O_RDWR)
         try:
-            for offset in (0, self.device['size'] - span):
-                if os.pwrite(fd, bytes(span), offset) != span:
-                    raise OSError('Short zero write')
-            os.fsync(fd)
+            yield fd
+            gpt.fd_geometry(fd, self.device)
         finally:
             os.close(fd)
 
+    def zero_ends(self, fd, span):
+        for offset in (0, self.device['size'] - span):
+            if os.pwrite(fd, bytes(span), offset) != span:
+                raise OSError('Short zero write')
+        os.fsync(fd)
 
-def run(argv, stdin=None, timeout=SFDISK_TIMEOUT):
-    """One fixed tool; its output goes to stderr (the answer is ours alone). Exit status, -1 on a timeout."""
+
+def run(argv, stdin=None, timeout=SFDISK_TIMEOUT, pass_fds=()):
+    """One fixed tool; its output goes to stderr (the answer is ours alone). Exit status, -1 on a timeout;
+    timeout None: a disk write, waited for however long it takes and never killed."""
     process = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=2, stderr=2,
-                               env=dict(TOOL_ENV), close_fds=True, text=True)
+                               env=dict(TOOL_ENV), close_fds=True, pass_fds=tuple(pass_fds), text=True)
     try:
         process.communicate(stdin, timeout=timeout)
         return process.returncode
@@ -253,13 +267,15 @@ def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PRO
             raise ValueError('Disk changed during the dry run')
     except Exception as error:
         raise Unchanged(str(error)) from None
-    argv, stdin = gpt.sfdisk_step_v2(program.snapshot, program.plan, program.allocation, program.steps, k, disk.path)
-    if program.spec['newTable']:
-        disk.zero_ends(min(program.device['size'], gpt.V2_RAW_SPAN))
-        if runner(['wipefs', '-a', disk.path], None, WIPEFS_TIMEOUT) != 0:
-            raise ValueError('Disk signatures could not be wiped')
-    if runner(argv, stdin, SFDISK_TIMEOUT) != 0:
-        raise ValueError('Table step failed')
+    with disk.exclusive() as fd:
+        target = '/proc/self/fd/%d' % fd
+        argv, stdin = gpt.sfdisk_step_v2(program.snapshot, program.plan, program.allocation, program.steps, k, target)
+        if program.spec['newTable']:
+            disk.zero_ends(fd, min(program.device['size'], gpt.V2_RAW_SPAN))
+            if runner(['wipefs', '--force', '-a', target], None, WRITE_TIMEOUT, pass_fds=(fd,)) != 0:
+                raise ValueError('Disk signatures could not be wiped')
+        if runner(argv, stdin, WRITE_TIMEOUT, pass_fds=(fd,)) != 0:
+            raise ValueError('Table step failed')
     for command in (['partprobe', disk.path], ['udevadm', 'settle']):
         if runner(command, None, RESCAN_TIMEOUT) != 0:
             raise ValueError('Kernel did not re-read the table')

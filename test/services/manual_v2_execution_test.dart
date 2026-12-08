@@ -369,22 +369,27 @@ void main() {
         '--table 6',
       ]);
       expect(ctx.manualV2NextStep, 7);
-      // Resizes run without a timeout; table steps with theirs.
+      // Resizes and (Task 4b F4) table steps run without a timeout: the
+      // session never kills them half way; node proofs keep theirs.
       for (final (command, args, _, timeout) in runner.calls) {
         if (command == '/usr/bin/python3' &&
             (args.contains('--shrink') || args.contains('--grow'))) {
           expect(timeout, isNull);
         }
-        if (args.contains('--table')) expect(timeout, manualV2TableTimeout);
+        if (args.contains('--table')) expect(timeout, isNull);
+        if (args.contains('--node')) expect(timeout, manualV2NodeTimeout);
       }
       final formatted = await formatApprovedManualV2(ctx);
       expect(formatted.success, isTrue, reason: formatted.message);
+      // Task 4b F5: the node is proven again right before its mkfs.
       expect(describe(runner).sublist(calls.length), [
         '--node 7',
         'wipefs -a /dev/vda5',
+        '--node 7',
         'mkfs.btrfs -f /dev/vda5',
         '--node 8',
         'wipefs -a /dev/vda6',
+        '--node 8',
         'mkfs.ext4 -F -m 5 /dev/vda6',
       ]);
     });
@@ -401,10 +406,13 @@ void main() {
         '--table 0',
         '--node 1',
         'wipefs -a /dev/vda1',
+        '--node 1',
         '--node 2',
         'wipefs -a /dev/vda2',
+        '--node 2',
         '--node 3',
         'wipefs -a /dev/vda3',
+        '--node 3',
       ]);
       final mixed = ApprovedManualV2Plan.fromJson(approvalOf('mixed'));
       final mixedRunner = ScriptedRunner(FakeDisk(mixed).call);
@@ -614,6 +622,26 @@ void main() {
         expect((await partitionApprovedManualV2(ctx)).success, isTrue);
         expect((await formatApprovedManualV2(ctx)).success, isFalse);
         expect(describe(runner).where((c) => c.startsWith('mkfs')), isEmpty);
+      }
+      // Task 4b F5: nor when the proof right before it fails or names another node.
+      for (final second in [
+        ok('/usr/bin/python3', [], '', 2),
+        ok('/usr/bin/python3', [], '{"step":7,"node":"/dev/vda9"}\n'),
+      ]) {
+        final disk = FakeDisk(approved);
+        var nodes7 = 0;
+        final runner = ScriptedRunner((command, args, stdin) {
+          if (args.length > 3 && args[2] == '--node' && args[3] == '7') {
+            if (++nodes7 == 2) return second;
+          }
+          return disk.call(command, args, stdin);
+        });
+        final ctx = contextFor(approved, runner);
+        expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+        expect((await formatApprovedManualV2(ctx)).success, isFalse);
+        expect(nodes7, 2);
+        expect(describe(runner).where((c) => c.startsWith('mkfs')), isEmpty);
+        expect(describe(runner).last, '--node 7');
       }
     });
   });

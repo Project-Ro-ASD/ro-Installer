@@ -24,9 +24,9 @@ const _gptWorker = '/usr/libexec/ro_installer_gpt.py';
 const _ntfsWorker = '/usr/libexec/ro_installer_ntfs.py';
 const _linuxfsWorker = '/usr/libexec/ro_installer_linuxfs.py';
 
-/// A table step: proof, sparse-image dry run, the write, the kernel re-read
-/// and the proof again (two sfdisk runs, wipefs, partprobe, udev settle).
-const manualV2TableTimeout = Duration(minutes: 10);
+/// A node proof (read only). A table step has no timeout (Task 4b F4): its
+/// sfdisk/wipefs write the disk and the session runs it as a protected write
+/// that is never killed half way, like the resize CLIs.
 const manualV2NodeTimeout = Duration(minutes: 2);
 const manualV2MkfsTimeout = Duration(minutes: 30);
 
@@ -136,7 +136,7 @@ Future<(int, Map<String, dynamic>?)> manualV2Writer(
     ],
     stdinText: jsonEncode(approved.json),
     isMock: ctx.isMock,
-    timeout: mode == '--table' ? manualV2TableTimeout : manualV2NodeTimeout,
+    timeout: mode == '--table' ? null : manualV2NodeTimeout,
   );
   if (!result.started) return (-1, null);
   try {
@@ -487,6 +487,17 @@ Future<StageResult> formatApprovedManualV2(StageContext ctx) async {
       return StageResult.fail('Bölüm ${step.number} imzaları silinemedi.');
     }
     if (mkfs != null) {
+      // Task 4b F5: proven again right before mkfs (table state, the node's
+      // start, size and disk sequence on an O_EXCL descriptor). The mkfs
+      // tools open their target exclusively themselves and run through the
+      // session, so they cannot be handed a held descriptor
+      // (/proc/self/fd/N): an exclusive one we kept would make their open
+      // fail, and the session passes no descriptors to its commands.
+      if (await _verifiedNode(ctx, approved, k) != node) {
+        return StageResult.fail(
+          'Bölüm ${step.number} biçimlendirilmeden hemen önce doğrulanamadı.',
+        );
+      }
       final result = await ctx.commandRunner.run(
         mkfs.first,
         mkfs.sublist(1),
