@@ -69,7 +69,7 @@ GptDiskSnapshot linuxDisk() => GptDiskSnapshot.fromJson(
     (2, 601, 81920, linuxType, 'old root'),
     (3, 82521, 150000, linuxType, 'Old Home'),
     (4, 232521, 8192, swapType, 'swap'),
-  ]),
+  ], sizeGiB: 512),
 );
 
 Map<int, ManualCandidate> candidatesFor(

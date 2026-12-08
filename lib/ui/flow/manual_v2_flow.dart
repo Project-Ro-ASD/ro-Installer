@@ -1,6 +1,7 @@
 import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_candidate.dart';
 import '../../models/manual_v2_selection.dart';
+import '../../models/manual_v2_target.dart';
 import '../../models/manual_v2_validation.dart';
 import '../../services/helper_client.dart';
 import '../../state/installer_state.dart';
@@ -140,8 +141,11 @@ class ManualV2Flow implements MethodFlow {
     final built = draft.build();
     _buildError = built.error;
     _requirements = draft.requirements(buildError: built.error);
+    // Also the check the install makes before its first write.
     final blocked =
-        _requirements.any((r) => r.level == ReqLevel.err) || built.plan == null;
+        _requirements.any((r) => r.level == ReqLevel.err) ||
+        built.plan == null ||
+        manualV2TargetProblem(built.plan!) != null;
     if (blocked || !state.selectManualV2(ManualV2Selection(built.plan!))) {
       state.clearConfirmation();
       state.notifyListeners();

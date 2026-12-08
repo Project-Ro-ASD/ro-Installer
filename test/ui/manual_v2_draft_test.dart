@@ -1,5 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_target.dart';
 import 'package:ro_installer/ui/flow/manual_v2_draft.dart';
 
 import 'manual_v2_support.dart';
@@ -39,7 +41,8 @@ void main() {
     expect(ops.map((o) => o.kind.name), ['keep', 'create', 'create']);
     expect(ops.first.mountPoint, '/boot/efi');
     expect(ops[1].mountPoint, '/boot');
-    expect(ops[1].sizeMiB, 1024);
+    expect(ops[1].sizeMiB, manualV2BootMiB);
+    expect(manualV2BootMiB, 2048);
     expect(ops[2].mountPoint, '/');
     expect(ops[2].fileSystem, 'btrfs');
     expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
@@ -72,25 +75,52 @@ void main() {
     // Not Btrfs: warning, never blocking.
     root.fs = 'ext4';
     expect(req(d, 'm2_req_btrfs_warn')?.level, ReqLevel.warn);
-    // Smaller than 25 GB.
-    d.setSize(root, 20 * 1024);
-    expect(req(d, 'm2_req_root25_warn')?.level, ReqLevel.warn);
     expect(
       d.requirements().where((r) => r.level == ReqLevel.err),
       isEmpty,
       reason: 'warnings never block',
     );
+    // Below the preflight floor (40 GB) blocks, with its own reason.
+    d.setSize(root, 20 * 1024);
+    expect(req(d, 'm2_req_rootfloor_err')?.level, ReqLevel.err);
+    expect(manualV2RootFloorMiB, 40 * 1024);
     // Root below its 10 GiB floor blocks.
     d.setSize(root, 4096);
     expect(req(d, 'm2_req_small_err')?.level, ReqLevel.err);
   });
 
-  test('without a separate /boot only a warning', () {
+  test('without a separate /boot the plan is blocked, as the install says', () {
     final d = windowsDraft();
     d.fillRecommended();
     d.delete(d.parts.firstWhere((p) => p.mount == '/boot'));
-    expect(req(d, 'm2_req_boot_warn')?.level, ReqLevel.warn);
+    expect(req(d, 'm2_req_boot_err')?.level, ReqLevel.err);
+    // The install's own check agrees (UI and install never disagree).
+    expect(manualV2TargetProblem(d.build().plan!), 'boot');
+  });
+
+  test('the suggestion proposes /boot 2 GiB and a root of at least 40 GiB', () {
+    final d = windowsDraft();
+    d.fillRecommended();
+    final ops = d.build().plan!.request.operations;
+    expect(ops.firstWhere((o) => o.mountPoint == '/boot').sizeMiB, 2048);
+    expect(
+      ops.firstWhere((o) => o.mountPoint == '/').sizeMiB,
+      greaterThanOrEqualTo(40 * 1024),
+    );
     expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
+    // A gap that cannot hold ESP-less /boot 2 GiB + root 40 GiB: no suggestion.
+    final tight = ManualV2Draft(
+      snapshot: GptDiskSnapshot.fromJson(
+        snapshotV2([(1, 1, 100, espType, 'EFI')], sizeGiB: 40),
+      ),
+      candidates: candidatesFor(
+        GptDiskSnapshot.fromJson(
+          snapshotV2([(1, 1, 100, espType, 'EFI')], sizeGiB: 40),
+        ),
+        {1: 'vfat'},
+      ),
+    );
+    expect(tight.fillRecommended(), FillResult.noSpace);
   });
 
   test('duplicate mounts are reported', () {
@@ -104,23 +134,30 @@ void main() {
     expect(dup?.params['mounts'], '/');
   });
 
-  test('an existing partition used on a system path unformatted warns', () {
-    final d = linuxDraft();
-    final root = d.byNumber(2)!;
-    root.mount = '/';
-    d.normalise(root);
-    expect(root.format, isFalse);
-    expect(req(d, 'm2_req_kept_warn')?.level, ReqLevel.warn);
-    expect(
-      d.build().plan,
-      isNull,
-      reason: 'no EFI mount yet: the model refuses',
-    );
-    final esp = d.byNumber(1)!..mount = '/boot/efi';
-    d.normalise(esp);
-    final plan = d.build().plan!;
-    expect(plan.request.operations.map((o) => o.kind.name), ['keep', 'keep']);
-  });
+  test(
+    'an old partition kept as / /boot or /var blocks, as the install says',
+    () {
+      final d = linuxDraft();
+      final root = d.byNumber(2)!;
+      root.mount = '/';
+      d.normalise(root);
+      expect(root.format, isFalse);
+      expect(req(d, 'm2_req_kept_err')?.level, ReqLevel.err);
+      // /tmp stays a warning.
+      final tmp = linuxDraft().byNumber(3)!..mount = '/tmp';
+      expect(tmp.format, isFalse);
+      expect(
+        d.build().plan,
+        isNull,
+        reason: 'no EFI mount yet: the model refuses',
+      );
+      final esp = d.byNumber(1)!..mount = '/boot/efi';
+      d.normalise(esp);
+      final plan = d.build().plan!;
+      expect(plan.request.operations.map((o) => o.kind.name), ['keep', 'keep']);
+      expect(manualV2TargetProblem(plan), isNotNull);
+    },
+  );
 
   test('an existing NTFS partition used as /home is formatted', () {
     final d = windowsDraft();

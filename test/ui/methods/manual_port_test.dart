@@ -246,7 +246,7 @@ void main() {
     final ops = plan.request.operations;
     expect(ops.every((o) => o.isCreate), isTrue);
     expect(ops.map((o) => o.mountPoint), ['/boot/efi', '/boot', '/']);
-    expect(ops.map((o) => o.sizeMiB).take(2), [600, 1024]);
+    expect(ops.map((o) => o.sizeMiB).take(2), [600, manualV2BootMiB]);
     expect(ops[0].flags, ['esp']);
     expect(ops[2].fileSystem, 'btrfs');
     final p = plan.partitions;
@@ -523,7 +523,7 @@ void main() {
     await tapKey(tester, 'm2-opt-noatime');
     await saveSheet(tester);
     expect(sizeOf('/'), 61440);
-    expect(sizeOf('/boot'), 1024);
+    expect(sizeOf('/boot'), manualV2BootMiB);
     expect(
       state.selectedManualV2!.plan.request.operations
           .firstWhere((o) => o.mountPoint == '/boot')
@@ -722,7 +722,7 @@ void main() {
       find.textContaining(
         state.t('m2_sum_create', {
           'part': '/dev/vda4',
-          'size': '1.0 GB',
+          'size': '2.0 GB',
           'fs': 'ext4',
           'mount': '/boot',
         }),
@@ -1096,5 +1096,59 @@ void main() {
     expect(state.selectedManualV2!.validation, isNull);
     await devam(tester);
     expect(probe.validated.length, 2);
+  });
+
+  testWidgets(
+    'no separate /boot and a small root block, with the honest reason',
+    (tester) async {
+      final state = await showManual(tester, V2Probe());
+      await fill(tester);
+      expect(state.selectedManualV2, isNotNull);
+      await selectRow(tester, 4);
+      await tapKey(tester, 'm2-delete');
+      expect(state.selectedManualV2, isNull);
+      expect(
+        find.byKey(const ValueKey('m2-req-m2_req_boot_err')),
+        findsOneWidget,
+      );
+      expect(find.text(state.t('m2_req_boot_err_d')), findsOneWidget);
+      expect(
+        find.text(state.t('m2_req_boot_err_d')).evaluate().isNotEmpty,
+        isTrue,
+      );
+      expect(tester.widget<RoMorphButton>(primary).onPressed, isNull);
+      // A root below the preflight floor blocks too.
+      await tapKey(tester, 'm2-reset');
+      await tester.tap(find.byKey(const ValueKey('m2-reset-yes')));
+      await tester.pumpAndSettle();
+      await fill(tester);
+      await selectRow(tester, 5);
+      await openEdit(tester);
+      await typeSize(tester, '30');
+      await saveSheet(tester);
+      expect(state.selectedManualV2, isNull);
+      expect(
+        find.byKey(const ValueKey('m2-req-m2_req_rootfloor_err')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('an old partition kept unformatted as / blocks', (tester) async {
+    final state = await showManual(tester, V2Probe(value: linuxDisk()));
+    await selectRow(tester, 2);
+    await openEdit(tester);
+    await tapKey(tester, 'm2-mount-/');
+    // Formatting is the way out; the switch is off by default for a kept ext4.
+    await tester.tap(key('m2-format'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('m2-format'));
+    await tester.pumpAndSettle();
+    await saveSheet(tester);
+    expect(
+      find.byKey(const ValueKey('m2-req-m2_req_kept_err')),
+      findsOneWidget,
+    );
+    expect(state.selectedManualV2, isNull);
   });
 }

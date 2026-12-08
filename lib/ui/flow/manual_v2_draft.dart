@@ -43,6 +43,13 @@ String sanitizeDiskText(String text, {int max = 36}) {
 
 const _mib = 1024 * 1024;
 
+/// The sizes the install's preflight demands (root >= 40 GiB measured with
+/// the payload, /boot about 2 GiB). The user wants them re-measured on a VM
+/// later: this is the one place to change, "Öneri ile doldur" and the
+/// blocking requirement both read it.
+const manualV2RootFloorMiB = 40 * 1024;
+const manualV2BootMiB = 2 * 1024;
+
 /// The standard mount points the panel offers, in its order.
 const manualV2Mounts = [
   '/',
@@ -546,7 +553,7 @@ class ManualV2Draft {
   static int defaultSizeMiB(String? mount, int room) {
     final want = switch (mount) {
       '/boot/efi' => 600,
-      '/boot' => 1024,
+      '/boot' => manualV2BootMiB,
       'swap' => 4096,
       '/var' => 20480,
       '/tmp' => 5120,
@@ -642,7 +649,8 @@ class ManualV2Draft {
         }
       }
     }
-    final needMiB = (esp == null ? 600 : 0) + 1024 + 10240;
+    final needMiB =
+        (esp == null ? 600 : 0) + manualV2BootMiB + manualV2RootFloorMiB;
     FreeGap? best;
     var bestRoom = 0;
     for (final g in gaps) {
@@ -677,7 +685,7 @@ class ManualV2Draft {
     }
 
     if (esp == null) put(600, '/boot/efi');
-    put(1024, '/boot');
+    put(manualV2BootMiB, '/boot');
     put(room, '/');
     version++;
     return FillResult.filled;
@@ -852,23 +860,27 @@ class ManualV2Draft {
         }.contains(buildError)) {
       add(ReqLevel.err, 'm2_req_build_err', {'code': buildError});
     }
-    // Soft requirements: never block.
+    // Phase 1: no separate /boot and a root below the preflight floor
+    // block (the install would refuse them after the dialog).
     if (root == null) {
       add(ReqLevel.idle, 'm2_req_btrfs_idle');
-      add(ReqLevel.idle, 'm2_req_root25_idle');
+      add(ReqLevel.idle, 'm2_req_rootfloor_idle');
       add(ReqLevel.idle, 'm2_req_boot_idle');
     } else {
       _fsOf(root) == 'btrfs'
           ? add(ReqLevel.ok, 'm2_req_btrfs_ok')
           : add(ReqLevel.warn, 'm2_req_btrfs_warn');
-      sizeOf(root) < 25 * 1024 * _mib
-          ? add(ReqLevel.warn, 'm2_req_root25_warn', {
+      sizeOf(root) < manualV2RootFloorMiB * _mib
+          ? add(ReqLevel.err, 'm2_req_rootfloor_err', {
               'bytes': gb(sizeOf(root)),
+              'need': '${manualV2RootFloorMiB ~/ 1024}',
             })
-          : add(ReqLevel.ok, 'm2_req_root25_ok');
+          : add(ReqLevel.ok, 'm2_req_rootfloor_ok', {
+              'need': '${manualV2RootFloorMiB ~/ 1024}',
+            });
       byMount.containsKey('/boot')
           ? add(ReqLevel.ok, 'm2_req_boot_ok')
-          : add(ReqLevel.warn, 'm2_req_boot_warn');
+          : add(ReqLevel.err, 'm2_req_boot_err');
     }
     if (efi == null) {
       add(ReqLevel.idle, 'm2_req_espfree_idle');
@@ -877,22 +889,28 @@ class ManualV2Draft {
     } else {
       add(ReqLevel.ok, 'm2_req_espfree_ok');
     }
-    final system = const {'/', '/boot', '/var', '/tmp', '/usr', '/etc'};
-    final kept = [
+    // An existing partition kept unformatted: blocking as /, /boot or /var
+    // (phase 1), a warning elsewhere.
+    List<DraftPart> keptAt(Set<String> mounts) => [
       for (final p in parts)
         if (!p.isNew &&
             !p.format &&
             p.mount != null &&
-            system.contains(p.mount))
+            mounts.contains(p.mount))
           p,
     ];
-    kept.isEmpty
+    String listOf(List<DraftPart> l) =>
+        [for (final p in l) '${p.number} → ${p.mount}'].join(', ');
+    final blocked = keptAt(const {'/', '/boot', '/var'});
+    final warned = keptAt(const {'/tmp', '/usr', '/etc'});
+    if (blocked.isNotEmpty) {
+      add(ReqLevel.err, 'm2_req_kept_err', {'parts': listOf(blocked)});
+    }
+    warned.isEmpty && blocked.isEmpty
         ? add(ReqLevel.ok, 'm2_req_kept_ok')
-        : add(ReqLevel.warn, 'm2_req_kept_warn', {
-            'parts': [
-              for (final p in kept) '${p.number} → ${p.mount}',
-            ].join(', '),
-          });
+        : warned.isEmpty
+        ? null
+        : add(ReqLevel.warn, 'm2_req_kept_warn', {'parts': listOf(warned)});
     return items;
   }
 }
