@@ -427,6 +427,117 @@ void main() {
     }
   });
 
+  group('kept mounts (final fixes G1)', () {
+    List<String> launcherCall(Target t, String script) => t.calls
+        .singleWhere(
+          (c) => c.$1 == 'chroot' && c.$2.length > 3 && c.$2[3] == script,
+        )
+        .$2;
+
+    test(
+      'stage 6 cleans Plasma launchers everywhere but kept mounts',
+      () async {
+        for (final (name, kept) in [
+          ('kept', ['/srv', '/win']),
+          ('mixed', <String>[]),
+        ]) {
+          final t = Target(approvalOf(name));
+          final result = await const TargetFinalizationStage().execute(
+            contextFor(t),
+          );
+          expect(result.success, true, reason: result.message);
+          expect(launcherCall(t, plasmaLauncherCleanupScriptV2), [
+            '/mnt',
+            'bash',
+            '-c',
+            plasmaLauncherCleanupScriptV2,
+            'ro-installer-launchers',
+            ...kept,
+          ]);
+        }
+      },
+    );
+
+    test('stage 8 checks launchers everywhere but kept mounts', () async {
+      final t = Target(approvalOf('kept'));
+      final ctx = await finished(t);
+      final result = await const PostInstallValidationStage().execute(ctx);
+      expect(result.success, true, reason: result.message);
+      expect(launcherCall(t, postInstallPlasmaLauncherValidationScriptV2), [
+        '/mnt',
+        'bash',
+        '-c',
+        postInstallPlasmaLauncherValidationScriptV2,
+        'ro-installer-launchers',
+        '/srv',
+        '/win',
+      ]);
+      expect(
+        t.calls.any(
+          (c) => c.$2.contains(postInstallPlasmaLauncherValidationScript),
+        ),
+        false,
+      );
+    });
+
+    test('the v2 scripts skip kept trees (real shell)', () async {
+      final dir = Directory.systemTemp.createTempSync('ro-launchers');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      String local(String script) => script
+          .replaceAll('/etc/xdg', '${dir.path}/etc/xdg')
+          .replaceAll('/etc/skel', '${dir.path}/etc/skel')
+          .replaceAll('/home', '${dir.path}/home')
+          .replaceAll('/root', '${dir.path}/root');
+      const stale =
+          'launchers=applications:ro-installer-missing-test.desktop\n';
+      const config = '.config/plasma-org.kde.plasma.desktop-appletsrc';
+      final kept = File('${dir.path}/home/old/$config')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(stale);
+      final fresh = File('${dir.path}/root/$config')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(stale);
+      final cache = File('${dir.path}/home/old/.cache/icon-cache.kcache')
+        ..createSync(recursive: true);
+      Future<int> run(String script, List<String> keptPaths) async =>
+          (await Process.run('bash', [
+            '-c',
+            local(script),
+            'ro-installer-launchers',
+            ...keptPaths,
+          ])).exitCode;
+      final keptHome = ['${dir.path}/home'];
+      expect(
+        await run(postInstallPlasmaLauncherValidationScriptV2, keptHome),
+        1,
+        reason: 'the new /root still has a dead launcher',
+      );
+      expect(await run(plasmaLauncherCleanupScriptV2, keptHome), 0);
+      expect(kept.readAsStringSync(), stale);
+      expect(cache.existsSync(), isTrue);
+      expect(fresh.readAsStringSync(), 'launchers=\n');
+      expect(
+        await run(postInstallPlasmaLauncherValidationScriptV2, keptHome),
+        0,
+      );
+      // A kept path that only shares a prefix is not a parent.
+      expect(
+        await run(postInstallPlasmaLauncherValidationScriptV2, [
+          '${dir.path}/hom',
+        ]),
+        1,
+      );
+      // Without kept paths it is the v1 cleanup.
+      expect(await run(plasmaLauncherCleanupScriptV2, const []), 0);
+      expect(kept.readAsStringSync(), 'launchers=\n');
+      expect(cache.existsSync(), isFalse);
+      expect(
+        await run(postInstallPlasmaLauncherValidationScriptV2, const []),
+        0,
+      );
+    });
+  });
+
   group('stage 7', () {
     test(
       'cmdline from the root identity; firmware entry on the plan ESP',
@@ -669,6 +780,31 @@ void main() {
       return f;
     }
 
+    // Final fixes G2: every new separate mount the copy writes into is
+    // measured on its own; [stats] by mount point, default an empty tree.
+    const emptyTree =
+        'Number of files: 1 (dir: 1)\n'
+        'Total file size: 0 bytes\nTotal transferred file size: 0 bytes\n';
+    FakeCommandRunner withMounts(
+      FakeCommandRunner f,
+      ApprovedManualV2Plan approved, [
+      Map<String, String> stats = const {},
+    ]) {
+      final layout = ManualV2MountLayout.fromPlan(approved.plan);
+      for (final mount in InstallPreflight.manualV2CopiedMountPoints(layout)) {
+        f.addResponse(
+          'rsync',
+          InstallPreflight.manualV2MountInventoryArguments(
+            const ['--exclude=/boot/efi/*', '--exclude=/boot/efi'],
+            layout,
+            mount,
+          ),
+          stdout: stats[mount] ?? emptyTree,
+        );
+      }
+      return f;
+    }
+
     List<String> fsChecks(FakeCommandRunner f) => [
       for (final c in f.commandLog)
         if (c.command == 'sh' &&
@@ -685,7 +821,7 @@ void main() {
       test(
         '$name: root and /boot rows are budgeted, every type checked',
         () async {
-          final f = source();
+          final f = withMounts(source(), approvalOf(name));
           expect(
             await const InstallPreflight().check(
               preflightContext(f, approvalOf(name)),
@@ -696,6 +832,105 @@ void main() {
         },
       );
     }
+
+    test('G2: a new separate mount must hold what the copy puts there', () async {
+      final approved = approvalOf('separate'); // new ext4 /var 8 GiB, xfs /tmp
+      final layout = ManualV2MountLayout.fromPlan(approved.plan);
+      expect(InstallPreflight.manualV2CopiedMountPoints(layout), [
+        '/tmp',
+        '/var',
+      ]);
+      // Only the /var subtree, after every exclude of the real copy.
+      expect(
+        InstallPreflight.manualV2MountInventoryArguments(
+          const ['--exclude=/x/*'],
+          layout,
+          '/var',
+        ),
+        FileCopyStage.mainCopyArguments(const [
+          '--exclude=/x/*',
+          '--include=/var/',
+          '--include=/var/**',
+          '--exclude=*',
+        ], dryRun: true),
+      );
+      String stats(int bytes) =>
+          'Number of files: 1001 (reg: 1000, dir: 1)\n'
+          'Total file size: $bytes bytes\nTotal transferred file size: 0 bytes\n';
+      // 8 GiB holds 6 GiB + 20 % + 1001 x 16 KiB + 64 MiB, not 7 GiB.
+      final fits = withMounts(source(), approved, {'/var': stats(6 << 30)});
+      expect(
+        await const InstallPreflight().check(preflightContext(fits, approved)),
+        isTrue,
+      );
+      expect(
+        fits.commandLog.where((c) => c.command == 'rsync').length,
+        4,
+        reason: 'root, /boot, /var, /tmp',
+      );
+      final full = withMounts(source(), approved, {'/var': stats(7 << 30)});
+      expect(
+        await const InstallPreflight().check(preflightContext(full, approved)),
+        isFalse,
+      );
+      // An unreadable inventory fails closed.
+      final broken = withMounts(source(), approved, {'/tmp': 'garbage'});
+      expect(
+        await const InstallPreflight().check(
+          preflightContext(broken, approved),
+        ),
+        isFalse,
+      );
+    });
+
+    test('G2: kept mounts are not measured; nested new mounts are cut out', () {
+      final kept = ManualV2MountLayout.fromPlan(approvalOf('kept').plan);
+      expect(InstallPreflight.manualV2CopiedMountPoints(kept), isEmpty);
+      final approved = approvalOf('separate');
+      final request = requestFromIntent(
+        jsonDecode(jsonEncode(approved.approval['intent']))
+            as Map<String, dynamic>,
+      );
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == '/tmp') op['mountPoint'] = '/var/log';
+      }
+      final layout = ManualV2MountLayout.fromPlan(
+        ManualPlanV2.build(
+          snapshot: approved.plan.snapshot.json,
+          request: request,
+        ),
+      );
+      expect(InstallPreflight.manualV2CopiedMountPoints(layout), [
+        '/var',
+        '/var/log',
+      ]);
+      expect(
+        InstallPreflight.manualV2MountInventoryArguments(
+          const [],
+          layout,
+          '/var',
+        ),
+        FileCopyStage.mainCopyArguments(const [
+          '--exclude=/var/log/*',
+          '--include=/var/',
+          '--include=/var/**',
+          '--exclude=*',
+        ], dryRun: true),
+      );
+      expect(
+        InstallPreflight.manualV2MountInventoryArguments(
+          const [],
+          layout,
+          '/var/log',
+        ),
+        FileCopyStage.mainCopyArguments(const [
+          '--include=/var/',
+          '--include=/var/log/',
+          '--include=/var/log/**',
+          '--exclude=*',
+        ], dryRun: true),
+      );
+    });
 
     test('a kernel without the root file system fails', () async {
       final f = source()
@@ -788,6 +1023,109 @@ void main() {
   });
 
   group('SELinux relabel', () {
+    /// The 'kept' oracle plan with its kept ext4 at [mount] instead of /srv.
+    ApprovedManualV2Plan keptAt(String mount, {List<String>? options}) {
+      final approved = approvalOf('kept');
+      final request = requestFromIntent(
+        jsonDecode(jsonEncode(approved.approval['intent']))
+            as Map<String, dynamic>,
+      );
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == '/srv') {
+          op['mountPoint'] = mount;
+          if (options != null) op['mountOptions'] = options;
+        }
+      }
+      final plan = ManualPlanV2.build(
+        snapshot: approved.plan.snapshot.json,
+        request: request,
+      );
+      return ApprovedManualV2Plan.fromJson({
+        'snapshot': approved.json['snapshot'],
+        'approval': {...approved.approval, 'intent': plan.intentJson},
+      });
+    }
+
+    Future<(SelinuxRelabel?, _Relabel)> relabel(Target t, String table) async {
+      final ctx = contextFor(t);
+      final runner = _Relabel(t, table);
+      final result = await relabelTarget(
+        StageContext(
+          state: ctx.state,
+          log: (_) {},
+          onProgress: (_, _) {},
+          commandRunner: runner,
+          runCmd: ctx.runCmd,
+          approvedManualV2Plan: t.approved,
+          manualV2Supported: true,
+        )..manualV2Mounts = ctx.manualV2Mounts,
+      );
+      return (result, runner);
+    }
+
+    String labelled(Target t) => [
+      for (final m in t.layout.mounts)
+        '/dev/vda${m.number} ${m.mountPoint} ${m.type} '
+            '${m.type == 'vfat' || m.type == 'ntfs3' ? 'ro' : 'rw,seclabel'} 0 0',
+      'proc /proc proc rw 0 0',
+    ].join('\n');
+
+    test(
+      'G1: a kept /home keeps its customised labels: restorecon-like pass '
+      'without -F, after the forced pass over the new file systems',
+      () async {
+        final t = Target(keptAt('/home'));
+        final (result, runner) = await relabel(t, labelled(t));
+        expect(result, SelinuxRelabel.done);
+        // Forced write, plain write, then both dry runs.
+        expect(runner.setfiles, hasLength(4));
+        final forced = runner.setfiles[0], plain = runner.setfiles[1];
+        expect(forced, contains('-F'));
+        expect(forced.sublist(forced.length - 5), [
+          '/',
+          '/boot',
+          '/var/cache',
+          '/var/log',
+          '/var/tmp',
+        ]);
+        expect(forced.join(' '), contains('-e /home '));
+        expect(plain, isNot(contains('-F')));
+        expect(plain.last, '/home');
+        expect(plain[plain.length - 2], endsWith('/file_contexts'));
+        expect(plain.join(' '), isNot(contains('-e /home')));
+        expect(plain.join(' '), contains('-e /win'));
+        expect(runner.setfiles[2], [
+          ...forced.take(2),
+          '-n',
+          '-v',
+          ...forced.skip(2),
+        ]);
+        expect(runner.setfiles[3], [
+          ...plain.take(2),
+          '-n',
+          '-v',
+          ...plain.skip(2),
+        ]);
+        // A kept /home without labels cannot be relabelled here either.
+        final table = labelled(
+          t,
+        ).replaceFirst(RegExp(r' /home (\S+) rw,seclabel'), ' /home \$1 rw');
+        expect(table, isNot(labelled(t)));
+        expect((await relabel(t, table)).$1, SelinuxRelabel.firstBoot);
+        // A kept /home mounted read-only is never written: excluded entirely.
+        final ro = Target(keptAt('/home', options: ['ro']));
+        final (roResult, roRunner) = await relabel(ro, labelled(ro));
+        expect(roResult, SelinuxRelabel.done);
+        expect(roRunner.setfiles, hasLength(2));
+        expect(roRunner.setfiles.first.join(' '), contains('-e /home '));
+        expect(
+          roRunner.setfiles.first.where((a) => a == '/home'),
+          hasLength(1),
+          reason: 'only as an exclude, never as a root',
+        );
+      },
+    );
+
     test('every mounted Linux file system of the plan is relabelled; FAT and '
         'NTFS are excluded', () async {
       final t = Target(approvalOf('kept'));
@@ -813,17 +1151,19 @@ void main() {
       );
       expect(relabel, SelinuxRelabel.done);
       final setfiles = runner.setfiles.first;
-      expect(setfiles.sublist(setfiles.length - 7), [
+      // Final fixes G1: a kept data mount (/srv) is never relabelled.
+      expect(setfiles.sublist(setfiles.length - 6), [
         '/',
         '/boot',
         '/home',
-        '/srv',
         '/var/cache',
         '/var/log',
         '/var/tmp',
       ]);
       expect(setfiles.join(' '), contains('-e /win'));
+      expect(setfiles.join(' '), contains('-e /srv'));
       expect(setfiles.join(' '), contains('-e /boot/efi'));
+      expect(runner.setfiles, hasLength(2), reason: 'no kept home: one pass');
     });
 
     test('a plan mount without labels falls back to the first boot', () async {
@@ -832,7 +1172,7 @@ void main() {
       final table = [
         for (final m in t.layout.mounts)
           '/dev/vda${m.number} ${m.mountPoint} ${m.type} '
-              '${m.mountPoint == '/srv' ? 'rw' : 'rw,seclabel'} 0 0',
+              '${m.mountPoint == '/boot' ? 'rw' : 'rw,seclabel'} 0 0',
       ].join('\n');
       final runner = _Relabel(t, table);
       final relabel = await relabelTarget(

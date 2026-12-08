@@ -555,5 +555,13 @@
   "m2_req_rootfloor_err": "Root is smaller than {need} GB",
   "m2_req_rootfloor_err_d": "It is {size} now. The installation needs room for the system and its update files, so it stops here for now. This limit will be measured again later.",
   "m2_req_rootfloor_idle": "Root should be at least {need} GB",
-  "m2_req_rootfloor_ok": "Root is at least {need} GB"
+  "m2_req_rootfloor_ok": "Root is at least {need} GB",
+  "m2_refuse_kept_os": "{part} holds another operating system. Keep it without a mount point, or mount it read-only (add the \"ro\" option).",
+  "m2_refuse_kept_esp": "{part} holds boot files of other systems. Keep it without a mount point, or use it as /boot/efi.",
+  "m2_req_belowkept_err": "Something is mounted inside a kept partition",
+  "m2_req_belowkept_err_d": "{mounts} would have to be created inside a partition you keep. Choose another place, or turn on \"Format\" for the outer partition.",
+  "m2_req_espmount_err": "A kept EFI partition can only be /boot/efi",
+  "m2_req_espmount_err_d": "{parts}: other systems may start from it. Use it as /boot/efi or leave it without a mount point.",
+  "m2_req_copied_err": "{mount} is too small for the new system’s files",
+  "m2_req_copied_err_d": "{mount} is {size}; the files the installation puts there need at least {need} MiB. This limit will be measured again later."
 }

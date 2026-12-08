@@ -16,10 +16,11 @@ XFS_ROOT_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 
 KEPT_OPS = [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mountPoint': '/srv', 'mountOptions': []},
             {'kind': 'keep', 'number': 3, 'fileSystem': 'ntfs', 'mountPoint': '/win', 'mountOptions': ['windows_names']},
             create(123393, 1024, 'ext4', '/boot'), create(124417, 40960, 'btrfs', '/'), create(165377, 4096, 'swap', 'swap')]
-# Task 7: an ext4 root with a separate /home (no subvolumes anywhere); a mount below a kept, read-only NTFS.
+# Task 7: an ext4 root with a separate /home (no subvolumes anywhere); a mount below a read-only mount (final fixes
+# G3: no longer below the kept NTFS, which the plan now refuses as below_kept, but below a new ext4 mounted ro).
 EXT4_ROOT_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 40960, 'ext4', '/', mountOptions=['noatime']),
                  create(206848, 8192, 'btrfs', '/home'), create(215040, 2048, 'swap', 'swap')]
-BELOW_READ_ONLY_OPS = KEPT_OPS + [create(169473, 1024, 'ext4', '/win/linux')]
+BELOW_READ_ONLY_OPS = KEPT_OPS + [create(169473, 1024, 'ext4', '/data', mountOptions=['ro']), create(170497, 1024, 'ext4', '/data/linux')]
 
 CASES = {'mixed': lambda: Case(fixture_disk(), MIXED_OPS), 'reuse': lambda: Case(fixture_disk(), REUSE_OPS),
          'multi': lambda: Case(multi_disk(), MULTI_OPS), 'growIntoDeleted': lambda: Case(multi_disk(), GROW_INTO_DELETED_OPS),

@@ -555,5 +555,13 @@
   "m2_req_rootfloor_err": "ルートが {need} GB 未満です",
   "m2_req_rootfloor_err_d": "現在 {size}。インストールにはシステムと更新ファイルの領域が必要なため、今はここで止まります。この上限は後で測り直します。",
   "m2_req_rootfloor_idle": "ルートは {need} GB 以上が必要です",
-  "m2_req_rootfloor_ok": "ルートは {need} GB 以上です"
+  "m2_req_rootfloor_ok": "ルートは {need} GB 以上です",
+  "m2_refuse_kept_os": "{part} には別の OS があります。マウントポイントなしで残すか、読み取り専用でマウントしてください（「ro」オプションを追加）。",
+  "m2_refuse_kept_esp": "{part} には他のシステムの起動ファイルがあります。マウントポイントなしで残すか、/boot/efi として使ってください。",
+  "m2_req_belowkept_err": "残すパーティションの中に何かがマウントされています",
+  "m2_req_belowkept_err_d": "{mounts} は残すパーティションの中に作る必要があります。別の場所を選ぶか、外側のパーティションで「フォーマット」をオンにしてください。",
+  "m2_req_espmount_err": "残す EFI パーティションは /boot/efi にしかできません",
+  "m2_req_espmount_err_d": "{parts}: 他のシステムがここから起動しているかもしれません。/boot/efi として使うか、マウントポイントなしにしてください。",
+  "m2_req_copied_err": "{mount} は新しいシステムのファイルには小さすぎます",
+  "m2_req_copied_err_d": "{mount} は {size} です。インストールがそこに置くファイルには最低 {need} MiB 必要です。この上限は後で測り直します。"
 }

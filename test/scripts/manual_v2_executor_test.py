@@ -7,6 +7,7 @@ write guard for them. Synthetic disks, image files and fakes only."""
 import contextlib
 import copy
 import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -442,6 +443,23 @@ class TableWriter(Base):
         with mock.patch.object(device, 'proof', side_effect=[device.proof(case.spec)] * 3 + [ValueError('kernel')] * 2), \
                 self.assertRaisesRegex(ValueError, 'Disk does not show the planned table'):
             writer.table_step(case.program(), 1, device, runner=runner, base=self.base, attempts=2)
+
+    def test_a_busy_disk_is_reported_as_unchanged(self):
+        # Final fixes G5: the exclusive open comes before the first write, so a disk something holds (EBUSY) is
+        # 'nothing written' (Unchanged), never the misleading 'the table may have changed'.
+        case = Case(fixture_disk(), MIXED_OPS)
+        device = self.device_for(case); runner = Runner(device); before = device.digest()
+        with mock.patch.object(device, 'exclusive', side_effect=OSError(errno.EBUSY, 'busy')), \
+                self.assertRaises(writer.Unchanged):
+            writer.table_step(case.program(), 1, device, runner=runner, base=self.base, attempts=1)
+        self.assertEqual(([w for _, w, _ in runner.calls], device.digest()), (['image'], before))
+        @contextlib.contextmanager
+        def held():
+            raise OSError(errno.EBUSY, 'busy')
+            yield  # pragma: no cover
+        with mock.patch.object(device, 'exclusive', held), self.assertRaises(writer.Unchanged):
+            writer.table_step(case.program(), 1, device, runner=runner, base=self.base, attempts=1)
+        self.assertEqual(device.digest(), before)
 
     def test_crash_points_never_reapply_a_step(self):
         """A run stopped after any table step leaves a table only the next step accepts; the old request no

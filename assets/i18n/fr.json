@@ -555,5 +555,13 @@
   "m2_req_rootfloor_err": "La racine fait moins de {need} Go",
   "m2_req_rootfloor_err_d": "Actuellement {size}. L’installation a besoin de place pour le système et ses fichiers de mise à jour ; elle s’arrête donc ici pour l’instant. Cette limite sera mesurée à nouveau plus tard.",
   "m2_req_rootfloor_idle": "La racine doit faire au moins {need} Go",
-  "m2_req_rootfloor_ok": "La racine fait au moins {need} Go"
+  "m2_req_rootfloor_ok": "La racine fait au moins {need} Go",
+  "m2_refuse_kept_os": "{part} contient un autre système d’exploitation. Garde-la sans point de montage, ou monte-la en lecture seule (ajoute l’option « ro »).",
+  "m2_refuse_kept_esp": "{part} contient des fichiers de démarrage d’autres systèmes. Garde-la sans point de montage, ou utilise-la comme /boot/efi.",
+  "m2_req_belowkept_err": "Quelque chose est monté dans une partition conservée",
+  "m2_req_belowkept_err_d": "{mounts} devrait être créé dans une partition que tu conserves. Choisis un autre endroit ou active « Formater » pour la partition extérieure.",
+  "m2_req_espmount_err": "Une partition EFI conservée ne peut être que /boot/efi",
+  "m2_req_espmount_err_d": "{parts} : d’autres systèmes démarrent peut-être dessus. Utilise-la comme /boot/efi ou laisse-la sans point de montage.",
+  "m2_req_copied_err": "{mount} est trop petite pour les fichiers du nouveau système",
+  "m2_req_copied_err_d": "{mount} fait {size} ; les fichiers que l’installation y place demandent au moins {need} MiB. Cette limite sera mesurée à nouveau plus tard."
 }

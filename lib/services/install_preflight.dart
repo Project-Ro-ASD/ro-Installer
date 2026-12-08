@@ -2,7 +2,9 @@ import '../models/prepared_boot_capacity.dart';
 import '../models/prepared_root_capacity.dart';
 import 'dart:convert';
 import 'command_runner.dart';
+import '../models/manual_v2_mount_layout.dart';
 import '../models/manual_v2_target.dart';
+import '../models/prepared_mount_capacity.dart';
 import '../models/standard_storage_layout.dart';
 import 'install_stages/file_copy_stage.dart';
 import 'install_stages/prepared_kernel_artifacts.dart';
@@ -190,6 +192,9 @@ class InstallPreflight {
         const LineSplitter().convert(kernels.stdout.trim()).length,
       );
       if (!bootBudget.fits(bootBytes)) return false;
+      if (!await _manualV2MountsFit(ctx, sourceExcludes, diskBytes)) {
+        return false;
+      }
       if (budget.requiredRootBytes > rootBytes ||
           ctx.state['selectedDisk'] != disk ||
           ctx.state['partitionMethod'] != method ||
@@ -283,6 +288,74 @@ class InstallPreflight {
       default:
         return null;
     }
+  }
+
+  /// Final fixes G2: every new file system mounted on its own below the root
+  /// that receives part of the copy (a new /var, /home, /opt, /tmp or custom
+  /// path) must hold its measured share ([PreparedMountCapacity]). Kept
+  /// mounts receive nothing (stage 5 excludes them); the root budget stays
+  /// the whole payload (conservative). True for every other mode.
+  Future<bool> _manualV2MountsFit(
+    StageContext ctx,
+    List<String> sourceExcludes,
+    int diskBytes,
+  ) async {
+    final approved = ctx.approvedManualV2Plan;
+    if (approved == null) return true;
+    final layout = ManualV2MountLayout.fromPlan(approved.plan);
+    for (final mount in manualV2CopiedMountPoints(layout)) {
+      final bytes = _manualV2Bytes(ctx, mount, diskBytes);
+      if (bytes == null) return false;
+      final inventory = await _read(
+        ctx,
+        'preflight.mount-size',
+        'rsync',
+        manualV2MountInventoryArguments(sourceExcludes, layout, mount),
+        timeout: const Duration(seconds: 60),
+      );
+      if (!inventory.started || inventory.exitCode != 0) return false;
+      final budget = PreparedMountCapacity.fromRsyncStats(inventory.stdout);
+      if (budget.requiredBytes > bytes) return false;
+    }
+    return true;
+  }
+
+  static const _notCopiedInto = {'/', '/boot', '/boot/efi'};
+
+  /// Mount points of [layout] that get their own new file system and part of
+  /// the copy, in mount order. Root subvolumes live on the root; kept mounts
+  /// are excluded from the copy.
+  static List<String> manualV2CopiedMountPoints(ManualV2MountLayout layout) => [
+    for (final m in layout.mounts)
+      if (m.subvolume == null &&
+          !m.kept &&
+          !_notCopiedInto.contains(m.mountPoint))
+        m.mountPoint,
+  ];
+
+  /// A dry run of the main copy limited to [mountPoint]'s subtree: the same
+  /// excludes (fixed, [sourceExcludes], kept data mounts like stage 5), minus
+  /// what other new mounts below it receive, then only the subtree. Mount
+  /// paths are plan-canonical (no rsync wildcard characters).
+  static List<String> manualV2MountInventoryArguments(
+    List<String> sourceExcludes,
+    ManualV2MountLayout layout,
+    String mountPoint,
+  ) {
+    final parts = mountPoint.substring(1).split('/');
+    return FileCopyStage.mainCopyArguments([
+      ...sourceExcludes,
+      for (final kept in ManualV2Target.keptDataMountPoints(layout)) ...[
+        '--exclude=$kept/*',
+        '--exclude=$kept',
+      ],
+      for (final other in manualV2CopiedMountPoints(layout))
+        if (other.startsWith('$mountPoint/')) '--exclude=$other/*',
+      for (var i = 1; i <= parts.length; i++)
+        '--include=/${parts.take(i).join('/')}/',
+      '--include=$mountPoint/**',
+      '--exclude=*',
+    ], dryRun: true);
   }
 
   /// Kernel file-system types a v2 layout mounts at install or boot, apart

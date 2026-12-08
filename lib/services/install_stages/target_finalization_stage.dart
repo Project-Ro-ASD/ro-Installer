@@ -174,6 +174,48 @@ done < <(
 rm -f /home/*/.cache/icon-cache.kcache /home/*/.cache/ksycoca* 2>/dev/null || true
 ''';
 
+/// Manual v2 (final fixes G1): the positional arguments are the kept mount
+/// points; `under_kept PATH` is true at or below one of them. Shared by the
+/// stage 6 cleanup and the stage 8 check.
+const keptTreeShellFilter = r'''
+KEPT=("$@")
+under_kept() {
+  local k
+  for k in "${KEPT[@]}"; do
+    case "$1" in "$k"|"$k"/*) return 0 ;; esac
+  done
+  return 1
+}
+''';
+
+/// [text] with its single [from] replaced; a mismatch is a programming error.
+String replaceOnceInScript(String text, String from, String to) {
+  if (from.allMatches(text).length != 1) {
+    throw StateError('Script fragment not found exactly once');
+  }
+  return text.replaceFirst(from, to);
+}
+
+/// Manual v2 (final fixes G1): the Plasma launcher cleanup that never
+/// rewrites a launcher file or deletes a cache inside a kept mount (a kept
+/// /home belongs to its users; the plan only says "keep"). Arguments: the
+/// kept mount points ([ManualV2Target.copyExcludedMountPoints]).
+final plasmaLauncherCleanupScriptV2 =
+    keptTreeShellFilter +
+    replaceOnceInScript(
+      replaceOnceInScript(
+        _plasmaLauncherCleanupScript,
+        '  sanitize_launcher_file "\$file"\n',
+        '  under_kept "\$file" || sanitize_launcher_file "\$file"\n',
+      ),
+      'rm -f /home/*/.cache/icon-cache.kcache /home/*/.cache/ksycoca* '
+          '2>/dev/null || true\n',
+      'for cache in /home/*/.cache/icon-cache.kcache /home/*/.cache/ksycoca*; '
+          'do\n'
+          '  under_kept "\$cache" || rm -f "\$cache" 2>/dev/null || true\n'
+          'done\n',
+    );
+
 /// Stage 6: narrow, offline finalization of the Compose-prepared target.
 class TargetFinalizationStage {
   const TargetFinalizationStage();
@@ -308,7 +350,12 @@ class TargetFinalizationStage {
       '/mnt',
       'bash',
       '-c',
-      _plasmaLauncherCleanupScript,
+      if (v2) ...[
+        plasmaLauncherCleanupScriptV2,
+        'ro-installer-launchers',
+        ...ctx.manualV2Target!.copyExcludedMountPoints,
+      ] else
+        _plasmaLauncherCleanupScript,
     ], 'Plasma launcher kalıntıları temizlenemedi.');
     if (failure != null) return failure;
 

@@ -5,8 +5,14 @@ import 'manual_v2_lines.dart';
 
 /// The text of a helper failure while a manual v2 plan is admitted: every
 /// refusal code (`ManualV2Refusal`) has its own clear, translated sentence;
-/// anything else is the generic helper error with its code.
-String manualV2ErrorText(InstallerState s, HelperException error) {
+/// anything else is the generic helper error with its code. [kept]: numbers
+/// of the existing partitions the plan keeps; an OS or EFI loaders found on
+/// one of them (final fixes G1/G4) is not about erasing it.
+String manualV2ErrorText(
+  InstallerState s,
+  HelperException error, {
+  Set<int> kept = const {},
+}) {
   final refusal = ManualV2Refusal.parse(error.code, error.message);
   if (refusal == null) {
     return '${s.t('helper_error')} (${error.code})';
@@ -15,7 +21,10 @@ String manualV2ErrorText(InstallerState s, HelperException error) {
   final part = refusal.number == null || refusal.number == 0
       ? disk
       : manualV2PartName(disk, refusal.number!);
+  final isKept = refusal.number != null && kept.contains(refusal.number);
   final key = switch (refusal.code) {
+    'other_os' when isKept => 'm2_refuse_kept_os',
+    'occupied_esp' when isKept => 'm2_refuse_kept_esp',
     'below_keep_floor' => 'm2_refuse_below_keep_floor',
     'busy' || 'live' || 'swap_active' => 'm2_refuse_inuse',
     'cannot_shrink' => 'm2_refuse_cannot_shrink',

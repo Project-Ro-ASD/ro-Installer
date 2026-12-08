@@ -833,7 +833,11 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
             child: Text(
-              manualV2ErrorText(_s, error),
+              manualV2ErrorText(
+                _s,
+                error,
+                kept: _manual.draft?.keptMountedNumbers ?? const {},
+              ),
               key: const ValueKey('m2-error'),
               style: const TextStyle(
                 fontSize: 14,

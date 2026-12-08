@@ -1,4 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ro_installer/l10n/installer_translation_catalog.dart';
+import 'package:ro_installer/services/helper_client.dart';
+import 'package:ro_installer/state/installer_state.dart';
+import 'package:ro_installer/ui/flow/manual_v2_errors.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
 import 'package:ro_installer/models/manual_v2_target.dart';
@@ -293,5 +297,114 @@ void main() {
       ManualPlanV2Request.fromJson(d.requestJson).operations.single.startMiB,
       p.startSector ~/ 2048,
     );
+  });
+
+  group('final fixes', () {
+    /// The Windows disk with its ESP kept, a 2 GiB /boot and a 50 GiB root.
+    ManualV2Draft base() {
+      final d = windowsDraft();
+      final esp = d.byNumber(1)!..mount = '/boot/efi';
+      d.normalise(esp);
+      d.add(d.gaps.first, sizeMiB: manualV2BootMiB, mount: '/boot');
+      d.add(d.gaps.first, sizeMiB: 50 * 1024, mount: '/');
+      return d;
+    }
+
+    test('G2: a separate mount smaller than what is copied there blocks', () {
+      expect(manualV2CopiedMiB['/var'], 4096);
+      final d = base();
+      final v = d.add(d.gaps.first, sizeMiB: 4095, mount: '/var')!;
+      final r = req(d, 'm2_req_copied_err');
+      expect(r?.level, ReqLevel.err);
+      expect(r?.params['mount'], '/var');
+      expect(r?.params['need'], '4096');
+      expect(r?.params['bytes'], '${4095 * 1024 * 1024}');
+      expect(d.build().error, isNull, reason: 'a preflight size, no plan rule');
+      d.delete(v);
+      d.add(d.gaps.first, sizeMiB: 4096, mount: '/var');
+      expect(req(d, 'm2_req_copied_err'), isNull);
+      // Any other copied-into mount needs at least the per-mount reserve.
+      final small = d.add(d.gaps.first, sizeMiB: 40, mount: '/data')!;
+      expect(small.fs, 'ext4');
+      expect(req(d, 'm2_req_copied_err')?.params['mount'], '/data');
+      expect(
+        req(d, 'm2_req_copied_err')?.params['need'],
+        '$manualV2CopiedReserveMiB',
+      );
+    });
+
+    test('G2: a kept partition receives nothing from the copy', () {
+      final d = base();
+      final c = d.byNumber(3)!..mount = '/data';
+      d.normalise(c);
+      expect(c.format, isFalse);
+      expect(req(d, 'm2_req_copied_err'), isNull);
+    });
+
+    test('G3: nothing may be mounted inside a kept partition', () {
+      final d = base();
+      final c = d.byNumber(3)!..mount = '/data';
+      d.normalise(c);
+      expect(req(d, 'm2_req_belowkept_err'), isNull);
+      d.add(d.gaps.first, sizeMiB: 1024, mount: '/data/linux');
+      final r = req(d, 'm2_req_belowkept_err');
+      expect(r?.level, ReqLevel.err);
+      expect(r?.params['mounts'], '/data/linux');
+      expect(d.build().error, 'below_kept');
+      expect(req(d, 'm2_req_build_err'), isNull, reason: 'its own line');
+      // A formatted /data is a new file system: mounts inside it are fine.
+      c.format = true;
+      d.normalise(c);
+      expect(req(d, 'm2_req_belowkept_err'), isNull);
+    });
+
+    test('G4: a kept EFI partition is only ever /boot/efi', () {
+      final d = linuxDraft();
+      final esp = d.byNumber(1)!..mount = '/srv/efi';
+      d.normalise(esp);
+      expect(esp.format, isFalse);
+      d.add(d.gaps.first, sizeMiB: 600, mount: '/boot/efi');
+      d.add(d.gaps.first, sizeMiB: manualV2BootMiB, mount: '/boot');
+      d.add(d.gaps.first, sizeMiB: 50 * 1024, mount: '/');
+      final r = req(d, 'm2_req_espmount_err');
+      expect(r?.level, ReqLevel.err);
+      expect(r?.params['parts'], '1 → /srv/efi');
+      expect(d.build().error, 'esp_mount');
+      expect(req(d, 'm2_req_build_err'), isNull, reason: 'its own line');
+      esp.mount = null;
+      d.normalise(esp);
+      expect(req(d, 'm2_req_espmount_err'), isNull);
+      expect(d.build().error, isNull);
+    });
+
+    test('kept partitions are known to the refusal texts', () {
+      final d = base();
+      final c = d.byNumber(3)!..mount = '/data';
+      d.normalise(c);
+      expect(d.keptMountedNumbers, {3});
+      c.format = true;
+      d.normalise(c);
+      expect(d.keptMountedNumbers, isEmpty);
+    });
+
+    test('G1/G4 refusals of a kept partition are not about erasing', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final state = InstallerState(
+        translations: await InstallerTranslationCatalog.loadBundled(),
+      )..selectedDisk = '/dev/vda';
+      for (final (code, kept, erased) in [
+        ('other_os', 'm2_refuse_kept_os', 'm2_refuse_other_os'),
+        ('occupied_esp', 'm2_refuse_kept_esp', 'm2_refuse_occupied_esp'),
+      ]) {
+        final error = HelperException(
+          'INVALID_REQUEST',
+          'Manual plan refused: $code 3',
+        );
+        final part = {'part': '/dev/vda3'};
+        expect(manualV2ErrorText(state, error, kept: {3}), state.t(kept, part));
+        expect(manualV2ErrorText(state, error), state.t(erased, part));
+        expect(state.t(kept, part), isNot(kept));
+      }
+    });
   });
 }

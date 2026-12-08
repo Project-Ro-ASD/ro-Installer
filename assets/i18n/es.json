@@ -555,5 +555,13 @@
   "m2_req_rootfloor_err": "La raíz es menor de {need} GB",
   "m2_req_rootfloor_err_d": "Ahora son {size}. La instalación necesita sitio para el sistema y sus archivos de actualización, así que por ahora se detiene aquí. Este límite se volverá a medir más adelante.",
   "m2_req_rootfloor_idle": "La raíz necesita al menos {need} GB",
-  "m2_req_rootfloor_ok": "La raíz tiene al menos {need} GB"
+  "m2_req_rootfloor_ok": "La raíz tiene al menos {need} GB",
+  "m2_refuse_kept_os": "{part} contiene otro sistema operativo. Consérvala sin punto de montaje o móntala de solo lectura (añade la opción «ro»).",
+  "m2_refuse_kept_esp": "{part} contiene archivos de arranque de otros sistemas. Consérvala sin punto de montaje o úsala como /boot/efi.",
+  "m2_req_belowkept_err": "Hay algo montado dentro de una partición conservada",
+  "m2_req_belowkept_err_d": "{mounts} tendría que crearse dentro de una partición que conservas. Elige otro lugar o activa «Formatear» en la partición exterior.",
+  "m2_req_espmount_err": "Una partición EFI conservada solo puede ser /boot/efi",
+  "m2_req_espmount_err_d": "{parts}: otros sistemas pueden arrancar desde ella. Úsala como /boot/efi o déjala sin punto de montaje.",
+  "m2_req_copied_err": "{mount} es demasiado pequeña para los archivos del nuevo sistema",
+  "m2_req_copied_err_d": "{mount} tiene {size}; los archivos que la instalación pone ahí necesitan al menos {need} MiB. Este límite se volverá a medir más adelante."
 }

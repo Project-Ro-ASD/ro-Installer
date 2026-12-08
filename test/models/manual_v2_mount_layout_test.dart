@@ -355,7 +355,7 @@ void main() {
     test('fails closed: a mount below a read-only one', () {
       for (final (name, ops) in [
         (
-          'below a kept NTFS (read-only at install)',
+          'below a kept NTFS (read-only; since G3 the plan refuses it first)',
           [
             espKeep,
             boot,

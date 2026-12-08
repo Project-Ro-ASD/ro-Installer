@@ -555,5 +555,13 @@
   "m2_req_rootfloor_err": "Kök {need} GB’tan küçük",
   "m2_req_rootfloor_err_d": "Şu an {size}. Kurulum, sistem ve güncelleme dosyaları için yer ister; o yüzden şimdilik burada duruyor. Bu sınır ileride yeniden ölçülecek.",
   "m2_req_rootfloor_idle": "Kök en az {need} GB olmalı",
-  "m2_req_rootfloor_ok": "Kök en az {need} GB"
+  "m2_req_rootfloor_ok": "Kök en az {need} GB",
+  "m2_refuse_kept_os": "{part} başka bir işletim sistemi taşıyor. Bağlama noktası vermeden koru ya da salt okunur bağla (\"ro\" seçeneğini ekle).",
+  "m2_refuse_kept_esp": "{part} başka sistemlerin önyükleme dosyalarını taşıyor. Bağlama noktası vermeden koru ya da /boot/efi olarak kullan.",
+  "m2_req_belowkept_err": "Korunan bir bölümün içine bağlama var",
+  "m2_req_belowkept_err_d": "{mounts} korumak istediğin bir bölümün içinde oluşturulmak zorunda kalır. Başka bir yer seç ya da dıştaki bölüm için \"Biçimlendir\"i aç.",
+  "m2_req_espmount_err": "Korunan EFI bölümü yalnızca /boot/efi olabilir",
+  "m2_req_espmount_err_d": "{parts}: başka sistemler bundan açılıyor olabilir. /boot/efi olarak kullan ya da bağlama noktası verme.",
+  "m2_req_copied_err": "{mount}, yeni sistemin dosyaları için çok küçük",
+  "m2_req_copied_err_d": "{mount} şu an {size}; kurulumun oraya koyacağı dosyalar en az {need} MiB istiyor. Bu sınır ileride yeniden ölçülecek."
 }

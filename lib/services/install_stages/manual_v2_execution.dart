@@ -8,14 +8,20 @@ import '../storage_topology_guard.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
-/// Whether a v2 manual layout can be mounted, get its fstab and be validated
-/// (Tasks 5-7). Until then every v2 install fails closed before its first
-/// write (InstallService, and again here before the mutation gate); tests
-/// exercise the executor through [StageContext.manualV2Supported].
-/// Task 5 mounts a v2 layout (stage 4, `mountApprovedManualV2`); fstab,
-/// finalization, validation and handoff (Task 6) and non-Btrfs roots (Task 7)
-/// are still missing, so this stays false: one switch for the whole path.
-const manualV2MountingImplemented = false;
+/// The one switch for the whole manual v2 install path. Every stage exists:
+/// the table writer and file systems (Task 4), mounting (Task 5), fstab,
+/// finalization, relabel, bootloader, validation and handoff (Tasks 6-7) and
+/// the final-review fixes; none of it has run on a real machine yet. While the
+/// switch is off every v2 install fails closed before its first write
+/// (InstallService, and again here before the mutation gate); tests exercise
+/// the path through [StageContext.manualV2Supported].
+///
+/// It is a compile-time define (G7, user decision): off by default; a VM test
+/// build turns it on with `--dart-define=RO_MANUAL_V2=true` for the app and
+/// `-DRO_MANUAL_V2=true` for the privileged backend (which runs the install),
+/// e.g. `RO_INSTALLER_ENABLE_MANUAL_V2=1 scripts/01-build-rpm.sh`. After the VM
+/// campaign passes, the default becomes true.
+const manualV2MountingImplemented = bool.fromEnvironment('RO_MANUAL_V2');
 
 /// The manual v2 table writer (one table step, or one file-system step's
 /// node, per call; linux/ro_installer_partition.py).

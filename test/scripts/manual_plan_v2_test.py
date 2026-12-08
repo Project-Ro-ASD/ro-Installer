@@ -305,6 +305,32 @@ class Rejections(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.expect(expected, mutate)
 
+    def test_final_fixes_g3_g4_kept_mount_rules(self):
+        """G3: nothing is mounted below a kept or resized partition (its mount point dir would be made in, or
+        found non-empty on, the kept file system after the table writes); a kept / or /boot is not covered
+        (kept_system, Dart). G4: a kept ESP-type partition only at /boot/efi; /efi is reserved."""
+        second_esp = create(260000, 600, 'vfat', '/boot/efi', flags=['esp'], reservedPercent=None)
+        cases = [
+            ('below_kept', lambda v: (op(v, 'resize').update(mountPoint='/win'),
+                                      v['operations'].append(create(260000, 1024, 'ext4', '/win/linux')))),
+            ('below_kept', lambda v: (op(v, 'resize').update(mountPoint='/data'),
+                                      op(v, mount='/home').update(mountPoint='/data/home'))),
+            ('esp_mount', lambda v: (op(v, 'keep').update(mountPoint='/srv/efi'), v['operations'].append(second_esp))),
+            ('esp_mount', lambda v: (op(v, 'keep').update(mountPoint='/win', fileSystem='vfat'), v['operations'].append(second_esp))),
+            ('mount_point', lambda v: op(v, mount='/home').update(mountPoint='/efi', fileSystem='vfat', label=None, mountOptions=[])),
+            ('mount_point', lambda v: op(v, mount='/home').update(mountPoint='/efi/x')),
+        ]
+        for expected, mutate in cases:
+            with self.subTest(expected=expected):
+                self.expect(expected, mutate)
+        v = copy.deepcopy(FIXTURE)  # a prefix that is not a path below is fine; so is an ESP left alone
+        op(v, 'resize').update(mountPoint='/win')
+        op(v, mount='/home').update(mountPoint='/window')
+        plan(v)
+        v['operations'] = [o for o in v['operations'] if o['kind'] != 'keep'] + [second_esp]
+        plan(v)
+        self.assertIn('/efi', gpt.V2_RESERVED_PATHS)
+
     def test_slot_exhaustion(self):
         v = copy.deepcopy(FIXTURE)
         v['snapshot']['entryCount'] = 8

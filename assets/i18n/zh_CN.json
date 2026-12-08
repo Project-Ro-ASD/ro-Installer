@@ -555,5 +555,13 @@
   "m2_req_rootfloor_err": "根分区小于 {need} GB",
   "m2_req_rootfloor_err_d": "目前为 {size}。安装需要为系统及其更新文件留出空间，所以暂时在此停止。这个限制以后会重新测量。",
   "m2_req_rootfloor_idle": "根分区至少需要 {need} GB",
-  "m2_req_rootfloor_ok": "根分区至少 {need} GB"
+  "m2_req_rootfloor_ok": "根分区至少 {need} GB",
+  "m2_refuse_kept_os": "{part} 含有另一个操作系统。请不设挂载点保留它，或以只读方式挂载（添加“ro”选项）。",
+  "m2_refuse_kept_esp": "{part} 含有其他系统的启动文件。请不设挂载点保留它，或将其用作 /boot/efi。",
+  "m2_req_belowkept_err": "有内容挂载在保留的分区内",
+  "m2_req_belowkept_err_d": "{mounts} 将不得不在你保留的分区内创建。请换一个位置，或为外层分区打开“格式化”。",
+  "m2_req_espmount_err": "保留的 EFI 分区只能作为 /boot/efi",
+  "m2_req_espmount_err_d": "{parts}：其他系统可能从它启动。请将其用作 /boot/efi，或不为它设挂载点。",
+  "m2_req_copied_err": "{mount} 太小，放不下新系统的文件",
+  "m2_req_copied_err_d": "{mount} 为 {size}；安装要放在那里的文件至少需要 {need} MiB。这个限制以后会重新测量。"
 }

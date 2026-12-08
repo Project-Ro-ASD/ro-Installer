@@ -254,6 +254,7 @@ def proven(disk, program, k, attempts=1, pause=PROOF_PAUSE):
 
 def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PROOF_ATTEMPTS):
     """Table step k (see the module doc). Raises Unchanged before the first write, anything else after it."""
+    held = contextlib.ExitStack()
     try:
         program.step(k, gpt.V2_TABLE_STEPS)
         first = disk.proof(program.spec)
@@ -265,9 +266,12 @@ def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PRO
         dry_run(program, k, [] if program.spec['newTable'] else ranges, runner=runner, base=base)
         if disk.proof(program.spec) != first:
             raise ValueError('Disk changed during the dry run')
+        # Final fixes G5: held before the first write, so a busy disk (EBUSY) is still 'nothing written'.
+        fd = held.enter_context(disk.exclusive())
     except Exception as error:
+        held.close()
         raise Unchanged(str(error)) from None
-    with disk.exclusive() as fd:
+    with held:
         target = '/proc/self/fd/%d' % fd
         argv, stdin = gpt.sfdisk_step_v2(program.snapshot, program.plan, program.allocation, program.steps, k, target)
         if program.spec['newTable']:

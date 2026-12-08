@@ -15,6 +15,8 @@ import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
+import 'target_finalization_stage.dart'
+    show keptTreeShellFilter, replaceOnceInScript;
 
 const postInstallKernelImageValidationScript =
     'set -e\n$preparedKernelDiscoveryScript'
@@ -72,6 +74,16 @@ done < <(
 )
 exit "$bad"
 ''';
+
+/// Manual v2 (final fixes G1): the same check without kept mounts (the
+/// positional arguments), which stage 6 leaves as they were.
+final postInstallPlasmaLauncherValidationScriptV2 =
+    keptTreeShellFilter +
+    replaceOnceInScript(
+      postInstallPlasmaLauncherValidationScript,
+      'while IFS= read -r file; do\n',
+      'while IFS= read -r file; do\n  under_kept "\$file" && continue\n',
+    );
 
 const postInstallNoGpuDebugArgsValidationScript = r'''
 status=0
@@ -429,7 +441,12 @@ class PostInstallValidationStage {
       '/mnt',
       'bash',
       '-c',
-      postInstallPlasmaLauncherValidationScript,
+      if (ctx.approvedManualV2Plan != null) ...[
+        postInstallPlasmaLauncherValidationScriptV2,
+        'ro-installer-launchers',
+        ...?ctx.manualV2Target?.copyExcludedMountPoints,
+      ] else
+        postInstallPlasmaLauncherValidationScript,
     ], 'Plasma launcher hedefi bulunamadı.');
     if (failure != null) return failure;
 

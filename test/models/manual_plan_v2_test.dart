@@ -283,7 +283,49 @@ final rejections = <(String, void Function(Map<String, dynamic>))>[
   ),
   ('mount_options', (v) => op(v, mount: '/')['mountOptions'] = ['commit=0']),
   ('mount_options', (v) => op(v, kind: 'keep')['mountOptions'] = ['umask=08']),
+  // Final fixes G3/G4 (same cases as manual_plan_v2_test.py).
+  (
+    'below_kept',
+    (v) {
+      op(v, kind: 'resize')['mountPoint'] = '/win';
+      (v['operations'] as List).add(create(260000, 1024, 'ext4', '/win/linux'));
+    },
+  ),
+  (
+    'below_kept',
+    (v) {
+      op(v, kind: 'resize')['mountPoint'] = '/data';
+      op(v, mount: '/home')['mountPoint'] = '/data/home';
+    },
+  ),
+  (
+    'esp_mount',
+    (v) {
+      op(v, kind: 'keep')['mountPoint'] = '/srv/efi';
+      (v['operations'] as List).add(secondEsp());
+    },
+  ),
+  (
+    'esp_mount',
+    (v) {
+      op(v, kind: 'keep')['mountPoint'] = '/win';
+      (v['operations'] as List).add(secondEsp());
+    },
+  ),
+  (
+    'mount_point',
+    (v) => op(v, mount: '/home')
+      ..['mountPoint'] = '/efi'
+      ..['fileSystem'] = 'vfat'
+      ..['label'] = null
+      ..['mountOptions'] = [],
+  ),
+  ('mount_point', (v) => op(v, mount: '/home')['mountPoint'] = '/efi/x'),
 ];
+
+Map<String, dynamic> secondEsp() => create(260000, 600, 'vfat', '/boot/efi', {
+  'flags': ['esp'],
+});
 
 /// A 128-character custom path of eight components, and one character more.
 final path128 = '/${List.filled(8, 'c' * 15).join('/')}';
@@ -408,6 +450,15 @@ final acceptances = <void Function(Map<String, dynamic>)>[
         'label': 'home',
       }),
     ];
+  },
+  // Final fixes G3/G4: a path that only shares a prefix with a kept mount is
+  // not below it; an ESP that is not kept may be replaced by a new one.
+  (v) {
+    op(v, kind: 'resize')['mountPoint'] = '/win';
+    op(v, mount: '/home')['mountPoint'] = '/window';
+    (v['operations'] as List)
+      ..removeWhere((o) => o['kind'] == 'keep')
+      ..add(secondEsp());
   },
 ];
 

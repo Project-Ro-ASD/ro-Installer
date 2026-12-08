@@ -535,6 +535,43 @@ void main() {
       expect(manualV2MountingImplemented, isFalse);
     });
 
+    test('G7: the v2 install switch is the RO_MANUAL_V2 build define, off '
+        'unless a VM test build passes it', () {
+      // `flutter test` runs without --dart-define: the default build is off.
+      expect(const bool.fromEnvironment('RO_MANUAL_V2'), isFalse);
+      expect(
+        manualV2MountingImplemented,
+        const bool.fromEnvironment('RO_MANUAL_V2'),
+      );
+      final source = File(
+        'lib/services/install_stages/manual_v2_execution.dart',
+      ).readAsStringSync();
+      expect(
+        source,
+        contains(
+          "const manualV2MountingImplemented = bool.fromEnvironment('RO_MANUAL_V2');",
+        ),
+      );
+      final spec = File('ro-installer.spec').readAsStringSync();
+      expect(
+        spec,
+        contains(
+          'flutter build linux --release '
+          '%{?ro_manual_v2:--dart-define=RO_MANUAL_V2=true}',
+        ),
+      );
+      expect(
+        spec,
+        contains(
+          'dart compile exe %{?ro_manual_v2:-DRO_MANUAL_V2=true} '
+          'bin/privileged_backend.dart',
+        ),
+      );
+      final build = File('scripts/01-build-rpm.sh').readAsStringSync();
+      expect(build, contains('RO_INSTALLER_ENABLE_MANUAL_V2:-0'));
+      expect(build, contains('"ro_manual_v2 1"'));
+    });
+
     test('each failure stops the program before the next write', () async {
       final approved = ApprovedManualV2Plan.fromJson(approvalOf('multi'));
       final failures = <String, (Map<String, (int, String)>, String, String?)>{

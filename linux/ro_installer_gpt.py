@@ -763,7 +763,8 @@ V2_MOUNT_FILESYSTEMS = {'/': ('btrfs', 'ext4', 'xfs'), '/home': ('btrfs', 'ext4'
                         '/tmp': ('btrfs', 'ext4', 'xfs'), '/boot': ('ext4',), '/boot/efi': ('vfat',), 'swap': ('swap',)}
 V2_CUSTOM_FILESYSTEMS = ('btrfs', 'ext4', 'xfs', 'vfat', 'ntfs')
 # A custom path may not be, or lie under, one of these (/boot and /boot/efi themselves are standard).
-V2_RESERVED_PATHS = ('/proc', '/sys', '/dev', '/run', '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/var/run', '/var/lock')
+V2_RESERVED_PATHS = ('/proc', '/sys', '/dev', '/run', '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/var/run', '/var/lock',
+                     '/efi')
 V2_PATH_COMPONENT = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
 V2_LABEL_MAX = {'btrfs': 64, 'ext4': 16, 'xfs': 12, 'vfat': 11, 'swap': 15}
 V2_FLAGS = ('bios_grub', 'boot', 'esp', 'hidden', 'msftdata')  # canonical order
@@ -1065,6 +1066,14 @@ def manual_plan_v2(snapshot, request):
         raise ManualPlanError('no_esp')
     if next(r['fileSystem'] for r in rows + created if r['mountPoint'] == '/') == 'xfs' and '/boot' not in mounts:
         raise ManualPlanError('boot_required')
+    # G4: a kept ESP is mounted only as the ESP (another system's loaders never at a writable data path).
+    if any(r['operation'] == 'keep' and r['typeGuid'] == ESP_TYPE and r['mountPoint'] not in (None, '/boot/efi') for r in rows):
+        raise ManualPlanError('esp_mount')
+    # G3: nothing below a kept or resized mount: stage 4 would make (or find non-empty) its mount point dir inside the
+    # kept file system after the table writes. A kept / or /boot is Dart's kept_system refusal (phase 1).
+    kept = [r['mountPoint'] for r in rows if r['operation'] in ('keep', 'resize') and r['mountPoint'] not in (None, 'swap', '/', '/boot')]
+    if any(m.startswith(k + '/') for k in kept for m in mounts):
+        raise ManualPlanError('below_kept')
     return {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
             'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
             'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}

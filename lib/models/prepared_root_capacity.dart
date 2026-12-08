@@ -24,6 +24,13 @@ final class PreparedRootCapacity {
   }
 
   factory PreparedRootCapacity.fromRsyncStats(String raw) {
+    final (size, count) = parseRsyncStats(raw);
+    return PreparedRootCapacity._(size, count);
+  }
+
+  /// Total file size and entry count of an `rsync --dry-run --stats` run.
+  /// [allowEmpty]: a subtree with directories only (0 bytes) is valid.
+  static (int, int) parseRsyncStats(String raw, {bool allowEmpty = false}) {
     if (utf8.encode(raw).length > 16384 || raw.contains('\u0000')) {
       throw const FormatException('Invalid source inventory output');
     }
@@ -47,7 +54,7 @@ final class PreparedRootCapacity {
     }
     final size = int.tryParse(bytes[1]!), count = int.tryParse(files[1]!);
     if (size == null ||
-        size <= 0 ||
+        size < (allowEmpty ? 0 : 1) ||
         size > maximumSourceBytes ||
         count == null ||
         count <= 0 ||
@@ -72,6 +79,6 @@ final class PreparedRootCapacity {
     if (sum != count) {
       throw const FormatException('Source inventory count mismatch');
     }
-    return PreparedRootCapacity._(size, count);
+    return (size, count);
   }
 }

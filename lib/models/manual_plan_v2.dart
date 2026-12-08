@@ -102,6 +102,7 @@ abstract final class ManualPlanV2Rules {
     '/boot',
     '/var/run',
     '/var/lock',
+    '/efi',
   ];
   static const pathComponent = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}';
   static const labelMax = {
@@ -811,6 +812,31 @@ final class ManualPlanV2 {
     if (rows.firstWhere((r) => r.mountPoint == '/').fileSystem == 'xfs' &&
         !mounts.contains('/boot')) {
       throw const ManualPlanV2Error('boot_required');
+    }
+    // G4: a kept ESP is mounted only as the ESP (another system's loaders
+    // never at a writable data path).
+    if (rows.any(
+      (r) =>
+          r.operation == ManualV2Kind.keep &&
+          r.typeGuid == ManualInstallationPlan.espTypeGuid &&
+          r.mountPoint != null &&
+          r.mountPoint != '/boot/efi',
+    )) {
+      throw const ManualPlanV2Error('esp_mount');
+    }
+    // G3: nothing below a kept or resized mount: stage 4 would make (or find
+    // non-empty) its mount point dir inside the kept file system after the
+    // table writes. A kept / or /boot is the Dart kept_system refusal.
+    final kept = [
+      for (final r in rows)
+        if ((r.operation == ManualV2Kind.keep ||
+                r.operation == ManualV2Kind.resize) &&
+            r.mountPoint != null &&
+            !const ['swap', '/', '/boot'].contains(r.mountPoint))
+          r.mountPoint!,
+    ];
+    if (kept.any((k) => mounts.any((m) => m.startsWith('$k/')))) {
+      throw const ManualPlanV2Error('below_kept');
     }
     rows.sort((a, b) => a.startSector.compareTo(b.startSector));
     return ManualPlanV2._(s, req, first, last, rows, removed);

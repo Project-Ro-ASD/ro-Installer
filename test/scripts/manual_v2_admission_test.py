@@ -589,9 +589,10 @@ class Admission(Fixture):
     def test_kept_system_path_holding_an_os_is_refused(self):
         # Task 5: the copy writes the new system into whatever is mounted at /, /boot and /var. A kept partition
         # there that holds an OS tree or boot files would be overwritten in place: refused, confirmed or not
-        # (admission inspects kept rows like erased ones). A kept /home or data path with an OS stays allowed.
-        def keep(mount):
-            return [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mountPoint': mount, 'mountOptions': []},
+        # (admission inspects kept rows like erased ones). Final fixes G1: the same at every other mount point
+        # (a kept /home or data path holding an OS tree or boot files is refused) unless it is mounted read-only.
+        def keep(mount, options=()):
+            return [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mountPoint': mount, 'mountOptions': list(options)},
                     create(143880, 40000, 'btrfs', '/') if mount != '/' else create(143880, 1024, 'ext4', '/boot')]
         for mount in ('/', '/boot', '/var'):
             for evidence in ({'system': 'linux'}, {'bootFiles': 'linux'}, {'system': 'windows', 'bootFiles': 'windows'}):
@@ -602,9 +603,33 @@ class Admission(Fixture):
             with self.subTest(mount=mount, evidence=None):
                 self.assertIn('plan', self.validate(V2System(linux_disk()), keep(mount)))
         for mount in ('/home', '/srv/old'):
-            with self.subTest(mount=mount):
-                system = V2System(linux_disk()); system.rows[2] = {'system': 'linux', 'bootFiles': 'linux'}
-                self.assertIn('plan', self.validate(system, keep(mount)))
+            for evidence in ({'system': 'linux'}, {'bootFiles': 'linux'}, {'system': 'linux', 'bootFiles': 'linux'}):
+                with self.subTest(mount=mount, evidence=evidence):
+                    system = V2System(linux_disk()); system.rows[2] = dict(evidence)
+                    self.refused('Manual plan refused: other_os 2', system, keep(mount))
+                    self.refused('Manual plan refused: other_os 2', system, keep(mount), erase=True)
+                    # Read-only: nothing of the install writes it, the new system mounts it read-only too.
+                    self.assertIn('plan', self.validate(system, keep(mount, ['ro'])))
+            with self.subTest(mount=mount, evidence=None):
+                self.assertIn('plan', self.validate(V2System(linux_disk()), keep(mount)))
+        # The copy targets stay refused even read-only (the plan forbids ro at /, /boot and /var anyway).
+        system = V2System(linux_disk()); system.rows[2] = {'system': 'linux'}
+        self.refused('Manual plan invalid: mount_options', system, keep('/var', ['ro']))
+
+    def test_kept_fat_with_efi_loaders_only_as_the_esp(self):
+        # Final fixes G4: the plan refuses a kept ESP-type partition anywhere but /boot/efi (esp_mount); a FAT data
+        # partition holding EFI loaders (another system's boot) is refused by its evidence at any mount point.
+        ops = [ESP_KEEP, {'kind': 'keep', 'number': 3, 'fileSystem': 'vfat', 'mountPoint': '/srv/fat', 'mountOptions': []},
+               create(143880, 40000, 'btrfs', '/')]
+        for loaders in (['windows'], ['linux'], ['linux', 'windows']):
+            with self.subTest(loaders=loaders):
+                system = V2System(linux_disk()); system.rows[3] = {'fileSystem': 'vfat', 'espLoaders': loaders}
+                self.refused('Manual plan refused: occupied_esp 3', system, ops)
+                self.refused('Manual plan refused: occupied_esp 3', system, ops[:1] + [dict(ops[1], mountOptions=['ro'])] + ops[2:])
+        self.assertIn('plan', self.validate(V2System(linux_disk()), ops))
+        moved = [dict(ESP_KEEP, mountPoint='/srv/efi'), create(143880, 600, 'vfat', '/boot/efi', flags=['esp']),
+                 create(144480, 40000, 'btrfs', '/')]
+        self.refused('Manual plan invalid: esp_mount', V2System(linux_disk()), moved)
 
     def test_windows_data_partition_is_deleted_after_confirmation(self):
         ops = [ESP_KEEP, {'kind': 'delete', 'number': 3}, *FIXTURE['operations'][2:]]

@@ -555,5 +555,13 @@
   "m2_req_rootfloor_err": "Wurzel ist kleiner als {need} GB",
   "m2_req_rootfloor_err_d": "Aktuell {size}. Die Installation braucht Platz für das System und seine Update-Dateien, deshalb stoppt sie vorerst hier. Diese Grenze wird später neu gemessen.",
   "m2_req_rootfloor_idle": "Wurzel braucht mindestens {need} GB",
-  "m2_req_rootfloor_ok": "Wurzel hat mindestens {need} GB"
+  "m2_req_rootfloor_ok": "Wurzel hat mindestens {need} GB",
+  "m2_refuse_kept_os": "{part} enthält ein anderes Betriebssystem. Behalte sie ohne Einhängepunkt oder hänge sie schreibgeschützt ein (Option „ro“ hinzufügen).",
+  "m2_refuse_kept_esp": "{part} enthält Startdateien anderer Systeme. Behalte sie ohne Einhängepunkt oder nutze sie als /boot/efi.",
+  "m2_req_belowkept_err": "Etwas ist innerhalb einer behaltenen Partition eingehängt",
+  "m2_req_belowkept_err_d": "{mounts} müsste innerhalb einer Partition angelegt werden, die du behältst. Wähle einen anderen Ort oder schalte für die äußere Partition „Formatieren“ ein.",
+  "m2_req_espmount_err": "Eine behaltene EFI-Partition kann nur /boot/efi sein",
+  "m2_req_espmount_err_d": "{parts}: andere Systeme starten vielleicht davon. Nutze sie als /boot/efi oder lass sie ohne Einhängepunkt.",
+  "m2_req_copied_err": "{mount} ist zu klein für die Dateien des neuen Systems",
+  "m2_req_copied_err_d": "{mount} hat {size}; die Dateien, die die Installation dort ablegt, brauchen mindestens {need} MiB. Diese Grenze wird später neu gemessen."
 }

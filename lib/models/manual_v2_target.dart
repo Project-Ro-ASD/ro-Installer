@@ -81,7 +81,10 @@ final class ManualV2Target {
   /// Kept mounts the copy must not enter (their own data stays as it is; a
   /// read-only kept NTFS would even fail it): kept rows outside
   /// [systemMountPoints].
-  List<String> get copyExcludedMountPoints => [
+  List<String> get copyExcludedMountPoints => keptDataMountPoints(layout);
+
+  /// [copyExcludedMountPoints] of [layout] (the preflight has no target yet).
+  static List<String> keptDataMountPoints(ManualV2MountLayout layout) => [
     for (final m in layout.mounts)
       if (m.subvolume == null &&
           m.kept &&

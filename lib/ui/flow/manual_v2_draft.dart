@@ -2,6 +2,7 @@ import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_candidate.dart';
 import '../../models/manual_installation_plan.dart';
 import '../../models/manual_plan_v2.dart';
+import '../../models/prepared_mount_capacity.dart';
 
 /// GPT names and labels are disk content: control, bidi and zero-width
 /// characters and lone surrogates are dropped before anything is shown (and
@@ -49,6 +50,19 @@ const _mib = 1024 * 1024;
 /// blocking requirement both read it.
 const manualV2RootFloorMiB = 40 * 1024;
 const manualV2BootMiB = 2 * 1024;
+
+/// Final fixes G2: what the copy puts on a separately mounted, newly made
+/// file system, as the preflight budgets it (payload + 20 % + 16 KiB per
+/// entry + [manualV2CopiedReserveMiB]). Estimates for the live image until
+/// the VM re-measure; the preflight measures the real payload per mount
+/// before the first write. Paths not listed receive (almost) nothing and need
+/// the reserve only.
+const manualV2CopiedMiB = {'/var': 4 * 1024, '/opt': 1024};
+const manualV2CopiedReserveMiB = PreparedMountCapacity.reserveBytes ~/ _mib;
+
+/// Mount points that never receive the main copy's files into a file system
+/// of their own (budgeted elsewhere or not a directory).
+const _notCopiedInto = {'swap', '/', '/boot', '/boot/efi'};
 
 /// The standard mount points the panel offers, in its order.
 const manualV2Mounts = [
@@ -790,6 +804,20 @@ class ManualV2Draft {
 
   // ---- requirements ----
 
+  /// Numbers of existing partitions the draft keeps (unformatted, maybe
+  /// resized) at a mount point other than /boot/efi: the only rows the helper
+  /// refuses for an OS tree or EFI loaders they hold (G1/G4), so its refusal
+  /// text for them is not about erasing.
+  Set<int> get keptMountedNumbers => {
+    for (final p in _final)
+      if (!p.isNew &&
+          !p.format &&
+          p.mount != null &&
+          p.mount != 'swap' &&
+          p.mount != '/boot/efi')
+        p.number!,
+  };
+
   List<DraftPart> get _final => [
     for (final p in _parts)
       if (!p.deleted && !(newTable && !p.isNew)) p,
@@ -857,6 +885,8 @@ class ManualV2Draft {
           'duplicate_mount',
           'below_minimum',
           'boot_required',
+          'below_kept',
+          'esp_mount',
         }.contains(buildError)) {
       add(ReqLevel.err, 'm2_req_build_err', {'code': buildError});
     }
@@ -905,6 +935,58 @@ class ManualV2Draft {
     final warned = keptAt(const {'/tmp', '/usr', '/etc'});
     if (blocked.isNotEmpty) {
       add(ReqLevel.err, 'm2_req_kept_err', {'parts': listOf(blocked)});
+    }
+    // G4 (plan rule esp_mount): a kept EFI partition only as /boot/efi.
+    final espElsewhere = [
+      for (final p in parts)
+        if (!p.isNew &&
+            !p.format &&
+            p.isEsp &&
+            p.mount != null &&
+            p.mount != '/boot/efi')
+          p,
+    ];
+    if (espElsewhere.isNotEmpty) {
+      add(ReqLevel.err, 'm2_req_espmount_err', {'parts': listOf(espElsewhere)});
+    }
+    // G3 (plan rule below_kept): nothing mounted inside a kept partition
+    // (a kept / or /boot is m2_req_kept_err above).
+    final keptMounts = [
+      for (final p in parts)
+        if (!p.isNew &&
+            !p.format &&
+            p.mount != null &&
+            !const {'swap', '/', '/boot'}.contains(p.mount))
+          p.mount!,
+    ];
+    final inside = [
+      for (final p in parts)
+        if (p.mount != null &&
+            p.mount != 'swap' &&
+            keptMounts.any((k) => p.mount!.startsWith('$k/')))
+          p.mount!,
+    ];
+    if (inside.isNotEmpty) {
+      add(ReqLevel.err, 'm2_req_belowkept_err', {'mounts': inside.join(', ')});
+    }
+    // G2: a new separate file system must hold what the copy puts there.
+    for (final p in parts) {
+      if (!p.formatted ||
+          p.mount == null ||
+          _notCopiedInto.contains(p.mount) ||
+          p.fs == 'swap' ||
+          p.fs == 'none') {
+        continue;
+      }
+      final need = manualV2CopiedMiB[p.mount] ?? manualV2CopiedReserveMiB;
+      if (bytesOf(p) < need * _mib) {
+        add(ReqLevel.err, 'm2_req_copied_err', {
+          'mount': p.mount!,
+          'bytes': gb(bytesOf(p)),
+          'need': '$need',
+        });
+        break;
+      }
     }
     warned.isEmpty && blocked.isEmpty
         ? add(ReqLevel.ok, 'm2_req_kept_ok')

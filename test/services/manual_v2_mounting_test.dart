@@ -512,7 +512,8 @@ void main() {
     });
 
     // Task 7: an ext4 or XFS root is no longer refused; a mount below a
-    // read-only (kept NTFS) mount still is.
+    // read-only mount still is (final fixes G3: below a kept NTFS is now a
+    // plan error, so the oracle mounts a new ext4 read-only instead).
     test('an unmountable layout is refused before the first write', () async {
       final approved = approvalOf('belowReadOnly');
       final g = V2Graph(approved);
