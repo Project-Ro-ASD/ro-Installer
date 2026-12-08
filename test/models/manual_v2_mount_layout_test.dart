@@ -322,20 +322,38 @@ void main() {
       ]);
     });
 
-    test('fails closed: non-Btrfs root, a mount below a read-only one', () {
-      for (final (name, ops) in [
-        (
-          'xfs root',
-          [
+    // Task 7: an ext4 or XFS root is one plain mount; nothing else changes.
+    for (final fs in ['xfs', 'ext4']) {
+      test('a $fs root is mounted whole, no subvolumes', () {
+        final layout = ManualV2MountLayout.fromPlan(
+          plan([
             espKeep,
-            create(164864, 1024, 'ext4', '/boot'),
-            create(165888, 40960, 'xfs', '/'),
+            boot,
+            create(165888, 40960, fs, '/', options: ['noatime']),
+            create(206848, 1024, 'btrfs', '/home'),
+          ]),
+        );
+        expect(layout.subvolumes, isEmpty);
+        expect(
+          [
+            for (final m in layout.mounts)
+              '${m.mountPoint} ${m.number} ${m.type} ${m.subvolume} '
+                  '${m.options.join(',')} ${m.rootMode}',
           ],
-        ),
-        (
-          'ext4 root',
-          [espKeep, create(165888, 40960, 'ext4', '/')],
-        ),
+          [
+            '/ 6 $fs null noatime,rw 0755',
+            '/boot 5 ext4 null rw 0755',
+            '/home 7 btrfs null rw 0755',
+            '/boot/efi 1 vfat null rw null',
+          ],
+        );
+        expect(layout.rootNumber, 6);
+        expect(layout.rootKept, isFalse);
+      });
+    }
+
+    test('fails closed: a mount below a read-only one', () {
+      for (final (name, ops) in [
         (
           'below a kept NTFS (read-only at install)',
           [

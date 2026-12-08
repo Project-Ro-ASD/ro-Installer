@@ -54,13 +54,17 @@ Future<SelinuxRelabel?> relabelTarget(StageContext ctx) async {
 /// Every labelled mount of the target, or null if one of them has no labels or
 /// a required one is missing. [table] is /proc/mounts as setfiles reads it
 /// inside the target.
-List<String>? _labelledTargetMounts(String table) {
+List<String>? _labelledTargetMounts(
+  String table,
+  Set<String> required,
+  List<String> excluded,
+) {
   final seen = <String>{};
   for (final line in table.trimRight().split('\n')) {
     final fields = line.split(' ');
     if (fields.length != 6) return null;
     final target = MountRecord.unescape(fields[1]);
-    if (_excluded.any((path) => VerifiedMountSession.below(target, path))) {
+    if (excluded.any((path) => VerifiedMountSession.below(target, path))) {
       continue;
     }
     if (!fields[3].split(',').contains('seclabel')) return null;
@@ -68,10 +72,7 @@ List<String>? _labelledTargetMounts(String table) {
   }
   // Nothing that could be read as an option or mangled on the way.
   final plain = RegExp(r'^/[A-Za-z0-9/._-]*$');
-  final complete = seen.containsAll({
-    ...StandardStorageLayout.subvolumes.values,
-    '/boot',
-  });
+  final complete = seen.containsAll(required);
   return complete && seen.every(plain.hasMatch)
       ? (seen.toList()..sort())
       : null;
@@ -107,8 +108,33 @@ Future<String?> _relabel(StageContext ctx) async {
     isMock: ctx.isMock,
     timeout: const Duration(seconds: 30),
   );
+  // Manual v2: every mounted target file system of the plan must be
+  // labelled, except FAT and NTFS ones (no SELinux labels), which are
+  // excluded like the ESP.
+  final layout = ctx.approvedManualV2Plan == null
+      ? null
+      : ctx.manualV2Mounts?.layout;
+  if (ctx.approvedManualV2Plan != null && layout == null) {
+    return 'bağlama düzeni yok';
+  }
+  final excluded = [
+    ..._excluded,
+    if (layout != null)
+      for (final m in layout.mounts)
+        if (m.type == 'vfat' || m.type == 'ntfs3')
+          if (!_excluded.contains(m.mountPoint)) m.mountPoint,
+  ];
+  final required = layout == null
+      ? {...StandardStorageLayout.subvolumes.values, '/boot'}
+      : {
+          for (final m in layout.mounts)
+            if (!excluded.any(
+              (path) => VerifiedMountSession.below(m.mountPoint, path),
+            ))
+              m.mountPoint,
+        };
   final roots = mounts.started && mounts.exitCode == 0
-      ? _labelledTargetMounts(mounts.stdout)
+      ? _labelledTargetMounts(mounts.stdout, required, excluded)
       : null;
   if (roots == null) {
     return 'bağlı dosya sistemlerinin etiket desteği doğrulanamadı';
@@ -120,7 +146,7 @@ Future<String?> _relabel(StageContext ctx) async {
     '-F',
     '-T',
     '0',
-    for (final path in _excluded) ...['-e', path],
+    for (final path in excluded) ...['-e', path],
     contexts,
     // setfiles does not descend into other mounts, so each one is named.
     ...roots,

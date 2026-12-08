@@ -1,9 +1,16 @@
 import 'dart:convert';
 
 import '../../models/installer_handoff.dart';
+import '../../models/manual_v2_target.dart';
 import 'bootloader_stage.dart'
-    show grubenvFileCheck, grubenvListProblem, otherSystemsScriptPath;
+    show
+        grubenvFileCheck,
+        grubenvListProblem,
+        manualV2XfsDracutConf,
+        manualV2XfsDracutLine,
+        otherSystemsScriptPath;
 import 'kernel_install_config.dart';
+import 'manual_v2_identities.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
 import 'stage_context.dart';
@@ -244,6 +251,70 @@ $candidates
 CANDIDATES
 ''';
 
+const _blsV1Options = r'''
+root_uuid="$1"
+validate_options() {
+  awk -v uuid="root=UUID=$root_uuid" '
+    {
+      for (i=1; i<=NF; i++) {
+        if ($i == uuid) root++
+        if ($i == "rootflags=subvol=root") subvol++
+        if ($i ~ /^root=/ && $i != uuid) bad=1
+        if ($i ~ /^rootflags=/ && $i != "rootflags=subvol=root") bad=1
+        if ($i ~ /^resume=/ || $i ~ /rd.live.image|inst.stage2|CDLABEL|root=live:/) bad=1
+      }
+    }
+    END { exit bad || root != 1 || subvol != 1 }
+  '
+}
+''';
+
+/// Manual v2: `$1` the exact `root=` token (`root=UUID=…` or
+/// `root=PARTUUID=…`), `$2` the exact `rootflags=` token or empty (a non-Btrfs
+/// root has none, so any `rootflags=` fails), `$3` a token that must appear
+/// once (`systemd.gpt_auto=0`). The rest of the script is v1's.
+final String postInstallBlsValidationScriptV2 = () {
+  const v2 = r'''
+root_arg="$1"
+flags_arg="$2"
+required_arg="$3"
+validate_options() {
+  awk -v want_root="$root_arg" -v flags="$flags_arg" -v required="$required_arg" '
+    {
+      for (i=1; i<=NF; i++) {
+        if ($i == want_root) roots++
+        if (flags != "" && $i == flags) subvol++
+        if ($i == required) extra++
+        if ($i ~ /^root=/ && $i != want_root) bad=1
+        if ($i ~ /^rootflags=/ && (flags == "" || $i != flags)) bad=1
+        if ($i ~ /^resume=/ || $i ~ /rd.live.image|inst.stage2|CDLABEL|root=live:/) bad=1
+      }
+    }
+    END { exit bad || roots != 1 || subvol != (flags != "") || extra != 1 }
+  '
+}
+''';
+  if (!postInstallBlsValidationScript.contains(_blsV1Options)) {
+    throw StateError('BLS validation script changed');
+  }
+  return postInstallBlsValidationScript.replaceFirst(_blsV1Options, v2);
+}();
+
+/// Manual v2 with an XFS root: the dracut drop-in is in place and every
+/// prepared kernel's initramfs carries the xfs module. Runs in the target.
+const postInstallXfsInitramfsValidationScript =
+    'set -e\n$preparedKernelDiscoveryScript'
+    '\ngrep -Fxq \'$manualV2XfsDracutLine\' $manualV2XfsDracutConf\n'
+    r'''
+candidates="$(discover_prepared_kernels)"
+[ -n "$candidates" ]
+while IFS="$(printf '\t')" read -r kver image; do
+  lsinitrd "/boot/initramfs-$kver.img" | grep -Eq '/kernel/fs/xfs/xfs\.ko(\.(xz|zst|gz))?$'
+done <<CANDIDATES
+$candidates
+CANDIDATES
+''';
+
 /// At least one BLS entry must be a regular (non-symlink) file.
 const postInstallBlsEntryPresenceCheck =
     r'for f in /mnt/boot/loader/entries/*.conf; do '
@@ -278,7 +349,8 @@ class PostInstallValidationStage {
     if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
       return StageResult.fail('EFI yazı koruması değişti.');
     }
-    if (!ctx.usesStandardStorage) {
+    final v2 = ctx.approvedManualV2Plan != null;
+    if (v2 ? !ctx.usesManualV2Layout : !ctx.usesStandardStorage) {
       return StageResult.fail(
         'Technical validation requires full/Btrfs storage.',
       );
@@ -367,28 +439,58 @@ class PostInstallValidationStage {
       '/mnt/etc/fstab',
     ], '/etc/fstab doğrulaması başarısız.');
     if (failure != null) return failure;
-    final rootUuid = await _readUuid(ctx, '/mnt');
-    if (rootUuid == null) return StageResult.fail('Root UUID okunamadı.');
-    final bootUuid = await _readUuid(ctx, '/mnt/boot');
-    if (bootUuid == null) return StageResult.fail('/boot UUID okunamadı.');
-    final efiUuid = await _readUuid(ctx, '/mnt/boot/efi');
-    if (efiUuid == null) return StageResult.fail('EFI UUID okunamadı.');
-    failure = await _requireCommand(ctx, 'sh', [
-      '-c',
-      postInstallStandardStorageValidationScript,
-      'storage-validation',
-      rootUuid,
-      bootUuid,
-      efiUuid,
-      ctx.bootPartition,
-    ], 'Standart Btrfs, /boot veya ESP mount/fstab sözleşmesi tutarsız.');
-    if (failure != null) return failure;
-    // Old bytes of a replaced partition or of a shrunk partition's freed tail
-    // must not leave a second signature next to the new file systems.
-    if (ctx.state['partitionMethod'] == 'replace' ||
-        ctx.state['partitionMethod'] == 'shrink') {
-      failure = await _validateSingleSignatures(ctx);
+    final List<String> blsArguments;
+    final String bootUuid;
+    if (v2) {
+      final target = ctx.manualV2Target!;
+      final ids = await _validateManualV2Storage(ctx, target);
+      if (ids == null) {
+        return StageResult.fail(
+          'Elle bölümleme v2 bağlama/fstab sözleşmesi tutarsız.',
+        );
+      }
+      // Every file system this install made must carry exactly its own
+      // signature (old bytes of a deleted or formatted partition included).
+      failure = await _validateSingleSignatures(ctx, [
+        for (final row in target.rows)
+          if (row.formatted) (ids[row.number]!.node, row.blkidType),
+      ]);
       if (failure != null) return failure;
+      blsArguments = [
+        'root=${ids[target.root.number]!.spec}',
+        target.rootFlags ?? '',
+        ManualV2Target.gptAutoOff,
+      ];
+      bootUuid = ids[target.boot.number]!.uuid;
+    } else {
+      final rootUuid = await _readUuid(ctx, '/mnt');
+      if (rootUuid == null) return StageResult.fail('Root UUID okunamadı.');
+      final boot = await _readUuid(ctx, '/mnt/boot');
+      if (boot == null) return StageResult.fail('/boot UUID okunamadı.');
+      final efiUuid = await _readUuid(ctx, '/mnt/boot/efi');
+      if (efiUuid == null) return StageResult.fail('EFI UUID okunamadı.');
+      failure = await _requireCommand(ctx, 'sh', [
+        '-c',
+        postInstallStandardStorageValidationScript,
+        'storage-validation',
+        rootUuid,
+        boot,
+        efiUuid,
+        ctx.bootPartition,
+      ], 'Standart Btrfs, /boot veya ESP mount/fstab sözleşmesi tutarsız.');
+      if (failure != null) return failure;
+      // Old bytes of a replaced partition or of a shrunk partition's freed tail
+      // must not leave a second signature next to the new file systems.
+      if (ctx.state['partitionMethod'] == 'replace' ||
+          ctx.state['partitionMethod'] == 'shrink') {
+        failure = await _validateSingleSignatures(ctx, [
+          (ctx.bootPartition, 'ext4'),
+          (ctx.rootPartition, 'btrfs'),
+        ]);
+        if (failure != null) return failure;
+      }
+      blsArguments = [rootUuid];
+      bootUuid = boot;
     }
     failure = await _requireCommand(ctx, 'chroot', [
       '/mnt',
@@ -401,9 +503,9 @@ class PostInstallValidationStage {
       '/mnt',
       'sh',
       '-c',
-      postInstallBlsValidationScript,
+      v2 ? postInstallBlsValidationScriptV2 : postInstallBlsValidationScript,
       'bls-validation',
-      rootUuid,
+      ...blsArguments,
     ], 'Kernel cmdline veya kernel başına BLS referansları tutarsız.');
     if (failure != null) return failure;
     failure = await _requireCommand(ctx, 'chroot', [
@@ -413,6 +515,15 @@ class PostInstallValidationStage {
       postInstallKernelInstallConfigValidationScript,
     ], 'Sonraki kernel güncellemeleri için kernel-install ayarı geçersiz.');
     if (failure != null) return failure;
+    if (v2 && ctx.manualV2Target!.rootFileSystem == 'xfs') {
+      failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallXfsInitramfsValidationScript,
+      ], 'XFS kök için initramfs xfs modülünü içermiyor.');
+      if (failure != null) return failure;
+    }
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       postInstallNoGpuDebugArgsValidationScript,
@@ -545,13 +656,58 @@ class PostInstallValidationStage {
     return StageResult.fail(message);
   }
 
-  /// Replace installs reuse a range that held another file system: /boot and
-  /// root must each show exactly their own signature, no old one beside it.
-  Future<StageResult?> _validateSingleSignatures(StageContext ctx) async {
-    for (final (device, type) in [
-      (ctx.bootPartition, 'ext4'),
-      (ctx.rootPartition, 'btrfs'),
-    ]) {
+  /// Manual v2: the identities read again must be the ones fstab was written
+  /// from (stage 6), fstab must be exactly the generated one, and every
+  /// allowlisted mount must show its planned file system, UUID and subvolume
+  /// (and, for a whole non-Btrfs file system, its proven node). Null on any
+  /// mismatch.
+  Future<Map<int, ManualV2Identity>?> _validateManualV2Storage(
+    StageContext ctx,
+    ManualV2Target target,
+  ) async {
+    final written = ctx.manualV2Identities;
+    final ids = await readManualV2Identities(ctx);
+    if (written == null ||
+        ids == null ||
+        ids.length != written.length ||
+        ids.entries.any((e) => written[e.key] != e.value)) {
+      return null;
+    }
+    if (ctx.isMock) return ids;
+    final fstab = await _readFile(ctx, '/mnt/etc/fstab');
+    if (fstab != target.fstab(ids)) return null;
+    for (final m in target.layout.mounts) {
+      final result = await ctx.commandRunner.run('findmnt', [
+        '-rn',
+        '-o',
+        'FSTYPE,UUID,FSROOT,SOURCE',
+        '--mountpoint',
+        m.target,
+      ]);
+      final fields = result.stdout.trim().split(RegExp(r'\s+'));
+      final id = ids[m.number]!;
+      final root = m.subvolume == null ? '/' : '/${m.subvolume}';
+      if (!result.started ||
+          result.exitCode != 0 ||
+          fields.length != 4 ||
+          fields[0] != m.type ||
+          fields[1] != id.uuid ||
+          fields[2] != root ||
+          (fields[3] != id.node && fields[3] != '${id.node}[$root]')) {
+        ctx.log('HATA: ${m.mountPoint} bağlaması plana uymuyor.');
+        return null;
+      }
+    }
+    return ids;
+  }
+
+  /// New file systems on reused ranges (replace, shrink, manual v2) must each
+  /// show exactly their own signature, no old one beside it.
+  Future<StageResult?> _validateSingleSignatures(
+    StageContext ctx,
+    List<(String, String)> devices,
+  ) async {
+    for (final (device, type) in devices) {
       final result = await ctx.commandRunner.run(
         'wipefs',
         ['--noheadings', '--output', 'TYPE', device],
@@ -633,6 +789,7 @@ class PostInstallValidationStage {
         values[0],
         values[1],
         expectedMode: ctx.state['partitionMethod'] ?? 'full',
+        expectedMetadata: ctx.manualV2Target?.metadata(),
       )) {
         return null;
       }

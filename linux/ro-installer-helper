@@ -711,12 +711,17 @@ def systems_scan(system):
         fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected systems.')
 
 
-def retained_systems(scan, mode, target_disk, plan=None):
+def retained_systems(scan, mode, target_disk, plan=None, dropped=frozenset()):
     # A v2 manual new table (plan = its resolved plan) erases the target like full-disk does. An existing-table
-    # v2 plan never erases an ESP a scanned system loads from, so every scanned row stays (its loader may then
-    # point at a root the plan erased: Task 4/6 leftovers).
+    # v2 plan never erases an ESP a scanned system loads from, so every scanned row stays, except those whose
+    # loader provably starts a partition the plan erases (`dropped`: (ESP number, folder) on the target disk,
+    # from manual_v2_erased_loaders).
     if mode == 'full' or mode == 'manual' and plan is not None and plan['newTable']:
         return [dict(row) for row in scan['systems'] if row['disk'] != target_disk]
+    if mode == 'manual' and dropped:
+        folder = systems_module().system_directory
+        return [dict(row) for row in scan['systems']
+                if not (row['disk'] == target_disk and (row['partitionNumber'], folder(row)) in dropped)]
     # A shrink only adds Ro-ASD's own folder to the ESP: every scanned system stays (Windows included).
     if mode in ('free_space', 'manual', 'shrink'):return [dict(row) for row in scan['systems']]
     if mode == 'replace':
@@ -738,9 +743,10 @@ def admitted_systems(request, system):
     return scan
 
 
-def bind_retained(request, scan, mode):
+def bind_retained(request, scan, mode, dropped=frozenset()):
     v2 = mode == 'manual' and request.manual_v2 is not None
-    retained = retained_systems(scan, mode, request.disk, request.confirmed_plan['intent'] if mode == 'replace' or v2 else None)
+    retained = retained_systems(scan, mode, request.disk, request.confirmed_plan['intent'] if mode == 'replace' or v2 else None,
+                                dropped if v2 else frozenset())
     # A full-disk install (or a v2 manual new table) wipes the target, so its unreadable ESPs cannot hold a kept system.
     wiped = mode == 'full' or v2 and request.confirmed_plan['intent']['newTable']
     unknown = [row for row in scan['unreadable'] if not wiped or row['disk'] != request.disk]
@@ -1445,6 +1451,42 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     if erased and not request.erase_systems:refuse_manual('erase_systems')
     if request.erase_systems and not erased:refuse_manual('nothing_to_erase')
     return snapshot, plan, erased
+
+
+def manual_v2_erased_loaders(system, device, snapshot, plan, scan, disk):
+    """D1: {(ESP number, folder)} of scanned systems on the target disk whose GRUB stub provably starts a
+    partition this existing-table plan erases (deleted or formatted): they cannot boot any more, so they leave
+    the boot menu. The replace path's proof: the stub (systems.stub_target) names the erased partition's
+    file-system UUID or PARTUUID and that identity exists on no other block device (replaced_identity). A
+    system without such a stub (Windows, a loader on another disk, unreadable evidence) stays. Reads only;
+    never writes another ESP or firmware entry."""
+    if plan['newTable'] or snapshot.get('partitionTable') != 'gpt':return frozenset()
+    erased = sorted({r['number'] for r in plan['removed']} | {r['number'] for r in plan['partitions'] if r['operation'] == 'format'})
+    guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
+    folder = systems_module().system_directory
+    by_esp = {}
+    for row in scan['systems']:
+        if row['disk'] != disk or row['partitionNumber'] not in guids or row['partitionNumber'] in erased:continue
+        try:by_esp.setdefault(row['partitionNumber'], set()).add(folder(row))
+        except (ValueError, TypeError, KeyError):continue
+    if not erased or not by_esp:return frozenset()
+    dropped = set()
+    try:
+        identities = {n: replace_evidence(system, device, snapshot, {'replaced': n, 'esp': None, 'directories': []})['replaced']
+                      for n in erased}
+        for esp, directories in sorted(by_esp.items()):
+            evidence = replace_evidence(system, device, snapshot, {'replaced': None, 'esp': esp, 'directories': sorted(directories)})
+            for row in evidence['esp']['directories']:
+                stub = row['stub']
+                if stub is None:continue
+                for n, found in identities.items():
+                    if (stub['kind'] == 'fs' and found['fsUnique'] is True and isinstance(found['fsUuid'], str)
+                            and stub['uuid'].lower() == found['fsUuid'].lower()
+                            or stub['kind'] == 'part' and found['partUnique'] is True and stub['uuid'].lower() == guids[n].lower()):
+                        dropped.add((esp, row['directory']))
+    except HelperError:
+        return frozenset()  # any doubt keeps every system in the menu (a stale entry, never a lost one)
+    return frozenset(dropped)
 
 
 def manual_v2_approval(system, device, snapshot, plan, shrinks=None):
@@ -2670,11 +2712,12 @@ def handle(request, system, emit=lambda _: None):
                 shrinks={}
                 initial,intent,_=manual_v2_admission(request,system,before,scan,shrinks)
                 approval=manual_v2_approval(system,before,initial,intent,shrinks)
+                dropped=manual_v2_erased_loaders(system,before,initial,intent,scan,request.disk)
                 effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
                 # The backend runs the approved program (ro_installer_partition.py for its table steps); its ready
                 # gate runs manual_v2_readmission and is bound to the payload by digest (see run_backend).
-                return run_backend(bind_retained(effective,scan,'manual'),before,system,emit,lock_fd=lock.fd)
+                return run_backend(bind_retained(effective,scan,'manual',dropped),before,system,emit,lock_fd=lock.fd)
             finally:del system.lease_fd
     if request.operation=='install-manual':
         if request.protocol_version!=2:fail('INVALID_REQUEST','Manual installation requires helper v2.')

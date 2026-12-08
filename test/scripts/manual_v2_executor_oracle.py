@@ -12,12 +12,22 @@ SEPARATE_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 
                 create(206848, 8192, 'ext4', '/var', mountOptions=['noatime', 'nofail']),
                 create(215040, 2048, 'xfs', '/tmp', mountOptions=['nodev', 'nosuid']), create(217088, 2048, 'swap', 'swap')]
 XFS_ROOT_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 40960, 'xfs', '/')]
+# Task 6: kept ext4 /srv and kept NTFS /win (read-only, nofail) beside a fresh Btrfs root and a swap.
+KEPT_OPS = [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mountPoint': '/srv', 'mountOptions': []},
+            {'kind': 'keep', 'number': 3, 'fileSystem': 'ntfs', 'mountPoint': '/win', 'mountOptions': ['windows_names']},
+            create(123393, 1024, 'ext4', '/boot'), create(124417, 40960, 'btrfs', '/'), create(165377, 4096, 'swap', 'swap')]
+# Task 7: an ext4 root with a separate /home (no subvolumes anywhere); a mount below a kept, read-only NTFS.
+EXT4_ROOT_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 40960, 'ext4', '/', mountOptions=['noatime']),
+                 create(206848, 8192, 'btrfs', '/home'), create(215040, 2048, 'swap', 'swap')]
+BELOW_READ_ONLY_OPS = KEPT_OPS + [create(169473, 1024, 'ext4', '/win/linux')]
 
 CASES = {'mixed': lambda: Case(fixture_disk(), MIXED_OPS), 'reuse': lambda: Case(fixture_disk(), REUSE_OPS),
          'multi': lambda: Case(multi_disk(), MULTI_OPS), 'growIntoDeleted': lambda: Case(multi_disk(), GROW_INTO_DELETED_OPS),
          'newTable': lambda: Case(fixture_disk(), NEW_TABLE_OPS, True), 'blank': lambda: Case(RawDisk(), NEW_TABLE_OPS, True),
          'mixed4k': lambda: Case(fixture_disk(4096), MIXED_OPS),
-         'separate': lambda: Case(fixture_disk(), SEPARATE_OPS), 'xfsRoot': lambda: Case(fixture_disk(), XFS_ROOT_OPS)}
+         'separate': lambda: Case(fixture_disk(), SEPARATE_OPS), 'xfsRoot': lambda: Case(fixture_disk(), XFS_ROOT_OPS),
+         'kept': lambda: Case(multi_disk(), KEPT_OPS), 'ext4Root': lambda: Case(fixture_disk(), EXT4_ROOT_OPS),
+         'belowReadOnly': lambda: Case(multi_disk(), BELOW_READ_ONLY_OPS)}
 
 if __name__ == '__main__':
     print(json.dumps({name: (lambda case: {'snapshot': case.snapshot, 'approval': case.approval()})(build())
