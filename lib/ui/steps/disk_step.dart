@@ -259,6 +259,7 @@ class _DiskStepState extends State<DiskStep> {
       _busy = true;
       _error = null;
     });
+    var admitted = false;
     try {
       final selection = _state.selectedManualV2;
       if (selection != null && selection.validation == null) {
@@ -269,11 +270,15 @@ class _DiskStepState extends State<DiskStep> {
           return;
         }
       }
-      if (mounted && _question == DiskQuestion.manual && _flow.summaryReady) {
-        _toSummary();
-      }
+      admitted = true;
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+    if (admitted &&
+        mounted &&
+        _question == DiskQuestion.manual &&
+        _flow.summaryReady) {
+      _toSummary();
     }
   }
 

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/gpt_disk_snapshot.dart';
 import '../../services/helper_client.dart';
@@ -352,12 +353,10 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
     final List<Widget> top;
     final List<Widget> bottom;
     final Key key;
-    final VoidCallback onEdit;
     if (row.isFree) {
       final gap = row.gap!;
       key = ValueKey('m2-free-${gap.startSector}');
       swatch = const Color(0xFF2B2A37);
-      onEdit = () => _openPanel(gap: gap);
       top = [
         Expanded(
           child: Text(
@@ -410,7 +409,6 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       final p = row.part!;
       key = ValueKey('m2-row-${p.id}');
       swatch = manualV2Color(p);
-      onEdit = () => _openPanel(part: p);
       final label = sanitizeDiskText(p.name);
       final badge = _badge(d, p);
       top = [
@@ -462,65 +460,105 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       container: true,
       selected: selected,
       button: true,
-      child: GestureDetector(
-        key: key,
-        behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _sel = _keyOf(row)),
-        onDoubleTap: _enabled ? onEdit : null,
-        child: Container(
-          margin: const EdgeInsets.only(bottom: 6),
-          padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
-          decoration: BoxDecoration(
-            color: selected ? RoColors.raised : RoColors.surface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: selected ? RoColors.accent : Colors.transparent,
-              width: 1.5,
-            ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                margin: const EdgeInsets.only(top: 3),
-                width: 14,
-                height: 14,
-                decoration: BoxDecoration(
-                  color: row.isFree && row.gap!.deleted.isNotEmpty
-                      ? RoColors.danger.withValues(alpha: .5)
-                      : swatch,
-                  borderRadius: BorderRadius.circular(4),
+      child: Focus(
+        onKeyEvent: (_, event) => _rowKey(event),
+        child: Builder(
+          builder: (context) => GestureDetector(
+            key: key,
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              Focus.of(context).requestFocus();
+              setState(() => _sel = _keyOf(row));
+            },
+            child: Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+              decoration: BoxDecoration(
+                color: selected ? RoColors.raised : RoColors.surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: selected ? RoColors.accent : Colors.transparent,
+                  width: 1.5,
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    margin: const EdgeInsets.only(top: 3),
+                    width: 14,
+                    height: 14,
+                    decoration: BoxDecoration(
+                      color: row.isFree && row.gap!.deleted.isNotEmpty
+                          ? RoColors.danger.withValues(alpha: .5)
+                          : swatch,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        ...top.map(
-                          (w) => w is Expanded
-                              ? w
-                              : Padding(
-                                  padding: const EdgeInsetsDirectional.only(
-                                    start: 8,
-                                  ),
-                                  child: w,
-                                ),
+                        Row(
+                          children: [
+                            ...top.map(
+                              (w) => w is Expanded
+                                  ? w
+                                  : Padding(
+                                      padding: const EdgeInsetsDirectional.only(
+                                        start: 8,
+                                      ),
+                                      child: w,
+                                    ),
+                            ),
+                          ],
                         ),
+                        const SizedBox(height: 3),
+                        ...bottom,
                       ],
                     ),
-                    const SizedBox(height: 3),
-                    ...bottom,
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
     );
+  }
+
+  /// Keys on a focused row (prototype): arrows move, Enter edits, Delete
+  /// marks for deletion.
+  KeyEventResult _rowKey(KeyEvent event) {
+    final d = _manual.draft;
+    if (event is! KeyDownEvent || d == null || !_enabled) {
+      return KeyEventResult.ignored;
+    }
+    final rows = d.rows;
+    final sel = _selected(rows);
+    if (sel == null) return KeyEventResult.ignored;
+    final i = rows.indexOf(sel);
+    final k = event.logicalKey;
+    if (k == LogicalKeyboardKey.arrowDown && i < rows.length - 1) {
+      setState(() => _sel = _keyOf(rows[i + 1]));
+    } else if (k == LogicalKeyboardKey.arrowUp && i > 0) {
+      setState(() => _sel = _keyOf(rows[i - 1]));
+    } else if (k == LogicalKeyboardKey.enter ||
+        k == LogicalKeyboardKey.numpadEnter) {
+      if (sel.isFree) {
+        _openPanel(gap: sel.gap);
+      } else {
+        _openPanel(part: sel.part);
+      }
+    } else if (k == LogicalKeyboardKey.delete ||
+        k == LogicalKeyboardKey.backspace) {
+      final part = sel.part;
+      if (part != null && (part.isNew || !part.protected)) _delete(part);
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
   }
 
   Widget _toolbar(ManualV2Draft d, DraftRow? sel) {

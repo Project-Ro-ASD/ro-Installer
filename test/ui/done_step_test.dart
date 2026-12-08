@@ -25,8 +25,7 @@ Widget _host({bool reduced = false, VoidCallback? onRestart}) => MaterialApp(
 Iterable<RoLogo> _logos(WidgetTester t) =>
     t.widgetList<RoLogo>(find.byType(RoLogo));
 
-Future<void> _ms(WidgetTester t, int ms) =>
-    t.pump(Duration(milliseconds: ms));
+Future<void> _ms(WidgetTester t, int ms) => t.pump(Duration(milliseconds: ms));
 
 void main() {
   testWidgets('the logo spins exactly one turn, tinted, and ends upright', (

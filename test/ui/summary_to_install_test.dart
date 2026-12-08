@@ -83,8 +83,7 @@ Future<InstallerState> _host(
   final runner = oneDiskRunner(size: 64 * gib);
   CommandRunner.setInstance(runner);
   addTearDown(CommandRunner.resetInstance);
-  final state = InstallerState(translations: catalog!)
-    ..selectedLanguage = 'en';
+  final state = InstallerState(translations: catalog!)..selectedLanguage = 'en';
   state.nextStep();
   final within = StageWithin();
   addTearDown(within.dispose);
@@ -121,32 +120,33 @@ Future<void> _toSummary(WidgetTester t) async {
 }
 
 void main() {
-  testWidgets('summary-action morphs to a spinner, then InstallStep, <=600 ms', (
-    t,
-  ) async {
-    final client = _Client()..probeAnswer = Completer();
-    final state = await _host(t, client);
-    await _toSummary(t);
-    expect(find.byType(InstallStep), findsNothing);
-    await t.tap(summaryAction);
-    await t.pump();
-    await t.pump(const Duration(milliseconds: 100));
-    expect(find.byKey(const ValueKey('morph-spinner')), findsOneWidget);
-    expect(find.byType(InstallStep), findsNothing);
-    // The confirmation answers: from now on the visible change is <=600 ms.
-    client.probeAnswer!.complete(client.identity);
-    await t.pump();
-    expect(state.currentStep, 2);
-    await t.pump(const Duration(milliseconds: 600));
-    expect(find.byType(InstallStep), findsOneWidget);
-    expect(find.byType(DiskStep), findsNothing);
-    expect(summaryAction, findsNothing);
-    // Leave the run unfinished; the controller's timers are the app's.
-    client.done.complete();
-    await t.pump(const Duration(seconds: 2));
-    // The finish screen's ambient lights never stop: no pumpAndSettle.
-    await t.pump(const Duration(seconds: 4));
-  });
+  testWidgets(
+    'summary-action morphs to a spinner, then InstallStep, <=600 ms',
+    (t) async {
+      final client = _Client()..probeAnswer = Completer();
+      final state = await _host(t, client);
+      await _toSummary(t);
+      expect(find.byType(InstallStep), findsNothing);
+      await t.tap(summaryAction);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 100));
+      expect(find.byKey(const ValueKey('morph-spinner')), findsOneWidget);
+      expect(find.byType(InstallStep), findsNothing);
+      // The confirmation answers: from now on the visible change is <=600 ms.
+      client.probeAnswer!.complete(client.identity);
+      await t.pump();
+      expect(state.currentStep, 2);
+      await t.pump(const Duration(milliseconds: 600));
+      expect(find.byType(InstallStep), findsOneWidget);
+      expect(find.byType(DiskStep), findsNothing);
+      expect(summaryAction, findsNothing);
+      // Leave the run unfinished; the controller's timers are the app's.
+      client.done.complete();
+      await t.pump(const Duration(seconds: 2));
+      // The finish screen's ambient lights never stop: no pumpAndSettle.
+      await t.pump(const Duration(seconds: 4));
+    },
+  );
 
   testWidgets('tap and Enter during the morph do nothing extra', (t) async {
     final client = _Client()..probeAnswer = Completer();

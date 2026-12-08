@@ -470,7 +470,10 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _label0(t('m2_panel_size')),
-          Row(
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
             children: [
               SizedBox(
                 width: 110,
@@ -495,9 +498,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                   },
                 ),
               ),
-              const SizedBox(width: 8),
               const Text('GB', style: TextStyle(color: RoColors.muted)),
-              const SizedBox(width: 12),
               TextButton(
                 key: const ValueKey('m2-size-max'),
                 onPressed: b == null || b.$2 == _mib
@@ -600,104 +601,113 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
 
   Widget _advanced() {
     final fmt = _formatted;
-    return Container(
-      margin: const EdgeInsets.only(top: 20),
-      decoration: BoxDecoration(
+    return Padding(
+      padding: const EdgeInsets.only(top: 20),
+      child: Material(
         color: RoColors.surface,
         borderRadius: BorderRadius.circular(12),
-      ),
-      child: Theme(
-        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-        child: ExpansionTile(
-          key: const ValueKey('m2-advanced'),
-          title: Text(
-            t('m2_panel_advanced'),
-            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
-          ),
-          childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
-          expandedCrossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (fmt) ...[
-              _label0(t('m2_adv_label')),
-              TextField(
-                key: const ValueKey('m2-label'),
-                controller: _label,
-                decoration: _field('RoASD'),
-                onChanged: (v) {
-                  p.label = v;
-                  setState(() {});
-                },
+        clipBehavior: Clip.antiAlias,
+        child: Theme(
+          data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+          child: ExpansionTile(
+            key: const ValueKey('m2-advanced'),
+            title: Text(
+              t('m2_panel_advanced'),
+              style: const TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
               ),
-              const SizedBox(height: 12),
-              _label0(t('m2_adv_gpt')),
-              TextField(
-                key: const ValueKey('m2-gpt'),
-                controller: _gpt,
-                decoration: _field('ro-root'),
-                onChanged: (v) {
-                  p.gptName = v;
-                  setState(() {});
-                },
-              ),
-              const SizedBox(height: 12),
-            ],
-            _label0(t('m2_adv_options')),
-            Wrap(
-              spacing: 7,
-              runSpacing: 7,
-              children: [
-                for (final o in const ['noatime', 'nodev', 'nosuid', 'noexec'])
-                  _pill(
-                    ValueKey('m2-opt-$o'),
-                    o,
-                    p.options.contains(o),
-                    p.mount == null || p.mount == 'swap'
-                        ? null
-                        : () {
-                            p.options = p.options.contains(o)
-                                ? [...p.options.where((x) => x != o)]
-                                : [...p.options, o];
-                            _options.text = p.options.join(',');
-                            setState(() {});
-                          },
-                    mono: true,
-                  ),
-              ],
             ),
-            const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('m2-options'),
-              controller: _options,
-              enabled: p.mount != null && p.mount != 'swap',
-              decoration: _field('compress=zstd:1,noatime'),
-              autocorrect: false,
-              enableSuggestions: false,
-              onChanged: (v) {
-                p.options = mountOptionsFromText(v);
-                setState(() {});
-              },
-            ),
-            _help(t('m2_adv_options_help')),
-            if (fmt && p.fs == 'ext4') ...[
-              const SizedBox(height: 12),
-              _label0(t('m2_adv_reserved')),
-              SizedBox(
-                width: 110,
-                child: TextField(
-                  key: const ValueKey('m2-reserved'),
-                  controller: _reserved,
-                  decoration: _field('5'),
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
+            expandedCrossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (fmt) ...[
+                _label0(t('m2_adv_label')),
+                TextField(
+                  key: const ValueKey('m2-label'),
+                  controller: _label,
+                  decoration: _field('RoASD'),
                   onChanged: (v) {
-                    p.reserved = (int.tryParse(v) ?? 0).clamp(0, 50);
+                    p.label = v;
                     setState(() {});
                   },
                 ),
+                const SizedBox(height: 12),
+                _label0(t('m2_adv_gpt')),
+                TextField(
+                  key: const ValueKey('m2-gpt'),
+                  controller: _gpt,
+                  decoration: _field('ro-root'),
+                  onChanged: (v) {
+                    p.gptName = v;
+                    setState(() {});
+                  },
+                ),
+                const SizedBox(height: 12),
+              ],
+              _label0(t('m2_adv_options')),
+              Wrap(
+                spacing: 7,
+                runSpacing: 7,
+                children: [
+                  for (final o in const [
+                    'noatime',
+                    'nodev',
+                    'nosuid',
+                    'noexec',
+                  ])
+                    _pill(
+                      ValueKey('m2-opt-$o'),
+                      o,
+                      p.options.contains(o),
+                      p.mount == null || p.mount == 'swap'
+                          ? null
+                          : () {
+                              p.options = p.options.contains(o)
+                                  ? [...p.options.where((x) => x != o)]
+                                  : [...p.options, o];
+                              _options.text = p.options.join(',');
+                              setState(() {});
+                            },
+                      mono: true,
+                    ),
+                ],
               ),
-              _help(t('m2_adv_reserved_help')),
+              const SizedBox(height: 8),
+              TextField(
+                key: const ValueKey('m2-options'),
+                controller: _options,
+                enabled: p.mount != null && p.mount != 'swap',
+                decoration: _field('compress=zstd:1,noatime'),
+                autocorrect: false,
+                enableSuggestions: false,
+                onChanged: (v) {
+                  p.options = mountOptionsFromText(v);
+                  setState(() {});
+                },
+              ),
+              _help(t('m2_adv_options_help')),
+              if (fmt && p.fs == 'ext4') ...[
+                const SizedBox(height: 12),
+                _label0(t('m2_adv_reserved')),
+                SizedBox(
+                  width: 110,
+                  child: TextField(
+                    key: const ValueKey('m2-reserved'),
+                    controller: _reserved,
+                    decoration: _field('5'),
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    onChanged: (v) {
+                      p.reserved = (int.tryParse(v) ?? 0).clamp(0, 50);
+                      setState(() {});
+                    },
+                  ),
+                ),
+                _help(t('m2_adv_reserved_help')),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

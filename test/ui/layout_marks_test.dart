@@ -15,11 +15,19 @@ void main() {
       sizeBytes: 2000 * 512,
       sectorBytes: 512,
       slices: const [
-        LayoutSlice(LayoutKind.other, 1000 * 512,
-            partitionNumber: 1,
-            startSector: 0, endSector: 999),
-        LayoutSlice(LayoutKind.free, 1000 * 512,
-            startSector: 1000, endSector: 1999),
+        LayoutSlice(
+          LayoutKind.other,
+          1000 * 512,
+          partitionNumber: 1,
+          startSector: 0,
+          endSector: 999,
+        ),
+        LayoutSlice(
+          LayoutKind.free,
+          1000 * 512,
+          startSector: 1000,
+          endSector: 1999,
+        ),
       ],
     );
     final painted = paintLayout(layout, const [
@@ -44,7 +52,9 @@ void main() {
   test('filtered gaps are not on the ring', () {
     final json =
         jsonDecode(
-              File('test/fixtures/gpt_probe_snapshot_v1.json').readAsStringSync(),
+              File(
+                'test/fixtures/gpt_probe_snapshot_v1.json',
+              ).readAsStringSync(),
             )
             as Map<String, dynamic>;
     final parts = (json['partitions'] as List).cast<Map<String, dynamic>>();
@@ -71,7 +81,9 @@ void main() {
     final layout = DiskLayout.fromSnapshot(
       GptDiskSnapshot.fromJson(
         jsonDecode(
-              File('test/fixtures/gpt_probe_snapshot_v1.json').readAsStringSync(),
+              File(
+                'test/fixtures/gpt_probe_snapshot_v1.json',
+              ).readAsStringSync(),
             )
             as Map<String, dynamic>,
       ),

@@ -1,0 +1,260 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/ui/flow/manual_v2_draft.dart';
+
+import 'manual_v2_support.dart';
+
+Req? req(ManualV2Draft d, String key) {
+  final built = d.build();
+  for (final r in d.requirements(buildError: built.error)) {
+    if (r.key == key) return r;
+  }
+  return null;
+}
+
+void main() {
+  test('rows list free space as its own row, deleted ones inside it', () {
+    final d = windowsDraft();
+    expect(d.rows.map((r) => r.isFree), [false, false, false, true]);
+    final c = d.byNumber(3)!;
+    expect(d.delete(c), isTrue);
+    final rows = d.rows;
+    expect(rows.where((r) => r.isFree).length, 1);
+    expect(rows.last.gap!.deleted, [c]);
+    expect(
+      rows.last.gap!.sizeBytes(512),
+      greaterThan(250 * gibBytes),
+      reason: 'adjacent free space is merged',
+    );
+    d.undoDelete(c);
+    expect(d.rows.map((r) => r.isFree), [false, false, false, true]);
+  });
+
+  test('"Öneri ile doldur" reuses the Windows ESP and fills one gap', () {
+    final d = windowsDraft();
+    expect(d.fillRecommended(), FillResult.filled);
+    final built = d.build();
+    expect(built.error, isNull);
+    final ops = built.plan!.request.operations;
+    expect(ops.map((o) => o.kind.name), ['keep', 'create', 'create']);
+    expect(ops.first.mountPoint, '/boot/efi');
+    expect(ops[1].mountPoint, '/boot');
+    expect(ops[1].sizeMiB, 1024);
+    expect(ops[2].mountPoint, '/');
+    expect(ops[2].fileSystem, 'btrfs');
+    expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
+  });
+
+  test('a new EFI partition of 600 MB is proposed when asked', () {
+    final d = windowsDraft();
+    expect(d.fillRecommended(newEsp: true), FillResult.filled);
+    final ops = d.build().plan!.request.operations;
+    final efi = ops.firstWhere((o) => o.mountPoint == '/boot/efi');
+    expect(efi.isCreate, isTrue);
+    expect(efi.sizeMiB, 600);
+    expect(efi.flags, ['esp']);
+  });
+
+  test('with no room the suggestion says so and changes nothing', () {
+    final full = ManualV2Draft(snapshot: fullDisk());
+    expect(full.fillRecommended(), FillResult.noSpace);
+    expect(full.parts.where((p) => p.isNew), isEmpty);
+  });
+
+  test('requirements: blocking and soft items', () {
+    final d = windowsDraft();
+    expect(req(d, 'm2_req_root_err')?.level, ReqLevel.err);
+    expect(req(d, 'm2_req_esp_err')?.level, ReqLevel.err);
+    expect(req(d, 'm2_req_btrfs_idle')?.level, ReqLevel.idle);
+    d.fillRecommended();
+    final root = d.parts.firstWhere((p) => p.mount == '/');
+    expect(req(d, 'm2_req_btrfs_ok'), isNotNull);
+    // Not Btrfs: warning, never blocking.
+    root.fs = 'ext4';
+    expect(req(d, 'm2_req_btrfs_warn')?.level, ReqLevel.warn);
+    // Smaller than 25 GB.
+    d.setSize(root, 20 * 1024);
+    expect(req(d, 'm2_req_root25_warn')?.level, ReqLevel.warn);
+    expect(
+      d.requirements().where((r) => r.level == ReqLevel.err),
+      isEmpty,
+      reason: 'warnings never block',
+    );
+    // Root below its 10 GiB floor blocks.
+    d.setSize(root, 4096);
+    expect(req(d, 'm2_req_small_err')?.level, ReqLevel.err);
+  });
+
+  test('without a separate /boot only a warning', () {
+    final d = windowsDraft();
+    d.fillRecommended();
+    d.delete(d.parts.firstWhere((p) => p.mount == '/boot'));
+    expect(req(d, 'm2_req_boot_warn')?.level, ReqLevel.warn);
+    expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
+  });
+
+  test('duplicate mounts are reported', () {
+    final d = windowsDraft();
+    final gap = d.gaps.first;
+    final a = d.add(gap, sizeMiB: 11000, mount: '/')!;
+    final b = d.add(d.gaps.first, sizeMiB: 11000, mount: '/')!;
+    expect(a.mount, b.mount);
+    final dup = req(d, 'm2_req_dup_err');
+    expect(dup?.level, ReqLevel.err);
+    expect(dup?.params['mounts'], '/');
+  });
+
+  test('an existing partition used on a system path unformatted warns', () {
+    final d = linuxDraft();
+    final root = d.byNumber(2)!;
+    root.mount = '/';
+    d.normalise(root);
+    expect(root.format, isFalse);
+    expect(req(d, 'm2_req_kept_warn')?.level, ReqLevel.warn);
+    expect(
+      d.build().plan,
+      isNull,
+      reason: 'no EFI mount yet: the model refuses',
+    );
+    final esp = d.byNumber(1)!..mount = '/boot/efi';
+    d.normalise(esp);
+    final plan = d.build().plan!;
+    expect(plan.request.operations.map((o) => o.kind.name), ['keep', 'keep']);
+  });
+
+  test('an existing NTFS partition used as /home is formatted', () {
+    final d = windowsDraft();
+    final c = d.byNumber(3)!..mount = '/home';
+    d.normalise(c);
+    expect(c.format, isTrue);
+    expect(c.fs, 'btrfs');
+    // As a custom path NTFS may stay.
+    final c2 = windowsDraft().byNumber(3)!..mount = '/data';
+    expect(c2.format, isFalse);
+  });
+
+  test('shrinking an existing partition becomes a resize', () {
+    final d = windowsDraft();
+    final c = d.byNumber(3)!;
+    expect(d.canShrink(c), isTrue);
+    d.setSize(c, 60 * 1024);
+    expect(d.isShrunk(c), isTrue);
+    final op = d.requestJson['operations'] as List;
+    expect(op.single['kind'], 'resize');
+    expect(op.single['sizeMiB'], 61440);
+    // The freed tail joins the free space.
+    expect(d.gaps.single.sizeBytes(512), greaterThan(190 * gibBytes));
+    // Same size again: no operation.
+    d.setSize(c, (c.endSector - c.startSector + 1) ~/ 2048);
+    expect(d.requestJson['operations'], isEmpty);
+  });
+
+  test('growing is limited to the free space right behind', () {
+    final d = windowsDraft();
+    final c = d.byNumber(3)!;
+    expect(d.canGrow(c), isTrue);
+    final max = d.maxMiB(c);
+    expect(max, greaterThan(102400));
+    // The ESP has the MSR right behind it: no room.
+    expect(d.canGrow(d.byNumber(1)!), isFalse);
+  });
+
+  test('formatting an existing partition locks its size', () {
+    final d = windowsDraft();
+    final c = d.byNumber(3)!;
+    d.setSize(c, 60 * 1024);
+    c
+      ..format = true
+      ..fs = 'ext4'
+      ..mount = '/home';
+    d.normalise(c);
+    expect(c.sizeMiB, isNull);
+    final op = (d.requestJson['operations'] as List).single;
+    expect(op['kind'], 'format');
+    expect(op['fileSystem'], 'ext4');
+  });
+
+  test('"Tüm bölümleri sil" starts a new table and Başa al returns', () {
+    final d = windowsDraft();
+    d.wipe();
+    expect(d.newTable, isTrue);
+    expect(d.rows.length, 1);
+    expect(d.rows.single.isFree, isTrue);
+    expect(d.fillRecommended(), FillResult.filled);
+    final built = d.build();
+    expect(built.error, isNull);
+    expect(built.plan!.newTable, isTrue);
+    expect(built.plan!.request.operations.every((o) => o.isCreate), isTrue);
+    d.reset();
+    expect(d.newTable, isFalse);
+    expect(d.dirty, isFalse);
+    expect(d.rows.length, 4);
+  });
+
+  test('protected and foreign EFI partitions cannot be deleted', () {
+    final d = windowsDraft(foreign: {1});
+    expect(d.delete(d.byNumber(1)!), isFalse);
+    expect(d.delete(d.byNumber(2)!), isFalse, reason: 'MSR is protected');
+    expect(d.byNumber(1)!.foreignEsp, isTrue);
+    expect(d.delete(d.byNumber(3)!), isTrue);
+  });
+
+  test('an old /home is offered only for a Linux partition named home', () {
+    expect(linuxDraft().oldHome?.number, 3);
+    expect(windowsDraft().oldHome, isNull);
+  });
+
+  test('mount choices keep file system and flags consistent', () {
+    final d = windowsDraft();
+    final p = d.add(d.gaps.first, sizeMiB: 600, mount: '/boot/efi')!;
+    expect(p.fs, 'vfat');
+    expect(p.flags, {'esp'});
+    p.mount = '/home';
+    d.normalise(p);
+    expect(p.fs, 'btrfs');
+    expect(p.flags.contains('esp'), isFalse);
+    final swap = d.add(d.gaps.first, sizeMiB: 4096, mount: 'swap')!;
+    expect(swap.fs, 'swap');
+    final reserve = d.add(d.gaps.first, sizeMiB: 1000)!;
+    expect(reserve.fs, 'none');
+    expect(reserve.mount, isNull);
+  });
+
+  test('the request is what the model canonicalises', () {
+    final d = windowsDraft();
+    d.fillRecommended();
+    final root = d.parts.firstWhere((p) => p.mount == '/');
+    root
+      ..label = 'RoASD'
+      ..gptName = '  ro   root '
+      ..options = ['noatime', 'compress=zstd:1'];
+    final op = d.build().plan!.request.operations.last;
+    expect(op.gptName, 'ro root');
+    expect(op.mountOptions, ['compress=zstd:1', 'noatime']);
+    root.options = ['bogus'];
+    expect(d.build().error, 'mount_options');
+    expect(
+      d
+          .requirements(buildError: 'mount_options')
+          .any((r) => r.key == 'm2_req_build_err'),
+      isTrue,
+    );
+  });
+
+  test('disk names are cleaned before they are shown', () {
+    expect(sanitizeDiskText('a‮b\u0000c​d'), 'abcd');
+    expect(sanitizeDiskText('x\uD800y'), 'xy');
+    expect(sanitizeDiskText('😀 ok'), '😀 ok');
+    expect(sanitizeDiskText('a' * 80).length, 36);
+  });
+
+  test('the draft never invents a start that is not MiB aligned', () {
+    final d = windowsDraft();
+    final p = d.add(d.gaps.first, sizeMiB: 1024, mount: '/boot')!;
+    expect(p.startSector % 2048, 0);
+    expect(
+      ManualPlanV2Request.fromJson(d.requestJson).operations.single.startMiB,
+      p.startSector ~/ 2048,
+    );
+  });
+}
