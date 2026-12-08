@@ -3,9 +3,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// The fonts the app bundles (pubspec.yaml `fonts:`); `flutter test` runs
-/// from the repo root.
-const _dir = 'assets/fonts';
+const _dir = '/usr/share/fonts/rsms-inter-fonts';
 const _files = {
   'Inter': [
     'Inter-Regular',
@@ -29,20 +27,19 @@ bool realFontsRequiredBy(Map<String, String> environment) {
       environment['RO_REQUIRE_REAL_FONTS'] == '1';
 }
 
-/// The product bundles Inter, but flutter_test draws everything in the wide
-/// Ahem font, which wraps text far more than the real window does. Layout
-/// tests that must match a real 1280x720 window load the bundled font. The
-/// files live in the repo, so this is normally always true; a checkout
-/// missing them skips, except where [realFontsRequiredBy] says they must run,
-/// and then [loadRealFonts] fails.
+/// The product uses the system's Inter (it is not bundled), but flutter_test
+/// draws everything in the wide Ahem font, which wraps text far more than the
+/// real window does. Layout tests that must match a real 1280x720 window load
+/// the real font; where it is not installed they skip, except where
+/// [realFontsRequiredBy] says they must run, and then [loadRealFonts] fails.
 final bool realFontsInstalled =
     _present(_dir) || realFontsRequiredBy(Platform.environment);
 
 Future<void> loadRealFonts({String directory = _dir}) async {
   if (!_present(directory)) {
     throw TestFailure(
-      'Inter is missing in $directory (the bundled assets/fonts; the 1280x720 '
-      'layout tests need the real font).',
+      'Inter is not installed in $directory: install rsms-inter-fonts '
+      '(the 1280x720 layout tests need the real font).',
     );
   }
   for (final entry in _files.entries) {
