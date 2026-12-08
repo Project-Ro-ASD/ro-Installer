@@ -14,7 +14,7 @@ import '../flow/disk_flow_controller.dart';
 import '../flow/summary_view.dart';
 import '../format.dart';
 import '../methods/free_space_question.dart';
-import '../methods/manual_question.dart';
+import '../methods/manual_v2_question.dart';
 import '../methods/method_question.dart';
 import '../methods/replace_question.dart';
 import '../methods/shrink_questions.dart';
@@ -249,6 +249,37 @@ class _DiskStepState extends State<DiskStep> {
     _summaryGeneration++;
     _clearTicks();
     _ask(DiskQuestion.summary);
+  }
+
+  /// Manual: the helper admits the plan first (the Summary then lists what
+  /// it erases for the user's consent); a refusal stays on the question.
+  Future<void> _continueManual() async {
+    if (_locked || !_methodMatches) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    var admitted = false;
+    try {
+      final selection = _state.selectedManualV2;
+      if (selection != null && selection.validation == null) {
+        final error = await _flow.manualV2Flow.validate();
+        if (!mounted) return;
+        if (error != null) {
+          setState(() => _error = error);
+          return;
+        }
+      }
+      admitted = true;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (admitted &&
+        mounted &&
+        _question == DiskQuestion.manual &&
+        _flow.summaryReady) {
+      _toSummary();
+    }
   }
 
   /// A sub-question's Devam, checked again when it runs: a button of a
@@ -548,7 +579,7 @@ class _DiskStepState extends State<DiskStep> {
       case 'manual':
         _ask(DiskQuestion.manual);
         // The question scans the disk as it opens; a failure stays on it.
-        final error = await _flow.manualFlow.scan();
+        final error = await _flow.manualV2Flow.scan();
         if (mounted && error != null && _question == DiskQuestion.manual) {
           setState(() => _error = error);
         }
@@ -701,12 +732,12 @@ class _DiskStepState extends State<DiskStep> {
         onBack: _onBack,
         busy: _working,
       ),
-      DiskQuestion.manual => ManualQuestionView(
+      DiskQuestion.manual => ManualV2QuestionView(
         key: key,
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _subContinue(_flow.summaryReady ? _toSummary : null),
+        onContinue: _subContinue(_flow.canContinue ? _continueManual : null),
         onBack: _onBack,
         busy: _working,
         error: _error,

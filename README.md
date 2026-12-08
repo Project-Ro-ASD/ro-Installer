@@ -156,6 +156,15 @@ recomputed compact `plan`. Both use the existing root authorization, topology
 guards and installer lease; validation reads fresh metadata instead of trusting
 caller-supplied inventory or partition operations. V1 rejects both operations.
 
+`probe-manual-v2` (same request shape) returns the manual v2 `snapshot`:
+`schemaVersion: 2` with `partitionTable: "gpt"` and each entry's GPT `name`
+(lossless, up to 64 entries), or `partitionTable: "other"` for a disk without
+a usable GPT, whose fingerprint covers its first and last MiB and the kernel's
+partitions (a new table only). The worker's `--probe-v2 ... --owned <spec>`
+mode is the manual v2 preservation proof: every table byte outside the slots
+the plan owns is fingerprinted, and each owned slot is reported `before`,
+`after` or `empty`.
+
 The isolated `ro_installer_gpt.py` worker opens only the validated block device
 read-only, checks its descriptor identity/geometry/disk sequence, and verifies
 the protective MBR, both GPT headers, entry-array CRCs and matching table copies

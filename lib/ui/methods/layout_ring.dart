@@ -14,12 +14,17 @@ import '../tokens.dart';
 /// raised by the [RingScale] to draw the caption at 13 px or more on screen
 /// (the big line at 26 px or more), both inside the ring's hole. Should the
 /// scale be so small that the caption could not fit at 13 px, it is left out.
-Widget ringCenter(String top, String bottom) =>
-    _RingCenter(top: top, bottom: bottom);
+Widget ringCenter(String top, String bottom, {int captionLines = 2}) =>
+    _RingCenter(top: top, bottom: bottom, captionLines: captionLines);
 
 class _RingCenter extends StatelessWidget {
-  const _RingCenter({required this.top, required this.bottom});
+  const _RingCenter({
+    required this.top,
+    required this.bottom,
+    required this.captionLines,
+  });
   final String top, bottom;
+  final int captionLines;
 
   /// The widest text that fits the hole (inner radius 134) two caption
   /// lines below the centre line.
@@ -54,7 +59,7 @@ class _RingCenter extends StatelessWidget {
             Text(
               bottom,
               textAlign: TextAlign.center,
-              maxLines: 2,
+              maxLines: captionLines,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: caption,

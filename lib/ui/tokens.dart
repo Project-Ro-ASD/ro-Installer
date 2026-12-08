@@ -9,6 +9,10 @@ abstract final class RoColors {
   static const Color text = Color(0xFFE9E8F0);
   static const Color muted = Color(0xFFA9A7BB);
   static const Color faint = Color(0xFF55536A);
+
+  /// Text and marks of a control that is off: at least 3:1 against every
+  /// surface (the screens that show a locked option explain why it is locked).
+  static const Color disabled = Color(0xFF7A7890);
   static const Color accent = Color(0xFF9B7BFF);
   static const Color accentSoft = Color(0xFFB39CFF);
   static const Color accent2 = Color(0xFF2FD6F0);

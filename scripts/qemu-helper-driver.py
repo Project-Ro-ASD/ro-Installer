@@ -21,6 +21,10 @@ HELPER_ARGV = ('/usr/libexec/ro-installer-helper', '--protocol=2')
 PROTOCOL_VERSION = 2
 MAX_LINE = 65536
 MAX_OUTPUT = 4 * 1024 * 1024
+# Manual v2 answers (probe, validate) may carry a 64-entry table or a plan: the helper's V2_MAX_MESSAGE_BYTES.
+MAX_LINE_V2 = 131072 + 4096
+V2_MANUAL_OPERATIONS = ('probe-manual-v2', 'validate-manual-plan')
+MIB = 1048576
 ESP_BYTES = 512 * 1024 * 1024
 BOOT_BYTES = 2 * 1024 ** 3
 MIN_ROOT_BYTES = 40 * 1024 ** 3
@@ -326,6 +330,189 @@ def check_systems(result, expect, allow_unreadable=False):
     return result['systemsFingerprint']
 
 
+
+# --- Manual v2 (the plan format of ro_installer_gpt.manual_plan_v2) -------------
+
+def probe_manual_v2_request(disk):
+    return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'probe-manual-v2', 'disk': require_disk(disk)}
+
+
+def validate_manual_v2_request(snapshot, manual, systems_fingerprint, erase_systems=False):
+    """HelperClient.validateManualPlanV2: the canonical request plus the table it was made on."""
+    return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'validate-manual-plan',
+            'disk': require_disk(snapshot['device']['path']),
+            'expectedDevice': expected_device(snapshot['device']),
+            'tableFingerprint': snapshot['tableFingerprint'],
+            'systemsFingerprint': require_fingerprint(systems_fingerprint),
+            'manual': manual, 'eraseSystems': bool(erase_systems)}
+
+
+def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_language='en', copy_progress=True):
+    """HelperClient.installManualV2: erased is exactly the list the (simulated) user confirmed."""
+    if ui_language not in UI_LANGUAGES:
+        raise DriverError('INVALID_REQUEST', 'ui language')
+    request = {'protocolVersion': PROTOCOL_VERSION, 'operation': 'install-manual',
+               'disk': require_disk(snapshot['device']['path']),
+               'expectedDevice': expected_device(snapshot['device']),
+               'confirmDestructive': True,
+               'confirmedSystemsFingerprint': require_fingerprint(systems_fingerprint),
+               'tableFingerprint': snapshot['tableFingerprint'],
+               'manual': manual,
+               'confirmedErasedSystems': sorted(({'number': row['number'], 'kind': row['kind']} for row in erased),
+                                                key=lambda row: (row['number'], row['kind'])),
+               'uiLanguage': ui_language}
+    if copy_progress:
+        request['includeCopyProgress'] = True
+    return request
+
+
+def v2_geometry(snapshot, new_table):
+    """(sector, sectors per MiB, first usable, last usable) as the plan will use them."""
+    sector = snapshot['logicalSectorBytes']
+    if new_table:
+        total = snapshot['device']['size'] // sector
+        return sector, MIB // sector, 2 + 16384 // sector, total - 16384 // sector - 2
+    return sector, MIB // sector, snapshot['firstUsableSector'], snapshot['lastUsableSector']
+
+
+V2_DEFAULTS = {'label': None, 'mountOptions': [], 'gptName': None, 'flags': [], 'reservedPercent': None}
+V2_KEYS = {'delete': ('number',),
+           'keep': ('number', 'fileSystem', 'mountPoint', 'mountOptions'),
+           'resize': ('number', 'sizeMiB', 'fileSystem', 'mountPoint', 'mountOptions'),
+           'format': ('number', 'fileSystem', 'mountPoint', 'label', 'mountOptions', 'gptName', 'flags',
+                      'reservedPercent'),
+           'create': ('startMiB', 'sizeMiB', 'fileSystem', 'mountPoint', 'label', 'mountOptions', 'gptName', 'flags',
+                      'reservedPercent')}
+
+
+def v2_needs_floors(spec):
+    return any(isinstance(op.get('sizeMiB'), dict) and 'keepFloorPlusMiB' in op['sizeMiB']
+               for op in spec['operations'])
+
+
+def resolve_v2_spec(spec, snapshot, keep_floors=None):
+    """A scenario's plan, which may name sizes and starts by neighbours, as the exact v2 request (before canonicalising).
+
+    sizeMiB (resize): int | {"keepFloorPlusMiB": k} (the shrink candidate's keep floor) | {"deltaMiB": d} |
+                      {"through": N} (grow to the end of partition N) | {"untilStartOf": N}
+    startMiB (create): int | "prev" (right after the previous create, or the first usable MiB) | {"after": N}
+                       (first MiB after partition N's final end)
+    sizeMiB (create):  int | "fill" (up to the next partition or the end of the usable range; must come last)."""
+    new_table = bool(spec.get('newTable'))
+    sector, spm, first, last = v2_geometry(snapshot, new_table)
+    parts = {} if new_table else {p['number']: p for p in snapshot.get('partitions', [])}
+    ops = [dict(op) for op in spec['operations']]
+    unknown = [op.get('kind') for op in ops if op.get('kind') not in V2_KEYS]
+    if unknown:
+        raise DriverError('INVALID_REQUEST', 'v2 plan kind %s' % unknown[0])
+    ceil_div = lambda a, b: -(-a // b)
+
+    def part(n):
+        if n not in parts:
+            raise DriverError('INVALID_REQUEST', 'v2 plan names slot %s that the table does not have' % n)
+        return parts[n]
+
+    final_end = {n: p['endSector'] for n, p in parts.items()}
+    for op in ops:
+        number = op.get('number')
+        if op['kind'] == 'delete':
+            final_end.pop(number, None)
+        if op['kind'] != 'resize':
+            continue
+        p, size = part(number), op['sizeMiB']
+        if isinstance(size, dict):
+            ((how, value),) = size.items()
+            if how == 'keepFloorPlusMiB':
+                floor = (keep_floors or {}).get(number)
+                if type(floor) is not int:
+                    raise DriverError('NOT_SHRINKABLE', 'no keep floor for slot %s' % number)
+                size = ceil_div(floor, MIB) + value
+            elif how == 'deltaMiB':
+                span = (p['endSector'] - p['startSector'] + 1) * sector
+                size = ceil_div(span, MIB) + value
+            elif how in ('through', 'untilStartOf'):
+                target = part(value)
+                stop = target['endSector'] + 1 if how == 'through' else target['startSector']
+                if (stop - p['startSector']) % spm:
+                    raise DriverError('INVALID_REQUEST', 'slot %s does not reach a MiB boundary' % value)
+                size = (stop - p['startSector']) // spm
+            else:
+                raise DriverError('INVALID_REQUEST', 'resize size %s' % how)
+            op['sizeMiB'] = size
+        final_end[number] = p['startSector'] + size * spm - 1
+    cursor = None
+    creates = [op for op in ops if op['kind'] == 'create']
+    for index, op in enumerate(creates):
+        start = op['startMiB']
+        if start == 'prev':
+            start = ceil_div(first if cursor is None else cursor, spm)
+        elif isinstance(start, dict):
+            ((how, value),) = start.items()
+            if how != 'after' or value not in final_end:
+                raise DriverError('INVALID_REQUEST', 'create start %s' % how)
+            start = ceil_div(final_end[value] + 1, spm)
+        op['startMiB'] = start
+        begin = start * spm
+        if op['sizeMiB'] == 'fill':
+            if index != len(creates) - 1:
+                raise DriverError('INVALID_REQUEST', 'fill must be the last create')
+            stops = [p['startSector'] for n, p in parts.items() if n in final_end and p['startSector'] > begin]
+            limit = min(stops) if stops else last + 1
+            op['sizeMiB'] = (limit - begin) // spm
+            if op['sizeMiB'] < 1:
+                raise DriverError('INVALID_REQUEST', 'no room to fill at %d MiB' % start)
+        cursor = begin + op['sizeMiB'] * spm
+    resolved = []
+    for op in ops:
+        row = {'kind': op['kind']}
+        for key in V2_KEYS[op['kind']]:
+            row[key] = op[key] if key in op else V2_DEFAULTS.get(key)
+            if key == 'reservedPercent' and key not in op and row['fileSystem'] == 'ext4':
+                row[key] = 5
+        extra = set(op) - set(row)
+        if extra:
+            raise DriverError('INVALID_REQUEST', 'v2 plan keys %s' % ','.join(sorted(extra)))
+        resolved.append(row)
+    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': new_table, 'operations': resolved}
+
+
+def canonical_v2_request(request):
+    """The helper's own canonical form when its module is reachable (the live system has it); else as is."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in ('/usr/libexec', os.path.join(here, '..', 'linux')):
+        module = os.path.join(path, 'ro_installer_gpt.py')
+        if os.path.exists(module):
+            import importlib.machinery
+            import importlib.util
+            loader = importlib.machinery.SourceFileLoader('ro_installer_gpt_driver', module)
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            loaded = importlib.util.module_from_spec(spec)
+            loader.exec_module(loaded)
+            return loaded.manual_request_v2(request)
+    return request
+
+
+REFUSAL = re.compile(r'Manual plan (refused|invalid): ([a-z_]+)(?: ([0-9]+))?')
+
+
+def parse_refusal(error):
+    """(code, number or None) of a helper refusal 'Manual plan refused: <code>[ <number>]', else None."""
+    match = REFUSAL.search(error.detail or '')
+    if error.code != 'INVALID_REQUEST' or not match:
+        return None
+    return match.group(2), (int(match.group(3)) if match.group(3) else None)
+
+
+def parse_expected_refusal(text):
+    code, _, number = text.partition(':')
+    return code, (int(number) if number else None)
+
+
+def erased_label(rows):
+    return ','.join('%s:%s' % (row['number'], row['kind'])
+                    for row in sorted(rows, key=lambda r: (r['number'], r['kind']))) or '-'
+
+
 # --- Transport ----------------------------------------------------------------
 
 class Output:
@@ -367,6 +554,7 @@ def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
     """One helper process per request, as HelperClient._call."""
     installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual', 'install-replace',
                                       'install-shrink')
+    max_line = MAX_LINE_V2 if request['operation'] in V2_MANUAL_OPERATIONS else MAX_LINE
     process = spawn(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}, close_fds=True)
     process.stdin.write((json.dumps(request, separators=(',', ':')) + '\n').encode())
@@ -374,7 +562,7 @@ def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
     result, total, last_stage, last_copy = None, 0, -1, None
     for raw in process.stdout:
         total += len(raw)
-        if total > MAX_OUTPUT or len(raw) > MAX_LINE or not raw.endswith(b'\n'):
+        if total > MAX_OUTPUT or len(raw) > max_line or not raw.endswith(b'\n'):
             process.kill()
             raise DriverError('PROTOCOL_ERROR', 'output limit or unframed line')
         message = decode_line(raw[:-1])
@@ -421,6 +609,8 @@ def run(args, out, helper=call):
         return run_replace(args, out, helper, fingerprint)
     if args.mode == 'shrink':
         return run_shrink(args, out, helper, fingerprint)
+    if args.mode == 'manual-v2':
+        return run_manual_v2(args, out, helper, fingerprint)
     if args.mode == 'full':
         probed = helper(probe_disk_request(args.disk), out)
         identity = device_identity(probed.get('device'), args.disk)
@@ -567,17 +757,116 @@ def run_shrink(args, out, helper, fingerprint):
     out.line('INSTALL_OK operation=%s' % request['operation'])
 
 
+def run_manual_v2(args, out, helper, fingerprint):
+    """Manual partitioning v2 the way the GUI does it: probe, resolve the plan, validate (asking again with
+    eraseSystems when the helper says erase_systems and --confirm-erase is given), then install with exactly the list
+    that was confirmed. --expect-refusal CODE[:N] grades a refusal without any write (validation AND install refuse);
+    --expect-install-failure lets the install itself fail (before its first write) and records how."""
+    with open(args.v2_plan, encoding='utf-8') as handle:
+        spec = json.load(handle)
+    snapshot = helper(probe_manual_v2_request(args.disk), out).get('snapshot')
+    if not isinstance(snapshot, dict):
+        raise DriverError('PROTOCOL_ERROR', 'snapshot')
+    device_identity(snapshot.get('device'), args.disk)
+    out.line('V2_SNAPSHOT form=%s sector=%s partitions=%s' % (
+        snapshot.get('partitionTable'), snapshot.get('logicalSectorBytes'),
+        json.dumps([[p['number'], p['startSector'], p['endSector']] for p in snapshot.get('partitions', [])],
+                   separators=(',', ':'))))
+    floors = {}
+    if v2_needs_floors(spec):
+        described = helper(describe_shrink_request(snapshot), out)
+        floors = {row['number']: row.get('keepFloorBytes') for row in described.get('candidates') or ()
+                  if isinstance(row, dict)}
+        out.line('V2_KEEP_FLOORS %s' % json.dumps(floors, sort_keys=True))
+    manual = canonical_v2_request(resolve_v2_spec(spec, snapshot, floors))
+    out.line('V2_REQUEST %s' % json.dumps(manual, sort_keys=True, separators=(',', ':')))
+
+    def validate(erase):
+        return helper(validate_manual_v2_request(snapshot, manual, fingerprint, erase), out)
+
+    def install(erased):
+        return helper(install_manual_v2_request(snapshot, manual, fingerprint, erased, args.ui_language), out)
+
+    expected = parse_expected_refusal(args.expect_refusal) if args.expect_refusal else None
+    try:
+        validated = validate(False)
+    except DriverError as error:
+        refusal = parse_refusal(error)
+        if refusal and refusal[0] == 'erase_systems' and args.confirm_erase and not expected:
+            validated = validate(True)
+        elif expected:
+            if refusal is None or refusal[0] != expected[0] or (expected[1] is not None and refusal[1] != expected[1]):
+                raise DriverError('UNEXPECTED_REFUSAL', 'got %s (%s), expected %s' % (
+                    refusal, error.detail, args.expect_refusal))
+            number = refusal[1] if refusal[1] is not None else '-'
+            out.line('REFUSED code=%s number=%s' % (refusal[0], number))
+            if args.list_erased:
+                listed = validate(True)
+                out.line('V2_ERASED %s' % erased_label(listed.get('erasedSystems') or []))
+            try:
+                install([])
+            except DriverError as again:
+                if parse_refusal(again) != refusal:
+                    raise DriverError('UNEXPECTED_REFUSAL', 'install refused differently: %s %s' % (
+                        again.code, again.detail))
+                out.line('REFUSED_INSTALL code=%s number=%s' % (refusal[0], number))
+                return
+            raise DriverError('UNEXPECTED_ACCEPT', 'install accepted a plan that validation refused')
+        else:
+            raise
+    else:
+        if expected:
+            raise DriverError('UNEXPECTED_ACCEPT', 'validation accepted a plan that must be refused (%s)' %
+                              args.expect_refusal)
+    plan = validated.get('plan')
+    erased = validated.get('erasedSystems') or []
+    if not isinstance(plan, dict) or plan.get('mode') != 'manual':
+        raise DriverError('PROTOCOL_ERROR', 'manual v2 plan')
+    out.line('V2_PLAN %s' % json.dumps({'partitions': plan.get('partitions'), 'removed': plan.get('removed'),
+                                         'newTable': plan.get('newTable')}, sort_keys=True, separators=(',', ':')))
+    out.line('V2_ERASED %s' % erased_label(erased))
+    if args.expect_erased is not None:
+        want = ','.join(sorted(item for item in args.expect_erased.split(',') if item)) or '-'
+        got = ','.join(sorted(erased_label(erased).split(','))) if erased else '-'
+        if want != got:
+            raise DriverError('UNEXPECTED_ERASED', 'got %s want %s' % (got, want))
+    out.line('INSTALL_START operation=install-manual disk=%s' % args.disk)
+    try:
+        result = install(erased)
+    except DriverError as error:
+        if not args.expect_install_failure:
+            raise
+        out.line('INSTALL_REFUSED code=%s detail=%s' % (error.code, error.detail.replace('\n', ' ')[:200]))
+        return
+    if args.expect_install_failure:
+        raise DriverError('UNEXPECTED_ACCEPT', 'the install ran although it had to fail before its first write')
+    if result.get('installed') is not True:
+        raise DriverError('PROTOCOL_ERROR', 'installed flag')
+    out.line('INSTALL_OK operation=install-manual')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--mode', choices=('full', 'free-space', 'manual', 'replace', 'shrink'), required=True)
+    parser.add_argument('--mode', choices=('full', 'free-space', 'manual', 'replace', 'shrink', 'manual-v2'), required=True)
     parser.add_argument('--replace-number', type=int, default=0, help='replace mode: GPT slot of the partition')
     parser.add_argument('--expect-reason', default='', help='replace/shrink mode: expect this refusal, write nothing')
+    parser.add_argument('--expect-refusal', default='', metavar='CODE[:N]',
+                        help='manual-v2 mode: expect this refusal, write nothing')
     parser.add_argument('--shrink-number', type=int, default=0, help='shrink mode: GPT slot of the NTFS partition')
     parser.add_argument('--ro-size', default='default', help='shrink mode: min, max, default or whole GiB for Ro-ASD')
     parser.add_argument('--expect-state', choices=('clean', 'resumable'), default='',
                         help='shrink mode: the offered row must be in this state')
     parser.add_argument('--expect-leftover', action='append', default=[], metavar='NAME=ACTION',
                         help='replace mode: exact leftover folder actions the helper must plan')
+    parser.add_argument('--v2-plan', default='', help='manual-v2 mode: JSON plan file (see resolve_v2_spec)')
+    parser.add_argument('--confirm-erase', action='store_true',
+                        help='manual-v2 mode: confirm the erased systems the helper lists (the GUI tick)')
+    parser.add_argument('--expect-erased', default=None, metavar='N:KIND,..',
+                        help='manual-v2 mode: the validated erased-systems list must be exactly this ("" = none)')
+    parser.add_argument('--list-erased', action='store_true',
+                        help='manual-v2 mode: after an expected refusal ask again with eraseSystems and print the list')
+    parser.add_argument('--expect-install-failure', action='store_true',
+                        help='manual-v2 mode: the install must fail before its first write (recorded, exit 0)')
     parser.add_argument('--existing-esp', type=int, default=0)
     parser.add_argument('--format-esp', action='store_true')
     parser.add_argument('--disk', required=True)

@@ -34,6 +34,33 @@ ROLE_MINIMUMS = {'esp': ESP_BYTES, 'boot': BOOT_BYTES, 'root': MIN_ROOT_BYTES}
 HEADER = struct.Struct('<8sIIIIQQQQ16sQIII')
 SNAPSHOT_KEYS = {'schemaVersion','device','logicalSectorBytes','firstUsableSector','lastUsableSector',
                  'entryCount','entryBytes','primaryEntriesLba','backupEntriesLba','diskGuid','tableFingerprint','partitions'}
+ROW_KEYS = {'number','startSector','endSector','typeGuid','partitionGuid','attributesHex'}
+# v2 snapshots (manual v2 only; v1 replace/shrink/free-space keep the caps above). schemaVersion 2 adds
+# partitionTable ('gpt': v1 keys plus each row's lossless GPT name; 'other': no usable GPT, see read_disk).
+# Caps are finite and >= the worst case of every bounded field (test/scripts/gpt_proof_v2_test.py proves
+# each one); lib/models/manual_plan_v2.dart (ManualPlanV2Rules) holds the same numbers.
+V2_MAX_PARTITIONS = 64        # entries of a v2 snapshot and final entries of a v2 plan
+V2_MAX_SNAPSHOT_JSON = 32768  # one v2 snapshot (worst case ~28.9 KB: 64 rows, 36-unit names all \u-escaped)
+V2_NAME_UNITS = 36            # a GPT name is 72 bytes of UTF-16LE
+V2_OTHER_KEYS = {'schemaVersion','partitionTable','device','logicalSectorBytes','tableFingerprint','partitions','reason','kernelPartitions',
+                 'signature'}
+# Why a disk has no usable GPT. Only 'blank' (first and last MiB all zero, no kernel partition) is empty.
+V2_OTHER_REASONS = ('blank', 'mbr', 'hybrid', 'gpt_invalid', 'gpt_too_large', 'unknown')
+V2_SIGNATURE = r'[A-Za-z0-9_+.-]{1,20}'
+# Refusal codes of the helper's v2 manual admission ("Manual plan refused: <code>[ <number>]"); the Dart
+# model (lib/models/manual_v2_validation.dart) has the same list, a test compares them.
+V2_ADMISSION_REFUSALS = ('below_keep_floor', 'busy', 'cannot_shrink', 'dirty', 'erase_systems', 'esp_space', 'esp_unusable',
+                         'fs_mismatch', 'grow_not_free', 'hibernated', 'live', 'lvm_raid', 'nothing_to_erase', 'occupied_esp', 'other_os',
+                         'resize_tool', 'shares_boot_dir', 'swap_active', 'unreadable', 'unreadable_esp')
+V2_RAW_SPAN = 1048576         # 'other' disks: the first and last MiB are fingerprinted
+V2_MAX_OWNED_SLOTS = 128      # owned slots of one proof spec (64 removed + 64 created numbers at most)
+V2_MAX_OWNED_JSON = 32768     # one proof spec (worst case ~23.8 KB), passed to the worker in argv
+V2_MAX_PROOF_JSON = 40960     # one worker proof answer: v2 snapshot + fingerprint + 128 slot states
+V2_MAX_REQUEST_JSON = 65536   # one UI request carrying a v2 manual request (canonical worst case ~42.2 KB)
+V2_MAX_PLAN_JSON = 98304      # one resolved v2 plan (worst case ~84.2 KB: 64 rows + 64 removed)
+V2_MAX_MESSAGE_BYTES = 131072 # one helper<->UI frame of a v2 manual operation (a snapshot or plan plus envelope)
+V2_MAX_BACKEND_BYTES = 262144 # one helper->backend payload of a v2 install (plan, snapshot, spec, GUIDs, systems)
+V2_MASKS = {'entry': None, 'end': ((40, 48),), 'type': ((0, 16), (48, 56)), 'type_name': ((0, 16), (48, 128))}
 
 
 def integer(value, low, high):
@@ -59,8 +86,41 @@ def guid(value):
     return value
 
 
+def gpt_name(value):
+    """A v2 row's GPT name: the entry's 36 UTF-16 code units without trailing U+0000, so the
+    name bytes are recovered exactly (lone surrogates and inner NULs included)."""
+    if not isinstance(value,str) or value.endswith('\x00'):raise ValueError('Invalid GPT name')
+    try:units=len(value.encode('utf-16-le','surrogatepass'))//2
+    except UnicodeError:raise ValueError('Invalid GPT name') from None
+    if units>V2_NAME_UNITS:raise ValueError('Invalid GPT name')
+    return value
+
+
+def _normalize_other(value, expected):
+    if set(value)!=V2_OTHER_KEYS or value['partitionTable']!='other':raise ValueError('Invalid disk snapshot')
+    device=identity(value['device'])
+    if expected is not None and device != identity(expected):raise ValueError('Device changed')
+    sector=integer(value['logicalSectorBytes'],512,4096)
+    if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
+    if not isinstance(value['tableFingerprint'],str) or not re.fullmatch('[0-9a-f]{64}',value['tableFingerprint']):raise ValueError('Invalid disk fingerprint')
+    if not isinstance(value['partitions'],list) or value['partitions']:raise ValueError('Invalid disk snapshot')
+    signature=value['signature'];kernel=value['kernelPartitions']
+    if (value['reason'] not in V2_OTHER_REASONS or signature is not None and (not isinstance(signature,str) or not re.fullmatch(V2_SIGNATURE,signature))
+            or not isinstance(kernel,list) or len(kernel)>V2_MAX_PARTITIONS):raise ValueError('Invalid disk snapshot')
+    last=0
+    for row in kernel:
+        if (not isinstance(row,list) or len(row)!=3 or any(type(v) is not int for v in row) or not last<row[0]<=4096
+                or not 0<=row[1]<=MAX_BYTES or not 1<=row[2]<=MAX_BYTES or row[1]+row[2]>device['size']):raise ValueError('Invalid kernel partition')
+        last=row[0]
+    if value['reason']=='blank' and (signature is not None or kernel):raise ValueError('Invalid disk snapshot')
+    return dict(value,device=device,partitions=[],kernelPartitions=[list(row) for row in kernel])
+
+
 def normalize_snapshot(value, expected=None):
-    if not isinstance(value,dict) or set(value) != SNAPSHOT_KEYS or type(value['schemaVersion']) is not int or value['schemaVersion'] != 1:
+    if not isinstance(value,dict) or type(value.get('schemaVersion')) is not int:raise ValueError('Invalid GPT snapshot')
+    version=value['schemaVersion']
+    if version==2 and value.get('partitionTable')=='other':return _normalize_other(value,expected)
+    if not (version==1 and set(value)==SNAPSHOT_KEYS or version==2 and set(value)==SNAPSHOT_KEYS|{'partitionTable'} and value['partitionTable']=='gpt'):
         raise ValueError('Invalid GPT snapshot')
     device=identity(value['device'])
     if expected is not None and device != identity(expected):
@@ -78,27 +138,28 @@ def normalize_snapshot(value, expected=None):
     if primary+reserved>first or backup+reserved>total-1:raise ValueError('GPT metadata overlap')
     disk_guid=guid(value['diskGuid']);fingerprint=value['tableFingerprint']
     if not isinstance(fingerprint,str) or not re.fullmatch('[0-9a-f]{64}',fingerprint):raise ValueError('Invalid GPT fingerprint')
-    rows=value['partitions']
-    if not isinstance(rows,list) or len(rows)>min(count,MAX_PARTITIONS):raise ValueError('GPT inventory exceeds probe limit')
+    rows=value['partitions'];keys=ROW_KEYS|{'name'} if version==2 else ROW_KEYS
+    if not isinstance(rows,list) or len(rows)>min(count,MAX_PARTITIONS if version==1 else V2_MAX_PARTITIONS):raise ValueError('GPT inventory exceeds probe limit')
     numbers=set();guids={disk_guid};parts=[]
     for row in rows:
-        if not isinstance(row,dict) or set(row) != {'number','startSector','endSector','typeGuid','partitionGuid','attributesHex'}:raise ValueError('Invalid GPT entry')
+        if not isinstance(row,dict) or set(row) != keys:raise ValueError('Invalid GPT entry')
         number=integer(row['number'],1,count);start=integer(row['startSector'],first,last);integer(row['endSector'],start,last)
         part_guid=guid(row['partitionGuid']);guid(row['typeGuid'])
         if number in numbers or part_guid in guids:raise ValueError('Duplicate GPT identity')
         if not isinstance(row['attributesHex'],str) or not re.fullmatch('[0-9a-f]{16}',row['attributesHex']):raise ValueError('Invalid GPT attributes')
+        if version==2:gpt_name(row['name'])
         numbers.add(number);guids.add(part_guid);parts.append(dict(row))
     parts.sort(key=lambda p:p['startSector'])
     if any(b['startSector']<=a['endSector'] for a,b in zip(parts,parts[1:])):raise ValueError('Overlapping GPT entries')
     result=dict(value,device=device,partitions=parts)
-    if len(json.dumps(result,separators=(',',':')).encode())>MAX_JSON:raise ValueError('GPT snapshot exceeds output limit')
+    if len(json.dumps(result,separators=(',',':')).encode())>(MAX_JSON if version==1 else V2_MAX_SNAPSHOT_JSON):raise ValueError('GPT snapshot exceeds output limit')
     return result
 
 
-def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
-    """`preserve_slots` entries are masked whole; the `shrunk` one of them
-    (shrink mode) only in its endSector, so its start, type, GUID,
-    attributes and name stay in the proof."""
+def _gpt_table(read, device, sector, names):
+    """Parse and verify the GPT (both copies, CRCs, protective MBR). Returns the normalized
+    snapshot (v2 with lossless names when `names`), the raw metadata (pmbr, primary header,
+    primary array, backup array, backup header) and (count, entry, p_lba, b_lba)."""
     device=identity(device)
     if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
     total=device['size']//sector
@@ -134,7 +195,7 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
     length=count*entry
     if (zlib.crc32(p_array[:length])!=primary[13] or zlib.crc32(b_array[:length])!=backup[13]
             or p_array[:length]!=b_array[:length]):raise ValueError('GPT entry CRC or copies disagree')
-    parts=[]
+    parts=[];limit=V2_MAX_PARTITIONS if names else MAX_PARTITIONS
     for n in range(count):
         row=p_array[n*entry:(n+1)*entry]
         if not any(row[:16]):continue
@@ -142,12 +203,24 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
         start,end,attrs=struct.unpack_from('<QQQ',row,32)
         parts.append({'number':n+1,'startSector':start,'endSector':end,'typeGuid':str(uuid.UUID(bytes_le=row[:16])),
                       'partitionGuid':str(uuid.UUID(bytes_le=row[16:32])),'attributesHex':f'{attrs:016x}'})
-        if len(parts)>MAX_PARTITIONS:raise ValueError('Too many occupied GPT entries')
+        if names:parts[-1]['name']=bytes(row[56:128]).decode('utf-16-le','surrogatepass').rstrip('\x00')
+        if len(parts)>limit:raise ValueError('Too many occupied GPT entries')
+    # Every metadata byte (names included) is in the fingerprint; v1 and v2 snapshots of one table share it.
     digest=hashlib.sha256(b'ro-gpt-snapshot-v1\0'+struct.pack('<QQQQ',device['size'],sector,p_lba,b_lba))
     for raw in (mbr,ph,p_array,b_array,bh):digest.update(struct.pack('<Q',len(raw)));digest.update(raw)
-    snapshot=normalize_snapshot({'schemaVersion':1,'device':device,'logicalSectorBytes':sector,'firstUsableSector':first,
+    snapshot={'schemaVersion':1,'device':device,'logicalSectorBytes':sector,'firstUsableSector':first,
         'lastUsableSector':last,'entryCount':count,'entryBytes':entry,'primaryEntriesLba':p_lba,'backupEntriesLba':b_lba,
-        'diskGuid':str(uuid.UUID(bytes_le=primary[9])),'tableFingerprint':digest.hexdigest(),'partitions':parts},device)
+        'diskGuid':str(uuid.UUID(bytes_le=primary[9])),'tableFingerprint':digest.hexdigest(),'partitions':parts}
+    if names:snapshot=dict(snapshot,schemaVersion=2,partitionTable='gpt')
+    return normalize_snapshot(snapshot,device),(mbr,ph,p_array,b_array,bh),(count,entry,p_lba,b_lba)
+
+
+def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
+    """`preserve_slots` entries are masked whole; the `shrunk` one of them
+    (shrink mode) only in its endSector, so its start, type, GUID,
+    attributes and name stay in the proof."""
+    device=identity(device)
+    snapshot,(mbr,ph,p_array,b_array,bh),(count,entry,p_lba,b_lba)=_gpt_table(read,device,sector,False)
     if preserve_slots is None:
         if shrunk is not None:raise ValueError('Invalid preservation slots')
         return snapshot
@@ -672,6 +745,787 @@ def shrink_intent_choices(value, expected):
             'inspectionFingerprint': fingerprint}
 
 
+# ---- Manual plan v2 (schemaVersion 2): a user-defined layout. Pure; no probes. ----
+# Mirrors lib/models/manual_plan_v2.dart check for check, so both reject with the
+# same code (test/scripts/manual_plan_v2_parity.py). The schema is documented in
+# outputs/ui-review/manual-v2/progress.md (Task 1).
+MIB = 1048576
+V2_MAX_MIB = MAX_BYTES // MIB
+V2_MAX_OPERATIONS = 64
+V2_KEYS = {'delete': {'kind', 'number'},
+           'keep': {'kind', 'number', 'fileSystem', 'mountPoint', 'mountOptions'},
+           'resize': {'kind', 'number', 'sizeMiB', 'fileSystem', 'mountPoint', 'mountOptions'},
+           'format': {'kind', 'number', 'fileSystem', 'mountPoint', 'label', 'mountOptions', 'gptName', 'flags', 'reservedPercent'},
+           'create': {'kind', 'startMiB', 'sizeMiB', 'fileSystem', 'mountPoint', 'label', 'mountOptions', 'gptName', 'flags', 'reservedPercent'}}
+V2_FILESYSTEMS = {'create': ('btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'none'), 'format': ('btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'none'),
+                  'keep': ('btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'ntfs'), 'resize': ('btrfs', 'ext4', 'xfs', 'ntfs')}
+V2_MOUNT_FILESYSTEMS = {'/': ('btrfs', 'ext4', 'xfs'), '/home': ('btrfs', 'ext4', 'xfs'), '/var': ('btrfs', 'ext4', 'xfs'),
+                        '/tmp': ('btrfs', 'ext4', 'xfs'), '/boot': ('ext4',), '/boot/efi': ('vfat',), 'swap': ('swap',)}
+V2_CUSTOM_FILESYSTEMS = ('btrfs', 'ext4', 'xfs', 'vfat', 'ntfs')
+# A custom path may not be, or lie under, one of these (/boot and /boot/efi themselves are standard).
+V2_RESERVED_PATHS = ('/proc', '/sys', '/dev', '/run', '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/var/run', '/var/lock',
+                     '/efi')
+V2_PATH_COMPONENT = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
+V2_LABEL_MAX = {'btrfs': 64, 'ext4': 16, 'xfs': 12, 'vfat': 11, 'swap': 15}
+V2_FLAGS = ('bios_grub', 'boot', 'esp', 'hidden', 'msftdata')  # canonical order
+V2_TYPE_FLAGS = ('bios_grub', 'esp', 'msftdata')  # at most one: each sets the type GUID
+SWAP_TYPE = '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f'
+BIOS_BOOT_TYPE = '21686148-6449-6e6f-744e-656564454649'
+V2_FS_MIN_MIB = {'btrfs': 256, 'ext4': 32, 'xfs': 300, 'vfat': 64, 'swap': 32, 'none': 1, 'ntfs': 1}
+V2_VFAT_4K_MIN_MIB = 288  # FAT32 needs 65525 clusters; a cluster is at least one 4 KiB sector
+V2_ROLE_MIN_MIB = {'/': 10240, '/boot': 512, '/boot/efi': 256}
+V2_RESIZE_TYPES = {'ntfs': (BASIC_DATA_TYPE,), 'ext4': (LINUX_TYPE, BASIC_DATA_TYPE), 'btrfs': (LINUX_TYPE, BASIC_DATA_TYPE),
+                   'xfs': (LINUX_TYPE, BASIC_DATA_TYPE)}
+V2_SHRINKABLE = ('ntfs', 'ext4', 'btrfs')
+V2_OPTION_FLAGS = {'*': ('lazytime', 'noatime', 'noauto', 'nodev', 'nodiratime', 'noexec', 'nofail', 'nosuid', 'relatime', 'ro',
+                         'strictatime', 'x-gvfs-show', 'x-systemd.automount'),
+                   'btrfs': ('autodefrag', 'discard', 'noautodefrag', 'nodiscard', 'nossd', 'ssd'),
+                   'ext4': ('discard', 'nodiscard'), 'xfs': ('discard', 'nodiscard'), 'vfat': ('flush', 'utf8'),
+                   'ntfs': ('discard', 'windows_names')}
+_V2_COMPRESS = 'zstd(?::(?:[1-9]|1[0-5]))?|lzo|zlib(?::[1-9])?|no'
+_V2_MODE = '[0-7]{3,4}'
+_V2_ID = '0|[1-9][0-9]{0,4}'
+_V2_SECONDS = '[1-9][0-9]{0,2}'
+V2_OPTION_VALUES = {'*': {'x-systemd.device-timeout': '(?:0|[1-9][0-9]{0,3})s'},
+                    'btrfs': {'commit': _V2_SECONDS, 'compress': _V2_COMPRESS, 'compress-force': _V2_COMPRESS, 'space_cache': 'v2'},
+                    'ext4': {'commit': _V2_SECONDS, 'data': 'ordered|writeback|journal', 'errors': 'continue|remount-ro|panic'},
+                    'vfat': {'dmask': _V2_MODE, 'fmask': _V2_MODE, 'gid': _V2_ID, 'shortname': 'lower|win95|winnt|mixed',
+                             'uid': _V2_ID, 'umask': _V2_MODE},
+                    'ntfs': {'dmask': _V2_MODE, 'fmask': _V2_MODE, 'gid': _V2_ID, 'uid': _V2_ID, 'umask': _V2_MODE}}
+V2_OPTION_LIMITS = {'commit': 300, 'gid': 65535, 'uid': 65535}
+V2_OPTION_CONFLICTS = (('noatime', 'relatime', 'strictatime'), ('discard', 'nodiscard'), ('nossd', 'ssd'),
+                       ('autodefrag', 'noautodefrag'), ('compress', 'compress-force'))
+V2_OPTION_FORBIDDEN = {'/': ('noauto', 'nodev', 'noexec', 'nofail', 'nosuid', 'ro', 'x-systemd.automount'),
+                       '/boot': ('noauto', 'ro', 'x-systemd.automount'), '/boot/efi': ('noauto', 'ro', 'x-systemd.automount'),
+                       '/var': ('noauto', 'ro', 'x-systemd.automount')}
+
+
+class ManualPlanError(ValueError):
+    """A v2 rejection; `code` is the same string the Dart model throws."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _v2_int(value, low, high, code):
+    if type(value) is not int or not low <= value <= high:
+        raise ManualPlanError(code)
+    return value
+
+
+def _v2_mount(value):
+    if value is None or value == '':
+        return None
+    if value == 'swap':
+        return value
+    if not isinstance(value, str) or not value.startswith('/') or len(value) > 256:
+        raise ManualPlanError('mount_point')
+    path = re.sub('/+', '/', value)
+    if len(path) > 1 and path.endswith('/'):
+        path = path[:-1]
+    if path != '/':
+        parts = path[1:].split('/')
+        if (len(path) > 128 or len(parts) > 8 or any(not re.fullmatch(V2_PATH_COMPONENT, p) for p in parts)
+                or path not in V2_MOUNT_FILESYSTEMS and any(path == r or path.startswith(r + '/') for r in V2_RESERVED_PATHS)):
+            raise ManualPlanError('mount_point')
+    return path
+
+
+def _v2_label(value, fs):
+    if value is None or value == '':
+        return None
+    if not isinstance(value, str) or fs not in V2_LABEL_MAX:
+        raise ManualPlanError('label')
+    if fs == 'vfat':  # FAT labels are upper case; '.' and most punctuation are not allowed
+        if not re.fullmatch('[A-Za-z0-9_][A-Za-z0-9_-]{0,10}', value):
+            raise ManualPlanError('label')
+        return value.upper()
+    if len(value) > V2_LABEL_MAX[fs] or not re.fullmatch('[A-Za-z0-9_.][A-Za-z0-9_.-]*', value):
+        raise ManualPlanError('label')
+    return value
+
+
+def _v2_gpt_name(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 256:
+        raise ManualPlanError('gpt_name')
+    name = re.sub(' +', ' ', value.strip(' '))
+    if name == '':
+        return None
+    if len(name) > 36 or not re.fullmatch('[A-Za-z0-9_.-]+(?: [A-Za-z0-9_.-]+)*', name):
+        raise ManualPlanError('gpt_name')
+    return name
+
+
+def _v2_flags(value, fs, mount):
+    if not isinstance(value, list) or len(value) > 8 or any(not isinstance(f, str) or f not in V2_FLAGS for f in value):
+        raise ManualPlanError('flags')
+    flags = sorted(set(value))
+    if (sum(f in V2_TYPE_FLAGS for f in flags) > 1
+            or 'esp' in flags and (fs != 'vfat' or mount not in (None, '/boot/efi'))
+            or 'bios_grub' in flags and (fs != 'none' or mount is not None)
+            or 'msftdata' in flags and (fs == 'swap' or mount in ('/', '/boot', '/boot/efi'))):
+        raise ManualPlanError('flags')
+    if mount == '/boot/efi' and 'esp' not in flags:
+        raise ManualPlanError('esp_type')
+    return flags
+
+
+def _v2_options(value, fs, mount):
+    if not isinstance(value, list) or len(value) > 16 or any(not isinstance(t, str) for t in value):
+        raise ManualPlanError('mount_options')
+    tokens = sorted(set(value))
+    if tokens and mount in (None, 'swap'):
+        raise ManualPlanError('mount_options')
+    flags = V2_OPTION_FLAGS['*'] + V2_OPTION_FLAGS.get(fs, ())
+    values = dict(V2_OPTION_VALUES['*'], **V2_OPTION_VALUES.get(fs, {}))
+    keys = []
+    for token in tokens:
+        key, eq, val = token.partition('=')
+        if eq:
+            if (key not in values or not re.fullmatch(values[key], val)
+                    or key in V2_OPTION_LIMITS and int(val) > V2_OPTION_LIMITS[key]):
+                raise ManualPlanError('mount_options')
+        elif token not in flags:
+            raise ManualPlanError('mount_options')
+        if key in keys or key in V2_OPTION_FORBIDDEN.get(mount, ()):
+            raise ManualPlanError('mount_options')
+        keys.append(key)
+    if any(sum(k in group for k in keys) > 1 for group in V2_OPTION_CONFLICTS):
+        raise ManualPlanError('mount_options')
+    return tokens
+
+
+def _v2_operation(op):
+    if not isinstance(op, dict):
+        raise ManualPlanError('shape')
+    kind = op.get('kind')
+    if not isinstance(kind, str) or kind not in V2_KEYS:
+        raise ManualPlanError('kind')
+    if set(op) != V2_KEYS[kind]:
+        raise ManualPlanError('shape')
+    out = {'kind': kind}
+    if kind == 'create':
+        out['startMiB'] = _v2_int(op['startMiB'], 0, V2_MAX_MIB, 'size')
+    else:
+        out['number'] = _v2_int(op['number'], 1, 4096, 'number')
+    if kind in ('create', 'resize'):
+        out['sizeMiB'] = _v2_int(op['sizeMiB'], 1, V2_MAX_MIB, 'size')
+    if kind == 'delete':
+        return out
+    fs = op['fileSystem']
+    if not isinstance(fs, str) or fs not in V2_FILESYSTEMS[kind]:
+        raise ManualPlanError('file_system')
+    mount = _v2_mount(op['mountPoint'])
+    if mount is not None and fs not in V2_MOUNT_FILESYSTEMS.get(mount, V2_CUSTOM_FILESYSTEMS):
+        raise ManualPlanError('mount_fs')
+    out.update(fileSystem=fs, mountPoint=mount)
+    if kind in ('create', 'format'):
+        out['label'] = _v2_label(op['label'], fs)
+        out['gptName'] = _v2_gpt_name(op['gptName'])
+        out['flags'] = _v2_flags(op['flags'], fs, mount)
+        reserved = op['reservedPercent']
+        if fs == 'ext4' and (type(reserved) is not int or not 0 <= reserved <= 50) or fs != 'ext4' and reserved is not None:
+            raise ManualPlanError('reserved_percent')
+        out['reservedPercent'] = reserved
+    out['mountOptions'] = _v2_options(op['mountOptions'], fs, mount)
+    if kind == 'keep' and mount is None:
+        raise ManualPlanError('noop')  # an unmounted, unchanged partition is simply not listed
+    return out
+
+
+def manual_request_v2(value):
+    """Canonical form of a v2 manual request (without its snapshot), or ManualPlanError."""
+    if (not isinstance(value, dict) or set(value) != {'schemaVersion', 'mode', 'newTable', 'operations'}
+            or type(value['schemaVersion']) is not int or value['schemaVersion'] != 2 or value['mode'] != 'manual'
+            or type(value['newTable']) is not bool or not isinstance(value['operations'], list)):
+        raise ManualPlanError('shape')
+    if len(value['operations']) > V2_MAX_OPERATIONS:
+        raise ManualPlanError('too_many_operations')
+    ops = [_v2_operation(op) for op in value['operations']]
+    ops.sort(key=lambda o: (1, o['startMiB']) if o['kind'] == 'create' else (0, o['number']))
+    numbers = [o['number'] for o in ops if o['kind'] != 'create']
+    starts = [o['startMiB'] for o in ops if o['kind'] == 'create']
+    if value['newTable'] and numbers:
+        raise ManualPlanError('new_table_ops')
+    if len(set(numbers)) != len(numbers):
+        raise ManualPlanError('duplicate_slot')
+    if len(set(starts)) != len(starts):
+        raise ManualPlanError('overlap')
+    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': value['newTable'], 'operations': ops}
+
+
+def _v2_type(flags, fs):
+    type_guid = (ESP_TYPE if 'esp' in flags else BIOS_BOOT_TYPE if 'bios_grub' in flags else BASIC_DATA_TYPE if 'msftdata' in flags
+                 else SWAP_TYPE if fs == 'swap' else LINUX_TYPE)
+    return type_guid, f"{(1 << 62 if 'hidden' in flags else 0) | (4 if 'boot' in flags else 0):016x}"
+
+
+def manual_plan_v2(snapshot, request):
+    """Resolve a v2 manual request against a snapshot: sector placement, slot
+    numbers, type GUIDs and attributes of every affected slot, or ManualPlanError.
+
+    Shape and layout only. Device probes, admission (other systems, occupied
+    ESPs, file-system facts) and the preservation proof are the helper's."""
+    req = manual_request_v2(request)
+    try:
+        s = normalize_snapshot(snapshot)
+    except (ValueError, TypeError, KeyError):
+        raise ManualPlanError('snapshot') from None
+    if s.get('partitionTable') == 'other' and not req['newTable']:  # no GPT to keep: only a new table
+        raise ManualPlanError('new_table_required')
+    sector = s['logicalSectorBytes']; spm = MIB // sector
+    if req['newTable']:  # the fresh table sfdisk/sgdisk write: 128 entries of 128 bytes
+        reserved = 16384 // sector
+        first, last, entries = 2 + reserved, s['device']['size'] // sector - reserved - 2, 128
+    else:
+        first, last, entries = s['firstUsableSector'], s['lastUsableSector'], s['entryCount']
+    by_number = {p['number']: p for p in s['partitions']}
+
+    def minimum(kind, fs, mount, length):
+        need = 0 if kind == 'keep' else V2_VFAT_4K_MIN_MIB if fs == 'vfat' and sector == 4096 else V2_FS_MIN_MIB[fs]
+        if mount in V2_ROLE_MIN_MIB and not (kind == 'keep' and mount == '/boot/efi'):  # a kept ESP's budget is measured
+            need = max(need, V2_ROLE_MIN_MIB[mount])
+        if length * sector < need * MIB:
+            raise ManualPlanError('below_minimum')
+
+    rows = []; removed = []; touched = set()
+    for op in req['operations']:
+        if op['kind'] == 'create':
+            continue
+        p = by_number.get(op['number'])
+        if p is None:
+            raise ManualPlanError('unknown_slot')
+        touched.add(p['number'])
+        if op['kind'] != 'keep' and int(p['attributesHex'], 16) & 1:  # platform required
+            raise ManualPlanError('protected_slot')
+        if op['kind'] == 'delete':
+            removed.append(dict(p))
+            continue
+        if op['kind'] == 'keep' and op['mountPoint'] == '/boot/efi' and p['typeGuid'] != ESP_TYPE:
+            raise ManualPlanError('esp_type')
+        start, end = p['startSector'], p['endSector']
+        if op['kind'] == 'resize':
+            if p['typeGuid'] not in V2_RESIZE_TYPES[op['fileSystem']]:
+                raise ManualPlanError('resize_type')
+            length = op['sizeMiB'] * spm
+            if length == end - start + 1:
+                raise ManualPlanError('noop')
+            if length < end - start + 1 and op['fileSystem'] not in V2_SHRINKABLE:
+                raise ManualPlanError('resize_type')
+            end = start + length - 1
+            if end > last:
+                raise ManualPlanError('outside_disk')
+        minimum(op['kind'], op['fileSystem'], op['mountPoint'], end - start + 1)
+        row = {'operation': op['kind'], 'number': p['number'], 'startSector': start, 'endSector': end}
+        if op['kind'] == 'resize':
+            row['oldEndSector'] = p['endSector']
+        if op['kind'] == 'format':
+            row['typeGuid'], row['attributesHex'] = _v2_type(op['flags'], op['fileSystem'])
+        else:
+            row['typeGuid'], row['attributesHex'] = p['typeGuid'], p['attributesHex']
+        row['partitionGuid'] = p['partitionGuid']
+        row.update({key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions')})
+        if op['kind'] == 'format':
+            row.update({key: op[key] for key in ('label', 'gptName', 'flags', 'reservedPercent')})
+        rows.append(row)
+    if req['newTable']:
+        removed = [dict(p) for p in sorted(s['partitions'], key=lambda p: p['number'])]
+    created = []
+    for op in req['operations']:
+        if op['kind'] != 'create':
+            continue
+        start = op['startMiB'] * spm; end = start + op['sizeMiB'] * spm - 1
+        if start < first or end > last:
+            raise ManualPlanError('outside_disk')
+        minimum('create', op['fileSystem'], op['mountPoint'], end - start + 1)
+        type_guid, attributes = _v2_type(op['flags'], op['fileSystem'])
+        created.append({'operation': 'create', 'number': None, 'startSector': start, 'endSector': end, 'typeGuid': type_guid,
+                        'attributesHex': attributes, **{key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions', 'label',
+                                                                                 'gptName', 'flags', 'reservedPercent')}})
+    untouched = [] if req['newTable'] else [p for p in s['partitions'] if p['number'] not in touched]
+    final = sorted([(r['startSector'], r['endSector']) for r in rows + created]
+                   + [(p['startSector'], p['endSector']) for p in untouched])
+    if any(b[0] <= a[1] for a, b in zip(final, final[1:])):
+        raise ManualPlanError('overlap')
+    if len(final) > V2_MAX_PARTITIONS:
+        raise ManualPlanError('slots')
+    used = {r['number'] for r in rows} | {p['number'] for p in untouched}
+    free = (n for n in range(1, entries + 1) if n not in used)
+    for row in created:  # creates are in start order: new slots follow the disk
+        row['number'] = next(free, None)
+        if row['number'] is None:
+            raise ManualPlanError('slots')
+    mounts = [r['mountPoint'] for r in rows + created if r['mountPoint'] not in (None, 'swap')]
+    if len(set(mounts)) != len(mounts):
+        raise ManualPlanError('duplicate_mount')
+    if '/' not in mounts:
+        raise ManualPlanError('no_root')
+    if '/boot/efi' not in mounts:
+        raise ManualPlanError('no_esp')
+    if next(r['fileSystem'] for r in rows + created if r['mountPoint'] == '/') == 'xfs' and '/boot' not in mounts:
+        raise ManualPlanError('boot_required')
+    # G4: a kept ESP is mounted only as the ESP (another system's loaders never at a writable data path).
+    if any(r['operation'] == 'keep' and r['typeGuid'] == ESP_TYPE and r['mountPoint'] not in (None, '/boot/efi') for r in rows):
+        raise ManualPlanError('esp_mount')
+    # G3: nothing below a kept or resized mount: stage 4 would make (or find non-empty) its mount point dir inside the
+    # kept file system after the table writes. A kept / or /boot is Dart's kept_system refusal (phase 1).
+    kept = [r['mountPoint'] for r in rows if r['operation'] in ('keep', 'resize') and r['mountPoint'] not in (None, 'swap', '/', '/boot')]
+    if any(m.startswith(k + '/') for k in kept for m in mounts):
+        raise ManualPlanError('below_kept')
+    return {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
+            'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
+            'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
+
+
+# ---- Manual v2 probe and preservation proof ----
+# A v2 plan owns slots: deleted, created, resized (endSector only) and formatted (type and
+# attributes, and the name when the plan sets one). Every byte of the table outside the owned
+# fields is in the preservation fingerprint, which a later probe must reproduce exactly; each owned
+# slot must be in its exact state before or after the plan (or, if masked whole, empty in between).
+# Entry states are compared as digests of the lossless v2 rows; an empty slot must be all zero.
+
+def entry_digest(row):
+    """Digest of one v2 row (number, extent, GUIDs, attributes and lossless name)."""
+    return hashlib.sha256(b'ro-gpt-entry-v2\0'+json.dumps(row,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def layout_digest(snapshot):
+    """Digest of a v2 GPT snapshot without its tableFingerprint: the whole decoded table."""
+    body={key:value for key,value in snapshot.items() if key!='tableFingerprint'}
+    return hashlib.sha256(b'ro-gpt-layout-v2\0'+json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def _hex64(value):
+    return isinstance(value,str) and re.fullmatch('[0-9a-f]{64}',value) is not None
+
+
+def normalize_owned(value):
+    """A proof spec (proof_spec_v2's output, carried in the approval and passed to the worker):
+    {"schemaVersion":2,"newTable":false,"slots":[{"number","mask","before","after"}, ...]} with slots
+    ascending by number, before/after an entry digest or null (empty entry), or
+    {"schemaVersion":2,"newTable":true,"before":<source tableFingerprint>,"after":<layout digest>}."""
+    if (not isinstance(value,dict) or type(value.get('schemaVersion')) is not int or value['schemaVersion']!=2
+            or type(value.get('newTable')) is not bool or len(json.dumps(value,separators=(',',':')).encode())>V2_MAX_OWNED_JSON):
+        raise ValueError('Invalid proof spec')
+    if value['newTable']:
+        if set(value)!={'schemaVersion','newTable','before','after'} or not _hex64(value['before']) or not _hex64(value['after']):
+            raise ValueError('Invalid proof spec')
+        return dict(value)
+    slots=value.get('slots')
+    if set(value)!={'schemaVersion','newTable','slots'} or not isinstance(slots,list) or len(slots)>V2_MAX_OWNED_SLOTS:
+        raise ValueError('Invalid proof spec')
+    last=0
+    for slot in slots:
+        if (not isinstance(slot,dict) or set(slot)!={'number','mask','before','after'} or type(slot['number']) is not int
+                or not last<slot['number']<=4096 or not isinstance(slot['mask'],str) or slot['mask'] not in V2_MASKS
+                or any(slot[k] is not None and not _hex64(slot[k]) for k in ('before','after')) or slot['before']==slot['after']
+                or slot['mask']!='entry' and (slot['before'] is None or slot['after'] is None)):
+            raise ValueError('Invalid proof spec')
+        last=slot['number']
+    return {'schemaVersion':2,'newTable':False,'slots':[dict(slot) for slot in slots]}
+
+
+def _owned_proof(snapshot, raws, geometry, spec):
+    count,entry,p_lba,b_lba=geometry;sector=snapshot['logicalSectorBytes'];size=snapshot['device']['size']
+    masked=[bytearray(raw) for raw in raws]
+    _canonical_pmbr(masked[0],sector,size)
+    for raw in (masked[1],masked[4]):raw[16:20]=bytes(4);raw[88:92]=bytes(4)  # header and array CRCs
+    rows={p['number']:p for p in snapshot['partitions']};states=[]
+    for slot in spec['slots']:
+        n=slot['number'];base=(n-1)*entry
+        if n>count:raise ValueError('Owned slot outside the GPT entry array')
+        if any(raws[2][base:base+entry]):
+            if n not in rows:raise ValueError('Owned GPT slot in an unexpected state')  # a zero type with leftover bytes
+            now=entry_digest(rows[n])
+        else:now=None
+        state=('after' if now==slot['after'] else 'before' if now==slot['before']
+               else 'empty' if now is None and slot['mask']=='entry' else None)
+        if state is None:raise ValueError('Owned GPT slot in an unexpected state')
+        states.append({'number':n,'state':state})
+        for raw in (masked[2],masked[3]):
+            for a,b in V2_MASKS[slot['mask']] or ((0,entry),):raw[base+a:base+b]=bytes(b-a)
+    domain=b'ro-gpt-owned-preservation-v2\0'+json.dumps(spec,sort_keys=True,separators=(',',':')).encode()+b'\0'
+    proof=hashlib.sha256(domain+struct.pack('<QQQQ',size,sector,p_lba,b_lba))
+    for raw in masked:proof.update(struct.pack('<Q',len(raw)));proof.update(raw)
+    return {'snapshot':snapshot,'preservationFingerprint':proof.hexdigest(),'slots':states}
+
+
+def disk_signature(head, tail, size):
+    """blkid's name for what a whole disk without a usable GPT holds directly (a file system, a
+    container or a RAID/LVM member), from the magic numbers in its first and last MiB, or None.
+    Containers first: a LUKS, LVM or RAID member may hold any of the others."""
+    def at(raw,offset,magic):return 0<=offset and raw[offset:offset+len(magic)]==magic
+    md=struct.pack('<I',0xa92b4efc);base=size-len(tail)
+    if at(head,0,b'LUKS\xba\xbe') or at(head,0,b'SKUL\xba\xbe'):return 'crypto_LUKS'
+    if at(head,3,b'-FVE-FS-'):return 'BitLocker'
+    if any(at(head,512*k,b'LABELONE') and at(head,512*k+24,b'LVM2 001') for k in range(4)):return 'LVM2_member'
+    if (at(head,0,md) or at(head,4096,md) or at(tail,((size-8192)&~4095)-base,md)
+            or size>=131072 and at(tail,((size&~65535)-65536)-base,md)):return 'linux_raid_member'
+    if size>=1024 and at(tail,len(tail)-1024,b'Intel Raid ISM Cfg Sig. '):return 'isw_raid_member'
+    # DDF: the anchor header's signature in the last or second-last 512-byte block (either byte order).
+    if any(size>=k and at(tail,len(tail)-k,magic) for k in (512,1024) for magic in (b'\xde\x11\xde\x11',b'\x11\xde\x11\xde')):
+        return 'ddf_raid_member'
+    for offset,magic,name in ((3,b'NTFS    ','ntfs'),(3,b'EXFAT   ','exfat'),(0,b'XFSB','xfs'),(65600,b'_BHRfS_M','btrfs'),
+                              (1080,b'\x53\xef','ext4'),(4086,b'SWAPSPACE2','swap'),(4086,b'SWAP-SPACE','swap'),(32769,b'CD001','iso9660'),
+                              (82,b'FAT32   ','vfat'),(54,b'FAT16   ','vfat'),(54,b'FAT12   ','vfat')):
+        if at(head,offset,magic):return name
+    return None
+
+
+def _other_reason(head, tail, sector, error, signature, kernel):
+    """Why `_gpt_table` refused the disk (one of V2_OTHER_REASONS)."""
+    mbr=head[:512];occupied=[r for r in (mbr[446+n*16:462+n*16] for n in range(4)) if any(r)]
+    signed=mbr[510:512]==b'\x55\xaa';protective=signed and any(r[4]==0xee for r in occupied)
+    if protective and len(occupied)>1:return 'hybrid'
+    if head[sector:sector+8]==b'EFI PART' or tail[len(tail)-sector:len(tail)-sector+8]==b'EFI PART' or protective:
+        return 'gpt_too_large' if str(error) in ('Too many occupied GPT entries','GPT inventory exceeds probe limit','GPT snapshot exceeds output limit') else 'gpt_invalid'
+    if not any(head) and not any(tail) and not kernel:return 'blank'
+    if signed and occupied and signature is None and all(r[4] for r in occupied):return 'mbr'
+    return 'unknown'
+
+
+def _other_snapshot(read, device, sector, kernel, error=None):
+    """A disk without a usable GPT (blank, MBR, hybrid, damaged or beyond the probe's limits):
+    identity, sector size, why it has no usable GPT, the kernel's partitions, the whole-disk
+    signature and a fingerprint of all of that and of its first and last MiB, so a new-table plan
+    is bound to what was seen. `kernel`: {number: (start bytes, size bytes)}."""
+    device=identity(device)
+    if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
+    if len(kernel)>V2_MAX_PARTITIONS:raise ValueError('Too many kernel partitions')
+    span=min(device['size'],V2_RAW_SPAN);digest=hashlib.sha256(b'ro-disk-raw-v1\0'+struct.pack('<QQQ',device['size'],sector,span))
+    raws=[]
+    for offset in (0,device['size']-span):
+        raw=read(offset,span)
+        if len(raw)!=span:raise ValueError('Short disk read')
+        digest.update(raw);raws.append(raw)
+    rows=sorted([n,*kernel[n]] for n in kernel)
+    digest.update(json.dumps(rows,separators=(',',':')).encode())
+    signature=disk_signature(raws[0],raws[1],device['size'])
+    reason=_other_reason(raws[0],raws[1],sector,error,signature,kernel)
+    digest.update(b'\0'+json.dumps([reason,signature]).encode())
+    return normalize_snapshot({'schemaVersion':2,'partitionTable':'other','device':device,'logicalSectorBytes':sector,
+                               'tableFingerprint':digest.hexdigest(),'partitions':[],'reason':reason,'kernelPartitions':rows,
+                               'signature':signature},device)
+
+
+def read_disk(read, device, sector, owned=None, *, kernel=None):
+    """The v2 probe. Without `owned`: a v2 snapshot ('gpt' with names, or 'other'). With a proof
+    spec (normalize_owned): for owned slots {snapshot, preservationFingerprint, slots: [{number,
+    state}]} where state is 'before', 'after' or 'empty' (masked whole and empty in between); for a
+    new table {snapshot, state}: 'before' while the table fingerprint is the approved one, 'after'
+    once the table is exactly the planned one (layout_digest). Anything else raises."""
+    spec=None if owned is None else normalize_owned(owned)
+    error=None
+    try:table=_gpt_table(read,device,sector,True)
+    except ValueError as problem:table=None;error=problem
+    if table is None:
+        snapshot=_other_snapshot(read,device,sector,{} if kernel is None else kernel,error)
+        if spec is None:return snapshot
+        if not spec['newTable'] or snapshot['tableFingerprint']!=spec['before']:raise ValueError('Disk changed')
+        return {'snapshot':snapshot,'state':'before'}
+    snapshot,raws,geometry=table
+    if spec is None:return snapshot
+    if not spec['newTable']:return _owned_proof(snapshot,raws,geometry,spec)
+    if snapshot['tableFingerprint']==spec['before']:return {'snapshot':snapshot,'state':'before'}
+    if layout_digest(snapshot)==spec['after']:return {'snapshot':snapshot,'state':'after'}
+    raise ValueError('Disk changed')
+
+
+def verified_disk(read, device, sector, owned=None, *, kernel=None):
+    first=read_disk(read,device,sector,owned,kernel=kernel);second=read_disk(read,device,sector,owned,kernel=kernel)
+    if first!=second:raise ValueError('Disk changed during probe')
+    return second
+
+
+def normalize_allocation(value, plan, snapshot):
+    """Helper-allocated identities of a v2 plan: {"diskGuid": guid for a new table else null,
+    "partitions": {"<created number>": guid}}; all distinct and new to the snapshot."""
+    created=sorted(str(r['number']) for r in plan['partitions'] if r['operation']=='create')
+    if (not isinstance(value,dict) or set(value)!={'diskGuid','partitions'} or not isinstance(value['partitions'],dict)
+            or sorted(value['partitions'])!=created or (value['diskGuid'] is None)==plan['newTable']):
+        raise ValueError('Invalid allocation')
+    ids=[guid(g) for g in value['partitions'].values()]+([guid(value['diskGuid'])] if plan['newTable'] else [])
+    used={p['partitionGuid'] for p in snapshot['partitions']}|({snapshot['diskGuid']} if 'diskGuid' in snapshot else set())
+    if len(set(ids))!=len(ids) or used & set(ids):raise ValueError('Invalid allocation')
+    return {'diskGuid':value['diskGuid'],'partitions':dict(value['partitions'])}
+
+
+def new_table_layout(plan, allocation):
+    """The v2 snapshot (without tableFingerprint) a new-table plan must leave: 128 entries of 128
+    bytes at LBA 2 and their backup just past the usable range, the plan's usable range, the
+    helper's disk GUID and exactly the planned entries (empty name when the plan sets none)."""
+    sector=plan['logicalSectorBytes'];reserved=16384//sector
+    rows=[{'number':r['number'],'startSector':r['startSector'],'endSector':r['endSector'],'typeGuid':r['typeGuid'],
+           'partitionGuid':allocation['partitions'][str(r['number'])],'attributesHex':r['attributesHex'],'name':r['gptName'] or ''}
+          for r in plan['partitions']]
+    return {'schemaVersion':2,'partitionTable':'gpt','device':dict(plan['device']),'logicalSectorBytes':sector,
+            'firstUsableSector':plan['firstUsableSector'],'lastUsableSector':plan['lastUsableSector'],'entryCount':128,
+            'entryBytes':128,'primaryEntriesLba':2,'backupEntriesLba':plan['device']['size']//sector-reserved-1,
+            'diskGuid':allocation['diskGuid'],'partitions':sorted(rows,key=lambda r:r['startSector'])}
+
+
+def request_from_plan_v2(plan):
+    """The canonical v2 request a resolved plan was made from: every row carries its operation's
+    fields, sizes are whole MiB by construction (TypeError/KeyError/ValueError otherwise)."""
+    spm=MIB//plan['logicalSectorBytes'];ops=[]
+    if not plan['newTable']:ops=[{'kind':'delete','number':r['number']} for r in plan['removed']]
+    for r in plan['partitions']:
+        kind=r['operation'];op={'kind':kind};length=r['endSector']-r['startSector']+1
+        if kind=='create':
+            if r['startSector']%spm or length%spm:raise ValueError('Plan row is not MiB aligned')
+            op.update(startMiB=r['startSector']//spm,sizeMiB=length//spm)
+        else:op['number']=r['number']
+        if kind=='resize':
+            if length%spm:raise ValueError('Plan row is not MiB aligned')
+            op['sizeMiB']=length//spm
+        if kind not in V2_KEYS or kind=='delete':raise ValueError('Unknown plan operation')
+        op.update({key:r[key] for key in V2_KEYS[kind]-set(op)})
+        ops.append(op)
+    return {'schemaVersion':2,'mode':'manual','newTable':plan['newTable'],'operations':ops}
+
+
+def proof_spec_v2(snapshot, plan, allocation):
+    """The proof spec of `plan` with the helper's allocation. The plan must be exactly what
+    manual_plan_v2 resolves on this v2 snapshot (its request is rebuilt from the plan); anything
+    else, malformed input included, is ValueError('Plan does not belong to this snapshot').
+    keep entries are not owned; a format that changes no entry byte is not owned either (its
+    mkfs is the executor's)."""
+    try:
+        s=normalize_snapshot(snapshot)
+        if s['schemaVersion']!=2 or manual_plan_v2(s,request_from_plan_v2(plan))!=plan:raise ValueError('Plan is not the resolved one')
+        return _proof_spec_v2(s,plan,allocation)
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError,RecursionError,OverflowError):
+        raise ValueError('Plan does not belong to this snapshot') from None
+
+
+def _proof_spec_v2(snapshot, plan, allocation):
+    """proof_spec_v2 without the resolution check: every row is still compared with the snapshot
+    (defence in depth; tested directly)."""
+    s=normalize_snapshot(snapshot)
+    if (s['schemaVersion']!=2 or not isinstance(plan,dict) or plan.get('schemaVersion')!=2 or plan.get('device')!=s['device']
+            or plan.get('tableFingerprint')!=s['tableFingerprint'] or plan.get('logicalSectorBytes')!=s['logicalSectorBytes']
+            or type(plan.get('newTable')) is not bool):
+        raise ValueError('Plan does not belong to this snapshot')
+    allocation=normalize_allocation(allocation,plan,s)
+    if plan['newTable']:
+        layout=new_table_layout(plan,allocation)
+        normalize_snapshot(dict(layout,tableFingerprint='0'*64),s['device'])
+        return {'schemaVersion':2,'newTable':True,'before':s['tableFingerprint'],'after':layout_digest(layout)}
+    if s['partitionTable']!='gpt':raise ValueError('Plan does not belong to this snapshot')
+    by={p['number']:p for p in s['partitions']};removed={}
+    for r in plan['removed']:
+        if r['number'] in removed or by.get(r['number'])!=r:raise ValueError('Removed entry is not the snapshot\'s')
+        removed[r['number']]=r
+    slots={}
+    for r in plan['partitions']:
+        n=r['number']
+        if n in slots:raise ValueError('Slot owned twice')
+        if r['operation']=='create':
+            if n in by and n not in removed:raise ValueError('Created slot is in use')
+            after={'number':n,'startSector':r['startSector'],'endSector':r['endSector'],'typeGuid':r['typeGuid'],
+                   'partitionGuid':allocation['partitions'][str(n)],'attributesHex':r['attributesHex'],'name':r['gptName'] or ''}
+            slots[n]=('entry',by.get(n),after);continue
+        p=by.get(n)
+        if (p is None or n in removed or p['startSector']!=r['startSector'] or p['partitionGuid']!=r['partitionGuid']
+                or r['operation']!='format' and (p['typeGuid'],p['attributesHex'])!=(r['typeGuid'],r['attributesHex'])
+                or r['operation']!='resize' and p['endSector']!=r['endSector']):
+            raise ValueError('Plan row is not the snapshot\'s')
+        if r['operation']=='resize':
+            if r['oldEndSector']!=p['endSector']:raise ValueError('Plan row is not the snapshot\'s')
+            slots[n]=('end',p,dict(p,endSector=r['endSector']))
+        elif r['operation']=='format':
+            after=dict(p,typeGuid=r['typeGuid'],attributesHex=r['attributesHex'])
+            if r['gptName'] is not None:after['name']=r['gptName']
+            if after!=p:slots[n]=('type' if r['gptName'] is None else 'type_name',p,after)
+            else:slots[n]=None  # no entry byte changes
+        elif r['operation']!='keep':raise ValueError('Unknown plan operation')
+    for n,r in removed.items():
+        if n not in slots:slots[n]=('entry',r,None)
+    digest=lambda row:None if row is None else entry_digest(row)
+    return normalize_owned({'schemaVersion':2,'newTable':False,'slots':[
+        {'number':n,'mask':slots[n][0],'before':digest(slots[n][1]),'after':digest(slots[n][2])} for n in sorted(slots) if slots[n]]})
+
+
+def proof_states(result, spec, state):
+    """True when a read_disk proof answer has every owned slot (or the new table) in `state`
+    ('before' at admission and at the mutation gate, 'after' once the table is written and
+    before each mkfs). The caller also compares preservationFingerprint with the approved one."""
+    spec=normalize_owned(spec)
+    if spec['newTable']:return result.get('state')==state
+    slots=result.get('slots')
+    return (isinstance(slots,list) and [s['number'] for s in slots]==[s['number'] for s in spec['slots']]
+            and all(s['state']==state for s in slots))
+
+
+# ---- Manual v2 executor program (Task 4) ----
+# An approved plan becomes one fixed list of steps (the approval's `steps`, rebuilt and compared at the
+# ready gate and by every writer): the deletes (one table write), then each shrink (its file system, then
+# its entry), then the table change (format type/attribute/name rewrites and grown entries, one write each),
+# then the file-system grows, then the creates (one write), then one mkfs per created or formatted slot. A
+# new table is one `table` step and its mkfs steps. Table steps are written by ro_installer_partition.py (a
+# sparse-image dry run of the exact sfdisk script, the real write, the proof); the backend runs the file-system
+# steps on the node that worker resolved. Every table between two steps is non-overlapping, leaves every
+# non-owned entry byte-identical and has each owned slot in a provable state (executor_states_v2).
+V2_STEP_KEYS = {'delete': {'kind', 'numbers'}, 'shrink': {'kind', 'number', 'fileSystem', 'targetBytes', 'inspectionFingerprint'},
+                'entry': {'kind', 'number'}, 'grow': {'kind', 'number', 'fileSystem', 'oldBytes'}, 'create': {'kind', 'numbers'},
+                'table': {'kind'}, 'format': {'kind', 'number', 'fileSystem'}}
+V2_TABLE_STEPS = ('delete', 'entry', 'create', 'table')
+V2_ATTRIBUTE_NAMES = {0: 'RequiredPartition', 1: 'NoBlockIOProtocol', 2: 'LegacyBIOSBootable'}  # bits 48..63: GUID:<bit>
+V2_SFDISK_OPTIONS = ('--no-reread', '--no-tell-kernel', '--wipe', 'never', '--wipe-partitions', 'never')
+V2_SFDISK_NAME = r'(?:[A-Za-z0-9_.-]+(?: [A-Za-z0-9_.-]+)*)?'
+
+
+def executor_steps_v2(snapshot, plan, allocation, shrinks):
+    """The executor's program for an approved plan (see above). `shrinks`: {number: {'targetBytes',
+    'inspectionFingerprint'}} for exactly the shrinking resize rows, from the admission's facts
+    (targetBytes is the new partition size). ValueError when anything does not fit."""
+    spec=proof_spec_v2(snapshot,plan,allocation)  # also proves that the plan is the resolved one
+    sector=plan['logicalSectorBytes'];rows=plan['partitions']
+    resized=sorted((r for r in rows if r['operation']=='resize'),key=lambda r:r['number'])
+    shrinking=[r for r in resized if r['endSector']<r['oldEndSector']];growing=[r for r in resized if r['endSector']>r['oldEndSector']]
+    if not isinstance(shrinks,dict) or sorted(shrinks)!=[r['number'] for r in shrinking]:raise ValueError('Shrink facts do not match the plan')
+    steps=[{'kind':'table'}] if plan['newTable'] else []
+    if not plan['newTable']:
+        if plan['removed']:steps.append({'kind':'delete','numbers':[r['number'] for r in plan['removed']]})
+        for r in shrinking:
+            facts=shrinks[r['number']];target=(r['endSector']-r['startSector']+1)*sector
+            if (not isinstance(facts,dict) or set(facts)!={'targetBytes','inspectionFingerprint'} or facts['targetBytes']!=target
+                    or not _hex64(facts['inspectionFingerprint'])):raise ValueError('Invalid shrink facts')
+            steps+=[{'kind':'shrink','number':r['number'],'fileSystem':r['fileSystem'],'targetBytes':target,
+                     'inspectionFingerprint':facts['inspectionFingerprint']},{'kind':'entry','number':r['number']}]
+        owned={slot['number'] for slot in spec['slots']}
+        changed={r['number'] for r in rows if r['operation']=='format' and r['number'] in owned}|{r['number'] for r in growing}
+        steps+=[{'kind':'entry','number':n} for n in sorted(changed)]
+        steps+=[{'kind':'grow','number':r['number'],'fileSystem':r['fileSystem'],'oldBytes':(r['oldEndSector']-r['startSector']+1)*sector}
+                for r in growing]
+        created=sorted(r['number'] for r in rows if r['operation']=='create')
+        if created:steps.append({'kind':'create','numbers':created})
+    steps+=[{'kind':'format','number':r['number'],'fileSystem':r['fileSystem']} for r in rows if r['operation'] in ('create','format')]
+    executor_states_v2(snapshot,plan,allocation,steps)
+    return steps
+
+
+def shrinks_of_steps_v2(steps):
+    """The `shrinks` argument a program was built with (to rebuild and compare it)."""
+    if not isinstance(steps,list):raise ValueError('Invalid executor program')
+    return {step['number']:{'targetBytes':step['targetBytes'],'inspectionFingerprint':step['inspectionFingerprint']}
+            for step in steps if isinstance(step,dict) and step.get('kind')=='shrink'}
+
+
+def _planned_entry(snapshot, plan, allocation, number):
+    """The v2 row slot `number` holds once its table step is written (proof_spec_v2's 'after' row)."""
+    r=next(r for r in plan['partitions'] if r['number']==number)
+    if r['operation']=='create':
+        return {'number':number,'startSector':r['startSector'],'endSector':r['endSector'],'typeGuid':r['typeGuid'],
+                'partitionGuid':allocation['partitions'][str(number)],'attributesHex':r['attributesHex'],'name':r['gptName'] or ''}
+    if r['operation'] not in ('resize','format'):raise ValueError('Slot has no planned entry')
+    row=dict(next(p for p in snapshot['partitions'] if p['number']==number),endSector=r['endSector'],typeGuid=r['typeGuid'],
+             attributesHex=r['attributesHex'])
+    if r['operation']=='format' and r['gptName'] is not None:row['name']=r['gptName']
+    return row
+
+
+def executor_tables_v2(snapshot, plan, allocation, steps):
+    """The GPT entries ({number: v2 row}) before the first step and after each step: what every table
+    step must leave. Raises when a step does not fit the table it is applied to or leaves overlaps."""
+    s=normalize_snapshot(snapshot);allocation=normalize_allocation(allocation,plan,s)
+    if not isinstance(steps,list) or len(steps)>4*V2_MAX_PARTITIONS:raise ValueError('Invalid executor program')
+    table={p['number']:dict(p) for p in s['partitions']};tables=[table]
+    for step in steps:
+        if not isinstance(step,dict) or step.get('kind') not in V2_STEP_KEYS or set(step)!=V2_STEP_KEYS[step['kind']]:
+            raise ValueError('Invalid executor step')
+        kind=step['kind'];table=dict(table)
+        if kind=='delete':
+            if not step['numbers'] or any(table.pop(n,None) is None for n in step['numbers']):raise ValueError('Deleted slot is empty')
+        elif kind=='entry':
+            if step['number'] not in table:raise ValueError('Rewritten slot is empty')
+            table[step['number']]=_planned_entry(s,plan,allocation,step['number'])
+        elif kind=='create':
+            if not step['numbers'] or any(n in table for n in step['numbers']):raise ValueError('Created slot is in use')
+            table.update({n:_planned_entry(s,plan,allocation,n) for n in step['numbers']})
+        elif kind=='table':
+            if not plan['newTable']:raise ValueError('Table step on an existing table')
+            table={r['number']:r for r in new_table_layout(plan,allocation)['partitions']}
+        extents=sorted((r['startSector'],r['endSector']) for r in table.values())
+        if any(b[0]<=a[1] for a,b in zip(extents,extents[1:])):raise ValueError('Intermediate table overlaps')
+        tables.append(table)
+    return tables
+
+
+def executor_states_v2(snapshot, plan, allocation, steps):
+    """The proof state the disk is in before each step and after the last one: for owned slots
+    {number: 'before'|'after'|'empty'}, for a new table 'before'|'after'. Every intermediate table must
+    keep every non-owned entry of the snapshot, put each owned slot in a state the proof can name, and
+    the last one must be all 'after'; otherwise ValueError."""
+    spec=proof_spec_v2(snapshot,plan,allocation);s=normalize_snapshot(snapshot)
+    tables=executor_tables_v2(s,plan,allocation,steps);states=[]
+    if spec['newTable']:
+        if [k for k,step in enumerate(steps) if step['kind'] in V2_TABLE_STEPS]!=[0] or steps[0]['kind']!='table':
+            raise ValueError('A new table is written by one first table step')
+        states=['before']+['after']*len(steps)
+    else:
+        if any(step['kind']=='table' for step in steps):raise ValueError('Table step on an existing table')
+        owned={slot['number'] for slot in spec['slots']}
+        kept={n:row for n,row in tables[0].items() if n not in owned}
+        for table in tables:
+            if {n:row for n,row in table.items() if n not in owned}!=kept:raise ValueError('A step touches an entry it does not own')
+            state={}
+            for slot in spec['slots']:
+                row=table.get(slot['number']);now=None if row is None else entry_digest(row)
+                state[slot['number']]=('after' if now==slot['after'] else 'before' if now==slot['before']
+                                       else 'empty' if now is None and slot['mask']=='entry' else None)
+                if state[slot['number']] is None:raise ValueError('Unprovable intermediate table')
+            states.append(state)
+    if states[-1]!='after' and (not isinstance(states[-1],dict) or set(states[-1].values())-{'after'}):
+        raise ValueError('The program does not finish the plan')
+    return states
+
+
+def _sfdisk_attrs(value):
+    attrs=int(value,16);names=[]
+    for bit in range(64):
+        if attrs>>bit&1:
+            if bit in V2_ATTRIBUTE_NAMES:names.append(V2_ATTRIBUTE_NAMES[bit])
+            elif bit>=48:names.append(f'GUID:{bit}')
+            else:raise ValueError('Attribute bit sfdisk cannot write')
+    return ' '.join(names)
+
+
+def _sfdisk_name(value):
+    if not isinstance(value,str) or not re.fullmatch(V2_SFDISK_NAME,value) or len(value)>V2_NAME_UNITS:
+        raise ValueError('GPT name sfdisk cannot write exactly')
+    return value
+
+
+def _sfdisk_entry(row):
+    return (f"start={row['startSector']}, size={row['endSector']-row['startSector']+1}, type={guid(row['typeGuid'])}, "
+            f"uuid={guid(row['partitionGuid'])}, name=\"{_sfdisk_name(row['name'])}\", attrs=\"{_sfdisk_attrs(row['attributesHex'])}\"")
+
+
+def sfdisk_step_v2(snapshot, plan, allocation, steps, k, target):
+    """(argv, stdin) of table step k on `target` (the disk or its dry-run image): the same argv on both
+    but the target. Fields a step does not set stay as they are (sfdisk -N keeps unspecified values)."""
+    tables=executor_tables_v2(snapshot,plan,allocation,steps);step=steps[k];after=tables[k+1]
+    sector=plan['logicalSectorBytes'];argv=['sfdisk','--sector-size',str(sector),*V2_SFDISK_OPTIONS]
+    if step['kind']=='delete':return argv+['--delete',target,*map(str,step['numbers'])],None
+    if step['kind']=='entry':
+        n=step['number'];row=after[n];r=next(r for r in plan['partitions'] if r['number']==n)
+        fields=[f"start={row['startSector']}",f"size={row['endSector']-row['startSector']+1}"]
+        if r['operation']=='format':
+            fields+=[f"type={row['typeGuid']}",f"attrs=\"{_sfdisk_attrs(row['attributesHex'])}\""]
+            if r['gptName'] is not None:fields.append(f"name=\"{_sfdisk_name(row['name'])}\"")
+        return argv+['-N',str(n),target],', '.join(fields)+'\n'
+    if step['kind']=='create':
+        return argv+['--append',target],''.join(f"{n} : {_sfdisk_entry(after[n])}\n" for n in step['numbers'])
+    if step['kind']=='table':
+        layout=new_table_layout(plan,allocation)
+        head=['label: gpt',f"label-id: {guid(layout['diskGuid'])}",f"first-lba: {layout['firstUsableSector']}",
+              f"last-lba: {layout['lastUsableSector']}",f"table-length: {layout['entryCount']}",f'sector-size: {sector}','unit: sectors','']
+        return argv+[target],'\n'.join(head)+''.join(f"{n} : {_sfdisk_entry(after[n])}\n" for n in sorted(after))
+    raise ValueError('Not a table step')
+
 
 def fd_geometry(fd, expected):
     info=os.fstat(fd)
@@ -684,9 +1538,10 @@ def fd_geometry(fd, expected):
     return sector
 
 
-def verify_kernel_layout(snapshot):
-    directory=Path('/sys/dev/block',snapshot['device']['majorMinor']).resolve(strict=True)
-    if not str(directory).startswith('/sys/devices/') or (directory/'dev').read_text().strip()!=snapshot['device']['majorMinor']:
+def kernel_layout(device):
+    """The kernel's partitions of `device`: {number: (start bytes, size bytes)} from sysfs."""
+    directory=Path('/sys/dev/block',device['majorMinor']).resolve(strict=True)
+    if not str(directory).startswith('/sys/devices/') or (directory/'dev').read_text().strip()!=device['majorMinor']:
         raise ValueError('Kernel device changed')
     actual={}
     for child in directory.iterdir():
@@ -696,6 +1551,11 @@ def verify_kernel_layout(snapshot):
         start=int((child/'start').read_text());size=int((child/'size').read_text())
         if number in actual or size<=0 or start<0:raise ValueError('Ambiguous kernel partition')
         actual[number]=(start*512,size*512)
+    return actual
+
+
+def verify_kernel_layout(snapshot, actual=None):
+    actual=kernel_layout(snapshot['device']) if actual is None else actual
     sector=snapshot['logicalSectorBytes']
     expected={p['number']:(p['startSector']*sector,(p['endSector']-p['startSector']+1)*sector) for p in snapshot['partitions']}
     if actual!=expected:raise ValueError('Kernel and GPT partitions disagree')
@@ -715,9 +1575,36 @@ def probe_device(path, expected, preserve_slots=None, *, shrunk=None):
     finally:os.close(fd)
 
 
+def probe_device_v2(path, expected, owned=None):
+    """read_disk on the exclusively opened device, read twice. A GPT must match the kernel's
+    partitions; for an 'other' disk the kernel's partitions are part of its fingerprint."""
+    expected=identity(expected)
+    if path!=expected['path']:raise ValueError('Device path mismatch')
+    fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_EXCL)
+    try:
+        sector=fd_geometry(fd,expected);kernel=kernel_layout(expected)
+        read=lambda offset,length:os.pread(fd,length,offset)
+        result=verified_disk(read,expected,sector,owned,kernel=kernel)
+        snapshot=result if owned is None else result['snapshot']
+        if kernel_layout(expected)!=kernel:raise ValueError('Kernel partitions changed')
+        if snapshot['partitionTable']=='gpt':verify_kernel_layout(snapshot,kernel)
+        if fd_geometry(fd,expected)!=sector:raise ValueError('Sector geometry changed')
+        return result
+    finally:os.close(fd)
+
+
 def main():
     try:
-        if os.geteuid()!=0 or len(sys.argv) not in (4,6) or sys.argv[1]!='--probe':return 2
+        if os.geteuid()!=0:return 2
+        if len(sys.argv) in (4,6) and sys.argv[1]=='--probe-v2':
+            owned=None
+            if len(sys.argv)==6:
+                if sys.argv[4]!='--owned' or len(sys.argv[5].encode())>V2_MAX_OWNED_JSON:return 2
+                owned=normalize_owned(json.loads(sys.argv[5]))
+            raw=json.dumps(probe_device_v2(sys.argv[2],json.loads(sys.argv[3]),owned),separators=(',',':'))
+            if len(raw.encode())>(V2_MAX_SNAPSHOT_JSON if owned is None else V2_MAX_PROOF_JSON):return 2
+            sys.stdout.write(raw+'\n');return 0
+        if len(sys.argv) not in (4,6) or sys.argv[1]!='--probe':return 2
         slots=None
         if len(sys.argv)==6:
             if sys.argv[4]=='--preserve-slots':

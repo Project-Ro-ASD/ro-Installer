@@ -509,15 +509,48 @@ NTFS_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_ntfs.py', '--
 # the CLI's own private namespace, so the write is still just these processes.
 LINUXFS_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_linuxfs.py', '--shrink')
 LINUXFS_WRITE_FILESYSTEMS = frozenset({'ext4', 'btrfs'})
+# Manual v2 grows are the same kind of write. NTFS: <node> <oldBytes>; ext4/Btrfs/XFS: <fs> <node> <oldBytes>.
+NTFS_GROW = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_ntfs.py', '--grow')
+LINUXFS_GROW = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_linuxfs.py', '--grow')
+LINUXFS_GROW_FILESYSTEMS = frozenset({'ext4', 'btrfs', 'xfs'})
 
 
 def shrink_write(command, args):
+    """True for a file system write: a --shrink or (manual v2) --grow CLI with its exact arity."""
     call = (command, *args)
     if call[:len(NTFS_WRITE)] == NTFS_WRITE:
         return len(call) == len(NTFS_WRITE) + 3
     if call[:len(LINUXFS_WRITE)] == LINUXFS_WRITE:
         return len(call) == len(LINUXFS_WRITE) + 4 and call[len(LINUXFS_WRITE)] in LINUXFS_WRITE_FILESYSTEMS
+    if call[:len(NTFS_GROW)] == NTFS_GROW:
+        return len(call) == len(NTFS_GROW) + 2
+    if call[:len(LINUXFS_GROW)] == LINUXFS_GROW:
+        return len(call) == len(LINUXFS_GROW) + 3 and call[len(LINUXFS_GROW)] in LINUXFS_GROW_FILESYSTEMS
     return False
+
+
+# Manual v2: one table step of the table writer, <k> <disk> <device-json>, its approval on stdin (read whole
+# before anything is written). sfdisk/wipefs run inside it on the disk and must never be cut half way either.
+PARTITION_TABLE_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_partition.py', '--table')
+
+
+def table_write(command, args):
+    """True for the table writer's --table step with its exact arity and argument shapes."""
+    call = (command, *args); n = len(PARTITION_TABLE_WRITE)
+    return (call[:n] == PARTITION_TABLE_WRITE and len(call) == n + 3 and re.fullmatch('0|[1-9][0-9]{0,3}', call[n]) is not None
+            and re.fullmatch('/dev/[A-Za-z0-9_-]{1,128}', call[n + 1]) is not None)
+
+
+def protected_write(command, args):
+    """A write the supervisor never times out or kills: the resize CLIs and the table writer's --table step."""
+    return shrink_write(command, args) or table_write(command, args)
+
+
+def refuse_write_fields(command, args, request):
+    """A protected write runs to completion: no timeout, ever; no stdin either, except the table writer's approval."""
+    if protected_write(command, args) and (request['timeoutMs'] is not None
+                                           or request['stdin'] is not None and not table_write(command, args)):
+        raise RuntimeError('File system write must run without timeout')
 
 
 class WriteGuard:
@@ -812,10 +845,8 @@ class Supervisor:
         if command in ('mount','umount'):
             if not args:raise RuntimeError('missing mount target')
             verify_mount_target(args[-1])
-        write = shrink_write(command, args)
-        # A file system write runs to completion: no timeout and no stdin, ever.
-        if write and (request['timeoutMs'] is not None or request['stdin'] is not None):
-            raise RuntimeError('File system write must run without timeout')
+        write = protected_write(command, args)
+        refuse_write_fields(command, args, request)
         tail = Tail()
         measured=time.monotonic_ns()
         try:

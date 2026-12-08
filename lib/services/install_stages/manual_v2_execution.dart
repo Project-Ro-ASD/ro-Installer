@@ -1,0 +1,520 @@
+import 'dart:convert';
+
+import '../../models/approved_manual_v2_plan.dart';
+import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_mount_layout.dart';
+import '../helper_protocol.dart';
+import '../storage_topology_guard.dart';
+import 'stage_context.dart';
+import 'stage_result.dart';
+
+/// The one switch for the whole manual v2 install path. Every stage exists:
+/// the table writer and file systems (Task 4), mounting (Task 5), fstab,
+/// finalization, relabel, bootloader, validation and handoff (Tasks 6-7) and
+/// the final-review fixes; none of it has run on a real machine yet. While the
+/// switch is off every v2 install fails closed before its first write
+/// (InstallService, and again here before the mutation gate); tests exercise
+/// the path through [StageContext.manualV2Supported].
+///
+/// It is a compile-time define (G7, user decision): off by default; a VM test
+/// build turns it on with `--dart-define=RO_MANUAL_V2=true` for the app and
+/// `-DRO_MANUAL_V2=true` for the privileged backend (which runs the install),
+/// e.g. `RO_INSTALLER_ENABLE_MANUAL_V2=1 scripts/01-build-rpm.sh`. After the VM
+/// campaign passes, the default becomes true.
+const manualV2MountingImplemented = bool.fromEnvironment('RO_MANUAL_V2');
+
+/// The manual v2 table writer (one table step, or one file-system step's
+/// node, per call; linux/ro_installer_partition.py).
+const manualV2PartitionWriter = '/usr/libexec/ro_installer_partition.py';
+const _gptWorker = '/usr/libexec/ro_installer_gpt.py';
+const _ntfsWorker = '/usr/libexec/ro_installer_ntfs.py';
+const _linuxfsWorker = '/usr/libexec/ro_installer_linuxfs.py';
+
+/// A node proof (read only). A table step has no timeout (Task 4b F4): its
+/// sfdisk/wipefs write the disk and the session runs it as a protected write
+/// that is never killed half way, like the resize CLIs.
+const manualV2NodeTimeout = Duration(minutes: 2);
+const manualV2MkfsTimeout = Duration(minutes: 30);
+
+/// Refusals the shrink and grow CLIs raise before their write (nothing on the
+/// file system changed); anything else may follow one.
+const _ntfsBeforeWrite = {
+  'hibernated',
+  'dirty',
+  'unreadable',
+  'changed',
+  'trial_failed',
+};
+const _linuxBeforeWrite = {
+  'dirty',
+  'unreadable',
+  'multi_device',
+  'busy_fs',
+  'changed',
+  'trial_failed',
+};
+final _node = RegExp(r'^/dev/[A-Za-z0-9_-]{1,128}$');
+
+/// Tools each mkfs step needs (none: wipefs only).
+const manualV2MkfsTools = {
+  'btrfs': 'mkfs.btrfs',
+  'ext4': 'mkfs.ext4',
+  'xfs': 'mkfs.xfs',
+  'vfat': 'mkfs.fat',
+  'swap': 'mkswap',
+};
+
+/// The one mkfs argv for a created or formatted row on its verified [node]:
+/// a closed whitelist per file system; the label (already canonical in the
+/// plan) is re-validated and passed as its own argument, never through a
+/// shell. Null for `none` (no file system). Throws on anything else.
+List<String>? manualV2MkfsCommand(ManualPlanV2Partition row, String node) {
+  if (row.operation != ManualV2Kind.create &&
+      row.operation != ManualV2Kind.format) {
+    throw const FormatException('Only created or formatted rows get mkfs');
+  }
+  if (!_node.hasMatch(node)) throw const FormatException('Invalid node');
+  final fs = row.fileSystem;
+  final label = row.source.label;
+  if (label != null && canonicalLabel(label, fs) != label) {
+    throw const FormatException('Label is not canonical');
+  }
+  final percent = row.source.reservedPercent;
+  if ((fs == 'ext4') != (percent != null) ||
+      percent != null && (percent < 0 || percent > 50)) {
+    throw const FormatException('Invalid reserved percentage');
+  }
+  return switch (fs) {
+    'btrfs' => [
+      'mkfs.btrfs',
+      '-f',
+      if (label != null) ...['-L', label],
+      node,
+    ],
+    'ext4' => [
+      'mkfs.ext4',
+      '-F',
+      '-m',
+      '$percent',
+      if (label != null) ...['-L', label],
+      node,
+    ],
+    'xfs' => [
+      'mkfs.xfs',
+      '-f',
+      if (label != null) ...['-L', label],
+      node,
+    ],
+    'vfat' => [
+      'mkfs.fat',
+      '-F',
+      '32',
+      if (label != null) ...['-n', label],
+      node,
+    ],
+    'swap' => [
+      'mkswap',
+      if (label != null) ...['-L', label],
+      node,
+    ],
+    'none' => null,
+    _ => throw const FormatException('File system outside the whitelist'),
+  };
+}
+
+/// One call of the table writer: (exit status, its one-line answer or null).
+Future<(int, Map<String, dynamic>?)> manualV2Writer(
+  StageContext ctx,
+  ApprovedManualV2Plan approved,
+  String mode,
+  int step, {
+  int limit = 1024,
+}) async {
+  final result = await ctx.commandRunner.run(
+    '/usr/bin/python3',
+    [
+      '-I',
+      manualV2PartitionWriter,
+      mode,
+      '$step',
+      approved.device.path,
+      jsonEncode(approved.device.json),
+    ],
+    stdinText: jsonEncode(approved.json),
+    isMock: ctx.isMock,
+    timeout: mode == '--table' ? null : manualV2NodeTimeout,
+  );
+  if (!result.started) return (-1, null);
+  try {
+    return (
+      result.exitCode,
+      decodeProtocolObject(result.stdout.trim(), limit: limit),
+    );
+  } catch (_) {
+    return (result.exitCode, null);
+  }
+}
+
+/// The kernel node of file-system step [step]'s slot, after the writer proved
+/// the disk is exactly in the state before that step; null otherwise.
+Future<String?> _verifiedNode(
+  StageContext ctx,
+  ApprovedManualV2Plan approved,
+  int step,
+) async {
+  final (code, answer) = await manualV2Writer(ctx, approved, '--node', step);
+  final disk = approved.device.path;
+  final node = answer?['node'];
+  if (code != 0 ||
+      answer == null ||
+      !exactFields(answer, {'step', 'node'}) ||
+      answer['step'] != step ||
+      node is! String ||
+      !_node.hasMatch(node) ||
+      !node.startsWith(disk) ||
+      node == disk) {
+    return null;
+  }
+  return node;
+}
+
+/// Read only, before the mutation gate: the disk is still the approved one
+/// (every owned slot, or the whole table, `before`; the same preservation
+/// fingerprint).
+Future<bool> _stillApproved(
+  StageContext ctx,
+  ApprovedManualV2Plan approved,
+) async {
+  final result = await ctx.commandRunner.run(
+    '/usr/bin/python3',
+    [
+      '-I',
+      _gptWorker,
+      '--probe-v2',
+      approved.device.path,
+      jsonEncode(approved.device.json),
+      '--owned',
+      jsonEncode(approved.approval['proofSpec']),
+    ],
+    isMock: ctx.isMock,
+    timeout: const Duration(seconds: 30),
+  );
+  if (!result.started || result.exitCode != 0) return false;
+  try {
+    final proof = decodeProtocolObject(
+      result.stdout.trim(),
+      limit: ManualPlanV2Rules.maxProofJson,
+    );
+    if (approved.plan.newTable) return proof['state'] == 'before';
+    final slots = proof['slots'];
+    return proof['preservationFingerprint'] ==
+            approved.approval['preservationFingerprint'] &&
+        slots is List &&
+        slots.length ==
+            ((approved.approval['proofSpec'] as Map)['slots'] as List).length &&
+        slots.every((s) => s is Map && s['state'] == 'before');
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Stage 2 of a manual v2 install: every step of the approved program up to
+/// the first mkfs (deletes, shrinks, the table change, grows, creates), in
+/// order, each proven by the writer before and after. The first failure stops
+/// the program; nothing after it runs.
+Future<StageResult> partitionApprovedManualV2(StageContext ctx) async {
+  final approved = ctx.approvedManualV2Plan;
+  if (approved == null || !ctx.approvedStateMatches) {
+    return StageResult.fail('Doğrulanmış elle bölümleme v2 planı gerekli.');
+  }
+  if (!ctx.manualV2Supported) {
+    return StageResult.fail(
+      'Elle bölümleme v2 kurulumu henüz desteklenmiyor (bağlama, fstab ve '
+      'doğrulama hazır değil); disk değiştirilmedi.',
+      code: 'UNSUPPORTED_MODE',
+    );
+  }
+  // A layout stage 4 cannot mount (a mount point below a read-only mount) is
+  // refused here, before the first write.
+  try {
+    ManualV2MountLayout.fromPlan(approved.plan);
+  } on FormatException {
+    return StageResult.fail(
+      'Bu elle bölümleme düzeni bağlanamıyor; disk değiştirilmedi.',
+      code: 'UNSUPPORTED_MODE',
+    );
+  }
+  final tools = {
+    'sfdisk',
+    'wipefs',
+    'partprobe',
+    'udevadm',
+    for (final s in approved.steps)
+      if (s.kind == 'format' && manualV2MkfsTools.containsKey(s.fileSystem))
+        manualV2MkfsTools[s.fileSystem]!,
+  }.toList()..sort();
+  if (!ctx.isMock) {
+    final available = await ctx.commandRunner.run('sh', [
+      '-c',
+      'for tool in "\$@"; do command -v "\$tool" >/dev/null 2>&1 || exit 1; done',
+      'ro-installer-tools',
+      ...tools,
+    ]);
+    if (!available.started || available.exitCode != 0) {
+      return StageResult.fail('Bölümleme araçları eksik; disk değiştirilmedi.');
+    }
+  }
+  // LVM, RAID (md, IMSM, DDF), LUKS, multipath or nested devices anywhere on
+  // the disk: the lsblk guard of the full-disk and free-space paths (Task 4b
+  // F1; the helper's admission refuses members it can see on its own).
+  var topology = unsupportedStorageTopologyFromState(ctx.state);
+  if (!topology.hasBlockers && !ctx.isMock) {
+    topology = await detectUnsupportedStorageTopologyOnDisk(
+      ctx.commandRunner,
+      approved.device.path,
+    );
+  }
+  if (topology.inspectionFailed) {
+    return StageResult.fail(
+      'Disk topolojisi doğrulanamadı; disk değiştirilmedi: '
+      '${topology.inspectionError}',
+    );
+  }
+  if (topology.hasBlockers) {
+    return StageResult.fail(unsupportedStorageTopologyMessage(topology));
+  }
+  if (!await _stillApproved(ctx, approved)) {
+    return StageResult.fail('Disk onaydan sonra değişti; disk değiştirilmedi.');
+  }
+  await ctx.beforeFirstMutation?.call();
+  if (!ctx.approvedStateMatches) {
+    return StageResult.fail('Elle bölümleme onayı değişti.');
+  }
+  var k = 0;
+  for (; k < approved.steps.length; k++) {
+    final step = approved.steps[k];
+    if (step.kind == 'format') break;
+    final failure = step.writesTable
+        ? await _tableStep(ctx, approved, k)
+        : await _resizeStep(ctx, approved, k, step);
+    if (failure != null) {
+      ctx.log(
+        'Elle bölümleme v2: adım ${k + 1}/${approved.steps.length} '
+        '(${step.kind}) başarısız; sonraki adımlar çalıştırılmadı.',
+      );
+      return failure;
+    }
+    ctx.log(
+      'Elle bölümleme v2: adım ${k + 1}/${approved.steps.length} '
+      '(${step.kind}) doğrulandı.',
+    );
+  }
+  ctx.manualV2NextStep = k;
+  return StageResult.ok('Elle bölümleme v2 bölüm tablosu doğrulandı.');
+}
+
+Future<StageResult?> _tableStep(
+  StageContext ctx,
+  ApprovedManualV2Plan approved,
+  int k,
+) async {
+  final (code, answer) = await manualV2Writer(ctx, approved, '--table', k);
+  if (code == 0 &&
+      answer != null &&
+      exactFields(answer, {'step', 'state'}) &&
+      answer['step'] == k &&
+      answer['state'] == 'after') {
+    return null;
+  }
+  if (code == 3 &&
+      answer != null &&
+      exactFields(answer, {'step', 'refusal'}) &&
+      answer['step'] == k &&
+      answer['refusal'] == 'unchanged') {
+    return StageResult.fail(
+      k == 0
+          ? 'Bölüm tablosu değiştirilmedi.'
+          : 'Bölüm tablosu ${k + 1}. adımda durdu; bu adım yazılmadı, '
+                'önceki adımlar yazıldı.',
+    );
+  }
+  return StageResult.fail(
+    'Bölüm tablosunun ${k + 1}. adımı doğrulanamadı; tablo bu adımda '
+    'değişmiş olabilir.',
+  );
+}
+
+/// A shrink or grow of one file system, by its own never-killed CLI (the
+/// session guards both as file-system writes: no timeout, no kill).
+Future<StageResult?> _resizeStep(
+  StageContext ctx,
+  ApprovedManualV2Plan approved,
+  int k,
+  ManualV2Step step,
+) async {
+  final shrink = step.kind == 'shrink';
+  final ntfs = step.fileSystem == 'ntfs';
+  StageResult unchanged(String detail) {
+    ctx.log(
+      'Bölüm ${step.number} ${shrink ? 'küçültülmedi' : 'büyütülmedi'}: $detail',
+    );
+    return StageResult.fail(
+      shrink
+          ? 'Bölüm ${step.number} küçültülmedi; dosya sistemi değiştirilmedi.'
+          : 'Bölüm ${step.number} büyütülmedi; dosya sistemi değiştirilmedi, '
+                'bölüm tablosunda büyümüş durumda.',
+      code: shrink ? 'SHRINK_REFUSED' : null,
+    );
+  }
+
+  StageResult incomplete(String detail) {
+    ctx.log(
+      'Bölüm ${step.number} yeniden boyutlandırması tamamlanmadı: $detail',
+    );
+    return StageResult.fail(
+      shrink
+          ? 'Bölüm ${step.number} dosya sistemi küçültülmüş olabilir; tablo '
+                'girdisi değiştirilmedi.'
+          : 'Bölüm ${step.number} dosya sistemi büyütmesi yarım kalmış olabilir.',
+      code: shrink ? 'SHRINK_INCOMPLETE' : null,
+    );
+  }
+
+  final node = await _verifiedNode(ctx, approved, k);
+  if (node == null) return unchanged('bölüm aygıtı doğrulanamadı');
+  final args = [
+    '-I',
+    ntfs ? _ntfsWorker : _linuxfsWorker,
+    shrink ? '--shrink' : '--grow',
+    if (!ntfs) step.fileSystem!,
+    node,
+    if (shrink) ...[
+      '${step.targetBytes}',
+      step.inspectionFingerprint!,
+    ] else
+      '${step.oldBytes}',
+  ];
+  // null: the CLI never started; {}: its answer is lost or unreadable.
+  Future<Map<String, dynamic>?> action() async {
+    final result = await ctx.commandRunner.run(
+      '/usr/bin/python3',
+      args,
+      isMock: ctx.isMock,
+      // No timeout: a running resize must never be stopped half way.
+    );
+    if (!result.started) return null;
+    if (result.exitCode != 0 || utf8.encode(result.stdout).length > 1024) {
+      return const {};
+    }
+    try {
+      return decodeProtocolObject(result.stdout.trim(), limit: 1024);
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  final observation = ctx.observation;
+  final value = observation == null || !shrink
+      ? await action()
+      : await observation.span(
+          ntfs ? 'partition.ntfsShrink' : 'partition.linuxShrink',
+          action,
+          success: (v) =>
+              v != null && v.isNotEmpty && !v.containsKey('refusal'),
+        );
+  if (value == null) return unchanged('araç başlatılamadı');
+  if (value.isEmpty) return incomplete('aracın yanıtı alınamadı');
+  if (exactFields(value, {'refusal'})) {
+    final reason = value['refusal'];
+    final safe = reason is String && RegExp(r'^[a-z_]{1,32}$').hasMatch(reason)
+        ? reason
+        : '?';
+    return (ntfs ? _ntfsBeforeWrite : _linuxBeforeWrite).contains(reason)
+        ? unchanged('reddedildi ($safe)')
+        : incomplete('reddedildi ($safe)');
+  }
+  final volume = value['volumeBytes'];
+  final sector = approved.logicalSectorBytes;
+  final row = approved.row(step.number!);
+  final partition = (row.endSector - row.startSector + 1) * sector;
+  if (!exactFields(value, {'resized', 'volumeBytes'}) ||
+      value['resized'] != true ||
+      volume is! int ||
+      volume <= 0 ||
+      // The volume fits the partition the step leaves; the CLI's own
+      // post-check proved the shrink or the growth.
+      volume > partition) {
+    return incomplete('beklenmeyen sonuç');
+  }
+  ctx.log(
+    'Bölüm ${step.number} dosya sistemi ${shrink ? 'küçültüldü' : 'büyütüldü'}: '
+    '$volume bayt.',
+  );
+  return null;
+}
+
+/// Stage 3 of a manual v2 install: one wipefs and (unless `none`) one
+/// whitelisted mkfs per created or formatted slot, each on the node the
+/// writer resolved after proving the table (preservation fingerprint and
+/// every owned slot `after`).
+Future<StageResult> formatApprovedManualV2(StageContext ctx) async {
+  final approved = ctx.approvedManualV2Plan;
+  final first = ctx.manualV2NextStep;
+  if (approved == null ||
+      !ctx.approvedStateMatches ||
+      first == null ||
+      first > approved.steps.length ||
+      approved.steps.sublist(first).any((s) => s.kind != 'format')) {
+    return StageResult.fail('Elle bölümleme v2 tablosu tamamlanmadı.');
+  }
+  for (var k = first; k < approved.steps.length; k++) {
+    final step = approved.steps[k];
+    final row = approved.row(step.number!);
+    final node = await _verifiedNode(ctx, approved, k);
+    if (node == null) {
+      return StageResult.fail(
+        'Bölüm ${step.number} biçimlendirilmeden önce doğrulanamadı.',
+      );
+    }
+    final List<String>? mkfs;
+    try {
+      mkfs = manualV2MkfsCommand(row, node);
+    } on FormatException {
+      return StageResult.fail('Bölüm ${step.number} için mkfs komutu yok.');
+    }
+    final wipe = await ctx.commandRunner.run(
+      'wipefs',
+      ['-a', node],
+      isMock: ctx.isMock,
+      timeout: const Duration(seconds: 60),
+    );
+    if (!wipe.started || wipe.exitCode != 0) {
+      return StageResult.fail('Bölüm ${step.number} imzaları silinemedi.');
+    }
+    if (mkfs != null) {
+      // Task 4b F5: proven again right before mkfs (table state, the node's
+      // start, size and disk sequence on an O_EXCL descriptor). The mkfs
+      // tools open their target exclusively themselves and run through the
+      // session, so they cannot be handed a held descriptor
+      // (/proc/self/fd/N): an exclusive one we kept would make their open
+      // fail, and the session passes no descriptors to its commands.
+      if (await _verifiedNode(ctx, approved, k) != node) {
+        return StageResult.fail(
+          'Bölüm ${step.number} biçimlendirilmeden hemen önce doğrulanamadı.',
+        );
+      }
+      final result = await ctx.commandRunner.run(
+        mkfs.first,
+        mkfs.sublist(1),
+        isMock: ctx.isMock,
+        timeout: manualV2MkfsTimeout,
+      );
+      if (!result.started || result.exitCode != 0) {
+        return StageResult.fail('Bölüm ${step.number} biçimlendirilemedi.');
+      }
+    }
+    ctx.log('Bölüm ${step.number} hazırlandı (${row.fileSystem}).');
+  }
+  ctx.manualV2NextStep = approved.steps.length;
+  return StageResult.ok('Elle bölümleme v2 biçimlendirmesi tamamlandı.');
+}

@@ -3,7 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_validation.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
@@ -18,7 +19,7 @@ import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
 
 import 'harness.dart';
-import 'manual_port_test.dart' as mp;
+import 'manual_v2_harness.dart' as v2;
 import 'replace_port_test.dart' as rp;
 import 'shrink_port_test.dart' as sp;
 
@@ -79,15 +80,36 @@ class _HeldListing extends FakeCommandRunner {
   }
 }
 
-class CountingManual extends mp.Probe {
+class CountingManual extends v2.V2Probe {
+  CountingManual() : super(value: v2.linuxDisk());
   int validations = 0;
   @override
-  Future<ManualInstallationPlan> validateManualPlan(
-    ManualInstallationPlan plan,
-  ) {
+  Future<ManualV2Validation> validateManualPlanV2(
+    ManualPlanV2 plan, {
+    required String systemsFingerprint,
+    bool eraseSystems = false,
+  }) {
     validations++;
-    return super.validateManualPlan(plan);
+    return super.validateManualPlanV2(
+      plan,
+      systemsFingerprint: systemsFingerprint,
+      eraseSystems: eraseSystems,
+    );
   }
+}
+
+/// Manual question on the old-Linux disk, the suggestion applied, the EFI
+/// partition formatted when [formatEsp]; Devam not pressed.
+Future<InstallerState> manualReady(
+  WidgetTester t,
+  v2.V2Probe probe, {
+  bool formatEsp = false,
+  Size size = const Size(1600, 1400),
+}) async {
+  final state = await v2.showManual(t, probe, viewport: size);
+  await v2.fill(t);
+  if (formatEsp) await v2.formatEsp(t);
+  return state;
 }
 
 void main() {
@@ -210,29 +232,26 @@ void main() {
   testWidgets(
     'manual formatting a kept partition needs erase tick; validateManualPlan called once',
     (t) async {
-      final probe = CountingManual()..freeValue = mp.existingSnapshot();
-      final state = await pumpDiskStep(
-        t,
-        helper: probe,
-        size: const Size(1600, 1400),
-      );
-      await chooseMethod(t, 'manual');
-      // Format the existing EFI partition, as the manual tests do.
+      final probe = CountingManual();
+      final state = await manualReady(t, probe, formatEsp: true);
       final flow = flowOf(t);
-      await tapKey(t, find.byType(CheckboxListTile));
-      final plan = state.selectedManualPlan!;
-      expect(plan.parts.any((p) => !p.isNew && p.formatOnInstall), isTrue);
+      final plan = state.selectedManualV2!;
+      expect(
+        plan.plan.request.operations.any((o) => o.kind.name == 'format'),
+        isTrue,
+      );
+      expect(probe.validations, 0, reason: 'nothing validated before Devam');
       await t.tap(primary);
       await t.pumpAndSettle();
       expect(action, findsOneWidget);
-      expect(probe.validations, 0, reason: 'nothing validated before press');
+      expect(probe.validations, 1);
       expect(actionEnabled(t), isFalse);
       await tapKey(t, eraseCheck);
       expect(actionEnabled(t), isTrue);
       await t.tap(action);
       await t.pumpAndSettle();
-      expect(probe.validations, 1);
-      expect(identical(state.confirmedManualPlan, plan), isTrue);
+      expect(probe.validations, 1, reason: 'asked once, on Devam');
+      expect(identical(state.confirmedManualV2, plan), isTrue);
       expect(state.currentStep, 2);
       expect(flow.isConfirming, isFalse);
     },
@@ -646,15 +665,12 @@ void main() {
   testWidgets('manual: new-only is not red, formatting a kept one is', (
     t,
   ) async {
-    final probe = CountingManual()..freeValue = mp.existingSnapshot();
-    final state = await pumpDiskStep(
-      t,
-      helper: probe,
-      size: const Size(1600, 1400),
-    );
-    await chooseMethod(t, 'manual');
+    final probe = CountingManual();
+    final state = await manualReady(t, probe);
     expect(
-      state.selectedManualPlan!.parts.any((p) => !p.isNew && p.formatOnInstall),
+      state.selectedManualV2!.plan.request.operations.any(
+        (o) => o.kind.name == 'format',
+      ),
       isFalse,
     );
     await t.tap(primary);
@@ -663,7 +679,7 @@ void main() {
     expect(dangerOf(t), isFalse, reason: 'manual new-only');
     await t.tap(summaryBack);
     await t.pumpAndSettle();
-    await tapKey(t, find.byType(CheckboxListTile));
+    await v2.formatEsp(t);
     await t.tap(primary);
     await t.pumpAndSettle();
     expect(eraseCheck, findsOneWidget);
@@ -693,9 +709,8 @@ void main() {
   });
 
   testWidgets('manual: the ring centre equals the legend total', (t) async {
-    final probe = CountingManual()..freeValue = mp.existingSnapshot();
-    await pumpDiskStep(t, helper: probe, size: const Size(1600, 1400));
-    await chooseMethod(t, 'manual');
+    final probe = CountingManual();
+    await manualReady(t, probe);
     await t.tap(primary);
     await t.pumpAndSettle();
     final ring = t.widget<RoRing>(find.byType(RoRing));

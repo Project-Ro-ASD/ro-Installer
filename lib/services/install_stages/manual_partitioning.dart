@@ -102,7 +102,7 @@ Future<StageResult> partitionApprovedManual(StageContext ctx) async {
     // Proof (all but N's end and the new slots), N's end == newEndSector with
     // its start/type/GUID/attributes unchanged, and each new slot's extent.
     final layout = approved.verifyCreated(
-      GptDiskSnapshot.fromJson(after['snapshot']),
+      GptDiskSnapshot.fromV1Json(after['snapshot']),
       after['preservationFingerprint'] as String,
     );
     if (shrink != null) {

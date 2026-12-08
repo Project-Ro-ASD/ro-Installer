@@ -10,6 +10,7 @@ import '../../widgets/nebula_ui.dart';
 import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
 import 'approval.dart';
+import 'manual_v2_lines.dart';
 
 /// The decision dialog for each approval request (texts unchanged).
 Future<bool> showApprovalDialog(
@@ -102,6 +103,20 @@ Future<bool> showApprovalDialog(
                   ? 'manual_install'
                   : 'manual_install_new',
             ),
+            cancelLabel: state.t('cancel'),
+          ) ==
+          true;
+    case ManualV2Approval(:final selection):
+      final risky = manualV2Risky(selection);
+      return await _showDecisionDialog(
+            context,
+            accent: risky ? Colors.redAccent : Colors.orangeAccent,
+            icon: Icons.tune_rounded,
+            title: state.t('manual_confirm'),
+            message: [
+              for (final line in manualV2Lines(state, selection)) line.text,
+            ].join('\n'),
+            confirmLabel: state.t(risky ? 'm2_install' : 'manual_install_new'),
             cancelLabel: state.t('cancel'),
           ) ==
           true;

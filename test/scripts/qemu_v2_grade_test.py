@@ -1,0 +1,215 @@
+"""scripts/qemu-v2-grade.py: the offline grader of the manual v2 VM scenarios, against small real images.
+
+No VM, no root: sparse image files, sfdisk, mkfs.ext4 at an offset. Every check must pass on a disk that is
+what the plan says and fail the moment one thing is off (a moved row, a missing signature, a volume that does
+not fill its grown partition, an unclean file system)."""
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+loader = importlib.machinery.SourceFileLoader('qemu_v2_grade', str(ROOT / 'scripts/qemu-v2-grade.py'))
+spec = importlib.util.spec_from_loader('qemu_v2_grade', loader)
+grade = importlib.util.module_from_spec(spec)
+loader.exec_module(grade)
+
+TOOLS = all(shutil.which(tool) for tool in ('sfdisk', 'mkfs.ext4', 'e2fsck', 'debugfs', 'truncate'))
+ESP = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+LIN = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
+MIB = 2048  # sectors
+GUIDS = ['11111111-2222-4333-8444-555555555551', '11111111-2222-4333-8444-555555555552', '11111111-2222-4333-8444-555555555553']
+
+
+def table(path, rows):
+    """rows: (start MiB, size MiB, type, name) in slot order."""
+    script = 'label: gpt\nlabel-id: 6E5AD67B-723A-41DB-BCB7-7A4743A50E17\n' + ''.join(
+        'start=%d, size=%d, type=%s, name="%s", uuid=%s\n' % (a * MIB, b * MIB, t, n, GUIDS[i]) for i, (a, b, t, n) in enumerate(rows))
+    subprocess.run(['truncate', '-s', '200M', str(path)], check=True)
+    subprocess.run(['sfdisk', '--quiet', '--no-reread', '--no-tell-kernel', str(path)], input=script, text=True, check=True)
+
+
+def ext4(path, start_mib, size_mib, files=None):
+    subprocess.run(['mkfs.ext4', '-q', '-F', '-E', 'offset=%d' % (start_mib << 20), str(path), '%dk' % (size_mib * 1024)], check=True)
+
+
+def rows_json(path):
+    out = json.loads(subprocess.run(['sfdisk', '-J', str(path)], capture_output=True, text=True, check=True).stdout)
+    return out['partitiontable']['partitions']
+
+
+@unittest.skipUnless(TOOLS, 'sfdisk, mkfs.ext4, e2fsck, debugfs needed')
+class TableGrading(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.before = self.dir / 'before' / 'disk.img'
+        self.after = self.dir / 'after' / 'disk.img'
+        for path in (self.before, self.after):
+            path.parent.mkdir()
+        table(self.before, [(1, 20, ESP, 'esp'), (21, 32, LIN, 'grow')])
+        ext4(self.before, 1, 20)
+        ext4(self.before, 21, 32)
+        (self.dir / 'before.json').write_text(json.dumps(rows_json(self.before)))
+        # after: slot 2 grown to 48 MiB (its ext4 fills it), slot 3 created with a fresh ext4
+        table(self.after, [(1, 20, ESP, 'esp'), (21, 48, LIN, 'grow'), (69, 40, LIN, 'RoASD_Boot')])
+        ext4(self.after, 1, 20)
+        ext4(self.after, 21, 48)
+        ext4(self.after, 69, 40)
+        old_end = 21 * MIB + 32 * MIB - 1
+        self.plan = {'newTable': False, 'removed': [], 'partitions': [
+            {'operation': 'keep', 'number': 1, 'startSector': 1 * MIB, 'endSector': 21 * MIB - 1, 'typeGuid': ESP.lower(),
+             'fileSystem': 'ext4', 'mountPoint': '/data'},
+            {'operation': 'resize', 'number': 2, 'startSector': 21 * MIB, 'endSector': 69 * MIB - 1, 'typeGuid': LIN.lower(),
+             'fileSystem': 'ext4', 'mountPoint': None, 'oldEndSector': old_end},
+            {'operation': 'create', 'number': 3, 'startSector': 69 * MIB, 'endSector': 109 * MIB - 1, 'typeGuid': LIN.lower(),
+             'fileSystem': 'ext4', 'mountPoint': '/boot', 'gptName': 'RoASD_Boot'}]}
+        self.snapshot = [[1, 1 * MIB, 21 * MIB - 1], [2, 21 * MIB, old_end]]
+        self.log()
+
+    def log(self):
+        (self.dir / 'driver-qga.log').write_text(
+            'RO_DRIVER V2_SNAPSHOT form=gpt sector=512 partitions=%s\n'
+            'RO_DRIVER V2_PLAN %s\n' % (json.dumps(self.snapshot), json.dumps(self.plan, sort_keys=True)))
+
+    def grade(self, *extra):
+        run = subprocess.run(['python3', str(ROOT / 'scripts/qemu-v2-grade.py'), 'table', str(self.after), '--before',
+                              str(self.dir / 'before.json'), '--run', str(self.dir), *extra], capture_output=True, text=True)
+        lines = run.stdout.splitlines()
+        return run.returncode, [l for l in lines if l.startswith('PASS ')], [l for l in lines if l.startswith('FAIL ')]
+
+    def test_a_disk_that_matches_the_plan_passes_every_check(self):
+        rc, passed, failed = self.grade()
+        self.assertEqual((rc, failed), (0, []), failed)
+        text = '\n'.join(passed)
+        for needle in ('every created partition', 'every kept partition row is unchanged', 'every resized partition',
+                       'every deleted partition is gone', 'every untouched partition', 'no two partitions overlap',
+                       'slot 3 carries a ext4', 'slot 2 ext4 volume', 'slot 2 ext4 is clean'):
+            self.assertIn(needle, text)
+
+    def test_every_deviation_fails(self):
+        def mutate(name, action, expect):
+            with self.subTest(name):
+                saved = {p: p.read_bytes() for p in (self.after, self.dir / 'before.json', self.dir / 'driver-qga.log')}
+                try:
+                    action()
+                    rc, passed, failed = self.grade()
+                    self.assertEqual(rc, 1, name)
+                    self.assertTrue(any(expect in l for l in failed), (name, failed))
+                finally:
+                    for path, data in saved.items():
+                        path.write_bytes(data)
+        mutate('created partition moved', lambda: self.edit_plan(2, 'startSector', 70 * MIB), 'created partitions differ')
+        mutate('wrong gpt name', lambda: self.edit_plan(2, 'gptName', 'other'), 'created partitions differ')
+        mutate('resize end not as planned', lambda: self.edit_plan(1, 'endSector', 60 * MIB - 1), 'resized rows differ')
+        mutate('kept row changed', lambda: subprocess.run(
+            ['sfdisk', '--quiet', '--no-reread', '--no-tell-kernel', '-N', '1', str(self.after)], input='name="renamed"\n', text=True, check=True),
+            'kept rows changed')
+        mutate('signature missing', lambda: subprocess.run(['dd', 'if=/dev/zero', 'of=%s' % self.after, 'bs=1k', 'seek=%d' % (69 * 1024 + 1),
+                                                           'count=2', 'conv=notrunc', 'status=none'], check=True), 'slot 3 has None')
+        mutate('volume does not fill the grown partition', lambda: ext4(self.after, 21, 30), 'does not match its partition')
+        mutate('file system not clean', self.corrupt_ext4, 'NOT clean')
+        mutate('deleted partition still there', lambda: self.edit_plan_removed(), 'still present')
+
+    def edit_plan(self, index, key, value):
+        self.plan['partitions'][index][key] = value
+        self.log()
+        self.addCleanup(self.restore_plan)
+
+    def restore_plan(self):
+        pass
+
+    def edit_plan_removed(self):
+        self.plan['removed'] = [{'number': 2}]
+        self.plan['partitions'] = [r for r in self.plan['partitions'] if r['number'] != 2]
+        self.log()
+
+    def corrupt_ext4(self):
+        # wipe the inode bitmap area of slot 2's group 0 (a few KiB behind the superblock + descriptors)
+        with open(self.after, 'r+b') as f:
+            f.seek(21 * (1 << 20) + 4096 * 3)
+            f.write(b'\xff' * 8192)
+
+    def test_new_table_must_hold_exactly_the_plan(self):
+        table(self.after, [(1, 20, ESP, 'esp'), (21, 48, LIN, 'extra'), (69, 40, LIN, 'RoASD_Boot')])
+        self.plan = {'newTable': True, 'removed': [], 'partitions': [r for r in self.plan['partitions'] if r['number'] in (1, 3)]}
+        for row in self.plan['partitions']:
+            row['operation'] = 'create'
+            row['gptName'] = 'esp' if row['number'] == 1 else 'RoASD_Boot'
+        self.log()
+        rc, passed, failed = self.grade('--no-fsck')
+        self.assertEqual(rc, 1)
+        self.assertTrue(any('new table has slots' in l for l in failed), failed)
+
+    def test_interrupted_state(self):
+        # slot 2 shrunk to 20 MiB with a matching ext4, slot 3 gone: what a power cut between two table writes leaves
+        table(self.after, [(1, 20, ESP, 'esp'), (21, 20, LIN, 'grow')])
+        ext4(self.after, 1, 20)
+        ext4(self.after, 21, 20)
+        run = lambda *a: subprocess.run(['python3', str(ROOT / 'scripts/qemu-v2-grade.py'), 'interrupted', str(self.after),
+                                         '--before', str(self.dir / 'before.json'), '--run', str(self.dir), *a],
+                                        capture_output=True, text=True)
+        out = run('--deleted', '3', '--shrunk', '2', '--intact', '1')
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertEqual(out.stdout.count('PASS '), 5, out.stdout)
+        # a slot that was not shrunk, one that is still there, and an Ro-ASD partition that must not exist yet
+        out = run('--deleted', '1', '--shrunk', '1', '--intact', '2')
+        self.assertEqual(out.returncode, 1)
+        table(self.after, [(1, 20, ESP, 'esp'), (21, 20, LIN, 'RoASD_Boot')])
+        out = run('--deleted', '3', '--shrunk', '2', '--intact', '1')
+        self.assertIn('FAIL v2 interrupted: no Ro-ASD partition exists yet', out.stdout)
+
+
+@unittest.skipUnless(TOOLS, 'sfdisk, mkfs.ext4, e2fsck, debugfs needed')
+class FilesGrading(unittest.TestCase):
+    def test_hashes_inside_an_ext4_at_an_offset(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'src').mkdir()
+            (tmp / 'src' / 'a.txt').write_bytes(b'hello\n')
+            image = tmp / 'disk.img'
+            table(image, [(1, 20, ESP, 'esp'), (21, 48, LIN, 'data')])
+            subprocess.run(['mkfs.ext4', '-q', '-F', '-d', str(tmp / 'src'), '-E', 'offset=%d' % (21 << 20), str(image), '%dk' % (48 * 1024)], check=True)
+            good = hashlib.sha256(b'hello\n').hexdigest()
+            (tmp / 'files.txt').write_text('2 ext4 %s /a.txt\n2 xfs %s /skipped.bin\n' % (good, good))
+            run = lambda: subprocess.run(['python3', str(ROOT / 'scripts/qemu-v2-grade.py'), 'files', str(image), '--list',
+                                          str(tmp / 'files.txt'), '--run', str(tmp)], capture_output=True, text=True)
+            out = run()
+            self.assertEqual((out.returncode, out.stdout.count('PASS ')), (0, 1), out.stdout)
+            (tmp / 'files.txt').write_text('2 ext4 %s /a.txt\n' % ('0' * 64))
+            out = run()
+            self.assertEqual(out.returncode, 1)
+            self.assertIn('FAIL v2 files: slot 2 ext4 /a.txt differs', out.stdout)
+
+
+class DetectGrading(unittest.TestCase):
+    def test_signatures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'v.img'
+            data = bytearray(1 << 20)
+            data[3:11] = b'NTFS    '
+            data[11:13] = (512).to_bytes(2, 'little')
+            data[0x28:0x30] = (1999).to_bytes(8, 'little')
+            image.write_bytes(bytes(data))
+            self.assertEqual(grade.detect(str(image), 0), ('ntfs', 2000 * 512))
+            data = bytearray(1 << 20)
+            data[0:4] = b'XFSB'
+            data[4:8] = (4096).to_bytes(4, 'big')
+            data[8:16] = (1000).to_bytes(8, 'big')
+            image.write_bytes(bytes(data))
+            self.assertEqual(grade.detect(str(image), 0), ('xfs', 4096000))
+            data = bytearray(1 << 20)
+            data[4096 - 10:4096] = b'SWAPSPACE2'
+            image.write_bytes(bytes(data))
+            self.assertEqual(grade.detect(str(image), 0), ('swap', None))
+            image.write_bytes(bytes(1 << 20))
+            self.assertEqual(grade.detect(str(image), 0), (None, None))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

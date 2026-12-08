@@ -5,6 +5,7 @@ import '../models/approved_full_disk_plan.dart';
 import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
 import '../models/manual_installation_plan.dart';
+import '../models/manual_v2_selection.dart';
 import '../models/replace_installation_plan.dart';
 import '../models/shrink_installation_plan.dart';
 import '../l10n/installer_translation_catalog.dart';
@@ -78,6 +79,8 @@ class InstallerState extends ChangeNotifier {
     _confirmedFreeSpacePlan = null;
     _manualProposal = null;
     _confirmedManualPlan = null;
+    _manualV2Proposal = null;
+    _confirmedManualV2 = null;
     _replaceProposal = null;
     _confirmedReplacePlan = null;
     _shrinkProposal = null;
@@ -161,6 +164,38 @@ class InstallerState extends ChangeNotifier {
     return true;
   }
 
+  /// Manual partitioning v2 (the manual method's plan since the new screen).
+  ManualV2Selection? _manualV2Proposal, _confirmedManualV2;
+  ManualV2Selection? get selectedManualV2 => _manualV2Proposal;
+  ManualV2Selection? get confirmedManualV2 => _confirmedManualV2;
+  bool selectManualV2(ManualV2Selection selection) {
+    if (installationActive ||
+        partitionMethod != 'manual' ||
+        selectedDisk != selection.plan.snapshot.device.path ||
+        fileSystem != 'btrfs') {
+      return false;
+    }
+    clearConfirmation();
+    _manualV2Proposal = selection;
+    notifyListeners();
+    return true;
+  }
+
+  bool confirmManualV2(ManualV2Selection selection, int revision) {
+    if (installationActive ||
+        revision != _diskSelectionRevision ||
+        !identical(selection, _manualV2Proposal) ||
+        selection.validation == null ||
+        partitionMethod != 'manual' ||
+        selectedDisk != selection.plan.snapshot.device.path ||
+        fileSystem != 'btrfs') {
+      return false;
+    }
+    _confirmedDevice = selection.plan.snapshot.device;
+    _confirmedManualV2 = selection;
+    return true;
+  }
+
   ReplaceInstallationPlan? _replaceProposal, _confirmedReplacePlan;
   ReplaceInstallationPlan? get selectedReplacePlan => _replaceProposal;
   ReplaceInstallationPlan? get confirmedReplacePlan => _confirmedReplacePlan;
@@ -232,6 +267,8 @@ class InstallerState extends ChangeNotifier {
     _confirmedFreeSpacePlan = null;
     _manualProposal = null;
     _confirmedManualPlan = null;
+    _manualV2Proposal = null;
+    _confirmedManualV2 = null;
     _replaceProposal = null;
     _confirmedReplacePlan = null;
     _shrinkProposal = null;

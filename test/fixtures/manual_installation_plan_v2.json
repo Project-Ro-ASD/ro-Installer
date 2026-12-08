@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 2,
+  "mode": "manual",
+  "snapshot": {
+    "schemaVersion": 1,
+    "device": {
+      "path": "/dev/vda",
+      "majorMinor": "252:0",
+      "size": 274877906944,
+      "diskSequence": 11
+    },
+    "logicalSectorBytes": 512,
+    "firstUsableSector": 2048,
+    "lastUsableSector": 536870878,
+    "entryCount": 128,
+    "entryBytes": 128,
+    "primaryEntriesLba": 2,
+    "backupEntriesLba": 536870879,
+    "diskGuid": "11111111-1111-1111-1111-111111111111",
+    "tableFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "partitions": [
+      {
+        "number": 1,
+        "startSector": 2048,
+        "endSector": 1050623,
+        "typeGuid": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+        "partitionGuid": "22222222-2222-2222-2222-222222222222",
+        "attributesHex": "0000000000000000"
+      },
+      {
+        "number": 2,
+        "startSector": 1050624,
+        "endSector": 1083391,
+        "typeGuid": "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+        "partitionGuid": "33333333-3333-3333-3333-333333333333",
+        "attributesHex": "0000000000000000"
+      },
+      {
+        "number": 3,
+        "startSector": 1083392,
+        "endSector": 335544319,
+        "typeGuid": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+        "partitionGuid": "44444444-4444-4444-4444-444444444444",
+        "attributesHex": "0000000000000000"
+      },
+      {
+        "number": 4,
+        "startSector": 335544320,
+        "endSector": 337641471,
+        "typeGuid": "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+        "partitionGuid": "55555555-5555-5555-5555-555555555555",
+        "attributesHex": "8000000000000001"
+      }
+    ]
+  },
+  "newTable": false,
+  "operations": [
+    {
+      "kind": "keep",
+      "number": 1,
+      "fileSystem": "vfat",
+      "mountPoint": "/boot/efi",
+      "mountOptions": []
+    },
+    {
+      "kind": "resize",
+      "number": 3,
+      "sizeMiB": 102400,
+      "fileSystem": "ntfs",
+      "mountPoint": null,
+      "mountOptions": []
+    },
+    {
+      "kind": "create",
+      "startMiB": 102929,
+      "sizeMiB": 1024,
+      "fileSystem": "ext4",
+      "mountPoint": "/boot",
+      "label": "boot",
+      "mountOptions": [],
+      "gptName": null,
+      "flags": [],
+      "reservedPercent": 5
+    },
+    {
+      "kind": "create",
+      "startMiB": 103953,
+      "sizeMiB": 40960,
+      "fileSystem": "btrfs",
+      "mountPoint": "/",
+      "label": "RoASD",
+      "mountOptions": [
+        "noatime",
+        "compress=zstd:1"
+      ],
+      "gptName": "Ro ASD root",
+      "flags": [],
+      "reservedPercent": null
+    },
+    {
+      "kind": "create",
+      "startMiB": 164864,
+      "sizeMiB": 81920,
+      "fileSystem": "xfs",
+      "mountPoint": "/home",
+      "label": "home",
+      "mountOptions": [
+        "nodev",
+        "nosuid"
+      ],
+      "gptName": null,
+      "flags": [],
+      "reservedPercent": null
+    },
+    {
+      "kind": "create",
+      "startMiB": 246784,
+      "sizeMiB": 8192,
+      "fileSystem": "swap",
+      "mountPoint": "swap",
+      "label": "swap",
+      "mountOptions": [],
+      "gptName": null,
+      "flags": [],
+      "reservedPercent": null
+    }
+  ]
+}

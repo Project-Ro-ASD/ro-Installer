@@ -648,7 +648,7 @@ def read_signature(fd, inherited, row):
     return None, kind
 
 
-def mount_and_read(snapshot, part, path, number, kind, row, deadline):
+def mount_and_read(snapshot, part, path, number, kind, row, deadline, reader=None):
     if deadline - time.monotonic() < MOUNT_TIMEOUT + READ_BUDGET + UMOUNT_TIMEOUT:
         return 'unreadable'
     target = tempfile.mkdtemp(prefix='ro-replace-', dir=replace_mount_base())
@@ -663,7 +663,7 @@ def mount_and_read(snapshot, part, path, number, kind, row, deadline):
             return 'hibernated' if kind == 'ntfs' and re.search('hibernat|dirty', error, re.I) else 'unreadable'
         if not mount_matches(target, number):
             return 'unreadable'
-        read_tree(target, kind, row, time.monotonic() + READ_BUDGET)
+        (reader or read_tree)(target, kind, row, time.monotonic() + READ_BUDGET)
         return None
     finally:
         release_mount(target, attempted, code)
@@ -1299,6 +1299,184 @@ def probe_layout(path, expected, slots, *, shrunk=None):
     return gpt.probe_device(path,expected,preserve_slots=slots,shrunk=shrunk)
 
 
+# ---- Manual v2 admission evidence (read only; the helper applies the rules) ----
+# --admit-v2 runs in a private mount namespace (the helper's REPLACE_ARGV): every partition a v2 plan
+# touches is probed (blkid on an O_EXCL descriptor), file systems are mounted read-only without journal
+# or log replay and their top level read; a kept ESP is checked and measured. Hard limit: the budget
+# plus the last row's probes (blkid 2 s + 2 s, btrfs 8 s), the ESP checks (fsck.fat 8 s, UUID search
+# 2 s, its mount ~10 s), the swap-area search and the table reads.
+MANUAL_V2_TIMEOUT = 60
+MANUAL_V2_HARD_LIMIT = 120
+MANUAL_V2_OUTPUT_LIMIT = 32768
+V2_ROW_KEYS = ('number', 'role', 'state', 'fileSystem', 'system', 'bootFiles', 'espLoaders', 'swapHibernated', 'swapUnknown')
+V2_ROW_STATES = ('ok', 'none', 'busy', 'live', 'swap_active', 'unreadable', 'hibernated')
+V2_ESP_KEYS = ('number', 'usable', 'availableBytes', 'requiredBytes', 'fedora')
+BOOT_DIRECTORIES = ('grub', 'grub2', 'loader')
+# Types whose partitions blkid finding no signature on are empty (Task 4b F3): Linux data, Linux swap,
+# Microsoft basic data and the ESP. Any other type (LVM, RAID, a foreign OS, plain dm-crypt behind any
+# GUID) is empty only when its first and last MiB are all zero; else it is unreadable.
+V2_UNSIGNED_EMPTY_TYPES = (gpt.LINUX_TYPE, gpt.SWAP_TYPE, gpt.BASIC_DATA_TYPE, gpt.ESP_TYPE)
+V2_ZERO_SPAN = 1048576
+BOOT_FILE_PREFIXES = ('vmlinuz', 'initrd', 'initramfs')
+
+
+def admission_slots_v2(snapshot, plan):
+    """[(binding, role)] by number: the partitions a resolved v2 plan touches and what happens to their
+    content. 'erase': deleted or formatted, or every partition under a new table (the GPT's, or on a
+    disk without one the kernel's, from the snapshot's fingerprinted kernelPartitions); 'keep': kept
+    or resized, the data stays. Bindings carry number, startSector and endSector (and the GPT row's keys)."""
+    sector = snapshot['logicalSectorBytes']
+    if snapshot['partitionTable'] == 'other':
+        return [({'number': n, 'startSector': start // sector, 'endSector': (start + size) // sector - 1}, 'erase')
+                for n, start, size in snapshot['kernelPartitions']]
+    by = {p['number']: p for p in snapshot['partitions']}
+    if plan['newTable']:
+        return [(dict(by[n]), 'erase') for n in sorted(by)]
+    roles = {r['number']: 'erase' for r in plan['removed']}
+    for r in plan['partitions']:
+        if r['operation'] != 'create':
+            roles[r['number']] = 'erase' if r['operation'] == 'format' else 'keep'
+    return [(dict(by[n]), roles[n]) for n in sorted(roles)]
+
+
+def boot_files(root):
+    """'windows' or 'linux' when the top level of a mounted partition holds another system's boot
+    files (Windows' legacy bootmgr; a separate Linux /boot: GRUB, BLS entries, kernels), else None."""
+    with os.scandir(root) as entries:
+        for count, entry in enumerate(entries):
+            if count >= SCAN_LIMIT:
+                raise ValueError('Top level too large')
+            name = entry.name.lower()
+            if name == 'bootmgr' and entry.is_file(follow_symlinks=False):
+                return 'windows'
+            if (name in BOOT_DIRECTORIES and entry.is_dir(follow_symlinks=False)
+                    or name.startswith(BOOT_FILE_PREFIXES) and entry.is_file(follow_symlinks=False)):
+                return 'linux'
+    return None
+
+
+def read_admission_tree(target, kind, row, until=None):
+    """read_tree plus the boot files at the top level and, on FAT, the EFI loaders an ESP scan would find."""
+    read_tree(target, kind, row, until)
+    root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        row['bootFiles'] = boot_files(root)
+    finally:
+        os.close(root)
+    if kind == 'vfat':
+        systems = systems_module()
+        try:
+            found = systems.classify_esp_tree(target)
+        except (systems.Unreadable, systems.LimitError):
+            raise ValueError('EFI tree unreadable')
+        row['espLoaders'] = sorted({item['kind'] for item in found})
+
+
+def v2_row(number, role):
+    return {'number': number, 'role': role, 'state': 'unreadable', 'fileSystem': None, 'system': None, 'bootFiles': None,
+            'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False}
+
+
+def partition_ends_zero(fd, size):
+    """True when the first and last MiB (the whole partition when smaller) of an opened partition are
+    all zero; a short read raises."""
+    span = min(size, V2_ZERO_SPAN)
+    for offset in sorted({0, size - span}):
+        raw = os.pread(fd, span, offset)
+        if len(raw) != span:
+            raise ValueError('Short partition read')
+        if any(raw):
+            return False
+    return True
+
+
+def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
+    """What one touched partition holds. Never raises for one partition: what cannot be told is 'unreadable'."""
+    row = v2_row(part['number'], role)
+    if time.monotonic() > deadline:
+        return row
+    try:
+        path, device = partition_descriptor(snapshot, part)
+        if device in live:
+            return dict(row, state='live')
+        if device in swaps:
+            return dict(row, state='swap_active')
+        with opened_partition(snapshot, part) as (_, fd, inherited):
+            try:
+                fields = blkid_fields(run_probe('signature', fd, inherited)); unsigned = False
+            except NoSignature:
+                fields = {}; unsigned = True
+            if unsigned or fields and all(key == 'DEVNAME' or key.startswith('PART_ENTRY_') for key in fields):
+                size = (part['endSector'] - part['startSector'] + 1) * snapshot['logicalSectorBytes']
+                empty = part.get('typeGuid') in V2_UNSIGNED_EMPTY_TYPES or partition_ends_zero(fd, size)
+                return dict(row, state='none') if empty else row
+            kind = fields.get('TYPE', '')
+            if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind):
+                return row
+            row['fileSystem'] = kind
+            if kind in KIND_REASONS or kind not in REPLACE_READABLE:
+                return row
+            if kind == 'btrfs':
+                super_block = run_probe('btrfs-super', fd, inherited)
+                if btrfs_device_count(super_block) != 1:
+                    return row
+                require_single_btrfs(super_block)
+            if kind == 'swap':
+                try:
+                    row['swapHibernated'] = bool(suspend_signature(fd))
+                except ValueError:
+                    return row
+                return dict(row, state='ok')
+        detail = dict(new_detail(), bootFiles=None, espLoaders=[])
+        reason = mount_and_read(snapshot, part, path, device, kind, detail, deadline, reader=read_admission_tree)
+        if reason == 'hibernated':
+            return dict(row, state='hibernated')
+        if reason is not None or detail['usedBytes'] is None:
+            return row
+        return dict(row, state='ok', system=None if detail['system'] is None else detail['system']['kind'],
+                    bootFiles=detail['bootFiles'], espLoaders=detail['espLoaders'],
+                    swapHibernated=detail['swapHibernated'], swapUnknown=detail['swapUnknown'])
+    except OSError as error:
+        return dict(row, state='busy') if error.errno == errno.EBUSY else row
+    except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        return row
+
+
+def kept_esp_v2(snapshot, part, deadline):
+    """A kept ESP: v1's reuse checks (FAT32, fsck.fat -n clean, its UUID unique), the Ro-ASD budget
+    and whether EFI/fedora already holds something. Unknown stays unusable / unmeasured / occupied."""
+    result = {'number': part['number'], 'usable': False, 'availableBytes': None, 'requiredBytes': None, 'fedora': True}
+    try:
+        binding = dict(part, mountPoint='/boot/efi', formatOnInstall=False)
+        result['usable'] = probe_filesystem(snapshot, binding, admission=True) == 'vfat'
+    except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        pass
+    try:
+        evidence = read_esp_evidence(snapshot, part, [systems_module().RO_ASD_DIR], deadline)
+        folder = evidence['directories'][0]
+        result.update(availableBytes=evidence['availableBytes'], requiredBytes=evidence['requiredBytes'],
+                      fedora=folder['stub'] is not None or folder['bytes'] > 0)
+    except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError, IndexError):
+        pass
+    return result
+
+
+def probe_manual_v2(path, expected, request):
+    """Read-only evidence for the helper's v2 admission of `request` on this disk (see admission_slots_v2)."""
+    deadline = time.monotonic() + MANUAL_V2_TIMEOUT
+    snapshot = gpt.probe_device_v2(path, expected)
+    plan = gpt.manual_plan_v2(snapshot, request)
+    live, swaps = live_devices(), swap_devices()
+    rows = [inspect_v2_row(snapshot, part, role, deadline, live, swaps) for part, role in admission_slots_v2(snapshot, plan)]
+    esp = next((r for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi'), None)
+    if esp is not None:
+        esp = kept_esp_v2(snapshot, next(p for p in snapshot['partitions'] if p['number'] == esp['number']), deadline)
+    hibernation = swap_partitions_hibernated(snapshot, swaps, deadline)
+    if gpt.probe_device_v2(path, expected) != snapshot:
+        raise ValueError('Disk changed during manual admission probe')
+    return {'tableFingerprint': snapshot['tableFingerprint'], 'rows': rows, 'hibernation': hibernation, 'esp': esp}
+
+
 def mount_id(fd):
     """Mount an open descriptor lies on.
 
@@ -1426,6 +1604,8 @@ def main():
             result={**budget,'availableBytes':available,'sufficient':available>=budget['requiredBytes']}
         elif len(sys.argv)==5 and sys.argv[1]=='--admit':
             result=probe_manual(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),admission=True)
+        elif len(sys.argv)==5 and sys.argv[1]=='--admit-v2':
+            result=probe_manual_v2(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
         elif len(sys.argv)==4 and sys.argv[1]=='--candidates':
             result=probe_candidates(sys.argv[2],json.loads(sys.argv[3]))
         elif len(sys.argv)==4 and sys.argv[1]=='--replace-candidates':
@@ -1447,7 +1627,7 @@ def main():
         else:
             return 2
         raw = json.dumps(result, separators=(',', ':'))
-        if len(raw.encode()) > 8191:
+        if len(raw.encode()) > (MANUAL_V2_OUTPUT_LIMIT if sys.argv[1] == '--admit-v2' else 8191):
             return 2
         sys.stdout.write(raw + '\n')
         return 0

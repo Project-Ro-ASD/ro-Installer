@@ -110,7 +110,7 @@ Future<bool> _readLayout(
       if (elapsed() >= layoutReadinessWindow) return false;
       if (result.started && result.exitCode == 0) {
         if (utf8.encode(result.stdout).length > 4096) return false;
-        final snapshot = GptDiskSnapshot.fromJson(jsonDecode(result.stdout));
+        final snapshot = GptDiskSnapshot.fromV1Json(jsonDecode(result.stdout));
         if (!accept(approved, snapshot) || !ctx.approvedStateMatches) {
           return false;
         }

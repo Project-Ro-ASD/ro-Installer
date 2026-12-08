@@ -1,5 +1,7 @@
 import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
+import '../models/manual_plan_v2.dart';
+import '../models/manual_v2_validation.dart';
 import '../models/replace_candidate.dart';
 import '../models/replace_installation_plan.dart';
 import '../models/shrink_candidate.dart';
@@ -170,6 +172,38 @@ class HelperClient {
     }
   }
 
+  /// The manual v2 probe: a GPT snapshot with names, or for a disk without a
+  /// usable GPT the 'other' form (a new table only). Up to 64 entries.
+  Future<DiskTableSnapshot> probeManualV2(String disk) async {
+    if (protocolVersion != 2 || !DeviceIdentity.pathPattern.hasMatch(disk)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'probe-manual-v2',
+      'disk': disk,
+    }, lineLimit: helperV2ManualLineLimit);
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'snapshot',
+      })) {
+        throw const FormatException();
+      }
+      final snapshot = DiskTableSnapshot.fromJson(result['snapshot']);
+      if (snapshot.device.path != disk ||
+          snapshot is GptDiskSnapshot && snapshot.schemaVersion != 2) {
+        throw const FormatException();
+      }
+      return snapshot;
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
   Future<GptDiskSnapshot> probeFreeSpace(String disk) async {
     if (protocolVersion != 2 || !DeviceIdentity.pathPattern.hasMatch(disk)) {
       throw const HelperException('INVALID_REQUEST');
@@ -189,7 +223,7 @@ class HelperClient {
       })) {
         throw const FormatException();
       }
-      final snapshot = GptDiskSnapshot.fromJson(result['snapshot']);
+      final snapshot = GptDiskSnapshot.fromV1Json(result['snapshot']);
       if (snapshot.device.path != disk || snapshot.partitions.length > 32) {
         throw const FormatException();
       }
@@ -250,6 +284,76 @@ class HelperClient {
     }
     return proposed;
   }
+
+  /// The helper's whole v2 admission (fresh probe, rebuilt plan, every rule)
+  /// of [plan] under the lease. [eraseSystems] is the full-disk confirmation,
+  /// after the user saw what the plan erases (a new table, or OS partitions an
+  /// existing table deletes or formats); without it such a plan is refused
+  /// (`erase_systems`), with it a plan that erases nothing (`nothing_to_erase`).
+  /// Refusals come back as [HelperException]s whose [ManualV2Refusal.parse]
+  /// tells which rule and partition.
+  Future<ManualV2Validation> validateManualPlanV2(
+    ManualPlanV2 plan, {
+    required String systemsFingerprint,
+    bool eraseSystems = false,
+  }) async {
+    final request = {
+      'protocolVersion': 2,
+      'operation': 'validate-manual-plan',
+      'disk': plan.snapshot.device.path,
+      'expectedDevice': plan.snapshot.device.expected,
+      'tableFingerprint': plan.snapshot.tableFingerprint,
+      'systemsFingerprint': systemsFingerprint,
+      'manual': plan.request.json,
+      'eraseSystems': eraseSystems,
+    };
+    if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        utf8.encode(jsonEncode(request)).length >
+            ManualPlanV2Rules.maxRequestJson) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call(
+      request,
+      readLimit: manualV2ValidationTimeout(plan),
+      lineLimit: helperV2ManualLineLimit,
+    );
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'plan',
+        'erasedSystems',
+      })) {
+        throw const FormatException();
+      }
+      return ManualV2Validation.fromHelper(
+        result['plan'],
+        result['erasedSystems'],
+        plan,
+        eraseSystems: eraseSystems,
+      );
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
+  /// validate-manual-plan (v2) reads the systems (30 s), probes the table
+  /// four times (30 s each), runs the read-only inspection worker (killed
+  /// after 120 s) and, per resized partition other than XFS, the file-system
+  /// facts engine (130 s).
+  static const manualV2ValidationBaseTimeout = Duration(seconds: 300);
+  static Duration manualV2ValidationTimeout(ManualPlanV2 plan) =>
+      manualV2ValidationBaseTimeout +
+      shrinkPerPartitionTimeout *
+          plan.partitions
+              .where(
+                (p) =>
+                    p.operation == ManualV2Kind.resize && p.fileSystem != 'xfs',
+              )
+              .length;
 
   /// Read-only, for display: what is on the partitions a role could use.
   Future<Map<int, ManualCandidate>> describeManualCandidates(
@@ -511,6 +615,66 @@ class HelperClient {
     }
   }
 
+  /// A v2 manual install (Task 8 calls it after [validateManualPlanV2]): the
+  /// canonical request and the table it was made on; the helper re-admits it,
+  /// allocates the identities, builds the executor program and runs the
+  /// backend. [confirmedErasedSystems] is exactly the
+  /// [ManualV2Validation.erasedSystems] list the user confirmed (empty when
+  /// nothing is erased); the helper refuses the install, and again at its
+  /// ready gate, unless what the plan erases is still exactly that list.
+  Future<void> installManualV2(
+    ManualPlanV2 plan,
+    void Function(double, String) onProgress, {
+    required String systemsFingerprint,
+    required List<ManualV2ErasedSystem> confirmedErasedSystems,
+    String? uiLanguage,
+    void Function(CopyProgress)? onCopyProgress,
+    void Function(SessionReport?, String)? onReport,
+    void Function(FailureDetail)? onFailureDetail,
+  }) async {
+    final request = {
+      'protocolVersion': 2,
+      'operation': 'install-manual',
+      'disk': plan.snapshot.device.path,
+      'expectedDevice': plan.snapshot.device.expected,
+      'confirmDestructive': true,
+      'confirmedSystemsFingerprint': systemsFingerprint,
+      'tableFingerprint': plan.snapshot.tableFingerprint,
+      'manual': plan.request.json,
+      'confirmedErasedSystems': [
+        for (final row in confirmedErasedSystems) row.json,
+      ],
+      'uiLanguage': ?uiLanguage,
+      if (onCopyProgress != null) 'includeCopyProgress': true,
+      if (onFailureDetail != null) 'includeFailureTail': true,
+    };
+    if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        !ManualV2ErasedSystem.canonicalList(confirmedErasedSystems) ||
+        uiLanguage != null && !installerUiLanguages.contains(uiLanguage) ||
+        utf8.encode(jsonEncode(request)).length >
+            ManualPlanV2Rules.maxRequestJson) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call(
+      request,
+      onProgress: onProgress,
+      onCopyProgress: onCopyProgress,
+      onReport: onReport,
+      onFailureDetail: onFailureDetail,
+    );
+    if (!exactFields(result, {
+          'protocolVersion',
+          'type',
+          'operation',
+          'ok',
+          'installed',
+        }) ||
+        result['installed'] != true) {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
   Future<void> installReplace(
     ReplaceInstallationPlan plan,
     void Function(double, String) onProgress, {
@@ -702,6 +866,7 @@ class HelperClient {
     void Function(CopyProgress)? onCopyProgress,
     void Function(FailureDetail)? onFailureDetail,
     Duration? readLimit,
+    int lineLimit = helperLineLimit,
   }) async {
     if (protocolVersion != 1 && protocolVersion != 2) {
       throw const HelperException('INVALID_REQUEST');
@@ -776,7 +941,7 @@ class HelperClient {
         if (failure != null) continue;
         for (final byte in chunk) {
           if (byte != 10) {
-            if (pending.length >= helperLineLimit) {
+            if (pending.length >= lineLimit) {
               failure = 'OUTPUT_LIMIT';
               break;
             }
@@ -784,7 +949,10 @@ class HelperClient {
             continue;
           }
           try {
-            final message = decodeProtocolObject(utf8.decode(pending));
+            final message = decodeProtocolObject(
+              utf8.decode(pending),
+              limit: lineLimit,
+            );
             pending.clear();
             messages++;
             if (messages > 16384 ||

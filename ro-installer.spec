@@ -74,8 +74,10 @@ bootloader setup, and technical post-install validation.
 export CFLAGS="${CFLAGS:-} -Wno-error=unused-command-line-argument -Wno-unused-command-line-argument"
 export CXXFLAGS="${CXXFLAGS:-} -Wno-error=unused-command-line-argument -Wno-unused-command-line-argument"
 flutter pub get
-flutter build linux --release
-dart compile exe bin/privileged_backend.dart -o ro-installer-backend
+# --define 'ro_manual_v2 1' (VM test builds only): turns the manual v2 install
+# path on in the app and in the privileged backend. Default builds leave it off.
+flutter build linux --release %{?ro_manual_v2:--dart-define=RO_MANUAL_V2=true}
+dart compile exe %{?ro_manual_v2:-DRO_MANUAL_V2=true} bin/privileged_backend.dart -o ro-installer-backend
 
 %check
 bash scripts/check-stable.sh
@@ -118,6 +120,8 @@ install -Dm644 linux/ro_installer_ntfs.py \
     %{buildroot}%{_libexecdir}/ro_installer_ntfs.py
 install -Dm644 linux/ro_installer_linuxfs.py \
     %{buildroot}%{_libexecdir}/ro_installer_linuxfs.py
+install -Dm644 linux/ro_installer_partition.py \
+    %{buildroot}%{_libexecdir}/ro_installer_partition.py
 install -Dm644 linux/ro-installer-observability.json \
     %{buildroot}%{_libexecdir}/ro-installer-observability.json
 install -Dm755 linux/ro-installer-export \
@@ -140,6 +144,7 @@ install -Dm755 linux/ro-installer-export \
 %attr(0644,root,root) %{_libexecdir}/ro_installer_systems.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_ntfs.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_linuxfs.py
+%attr(0644,root,root) %{_libexecdir}/ro_installer_partition.py
 %attr(0644,root,root) %{_libexecdir}/ro-installer-observability.json
 %attr(0755,root,root) %{_libexecdir}/ro-installer-helper
 %attr(0644,root,root) %{_datadir}/polkit-1/actions/org.roasd.installer.helper.policy

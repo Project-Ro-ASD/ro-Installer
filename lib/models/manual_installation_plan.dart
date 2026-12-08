@@ -421,7 +421,7 @@ final class ManualInstallationPlan {
       throw const FormatException('Invalid manual plan');
     }
     return ManualInstallationPlan.build(
-      snapshot: GptDiskSnapshot.fromJson(value['snapshot']),
+      snapshot: GptDiskSnapshot.fromV1Json(value['snapshot']),
       esp: ManualPartitionChoice.fromJson(value['esp']),
       boot: ManualPartitionChoice.fromJson(value['boot']),
       root: ManualPartitionChoice.fromJson(value['root']),

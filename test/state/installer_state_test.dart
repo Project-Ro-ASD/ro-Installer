@@ -307,7 +307,17 @@ InstallerTranslationCatalog _catalog() {
 }
 
 class _NoSystemsClient extends HelperClient {
-  _NoSystemsClient() : super(protocolVersion: 2);
+  _NoSystemsClient()
+    : super(
+        protocolVersion: 2,
+        // Every other helper call fails as it does on a machine without
+        // pkexec. Without this, a machine that has /usr/bin/pkexec starts it
+        // for real: the process outlives the test body, and when its start
+        // completes inside the test zone the helper client's two-minute read
+        // timer is still pending at the end ("A Timer is still pending").
+        start: (executable, arguments) async =>
+            throw StateError('no helper process in unit tests'),
+      );
   @override
   Future<DetectedSystems> probeSystems() async => DetectedSystems.fromJson({
     'systems': [],

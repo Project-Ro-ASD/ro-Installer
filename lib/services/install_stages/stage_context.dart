@@ -1,4 +1,6 @@
 import '../../models/approved_manual_plan.dart';
+import '../../models/approved_manual_v2_plan.dart';
+import '../../models/manual_v2_mount_layout.dart';
 import '../install_observation.dart';
 import '../copy_progress.dart';
 import '../helper_protocol.dart';
@@ -6,6 +8,8 @@ import '../../models/approved_full_disk_plan.dart';
 import '../../models/approved_free_space_plan.dart';
 import '../../models/detected_systems.dart';
 import '../../models/gpt_disk_snapshot.dart';
+import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_target.dart';
 import 'dart:convert';
 import '../command_runner.dart';
 import '../mount_session.dart';
@@ -42,6 +46,8 @@ class StageContext {
     this.approvedPlan,
     this.approvedFreeSpacePlan,
     this.approvedManualPlan,
+    this.approvedManualV2Plan,
+    this.manualV2Supported = false,
     this.retainedSystems = const [],
     this.bootMenuHidden = false,
   });
@@ -81,6 +87,62 @@ class StageContext {
   final ApprovedFreeSpacePlan? approvedFreeSpacePlan;
   final ApprovedManualPlan? approvedManualPlan;
 
+  /// A manual v2 install's approval (its executor program included).
+  final ApprovedManualV2Plan? approvedManualV2Plan;
+
+  /// Whether a v2 layout can be mounted and finished (Tasks 5-7); until then
+  /// the v2 path refuses before its first write. Tests set it to reach the
+  /// executor.
+  final bool manualV2Supported;
+
+  /// The next step of the v2 program to run: set by stage 2 to its first mkfs
+  /// step, by stage 3 to the end. Null until stage 2 finished.
+  int? manualV2NextStep;
+
+  /// A manual v2 install's mount allowlist, bound to the proven nodes: set
+  /// by stage 4 (Task 6's fstab and the finalization read it; its
+  /// `layout.ownsTmp` means no scratch tmpfs on /mnt/tmp).
+  ManualV2BoundMounts? manualV2Mounts;
+
+  /// What the installed system says about a v2 layout (fstab, cmdline,
+  /// metadata); null until stage 4 bound the mounts.
+  ManualV2Target? get manualV2Target {
+    final approved = approvedManualV2Plan, bound = manualV2Mounts;
+    if (approved == null || bound == null) return null;
+    final guids = approved.approval['allocationGuids'];
+    try {
+      return _manualV2Target ??= ManualV2Target(
+        approved.plan,
+        bound.layout,
+        (guids as Map<String, dynamic>)['partitions'] as Map<String, dynamic>,
+      );
+    } on Object {
+      return null;
+    }
+  }
+
+  ManualV2Target? _manualV2Target;
+
+  /// Identities of every row of [manualV2Target], read by stage 6 after the
+  /// copy (and re-read by stage 8, which requires them unchanged).
+  Map<int, ManualV2Identity>? manualV2Identities;
+
+  /// A v2 layout that stage 4 mounted and stages 6-8 may finish.
+  bool get usesManualV2Layout =>
+      approvedStateMatches &&
+      approvedManualV2Plan != null &&
+      manualV2Supported &&
+      manualV2Target != null &&
+      manualV2TargetProblem(approvedManualV2Plan!.plan) == null;
+
+  /// The proven kernel node of a mounted v2 slot.
+  String _manualV2Node(int number) {
+    final bound = manualV2Mounts!;
+    return bound.node(
+      bound.layout.mounts.firstWhere((m) => m.number == number),
+    );
+  }
+
   /// Operating systems that survive this installation (helper-validated).
   /// The backend always supplies this; the default only serves tests and the
   /// helper-less automatic profile path, which retain nothing.
@@ -101,7 +163,16 @@ class StageContext {
   GptDiskSnapshot? verifiedFullDiskLayout;
   CreatedManualLayout? _createdManualLayout;
   CreatedManualLayout? get createdManualLayout => _createdManualLayout;
-  bool get reusesEsp => approvedManualPlan?.plan.esp.formatOnInstall == false;
+
+  /// The ESP is kept and mounted the protected way (v1 reuse, or a v2 keep
+  /// row at /boot/efi).
+  bool get reusesEsp =>
+      approvedManualPlan?.plan.esp.formatOnInstall == false ||
+      (approvedManualV2Plan?.plan.partitions.any(
+            (p) =>
+                p.mountPoint == '/boot/efi' && p.operation == ManualV2Kind.keep,
+          ) ??
+          false);
   void bindCreatedManualLayout(CreatedManualLayout layout) {
     if (approvedManualPlan == null ||
         !samePlanValue(approvedManualPlan!.json, layout.approved.json)) {
@@ -212,7 +283,9 @@ class StageContext {
       matchesApprovedPlan(state, expected: approvedPlan) &&
       (approvedFreeSpacePlan == null ||
           approvedFreeSpacePlan!.matchesState(state)) &&
-      (approvedManualPlan == null || approvedManualPlan!.matchesState(state));
+      (approvedManualPlan == null || approvedManualPlan!.matchesState(state)) &&
+      (approvedManualV2Plan == null ||
+          approvedManualV2Plan!.matchesState(state));
   bool get usesStandardStorage =>
       approvedStateMatches &&
       (state['fileSystem'] ?? 'btrfs') == 'btrfs' &&
@@ -235,17 +308,23 @@ class StageContext {
     return '$disk${disk.contains('nvme') || disk.contains('mmcblk') || disk.contains('loop') ? 'p' : ''}$number';
   }
 
-  String get rootPartition => usesManualLayout
+  String get rootPartition => approvedManualV2Plan != null
+      ? _manualV2Node(manualV2Target!.root.number)
+      : usesManualLayout
       ? _createdManualLayout!.rootPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.rootPath
       : _fullPartition(3);
-  String get bootPartition => usesManualLayout
+  String get bootPartition => approvedManualV2Plan != null
+      ? _manualV2Node(manualV2Target!.boot.number)
+      : usesManualLayout
       ? _createdManualLayout!.bootPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.bootPath
       : _fullPartition(2);
-  String get espPartition => usesManualLayout
+  String get espPartition => approvedManualV2Plan != null
+      ? _manualV2Node(manualV2Target!.esp.number)
+      : usesManualLayout
       ? _createdManualLayout!.espPath
       : state['partitionMethod'] == 'free_space'
       ? _createdFreeSpaceLayout!.espPath

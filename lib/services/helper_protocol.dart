@@ -34,6 +34,11 @@ const helperErrorCodes = {
   'BACKEND_ERROR',
 };
 const helperLineLimit = 8192;
+
+/// One frame of a manual v2 operation (a v2 snapshot or plan): the helper's
+/// V2_MAX_MESSAGE_BYTES (linux/ro_installer_gpt.py). Every other frame keeps
+/// [helperLineLimit].
+const helperV2ManualLineLimit = 131072;
 const helperOutputLimit = 4 * 1024 * 1024;
 const helperStageKeys = [
   'install_progress_initial',

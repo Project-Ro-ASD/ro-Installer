@@ -6,6 +6,7 @@ import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
 import 'approval.dart';
 import 'disk_flow_controller.dart';
+import 'manual_v2_lines.dart';
 
 /// The one tick the Summary asks for before its destructive button works.
 enum SummaryTick { backup, replace, erase }
@@ -111,6 +112,8 @@ final class SummaryView {
       method == 'free_space' && planRef != null && identical(plan, planRef),
     ManualApproval(:final plan) =>
       method == 'manual' && planRef != null && identical(plan, planRef),
+    ManualV2Approval(:final selection) =>
+      method == 'manual' && planRef != null && identical(selection, planRef),
     ReplaceApproval(:final plan) =>
       method == 'replace' && planRef != null && identical(plan, planRef),
     ShrinkApproval(:final plan) =>
@@ -197,6 +200,13 @@ SummaryView? summaryFor(InstallerState s, DiskFlowController f) {
         ),
       );
       actionKey = 'summary_action_install';
+    case 'manual' when s.selectedManualV2 != null:
+      final selection = s.selectedManualV2!;
+      planRef = selection;
+      lines.addAll(manualV2Lines(s, selection));
+      final risky = manualV2Risky(selection);
+      if (risky) tick = SummaryTick.erase;
+      actionKey = risky ? 'm2_install' : 'summary_action_install';
     case 'manual':
       final plan = s.selectedManualPlan!;
       planRef = plan;

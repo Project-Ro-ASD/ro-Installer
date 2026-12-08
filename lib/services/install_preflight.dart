@@ -2,6 +2,9 @@ import '../models/prepared_boot_capacity.dart';
 import '../models/prepared_root_capacity.dart';
 import 'dart:convert';
 import 'command_runner.dart';
+import '../models/manual_v2_mount_layout.dart';
+import '../models/manual_v2_target.dart';
+import '../models/prepared_mount_capacity.dart';
 import '../models/standard_storage_layout.dart';
 import 'install_stages/file_copy_stage.dart';
 import 'install_stages/prepared_kernel_artifacts.dart';
@@ -144,6 +147,16 @@ class InstallPreflight {
         'grep -qw btrfs /proc/filesystems || modprobe -n -q btrfs',
       ]);
       if (!btrfs.started || btrfs.exitCode != 0) return false;
+      // Manual v2: the kernel must also mount every other planned type.
+      for (final type in _manualV2KernelTypes(ctx)) {
+        final support = await _read(ctx, 'preflight.filesystem', 'sh', [
+          '-c',
+          r'grep -qw "$1" /proc/filesystems || modprobe -n -q "$1"',
+          'ro-installer-filesystem',
+          type,
+        ]);
+        if (!support.started || support.exitCode != 0) return false;
+      }
       final kernels = await _read(ctx, 'preflight.kernels', 'sh', [
         '-c',
         '$preparedKernelDiscoveryScript\ndiscover_prepared_kernels',
@@ -179,6 +192,9 @@ class InstallPreflight {
         const LineSplitter().convert(kernels.stdout.trim()).length,
       );
       if (!bootBudget.fits(bootBytes)) return false;
+      if (!await _manualV2MountsFit(ctx, sourceExcludes, diskBytes)) {
+        return false;
+      }
       if (budget.requiredRootBytes > rootBytes ||
           ctx.state['selectedDisk'] != disk ||
           ctx.state['partitionMethod'] != method ||
@@ -192,7 +208,30 @@ class InstallPreflight {
     }
   }
 
+  /// Bytes of a manual v2 plan's [mountPoint] row; the plan (not the
+  /// legacy `fileSystem` state key) decides the root file system.
+  int? _manualV2Bytes(StageContext ctx, String mountPoint, int diskBytes) {
+    final approved = ctx.approvedManualV2Plan!;
+    if (manualV2TargetProblem(approved.plan) != null) return null;
+    final rows = approved.plan.partitions.where(
+      (p) => p.mountPoint == mountPoint,
+    );
+    if (rows.length != 1) return null;
+    final row = rows.single;
+    final bytes =
+        (row.endSector - row.startSector + 1) * approved.logicalSectorBytes;
+    return bytes <= diskBytes ? bytes : null;
+  }
+
+  /// Manual v2: the root row must hold the whole measured payload with the
+  /// same temporary 40 GiB floor as every other mode
+  /// ([PreparedRootCapacity.requiredRootBytes]); a separate /home, /var or
+  /// custom mount does not lower it (conservative). The plan's own 10 GiB
+  /// root floor only blocks plans that can never work.
   int? _rootCapacity(StageContext ctx, int diskBytes) {
+    if (ctx.approvedStateMatches && ctx.approvedManualV2Plan != null) {
+      return _manualV2Bytes(ctx, '/', diskBytes);
+    }
     if (!ctx.approvedStateMatches ||
         (ctx.state['fileSystem'] ?? 'btrfs') != 'btrfs') {
       return null;
@@ -226,6 +265,9 @@ class InstallPreflight {
 
   int? _bootCapacity(StageContext ctx, int diskBytes) {
     if (!ctx.approvedStateMatches) return null;
+    if (ctx.approvedManualV2Plan != null) {
+      return _manualV2Bytes(ctx, '/boot', diskBytes);
+    }
     switch (ctx.state['partitionMethod']) {
       case 'full':
         return StandardStorageLayout.bootBytes;
@@ -246,6 +288,86 @@ class InstallPreflight {
       default:
         return null;
     }
+  }
+
+  /// Final fixes G2: every new file system mounted on its own below the root
+  /// that receives part of the copy (a new /var, /home, /opt, /tmp or custom
+  /// path) must hold its measured share ([PreparedMountCapacity]). Kept
+  /// mounts receive nothing (stage 5 excludes them); the root budget stays
+  /// the whole payload (conservative). True for every other mode.
+  Future<bool> _manualV2MountsFit(
+    StageContext ctx,
+    List<String> sourceExcludes,
+    int diskBytes,
+  ) async {
+    final approved = ctx.approvedManualV2Plan;
+    if (approved == null) return true;
+    final layout = ManualV2MountLayout.fromPlan(approved.plan);
+    for (final mount in manualV2CopiedMountPoints(layout)) {
+      final bytes = _manualV2Bytes(ctx, mount, diskBytes);
+      if (bytes == null) return false;
+      final inventory = await _read(
+        ctx,
+        'preflight.mount-size',
+        'rsync',
+        manualV2MountInventoryArguments(sourceExcludes, layout, mount),
+        timeout: const Duration(seconds: 60),
+      );
+      if (!inventory.started || inventory.exitCode != 0) return false;
+      final budget = PreparedMountCapacity.fromRsyncStats(inventory.stdout);
+      if (budget.requiredBytes > bytes) return false;
+    }
+    return true;
+  }
+
+  static const _notCopiedInto = {'/', '/boot', '/boot/efi'};
+
+  /// Mount points of [layout] that get their own new file system and part of
+  /// the copy, in mount order. Root subvolumes live on the root; kept mounts
+  /// are excluded from the copy.
+  static List<String> manualV2CopiedMountPoints(ManualV2MountLayout layout) => [
+    for (final m in layout.mounts)
+      if (m.subvolume == null &&
+          !m.kept &&
+          !_notCopiedInto.contains(m.mountPoint))
+        m.mountPoint,
+  ];
+
+  /// A dry run of the main copy limited to [mountPoint]'s subtree: the same
+  /// excludes (fixed, [sourceExcludes], kept data mounts like stage 5), minus
+  /// what other new mounts below it receive, then only the subtree. Mount
+  /// paths are plan-canonical (no rsync wildcard characters).
+  static List<String> manualV2MountInventoryArguments(
+    List<String> sourceExcludes,
+    ManualV2MountLayout layout,
+    String mountPoint,
+  ) {
+    final parts = mountPoint.substring(1).split('/');
+    return FileCopyStage.mainCopyArguments([
+      ...sourceExcludes,
+      for (final kept in ManualV2Target.keptDataMountPoints(layout)) ...[
+        '--exclude=$kept/*',
+        '--exclude=$kept',
+      ],
+      for (final other in manualV2CopiedMountPoints(layout))
+        if (other.startsWith('$mountPoint/')) '--exclude=$other/*',
+      for (var i = 1; i <= parts.length; i++)
+        '--include=/${parts.take(i).join('/')}/',
+      '--include=$mountPoint/**',
+      '--exclude=*',
+    ], dryRun: true);
+  }
+
+  /// Kernel file-system types a v2 layout mounts at install or boot, apart
+  /// from Btrfs (checked for every mode above), sorted.
+  static List<String> _manualV2KernelTypes(StageContext ctx) {
+    final plan = ctx.approvedManualV2Plan?.plan;
+    if (plan == null) return const [];
+    return {
+      for (final p in plan.partitions)
+        if (p.mountPoint != null && p.mountPoint != 'swap')
+          p.fileSystem == 'ntfs' ? 'ntfs3' : p.fileSystem,
+    }.where((t) => t != 'btrfs').toList()..sort();
   }
 
   Future<CommandResult> _read(

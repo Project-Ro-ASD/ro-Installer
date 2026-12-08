@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../../models/free_space_installation_plan.dart';
 import '../../models/manual_installation_plan.dart';
+import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_selection.dart';
+import '../../models/gpt_disk_snapshot.dart';
 import '../../state/installer_state.dart';
 import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
@@ -140,8 +143,12 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
             style: TextStyle(
               fontSize: 13.5,
               height: 1.35,
+              // A manual plan's deletes, formats and shrinks read red.
               color: line.tone == SummaryTone.info
                   ? RoColors.muted
+                  : line.tone == SummaryTone.erase &&
+                        _view.planRef is ManualV2Selection
+                  ? RoColors.danger
                   : RoColors.text,
             ),
           ),
@@ -162,7 +169,9 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
           enabled: enabled,
           label: _ltr(
             _state.t(
-              _view.method == 'manual'
+              _view.planRef is ManualV2Selection
+                  ? 'm2_erase_check'
+                  : _view.method == 'manual'
                   ? 'summary_erase_check_manual'
                   : 'summary_erase_check',
             ),
@@ -323,6 +332,80 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
           bytes: bytes,
           caption: ro,
           legend: [(color: RoColors.accent, name: ro, bytes: bytes)],
+        );
+      case 'manual' when view.planRef is ManualV2Selection:
+        final plan = (view.planRef! as ManualV2Selection).plan;
+        final snapshot = plan.snapshot;
+        final sector = snapshot.logicalSectorBytes;
+        int size(int a, int b) => (b - a + 1) * sector;
+        var erased = 0;
+        // What Ro-ASD occupies: new and formatted partitions, each sector once
+        // (a deleted partition and the new one in its place do not add up).
+        final roRanges = <(int, int)>[];
+        final marks = <LayoutMark>[];
+        if (snapshot is! GptDiskSnapshot || plan.newTable) {
+          erased = snapshot.device.size;
+        } else {
+          for (final p in plan.removed) {
+            erased += size(p.startSector, p.endSector);
+            marks.add(
+              LayoutMark(
+                startSector: p.startSector,
+                endSector: p.endSector,
+                color: RoColors.danger,
+                emphasized: true,
+                hatched: true,
+              ),
+            );
+          }
+        }
+        if (!plan.newTable || snapshot is GptDiskSnapshot) {
+          for (final p in plan.partitions) {
+            final bytes = size(p.startSector, p.endSector);
+            if (p.operation == ManualV2Kind.create) {
+              roRanges.add((p.startSector, p.endSector));
+              marks.add(
+                LayoutMark(
+                  startSector: p.startSector,
+                  endSector: p.endSector,
+                  color: RoColors.accent,
+                  emphasized: true,
+                ),
+              );
+            } else if (p.operation == ManualV2Kind.format) {
+              erased += bytes;
+              roRanges.add((p.startSector, p.endSector));
+              marks.add(
+                LayoutMark(
+                  startSector: p.startSector,
+                  endSector: p.endSector,
+                  color: RoColors.danger,
+                  emphasized: true,
+                  hatched: true,
+                ),
+              );
+            }
+          }
+        }
+        roRanges.sort((a, b) => a.$1.compareTo(b.$1));
+        var occupied = 0, reached = -1;
+        for (final (a, b) in roRanges) {
+          final from = a > reached ? a : reached + 1;
+          if (b >= from) occupied += (b - from + 1) * sector;
+          if (b > reached) reached = b;
+        }
+        return (
+          painted: snapshot is GptDiskSnapshot && !plan.newTable
+              ? paintLayout(DiskLayout.fromSnapshot(snapshot), marks)
+              : null,
+          bytes: occupied,
+          caption: ro,
+          legend: [
+            if (erased > 0)
+              (color: RoColors.danger, name: erase, bytes: erased),
+            if (occupied > 0)
+              (color: RoColors.accent, name: ro, bytes: occupied),
+          ],
         );
       case 'manual':
         final plan = view.planRef! as ManualInstallationPlan;

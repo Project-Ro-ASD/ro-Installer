@@ -1,6 +1,7 @@
 import 'free_space_readiness.dart';
 import 'full_disk_readiness.dart';
 import 'manual_partitioning.dart';
+import 'manual_v2_execution.dart';
 import 'dart:convert';
 
 import '../../models/storage_plan.dart';
@@ -39,6 +40,7 @@ class PartitioningStage {
     }
     final selectedDisk = ctx.state['selectedDisk'] as String;
     final partitionMethod = ctx.state['partitionMethod'] as String;
+    if (ctx.approvedManualV2Plan != null) return partitionApprovedManualV2(ctx);
     if (ctx.usesManualLayout) return partitionApprovedManual(ctx);
 
     ctx.log('════════════════════════════════════════════');

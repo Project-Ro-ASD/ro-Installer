@@ -1,5 +1,6 @@
 import '../../models/standard_storage_layout.dart';
 import 'leftover_cleanup.dart';
+import 'manual_v2_mounting.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -26,6 +27,8 @@ class MountingStage {
     if (!ctx.approvedStateMatches) {
       return StageResult.fail('Onaylanan hedef yerleşimi değişti.');
     }
+    // A v2 layout mounts its own allowlist, generated from the plan.
+    if (ctx.approvedManualV2Plan != null) return mountApprovedManualV2(ctx);
     final selectedDisk = ctx.state['selectedDisk'] as String;
     final partitionMethod = ctx.state['partitionMethod'] as String;
     final String rootFs = ctx.state['fileSystem'] ?? 'btrfs';

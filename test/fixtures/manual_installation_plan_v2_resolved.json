@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 2,
+  "mode": "manual",
+  "device": {
+    "path": "/dev/vda",
+    "majorMinor": "252:0",
+    "size": 274877906944,
+    "diskSequence": 11
+  },
+  "tableFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "logicalSectorBytes": 512,
+  "newTable": false,
+  "firstUsableSector": 2048,
+  "lastUsableSector": 536870878,
+  "partitions": [
+    {
+      "operation": "keep",
+      "number": 1,
+      "startSector": 2048,
+      "endSector": 1050623,
+      "typeGuid": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+      "attributesHex": "0000000000000000",
+      "partitionGuid": "22222222-2222-2222-2222-222222222222",
+      "fileSystem": "vfat",
+      "mountPoint": "/boot/efi",
+      "mountOptions": []
+    },
+    {
+      "operation": "resize",
+      "number": 3,
+      "startSector": 1083392,
+      "endSector": 210798591,
+      "oldEndSector": 335544319,
+      "typeGuid": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+      "attributesHex": "0000000000000000",
+      "partitionGuid": "44444444-4444-4444-4444-444444444444",
+      "fileSystem": "ntfs",
+      "mountPoint": null,
+      "mountOptions": []
+    },
+    {
+      "operation": "create",
+      "number": 5,
+      "startSector": 210798592,
+      "endSector": 212895743,
+      "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+      "attributesHex": "0000000000000000",
+      "fileSystem": "ext4",
+      "mountPoint": "/boot",
+      "mountOptions": [],
+      "label": "boot",
+      "gptName": null,
+      "flags": [],
+      "reservedPercent": 5
+    },
+    {
+      "operation": "create",
+      "number": 6,
+      "startSector": 212895744,
+      "endSector": 296781823,
+      "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+      "attributesHex": "0000000000000000",
+      "fileSystem": "btrfs",
+      "mountPoint": "/",
+      "mountOptions": [
+        "compress=zstd:1",
+        "noatime"
+      ],
+      "label": "RoASD",
+      "gptName": "Ro ASD root",
+      "flags": [],
+      "reservedPercent": null
+    },
+    {
+      "operation": "create",
+      "number": 7,
+      "startSector": 337641472,
+      "endSector": 505413631,
+      "typeGuid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+      "attributesHex": "0000000000000000",
+      "fileSystem": "xfs",
+      "mountPoint": "/home",
+      "mountOptions": [
+        "nodev",
+        "nosuid"
+      ],
+      "label": "home",
+      "gptName": null,
+      "flags": [],
+      "reservedPercent": null
+    },
+    {
+      "operation": "create",
+      "number": 8,
+      "startSector": 505413632,
+      "endSector": 522190847,
+      "typeGuid": "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+      "attributesHex": "0000000000000000",
+      "fileSystem": "swap",
+      "mountPoint": "swap",
+      "mountOptions": [],
+      "label": "swap",
+      "gptName": null,
+      "flags": [],
+      "reservedPercent": null
+    }
+  ],
+  "removed": []
+}

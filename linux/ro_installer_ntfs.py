@@ -636,6 +636,82 @@ def shrink(device, target_bytes, expected_fingerprint):
         os.close(fd)
 
 
+def validate_grow_test(raw, old_bytes, size, cluster, sector):
+    """The read-only `--no-action --size <partition>` run of a full-size volume of `old_bytes` on a
+    partition grown to `size`: the exact geometry and the success line."""
+    if len(raw) > 65536 or b'\0' in raw:
+        raise ValueError('Invalid NTFS grow test output')
+    text = raw.decode('utf-8', errors='strict')
+    def field(pattern):
+        values = re.findall(pattern, text, re.M)
+        if len(values) != 1: raise ValueError('Ambiguous NTFS grow test')
+        return int(values[0])
+    if (field(r'^Current device size\s*: ([0-9]+) bytes \([0-9]+ MB\)$') != size
+            or field(r'^Current volume size\s*: ([0-9]+) bytes \([0-9]+ MB\)$') != old_bytes
+            or field(r'^Cluster size\s*: ([0-9]+) bytes$') != cluster
+            or field(r'^New volume size\s*: ([0-9]+) bytes \([0-9]+ MB\)$') != ((size - sector) // cluster) * cluster + sector
+            or len(re.findall(r'^The read-only test run ended successfully\.$', text, re.M)) != 1):
+        raise ValueError('NTFS grow test does not match preparation')
+
+
+def grown_boot_sector(fd, old_bytes, size, sector, original_boot):
+    """Read only: after the grow only the total sector count changed (MFT and mirror stay) and the
+    backup boot sector ends the grown partition."""
+    units = original_boot[13]; cluster = units * sector
+    current = os.pread(fd, sector, 0)
+    if len(current) != sector or current[:40] + current[48:] != original_boot[:40] + original_boot[48:]:
+        raise ValueError('Protected NTFS boot fields changed')
+    total = struct.unpack_from('<Q', current, 40)[0]
+    if total != (size - sector) // cluster * units or os.pread(fd, sector, size - sector) != current:
+        raise ValueError('Grown NTFS extent or backup mismatch')
+    return current
+
+
+def grow_fd(fd, size, sector, old_bytes, *, log_fd=2):
+    """Testable core of grow(): the volume must exactly fill the old extent (`old_bytes`, as admitted),
+    be clean and not hibernated; a bounded read-only trial; the never-killed ntfsresize; the post-check."""
+    if not valid_target(size) or not valid_target(old_bytes) or not old_bytes < size:
+        raise ValueError('Invalid NTFS grow extent')
+    try:
+        boot, cluster = boot_sector(fd, old_bytes, sector)
+        _signature(fd)
+        native = NativeNtfs(); metadata = native.metadata(fd)
+        if boot_sector(fd, old_bytes, sector) != (boot, cluster) or native.metadata(fd) != metadata:
+            raise ValueError('NTFS changed during inspection')
+    except NtfsRefusal:
+        raise
+    except (ValueError, OSError, UnicodeError, TypeError, KeyError, struct.error):
+        raise NtfsRefusal('unreadable') from None
+    volume = ((size - sector) // cluster) * cluster + sector
+    try:
+        validate_grow_test(run_tool('trial', fd, target_bytes=size), old_bytes, size, cluster, sector)
+        if boot_sector(fd, old_bytes, sector) != (boot, cluster):
+            raise ValueError('NTFS boot sector changed before resize')
+    except (ValueError, OSError, UnicodeError):
+        raise NtfsRefusal('trial_failed') from None
+    if run_resize(fd, size, log_fd=log_fd) != 0:
+        raise NtfsRefusal('resize_failed')
+    try:
+        grown_boot_sector(fd, old_bytes, size, sector, boot)
+        NativeNtfs().resized_metadata(fd)
+    except Exception:
+        raise NtfsRefusal('resize_failed') from None
+    return {'resized': True, 'volumeBytes': volume}
+
+
+def grow(device, old_bytes):
+    """Grow the NTFS volume on one block device (its partition already grown from old_bytes) to fill it."""
+    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISBLK(os.fstat(fd).st_mode):
+            raise ValueError('Block device required')
+        size = struct.unpack('=Q', fcntl.ioctl(fd, BLKGETSIZE64, bytes(8)))[0]
+        sector = struct.unpack('=I', fcntl.ioctl(fd, BLKSSZGET, bytes(4)))[0]
+        return grow_fd(fd, size, sector, old_bytes)
+    finally:
+        os.close(fd)
+
+
 def _byte_count(value):
     if type(value) is not int or value < 0:
         raise ValueError('Invalid byte count')
@@ -681,6 +757,14 @@ def main():
             armed = True
             def action():
                 return shrink_facts(fd, size, sector)
+        elif len(args) == 3 and args[0] == '--grow':
+            device, old_bytes = args[1:]
+            if (not re.fullmatch('/dev/[A-Za-z0-9_./:-]{1,250}', device) or '..' in device
+                    or not re.fullmatch('[1-9][0-9]{0,15}', old_bytes)):
+                return 2
+            restrict_limit(resource.RLIMIT_CORE, 0)  # no alarm or caps: inherited by the write
+            def action():
+                return grow(device, int(old_bytes))
         elif len(args) == 4 and args[0] == '--shrink':
             device, target, fingerprint = args[1:]
             if (not re.fullmatch('/dev/[A-Za-z0-9_./:-]{1,250}', device) or '..' in device

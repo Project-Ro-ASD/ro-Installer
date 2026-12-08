@@ -17,6 +17,9 @@ final class RehberAnswer {
 }
 
 const double _actionBarHeight = 72;
+
+/// The default height of [RehberScaffold.pinned].
+const double rehberPinnedBarHeight = 92;
 const double _underRingHeight = 96;
 
 /// Below this height of the left region the Rehber pieces switch to the
@@ -82,6 +85,10 @@ class RehberScaffold extends StatelessWidget {
     this.backKey = const ValueKey('rehber-back'),
     this.primaryDanger = false,
     this.backAutofocus = false,
+    this.pinned,
+    this.afterPinned,
+    this.pinnedHeight = rehberPinnedBarHeight,
+    this.status,
   });
 
   final List<RehberAnswer> answers;
@@ -115,6 +122,18 @@ class RehberScaffold extends StatelessWidget {
   /// question's safe default).
   final bool backAutofocus;
 
+  /// A bar that stays at the top of the left region while the rest scrolls
+  /// (a toolbar): the scrolling part is [body], then [pinned] (fixed height
+  /// [pinnedHeight]), then [afterPinned]. Without it the left region is just
+  /// [body].
+  final Widget? pinned;
+  final Widget? afterPinned;
+  final double pinnedHeight;
+
+  /// What stops Devam, shown in the action bar between the back button and the
+  /// primary button, so it is in view whatever the left region is scrolled to.
+  final Widget? status;
+
   @override
   Widget build(BuildContext context) {
     final onPrimary = this.onPrimary;
@@ -122,14 +141,9 @@ class RehberScaffold extends StatelessWidget {
     final subtitle = this.subtitle;
     final canPrimary = onPrimary != null && !primaryBusy;
 
-    Widget leftOf(bool compact) => SingleChildScrollView(
-      padding: EdgeInsetsDirectional.fromSTEB(
-        40,
-        compact ? 10 : 24,
-        24,
-        compact ? 10 : 24,
-      ),
-      child: Column(
+    Widget leftOf(bool compact) {
+      final top = compact ? 10.0 : 24.0;
+      final head = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           for (var i = 0; i < answers.length; i++) ...[
@@ -170,8 +184,34 @@ class RehberScaffold extends StatelessWidget {
           SizedBox(height: compact ? 10 : 22),
           body,
         ],
-      ),
-    );
+      );
+      if (pinned == null) {
+        return SingleChildScrollView(
+          padding: EdgeInsetsDirectional.fromSTEB(40, top, 24, top),
+          child: head,
+        );
+      }
+      return CustomScrollView(
+        slivers: [
+          SliverPadding(
+            padding: EdgeInsetsDirectional.only(start: 40, end: 24, top: top),
+            sliver: SliverToBoxAdapter(child: head),
+          ),
+          SliverPersistentHeader(
+            pinned: true,
+            delegate: _PinnedBar(height: pinnedHeight, child: pinned!),
+          ),
+          SliverPadding(
+            padding: EdgeInsetsDirectional.only(
+              start: 40,
+              end: 24,
+              bottom: top,
+            ),
+            sliver: SliverToBoxAdapter(child: afterPinned),
+          ),
+        ],
+      );
+    }
 
     final right = LayoutBuilder(
       builder: (context, c) {
@@ -250,7 +290,18 @@ class RehberScaffold extends StatelessWidget {
                 ),
               ),
             ),
-            const Spacer(),
+            if (status == null)
+              const Spacer()
+            else
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: status,
+                  ),
+                ),
+              ),
             RoMorphButton(
               key: primaryKey,
               label: primaryLabel,
@@ -337,6 +388,40 @@ class RehberScaffold extends StatelessWidget {
       ),
     );
   }
+}
+
+class _PinnedBar extends SliverPersistentHeaderDelegate {
+  const _PinnedBar({required this.height, required this.child});
+  final double height;
+  final Widget child;
+
+  @override
+  double get minExtent => height;
+  @override
+  double get maxExtent => height;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) => Container(
+    height: height,
+    padding: const EdgeInsetsDirectional.fromSTEB(40, 6, 24, 6),
+    alignment: AlignmentDirectional.centerStart,
+    decoration: BoxDecoration(
+      color: RoColors.base,
+      border: Border(
+        bottom: BorderSide(
+          color: overlapsContent ? const Color(0xFF2A2935) : Colors.transparent,
+        ),
+      ),
+    ),
+    child: child,
+  );
+
+  @override
+  bool shouldRebuild(_PinnedBar old) => true;
 }
 
 class _AnswerRow extends StatefulWidget {

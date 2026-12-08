@@ -49,7 +49,7 @@ final class ApprovedManualPlan {
       throw const FormatException('Invalid manual ownership');
     }
     final intent = rawIntent;
-    final snapshot = GptDiskSnapshot.fromJson(value['snapshot']);
+    final snapshot = GptDiskSnapshot.fromV1Json(value['snapshot']);
     ReplaceInstallationPlan? replace;
     ShrinkInstallationPlan? shrink;
     String? shrinkDevice;

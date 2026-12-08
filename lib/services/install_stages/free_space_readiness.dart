@@ -11,7 +11,7 @@ Future<CreatedFreeSpaceLayout?> readCreatedFreeSpaceLayout(
   if (approved == null || !ctx.approvedStateMatches) return null;
   final value = await ctx.probeFreeSpaceMetadata(timeout: timeout);
   final layout = approved.verifyCreated(
-    GptDiskSnapshot.fromJson(value['snapshot']),
+    GptDiskSnapshot.fromV1Json(value['snapshot']),
     value['preservationFingerprint'] as String,
   );
   return ctx.approvedStateMatches ? layout : null;

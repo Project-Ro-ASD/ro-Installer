@@ -131,6 +131,11 @@ Secenekler:
   --require-clean-git   Release kosusunda kirli git agacini reddet.
   --allow-nodeps        rpmbuild dependency kapisini atla; release kaniti sayilmaz.
   -h, --help            Yardim metni.
+
+Ortam degiskenleri:
+  RO_INSTALLER_ENABLE_MANUAL_V2=1
+                        Yalnizca VM test build'i: elle bolumleme v2 kurulumunu acar
+                        (RO_MANUAL_V2 derleme tanimi). Varsayilan 0 = kapali.
 EOF
 }
 
@@ -139,6 +144,7 @@ APP_RELEASE=""
 SOURCE_MODE="${RO_INSTALLER_RPM_SOURCE_MODE:-worktree}"
 REQUIRE_CLEAN_GIT=0
 ALLOW_NODEPS=0
+ENABLE_MANUAL_V2="${RO_INSTALLER_ENABLE_MANUAL_V2:-0}"
 ORIGINAL_ARGS=("$@")
 
 while [[ $# -gt 0 ]]; do
@@ -180,6 +186,11 @@ discover_flutter || true
 need_cmd rpmbuild rsync tar gzip sha256sum awk sed grep find flutter clang clang++ cmake ninja pkg-config
 need_pkg_config_module gtk+-3.0 gtk3-devel
 log "Flutter: $(command -v flutter)"
+
+case "${ENABLE_MANUAL_V2}" in
+  0|1) ;;
+  *) die "RO_INSTALLER_ENABLE_MANUAL_V2 sadece 0 veya 1 olabilir. Verilen: ${ENABLE_MANUAL_V2}" ;;
+esac
 
 case "${SOURCE_MODE}" in
   worktree|git) ;;
@@ -416,6 +427,10 @@ RPMBUILD_ARGS=(
   --define
   "app_release ${APP_RELEASE}"
 )
+if [[ ${ENABLE_MANUAL_V2} -eq 1 ]]; then
+  log "[WARN] RO_INSTALLER_ENABLE_MANUAL_V2=1: elle bolumleme v2 kurulumu acik; yalnizca VM test build'i, release degil."
+  RPMBUILD_ARGS+=(--define "ro_manual_v2 1")
+fi
 if [[ ${ALLOW_NODEPS} -eq 1 ]]; then
   log "[WARN] --allow-nodeps kullaniliyor; bu RPM build release kaniti sayilmaz."
   RPMBUILD_ARGS=(-ba --nodeps "${RPMBUILD_TOPDIR}/SPECS/ro-installer.spec" "${RPMBUILD_ARGS[@]:2}")
@@ -447,6 +462,7 @@ printf '%s  %s\n' "${FINAL_RPM_SHA256}" "$(basename "${FINAL_RPM}")" > "${FINAL_
   printf 'source_mode=%s\n' "${SOURCE_MODE}"
   printf 'require_clean_git=%s\n' "${REQUIRE_CLEAN_GIT}"
   printf 'rpmbuild_nodeps=%s\n' "${ALLOW_NODEPS}"
+  printf 'manual_v2_install=%s\n' "${ENABLE_MANUAL_V2}"
   printf 'app_version=%s\n' "${APP_VERSION}"
   printf 'app_release=%s\n' "${APP_RELEASE}"
   printf 'spec_file=%s\n' "${SPEC_FILE}"
