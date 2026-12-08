@@ -312,10 +312,14 @@ class Rejections(unittest.TestCase):
         self.assertEqual(code(v), 'slots')
 
     def test_inventory_limit(self):
-        v = new_table(FIXTURE, standard_creates() + [create(50000 + n * 64, 64, 'none') for n in range(30)])
+        # Task 2 raised the final-entry cap from 32 to gpt.V2_MAX_PARTITIONS (64). The fixture
+        # keeps 2 untouched entries; 62 affected rows make 64 entries, one more is 'slots'.
+        self.assertEqual(gpt.V2_MAX_PARTITIONS, 64)
+        v = copy.deepcopy(FIXTURE)
+        v['operations'] += [create(255000 + n * 64, 64, 'none') for n in range(57)]
         self.assertEqual(code(v), 'slots')
         v['operations'].pop()
-        self.assertEqual(len(plan(v)['partitions']), 32)
+        self.assertEqual(len(plan(v)['partitions']) + 2, 64)
 
     def test_snapshot_errors_have_their_own_code(self):
         self.expect('snapshot', lambda v: v['snapshot'].update(schemaVersion=2))

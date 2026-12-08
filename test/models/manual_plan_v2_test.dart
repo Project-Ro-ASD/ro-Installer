@@ -2,8 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:test/test.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/services/helper_protocol.dart';
 
 Map<String, dynamic> _read(String name) =>
     jsonDecode(File('test/fixtures/$name').readAsStringSync())
@@ -584,7 +586,248 @@ Future<List<dynamic>> pythonResults(List<Map<String, dynamic>> cases) async {
   return jsonDecode(out) as List;
 }
 
+/// The fixture's snapshot as the v2 probe reports it (partitionTable, names).
+Map<String, dynamic> withNames(Map<String, dynamic> value) {
+  final v = copy(value);
+  final s = v['snapshot'] as Map<String, dynamic>;
+  s['schemaVersion'] = 2;
+  s['partitionTable'] = 'gpt';
+  const names = [
+    'EFI system partition',
+    'Microsoft reserved',
+    'Türkçe ğ 😀',
+    '',
+  ];
+  var i = 0;
+  for (final p in s['partitions'] as List) {
+    p['name'] = names[i++ % names.length];
+  }
+  return v;
+}
+
+/// The same disk without a usable GPT (blank or MBR): new table only.
+Map<String, dynamic> otherDisk(Map<String, dynamic> value) {
+  final v = copy(value);
+  final s = v['snapshot'] as Map<String, dynamic>;
+  v['snapshot'] = {
+    'schemaVersion': 2,
+    'partitionTable': 'other',
+    'device': s['device'],
+    'logicalSectorBytes': s['logicalSectorBytes'],
+    'tableFingerprint': 'c' * 64,
+    'partitions': <Object>[],
+  };
+  return v;
+}
+
+Map<String, dynamic> snap(Map<String, dynamic> v) =>
+    v['snapshot'] as Map<String, dynamic>;
+Map<String, dynamic> row0(Map<String, dynamic> v) =>
+    (snap(v)['partitions'] as List).first as Map<String, dynamic>;
+
+/// v2 snapshot shapes the helper rejects ('snapshot') or plans it refuses.
+final snapshotV2Cases = <(String, Map<String, dynamic> Function())>[
+  ('ok', () => withNames(fixtureV2())),
+  ('ok', () => withSector(withNames(fixtureV2()), 4096)),
+  ('ok', () => withNames(fixtureV2())..['newTable'] = false),
+  (
+    'ok',
+    () => otherDisk(fixtureV2())
+      ..['newTable'] = true
+      ..['operations'] = standardCreates(),
+  ),
+  (
+    'ok',
+    () => withNames(fixtureV2())
+      ..['newTable'] = true
+      ..['operations'] = standardCreates(),
+  ),
+  ('new_table_required', () => otherDisk(fixtureV2())),
+  ('ok', () => withNames(fixtureV2()).also((v) => row0(v)['name'] = 'x' * 36)),
+  ('ok', () => withNames(fixtureV2()).also((v) => row0(v)['name'] = '😀' * 18)),
+  (
+    'ok',
+    () => withNames(fixtureV2()).also((v) => row0(v)['name'] = 'a\u0000b'),
+  ),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => row0(v)['name'] = 'x' * 37),
+  ),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => row0(v)['name'] = '😀' * 18 + 'x'),
+  ),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => row0(v)['name'] = 'x\u0000'),
+  ),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => row0(v)['name'] = null),
+  ),
+  ('snapshot', () => withNames(fixtureV2()).also((v) => row0(v)['name'] = 7)),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => row0(v).remove('name')),
+  ),
+  ('snapshot', () => fixtureV2().also((v) => row0(v)['name'] = '')),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => snap(v).remove('partitionTable')),
+  ),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => snap(v)['partitionTable'] = 'mbr'),
+  ),
+  (
+    'snapshot',
+    () => withNames(fixtureV2()).also((v) => snap(v)['schemaVersion'] = 3),
+  ),
+  (
+    'snapshot',
+    () => withNames(
+      fixtureV2(),
+    ).also((v) => row0(v)['typeGuid'] = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'),
+  ),
+  (
+    'snapshot',
+    () => withNames(
+      fixtureV2(),
+    ).also((v) => snap(v)['diskGuid'] = '1111111A-1111-1111-1111-111111111111'),
+  ),
+  (
+    'snapshot',
+    () => otherDisk(fixtureV2()).also((v) => snap(v)['partitions'] = [{}]),
+  ),
+  (
+    'snapshot',
+    () => otherDisk(
+      fixtureV2(),
+    ).also((v) => snap(v)['tableFingerprint'] = 'C' * 64),
+  ),
+  (
+    'snapshot',
+    () => otherDisk(
+      fixtureV2(),
+    ).also((v) => snap(v)['logicalSectorBytes'] = 1024),
+  ),
+  (
+    'snapshot',
+    () => otherDisk(fixtureV2()).also((v) => snap(v)['schemaVersion'] = 1),
+  ),
+  ('snapshot', () => otherDisk(fixtureV2()).also((v) => snap(v)['extra'] = 1)),
+  // 64 entries are a v2 snapshot's cap (32 for v1).
+  ('slots', () => manyEntries(withNames(fixtureV2()), 64)),
+  ('snapshot', () => manyEntries(withNames(fixtureV2()), 65)),
+  ('snapshot', () => manyEntries(fixtureV2(), 33)),
+  ('ok', () => manyEntries(fixtureV2(), 32)),
+];
+
+/// The fixture's disk with `count` small extra entries behind its own (the
+/// plan then exceeds 64 final entries or not; the snapshot cap is the point).
+Map<String, dynamic> manyEntries(Map<String, dynamic> value, int count) {
+  final v = copy(value);
+  final rows = snap(v)['partitions'] as List;
+  final named = snap(v)['schemaVersion'] == 2;
+  for (var n = rows.length + 1; n <= count; n++) {
+    rows.add({
+      'number': n + 4,
+      'startSector': 340000000 + n * 4096,
+      'endSector': 340000000 + n * 4096 + 2047,
+      'typeGuid': '0fc63daf-8483-4772-8e79-3d69d8477de4',
+      'partitionGuid':
+          '00000000-0000-0000-0000-${(n + 4096).toRadixString(16).padLeft(12, '0')}',
+      'attributesHex': '0000000000000000',
+      if (named) 'name': 'p$n',
+    });
+  }
+  // Creates fill the rest of the disk: 64 final entries is 'slots' only above it.
+  v['operations'] = [
+    ...(v['operations'] as List).where((o) => o['kind'] != 'create'),
+    ...(v['operations'] as List).where((o) => o['kind'] == 'create').take(2),
+  ];
+  return v;
+}
+
+extension<T> on T {
+  T also(void Function(T) f) {
+    f(this);
+    return this;
+  }
+}
+
 void main() {
+  test('v2 snapshots: names, the other form and the 64-entry cap', () async {
+    final v2 = withNames(fixtureV2());
+    final s = DiskTableSnapshot.fromJson(snap(v2)) as GptDiskSnapshot;
+    expect(s.schemaVersion, 2);
+    expect(s.json, snap(v2));
+    expect(s.partitions.map((p) => p.name), [
+      'EFI system partition',
+      'Microsoft reserved',
+      'Türkçe ğ 😀',
+      '',
+    ]);
+    final v1 = GptDiskSnapshot.fromJson(snap(fixtureV2()));
+    expect(v1.schemaVersion, 1);
+    expect(v1.json, snap(fixtureV2()));
+    expect(v1.partitions.every((p) => p.name == null), isTrue);
+    final other = DiskTableSnapshot.fromJson(snap(otherDisk(fixtureV2())));
+    expect(other, isA<OtherDiskSnapshot>());
+    expect(other.json, snap(otherDisk(fixtureV2())));
+    expect(other.partitions, isEmpty);
+    final plan = ManualPlanV2.fromJson(
+      otherDisk(fixtureV2())
+        ..['newTable'] = true
+        ..['operations'] = standardCreates(),
+    );
+    expect(plan.removed, isEmpty);
+    expect(plan.firstUsableSector, 34);
+    // The removed rows keep their names (the proof spec digests them).
+    final wiped = ManualPlanV2.fromJson(
+      withNames(fixtureV2())
+        ..['newTable'] = true
+        ..['operations'] = standardCreates(),
+    );
+    expect(wiped.intentJson['removed'], snap(v2)['partitions']);
+    for (final (expected, build) in snapshotV2Cases) {
+      expect(codeOf(build()) ?? 'ok', expected);
+    }
+  });
+
+  test('Python and Dart agree on v2 snapshots and the v2 caps', () async {
+    final cases = [for (final (_, build) in snapshotV2Cases) build()];
+    for (final mutate in acceptances) {
+      cases.add(withNames(fixtureV2()).also(mutate));
+    }
+    final expected = cases.map(dartResult).toList();
+    final actual = await pythonResults(cases);
+    for (var i = 0; i < cases.length; i++) {
+      expect(actual[i], expected[i], reason: jsonEncode(cases[i]));
+    }
+    final process = await Process.run('python3', [
+      '-I',
+      '-B',
+      'test/scripts/manual_plan_v2_parity.py',
+      '--caps',
+    ]);
+    expect(process.exitCode, 0, reason: '${process.stderr}');
+    expect(jsonDecode(process.stdout as String), {
+      'V2_MAX_BACKEND_BYTES': ManualPlanV2Rules.maxBackendBytes,
+      'V2_MAX_MESSAGE_BYTES': ManualPlanV2Rules.maxMessageBytes,
+      'V2_MAX_MIB': ManualPlanV2Rules.maxMib,
+      'V2_MAX_OPERATIONS': ManualPlanV2Rules.maxOperations,
+      'V2_MAX_OWNED_JSON': ManualPlanV2Rules.maxOwnedJson,
+      'V2_MAX_OWNED_SLOTS': ManualPlanV2Rules.maxOwnedSlots,
+      'V2_MAX_PARTITIONS': ManualPlanV2Rules.maxPartitions,
+      'V2_MAX_PLAN_JSON': ManualPlanV2Rules.maxPlanJson,
+      'V2_MAX_PROOF_JSON': ManualPlanV2Rules.maxProofJson,
+      'V2_MAX_REQUEST_JSON': ManualPlanV2Rules.maxRequestJson,
+      'V2_MAX_SNAPSHOT_JSON': ManualPlanV2Rules.maxSnapshotJson,
+    });
+    expect(helperV2ManualLineLimit, ManualPlanV2Rules.maxMessageBytes);
+  });
+
   test('the fixture resolves to the hand-computed plan', () {
     final plan = ManualPlanV2.fromJson(fixtureV2());
     expect(plan.intentJson, resolvedV2());

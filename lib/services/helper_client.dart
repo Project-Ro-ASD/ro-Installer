@@ -170,6 +170,38 @@ class HelperClient {
     }
   }
 
+  /// The manual v2 probe: a GPT snapshot with names, or for a disk without a
+  /// usable GPT the 'other' form (a new table only). Up to 64 entries.
+  Future<DiskTableSnapshot> probeManualV2(String disk) async {
+    if (protocolVersion != 2 || !DeviceIdentity.pathPattern.hasMatch(disk)) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call({
+      'protocolVersion': 2,
+      'operation': 'probe-manual-v2',
+      'disk': disk,
+    }, lineLimit: helperV2ManualLineLimit);
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'snapshot',
+      })) {
+        throw const FormatException();
+      }
+      final snapshot = DiskTableSnapshot.fromJson(result['snapshot']);
+      if (snapshot.device.path != disk ||
+          snapshot is GptDiskSnapshot && snapshot.schemaVersion != 2) {
+        throw const FormatException();
+      }
+      return snapshot;
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
   Future<GptDiskSnapshot> probeFreeSpace(String disk) async {
     if (protocolVersion != 2 || !DeviceIdentity.pathPattern.hasMatch(disk)) {
       throw const HelperException('INVALID_REQUEST');
@@ -702,6 +734,7 @@ class HelperClient {
     void Function(CopyProgress)? onCopyProgress,
     void Function(FailureDetail)? onFailureDetail,
     Duration? readLimit,
+    int lineLimit = helperLineLimit,
   }) async {
     if (protocolVersion != 1 && protocolVersion != 2) {
       throw const HelperException('INVALID_REQUEST');
@@ -776,7 +809,7 @@ class HelperClient {
         if (failure != null) continue;
         for (final byte in chunk) {
           if (byte != 10) {
-            if (pending.length >= helperLineLimit) {
+            if (pending.length >= lineLimit) {
               failure = 'OUTPUT_LIMIT';
               break;
             }
@@ -784,7 +817,10 @@ class HelperClient {
             continue;
           }
           try {
-            final message = decodeProtocolObject(utf8.decode(pending));
+            final message = decodeProtocolObject(
+              utf8.decode(pending),
+              limit: lineLimit,
+            );
             pending.clear();
             messages++;
             if (messages > 16384 ||

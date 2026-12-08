@@ -22,7 +22,19 @@ abstract final class ManualPlanV2Rules {
   static const mib = 1024 * 1024;
   static const maxMib = maximumSnapshotBytes ~/ mib;
   static const maxOperations = 64;
-  static const maxPartitions = 32;
+
+  /// Final entries of a plan and entries of a v2 snapshot (Task 2 raised it
+  /// from 32). The size caps below are the helper's V2_MAX_* constants
+  /// (linux/ro_installer_gpt.py); the parity test reads them from Python.
+  static const maxPartitions = maximumSnapshotEntriesV2;
+  static const maxSnapshotJson = 32768;
+  static const maxOwnedSlots = 128;
+  static const maxOwnedJson = 32768;
+  static const maxProofJson = 40960;
+  static const maxRequestJson = 65536;
+  static const maxPlanJson = 98304;
+  static const maxMessageBytes = 131072;
+  static const maxBackendBytes = 262144;
   static const keys = {
     'delete': {'kind', 'number'},
     'keep': {'kind', 'number', 'fileSystem', 'mountPoint', 'mountOptions'},
@@ -609,7 +621,7 @@ final class ManualPlanV2 {
     List<GptPartitionSnapshot> removed,
   ) : partitions = List.unmodifiable(partitions),
       removed = List.unmodifiable(removed);
-  final GptDiskSnapshot snapshot;
+  final DiskTableSnapshot snapshot;
   final ManualPlanV2Request request;
 
   /// The usable range of the table the plan targets: the snapshot's, or for a
@@ -629,11 +641,15 @@ final class ManualPlanV2 {
     required Object? request,
   }) {
     final req = ManualPlanV2Request.fromJson(request);
-    final GptDiskSnapshot s;
+    final DiskTableSnapshot s;
     try {
-      s = GptDiskSnapshot.fromJson(snapshot);
+      s = DiskTableSnapshot.fromJson(snapshot);
     } on FormatException {
       throw const ManualPlanV2Error('snapshot');
+    }
+    // A disk without a usable GPT has nothing to keep: only a new table.
+    if (s is! GptDiskSnapshot && !req.newTable) {
+      throw const ManualPlanV2Error('new_table_required');
     }
     final sector = s.logicalSectorBytes;
     final spm = _R.mib ~/ sector;
@@ -644,9 +660,10 @@ final class ManualPlanV2 {
       last = s.device.size ~/ sector - reserved - 2;
       entries = 128;
     } else {
-      first = s.firstUsableSector;
-      last = s.lastUsableSector;
-      entries = s.entryCount;
+      final gpt = s as GptDiskSnapshot;
+      first = gpt.firstUsableSector;
+      last = gpt.lastUsableSector;
+      entries = gpt.entryCount;
     }
     final byNumber = {for (final p in s.partitions) p.number: p};
 
@@ -826,6 +843,6 @@ final class ManualPlanV2 {
   };
 
   Map<String, dynamic> get json => {...request.json, 'snapshot': snapshot.json};
-  bool matchesSnapshot(GptDiskSnapshot current) =>
+  bool matchesSnapshot(DiskTableSnapshot current) =>
       samePlanValue(snapshot.json, current.json);
 }

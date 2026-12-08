@@ -34,6 +34,24 @@ ROLE_MINIMUMS = {'esp': ESP_BYTES, 'boot': BOOT_BYTES, 'root': MIN_ROOT_BYTES}
 HEADER = struct.Struct('<8sIIIIQQQQ16sQIII')
 SNAPSHOT_KEYS = {'schemaVersion','device','logicalSectorBytes','firstUsableSector','lastUsableSector',
                  'entryCount','entryBytes','primaryEntriesLba','backupEntriesLba','diskGuid','tableFingerprint','partitions'}
+ROW_KEYS = {'number','startSector','endSector','typeGuid','partitionGuid','attributesHex'}
+# v2 snapshots (manual v2 only; v1 replace/shrink/free-space keep the caps above). schemaVersion 2 adds
+# partitionTable ('gpt': v1 keys plus each row's lossless GPT name; 'other': no usable GPT, see read_disk).
+# Caps are finite and >= the worst case of every bounded field (test/scripts/gpt_proof_v2_test.py proves
+# each one); lib/models/manual_plan_v2.dart (ManualPlanV2Rules) holds the same numbers.
+V2_MAX_PARTITIONS = 64        # entries of a v2 snapshot and final entries of a v2 plan
+V2_MAX_SNAPSHOT_JSON = 32768  # one v2 snapshot (worst case ~28.9 KB: 64 rows, 36-unit names all \u-escaped)
+V2_NAME_UNITS = 36            # a GPT name is 72 bytes of UTF-16LE
+V2_OTHER_KEYS = {'schemaVersion','partitionTable','device','logicalSectorBytes','tableFingerprint','partitions'}
+V2_RAW_SPAN = 1048576         # 'other' disks: the first and last MiB are fingerprinted
+V2_MAX_OWNED_SLOTS = 128      # owned slots of one proof spec (64 removed + 64 created numbers at most)
+V2_MAX_OWNED_JSON = 32768     # one proof spec (worst case ~23.8 KB), passed to the worker in argv
+V2_MAX_PROOF_JSON = 40960     # one worker proof answer: v2 snapshot + fingerprint + 128 slot states
+V2_MAX_REQUEST_JSON = 65536   # one UI request carrying a v2 manual request (canonical worst case ~42.2 KB)
+V2_MAX_PLAN_JSON = 98304      # one resolved v2 plan (worst case ~84.2 KB: 64 rows + 64 removed)
+V2_MAX_MESSAGE_BYTES = 131072 # one helper<->UI frame of a v2 manual operation (a snapshot or plan plus envelope)
+V2_MAX_BACKEND_BYTES = 262144 # one helper->backend payload of a v2 install (plan, snapshot, spec, GUIDs, systems)
+V2_MASKS = {'entry': None, 'end': ((40, 48),), 'type': ((0, 16), (48, 56)), 'type_name': ((0, 16), (48, 128))}
 
 
 def integer(value, low, high):
@@ -59,8 +77,32 @@ def guid(value):
     return value
 
 
+def gpt_name(value):
+    """A v2 row's GPT name: the entry's 36 UTF-16 code units without trailing U+0000, so the
+    name bytes are recovered exactly (lone surrogates and inner NULs included)."""
+    if not isinstance(value,str) or value.endswith('\x00'):raise ValueError('Invalid GPT name')
+    try:units=len(value.encode('utf-16-le','surrogatepass'))//2
+    except UnicodeError:raise ValueError('Invalid GPT name') from None
+    if units>V2_NAME_UNITS:raise ValueError('Invalid GPT name')
+    return value
+
+
+def _normalize_other(value, expected):
+    if set(value)!=V2_OTHER_KEYS or value['partitionTable']!='other':raise ValueError('Invalid disk snapshot')
+    device=identity(value['device'])
+    if expected is not None and device != identity(expected):raise ValueError('Device changed')
+    sector=integer(value['logicalSectorBytes'],512,4096)
+    if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
+    if not isinstance(value['tableFingerprint'],str) or not re.fullmatch('[0-9a-f]{64}',value['tableFingerprint']):raise ValueError('Invalid disk fingerprint')
+    if not isinstance(value['partitions'],list) or value['partitions']:raise ValueError('Invalid disk snapshot')
+    return dict(value,device=device,partitions=[])
+
+
 def normalize_snapshot(value, expected=None):
-    if not isinstance(value,dict) or set(value) != SNAPSHOT_KEYS or type(value['schemaVersion']) is not int or value['schemaVersion'] != 1:
+    if not isinstance(value,dict) or type(value.get('schemaVersion')) is not int:raise ValueError('Invalid GPT snapshot')
+    version=value['schemaVersion']
+    if version==2 and value.get('partitionTable')=='other':return _normalize_other(value,expected)
+    if not (version==1 and set(value)==SNAPSHOT_KEYS or version==2 and set(value)==SNAPSHOT_KEYS|{'partitionTable'} and value['partitionTable']=='gpt'):
         raise ValueError('Invalid GPT snapshot')
     device=identity(value['device'])
     if expected is not None and device != identity(expected):
@@ -78,27 +120,28 @@ def normalize_snapshot(value, expected=None):
     if primary+reserved>first or backup+reserved>total-1:raise ValueError('GPT metadata overlap')
     disk_guid=guid(value['diskGuid']);fingerprint=value['tableFingerprint']
     if not isinstance(fingerprint,str) or not re.fullmatch('[0-9a-f]{64}',fingerprint):raise ValueError('Invalid GPT fingerprint')
-    rows=value['partitions']
-    if not isinstance(rows,list) or len(rows)>min(count,MAX_PARTITIONS):raise ValueError('GPT inventory exceeds probe limit')
+    rows=value['partitions'];keys=ROW_KEYS|{'name'} if version==2 else ROW_KEYS
+    if not isinstance(rows,list) or len(rows)>min(count,MAX_PARTITIONS if version==1 else V2_MAX_PARTITIONS):raise ValueError('GPT inventory exceeds probe limit')
     numbers=set();guids={disk_guid};parts=[]
     for row in rows:
-        if not isinstance(row,dict) or set(row) != {'number','startSector','endSector','typeGuid','partitionGuid','attributesHex'}:raise ValueError('Invalid GPT entry')
+        if not isinstance(row,dict) or set(row) != keys:raise ValueError('Invalid GPT entry')
         number=integer(row['number'],1,count);start=integer(row['startSector'],first,last);integer(row['endSector'],start,last)
         part_guid=guid(row['partitionGuid']);guid(row['typeGuid'])
         if number in numbers or part_guid in guids:raise ValueError('Duplicate GPT identity')
         if not isinstance(row['attributesHex'],str) or not re.fullmatch('[0-9a-f]{16}',row['attributesHex']):raise ValueError('Invalid GPT attributes')
+        if version==2:gpt_name(row['name'])
         numbers.add(number);guids.add(part_guid);parts.append(dict(row))
     parts.sort(key=lambda p:p['startSector'])
     if any(b['startSector']<=a['endSector'] for a,b in zip(parts,parts[1:])):raise ValueError('Overlapping GPT entries')
     result=dict(value,device=device,partitions=parts)
-    if len(json.dumps(result,separators=(',',':')).encode())>MAX_JSON:raise ValueError('GPT snapshot exceeds output limit')
+    if len(json.dumps(result,separators=(',',':')).encode())>(MAX_JSON if version==1 else V2_MAX_SNAPSHOT_JSON):raise ValueError('GPT snapshot exceeds output limit')
     return result
 
 
-def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
-    """`preserve_slots` entries are masked whole; the `shrunk` one of them
-    (shrink mode) only in its endSector, so its start, type, GUID,
-    attributes and name stay in the proof."""
+def _gpt_table(read, device, sector, names):
+    """Parse and verify the GPT (both copies, CRCs, protective MBR). Returns the normalized
+    snapshot (v2 with lossless names when `names`), the raw metadata (pmbr, primary header,
+    primary array, backup array, backup header) and (count, entry, p_lba, b_lba)."""
     device=identity(device)
     if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
     total=device['size']//sector
@@ -134,7 +177,7 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
     length=count*entry
     if (zlib.crc32(p_array[:length])!=primary[13] or zlib.crc32(b_array[:length])!=backup[13]
             or p_array[:length]!=b_array[:length]):raise ValueError('GPT entry CRC or copies disagree')
-    parts=[]
+    parts=[];limit=V2_MAX_PARTITIONS if names else MAX_PARTITIONS
     for n in range(count):
         row=p_array[n*entry:(n+1)*entry]
         if not any(row[:16]):continue
@@ -142,12 +185,24 @@ def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
         start,end,attrs=struct.unpack_from('<QQQ',row,32)
         parts.append({'number':n+1,'startSector':start,'endSector':end,'typeGuid':str(uuid.UUID(bytes_le=row[:16])),
                       'partitionGuid':str(uuid.UUID(bytes_le=row[16:32])),'attributesHex':f'{attrs:016x}'})
-        if len(parts)>MAX_PARTITIONS:raise ValueError('Too many occupied GPT entries')
+        if names:parts[-1]['name']=bytes(row[56:128]).decode('utf-16-le','surrogatepass').rstrip('\x00')
+        if len(parts)>limit:raise ValueError('Too many occupied GPT entries')
+    # Every metadata byte (names included) is in the fingerprint; v1 and v2 snapshots of one table share it.
     digest=hashlib.sha256(b'ro-gpt-snapshot-v1\0'+struct.pack('<QQQQ',device['size'],sector,p_lba,b_lba))
     for raw in (mbr,ph,p_array,b_array,bh):digest.update(struct.pack('<Q',len(raw)));digest.update(raw)
-    snapshot=normalize_snapshot({'schemaVersion':1,'device':device,'logicalSectorBytes':sector,'firstUsableSector':first,
+    snapshot={'schemaVersion':1,'device':device,'logicalSectorBytes':sector,'firstUsableSector':first,
         'lastUsableSector':last,'entryCount':count,'entryBytes':entry,'primaryEntriesLba':p_lba,'backupEntriesLba':b_lba,
-        'diskGuid':str(uuid.UUID(bytes_le=primary[9])),'tableFingerprint':digest.hexdigest(),'partitions':parts},device)
+        'diskGuid':str(uuid.UUID(bytes_le=primary[9])),'tableFingerprint':digest.hexdigest(),'partitions':parts}
+    if names:snapshot=dict(snapshot,schemaVersion=2,partitionTable='gpt')
+    return normalize_snapshot(snapshot,device),(mbr,ph,p_array,b_array,bh),(count,entry,p_lba,b_lba)
+
+
+def read_snapshot(read, device, sector, preserve_slots=None, *, shrunk=None):
+    """`preserve_slots` entries are masked whole; the `shrunk` one of them
+    (shrink mode) only in its endSector, so its start, type, GUID,
+    attributes and name stay in the proof."""
+    device=identity(device)
+    snapshot,(mbr,ph,p_array,b_array,bh),(count,entry,p_lba,b_lba)=_gpt_table(read,device,sector,False)
     if preserve_slots is None:
         if shrunk is not None:raise ValueError('Invalid preservation slots')
         return snapshot
@@ -899,6 +954,8 @@ def manual_plan_v2(snapshot, request):
         s = normalize_snapshot(snapshot)
     except (ValueError, TypeError, KeyError):
         raise ManualPlanError('snapshot') from None
+    if s.get('partitionTable') == 'other' and not req['newTable']:  # no GPT to keep: only a new table
+        raise ManualPlanError('new_table_required')
     sector = s['logicalSectorBytes']; spm = MIB // sector
     if req['newTable']:  # the fresh table sfdisk/sgdisk write: 128 entries of 128 bytes
         reserved = 16384 // sector
@@ -973,7 +1030,7 @@ def manual_plan_v2(snapshot, request):
                    + [(p['startSector'], p['endSector']) for p in untouched])
     if any(b[0] <= a[1] for a, b in zip(final, final[1:])):
         raise ManualPlanError('overlap')
-    if len(final) > MAX_PARTITIONS:
+    if len(final) > V2_MAX_PARTITIONS:
         raise ManualPlanError('slots')
     used = {r['number'] for r in rows} | {p['number'] for p in untouched}
     free = (n for n in range(1, entries + 1) if n not in used)
@@ -995,6 +1052,210 @@ def manual_plan_v2(snapshot, request):
             'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
 
 
+# ---- Manual v2 probe and preservation proof ----
+# A v2 plan owns slots: deleted, created, resized (endSector only) and formatted (type and
+# attributes, and the name when the plan sets one). Every byte of the table outside the owned
+# fields is in the preservation fingerprint, which a later probe must reproduce exactly; each owned
+# slot must be in its exact state before or after the plan (or, if masked whole, empty in between).
+# Entry states are compared as digests of the lossless v2 rows; an empty slot must be all zero.
+
+def entry_digest(row):
+    """Digest of one v2 row (number, extent, GUIDs, attributes and lossless name)."""
+    return hashlib.sha256(b'ro-gpt-entry-v2\0'+json.dumps(row,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def layout_digest(snapshot):
+    """Digest of a v2 GPT snapshot without its tableFingerprint: the whole decoded table."""
+    body={key:value for key,value in snapshot.items() if key!='tableFingerprint'}
+    return hashlib.sha256(b'ro-gpt-layout-v2\0'+json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def _hex64(value):
+    return isinstance(value,str) and re.fullmatch('[0-9a-f]{64}',value) is not None
+
+
+def normalize_owned(value):
+    """A proof spec (proof_spec_v2's output, carried in the approval and passed to the worker):
+    {"schemaVersion":2,"newTable":false,"slots":[{"number","mask","before","after"}, ...]} with slots
+    ascending by number, before/after an entry digest or null (empty entry), or
+    {"schemaVersion":2,"newTable":true,"before":<source tableFingerprint>,"after":<layout digest>}."""
+    if (not isinstance(value,dict) or type(value.get('schemaVersion')) is not int or value['schemaVersion']!=2
+            or type(value.get('newTable')) is not bool or len(json.dumps(value,separators=(',',':')).encode())>V2_MAX_OWNED_JSON):
+        raise ValueError('Invalid proof spec')
+    if value['newTable']:
+        if set(value)!={'schemaVersion','newTable','before','after'} or not _hex64(value['before']) or not _hex64(value['after']):
+            raise ValueError('Invalid proof spec')
+        return dict(value)
+    slots=value.get('slots')
+    if set(value)!={'schemaVersion','newTable','slots'} or not isinstance(slots,list) or len(slots)>V2_MAX_OWNED_SLOTS:
+        raise ValueError('Invalid proof spec')
+    last=0
+    for slot in slots:
+        if (not isinstance(slot,dict) or set(slot)!={'number','mask','before','after'} or type(slot['number']) is not int
+                or not last<slot['number']<=4096 or not isinstance(slot['mask'],str) or slot['mask'] not in V2_MASKS
+                or any(slot[k] is not None and not _hex64(slot[k]) for k in ('before','after')) or slot['before']==slot['after']
+                or slot['mask']!='entry' and (slot['before'] is None or slot['after'] is None)):
+            raise ValueError('Invalid proof spec')
+        last=slot['number']
+    return {'schemaVersion':2,'newTable':False,'slots':[dict(slot) for slot in slots]}
+
+
+def _owned_proof(snapshot, raws, geometry, spec):
+    count,entry,p_lba,b_lba=geometry;sector=snapshot['logicalSectorBytes'];size=snapshot['device']['size']
+    masked=[bytearray(raw) for raw in raws]
+    _canonical_pmbr(masked[0],sector,size)
+    for raw in (masked[1],masked[4]):raw[16:20]=bytes(4);raw[88:92]=bytes(4)  # header and array CRCs
+    rows={p['number']:p for p in snapshot['partitions']};states=[]
+    for slot in spec['slots']:
+        n=slot['number'];base=(n-1)*entry
+        if n>count:raise ValueError('Owned slot outside the GPT entry array')
+        if any(raws[2][base:base+entry]):
+            if n not in rows:raise ValueError('Owned GPT slot in an unexpected state')  # a zero type with leftover bytes
+            now=entry_digest(rows[n])
+        else:now=None
+        state=('after' if now==slot['after'] else 'before' if now==slot['before']
+               else 'empty' if now is None and slot['mask']=='entry' else None)
+        if state is None:raise ValueError('Owned GPT slot in an unexpected state')
+        states.append({'number':n,'state':state})
+        for raw in (masked[2],masked[3]):
+            for a,b in V2_MASKS[slot['mask']] or ((0,entry),):raw[base+a:base+b]=bytes(b-a)
+    domain=b'ro-gpt-owned-preservation-v2\0'+json.dumps(spec,sort_keys=True,separators=(',',':')).encode()+b'\0'
+    proof=hashlib.sha256(domain+struct.pack('<QQQQ',size,sector,p_lba,b_lba))
+    for raw in masked:proof.update(struct.pack('<Q',len(raw)));proof.update(raw)
+    return {'snapshot':snapshot,'preservationFingerprint':proof.hexdigest(),'slots':states}
+
+
+def _other_snapshot(read, device, sector, kernel):
+    """A disk without a usable GPT (blank, MBR, hybrid, damaged or beyond the probe's limits):
+    identity, sector size and a fingerprint of its first and last MiB and of the kernel's
+    partitions ({number: (start bytes, size bytes)}), so a new-table plan is bound to what was seen."""
+    device=identity(device)
+    if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
+    span=min(device['size'],V2_RAW_SPAN);digest=hashlib.sha256(b'ro-disk-raw-v1\0'+struct.pack('<QQQ',device['size'],sector,span))
+    for offset in (0,device['size']-span):
+        raw=read(offset,span)
+        if len(raw)!=span:raise ValueError('Short disk read')
+        digest.update(raw)
+    digest.update(json.dumps(sorted([n,*kernel[n]] for n in kernel),separators=(',',':')).encode())
+    return normalize_snapshot({'schemaVersion':2,'partitionTable':'other','device':device,'logicalSectorBytes':sector,
+                               'tableFingerprint':digest.hexdigest(),'partitions':[]},device)
+
+
+def read_disk(read, device, sector, owned=None, *, kernel=None):
+    """The v2 probe. Without `owned`: a v2 snapshot ('gpt' with names, or 'other'). With a proof
+    spec (normalize_owned): for owned slots {snapshot, preservationFingerprint, slots: [{number,
+    state}]} where state is 'before', 'after' or 'empty' (masked whole and empty in between); for a
+    new table {snapshot, state}: 'before' while the table fingerprint is the approved one, 'after'
+    once the table is exactly the planned one (layout_digest). Anything else raises."""
+    spec=None if owned is None else normalize_owned(owned)
+    try:table=_gpt_table(read,device,sector,True)
+    except ValueError:table=None
+    if table is None:
+        snapshot=_other_snapshot(read,device,sector,{} if kernel is None else kernel)
+        if spec is None:return snapshot
+        if not spec['newTable'] or snapshot['tableFingerprint']!=spec['before']:raise ValueError('Disk changed')
+        return {'snapshot':snapshot,'state':'before'}
+    snapshot,raws,geometry=table
+    if spec is None:return snapshot
+    if not spec['newTable']:return _owned_proof(snapshot,raws,geometry,spec)
+    if snapshot['tableFingerprint']==spec['before']:return {'snapshot':snapshot,'state':'before'}
+    if layout_digest(snapshot)==spec['after']:return {'snapshot':snapshot,'state':'after'}
+    raise ValueError('Disk changed')
+
+
+def verified_disk(read, device, sector, owned=None, *, kernel=None):
+    first=read_disk(read,device,sector,owned,kernel=kernel);second=read_disk(read,device,sector,owned,kernel=kernel)
+    if first!=second:raise ValueError('Disk changed during probe')
+    return second
+
+
+def normalize_allocation(value, plan, snapshot):
+    """Helper-allocated identities of a v2 plan: {"diskGuid": guid for a new table else null,
+    "partitions": {"<created number>": guid}}; all distinct and new to the snapshot."""
+    created=sorted(str(r['number']) for r in plan['partitions'] if r['operation']=='create')
+    if (not isinstance(value,dict) or set(value)!={'diskGuid','partitions'} or not isinstance(value['partitions'],dict)
+            or sorted(value['partitions'])!=created or (value['diskGuid'] is None)==plan['newTable']):
+        raise ValueError('Invalid allocation')
+    ids=[guid(g) for g in value['partitions'].values()]+([guid(value['diskGuid'])] if plan['newTable'] else [])
+    used={p['partitionGuid'] for p in snapshot['partitions']}|({snapshot['diskGuid']} if 'diskGuid' in snapshot else set())
+    if len(set(ids))!=len(ids) or used & set(ids):raise ValueError('Invalid allocation')
+    return {'diskGuid':value['diskGuid'],'partitions':dict(value['partitions'])}
+
+
+def new_table_layout(plan, allocation):
+    """The v2 snapshot (without tableFingerprint) a new-table plan must leave: 128 entries of 128
+    bytes at LBA 2 and their backup just past the usable range, the plan's usable range, the
+    helper's disk GUID and exactly the planned entries (empty name when the plan sets none)."""
+    sector=plan['logicalSectorBytes'];reserved=16384//sector
+    rows=[{'number':r['number'],'startSector':r['startSector'],'endSector':r['endSector'],'typeGuid':r['typeGuid'],
+           'partitionGuid':allocation['partitions'][str(r['number'])],'attributesHex':r['attributesHex'],'name':r['gptName'] or ''}
+          for r in plan['partitions']]
+    return {'schemaVersion':2,'partitionTable':'gpt','device':dict(plan['device']),'logicalSectorBytes':sector,
+            'firstUsableSector':plan['firstUsableSector'],'lastUsableSector':plan['lastUsableSector'],'entryCount':128,
+            'entryBytes':128,'primaryEntriesLba':2,'backupEntriesLba':plan['device']['size']//sector-reserved-1,
+            'diskGuid':allocation['diskGuid'],'partitions':sorted(rows,key=lambda r:r['startSector'])}
+
+
+def proof_spec_v2(snapshot, plan, allocation):
+    """The proof spec of `plan` (manual_plan_v2 of exactly this v2 snapshot; the caller rebuilt it)
+    with the helper's allocation. keep entries are not owned; a format that changes no entry byte
+    is not owned either (its mkfs is the executor's)."""
+    s=normalize_snapshot(snapshot)
+    if (s['schemaVersion']!=2 or not isinstance(plan,dict) or plan.get('schemaVersion')!=2 or plan.get('device')!=s['device']
+            or plan.get('tableFingerprint')!=s['tableFingerprint'] or plan.get('logicalSectorBytes')!=s['logicalSectorBytes']
+            or type(plan.get('newTable')) is not bool):
+        raise ValueError('Plan does not belong to this snapshot')
+    allocation=normalize_allocation(allocation,plan,s)
+    if plan['newTable']:
+        layout=new_table_layout(plan,allocation)
+        normalize_snapshot(dict(layout,tableFingerprint='0'*64),s['device'])
+        return {'schemaVersion':2,'newTable':True,'before':s['tableFingerprint'],'after':layout_digest(layout)}
+    if s['partitionTable']!='gpt':raise ValueError('Plan does not belong to this snapshot')
+    by={p['number']:p for p in s['partitions']};removed={}
+    for r in plan['removed']:
+        if r['number'] in removed or by.get(r['number'])!=r:raise ValueError('Removed entry is not the snapshot\'s')
+        removed[r['number']]=r
+    slots={}
+    for r in plan['partitions']:
+        n=r['number']
+        if n in slots:raise ValueError('Slot owned twice')
+        if r['operation']=='create':
+            if n in by and n not in removed:raise ValueError('Created slot is in use')
+            after={'number':n,'startSector':r['startSector'],'endSector':r['endSector'],'typeGuid':r['typeGuid'],
+                   'partitionGuid':allocation['partitions'][str(n)],'attributesHex':r['attributesHex'],'name':r['gptName'] or ''}
+            slots[n]=('entry',by.get(n),after);continue
+        p=by.get(n)
+        if (p is None or n in removed or p['startSector']!=r['startSector'] or p['partitionGuid']!=r['partitionGuid']
+                or r['operation']!='format' and (p['typeGuid'],p['attributesHex'])!=(r['typeGuid'],r['attributesHex'])
+                or r['operation']!='resize' and p['endSector']!=r['endSector']):
+            raise ValueError('Plan row is not the snapshot\'s')
+        if r['operation']=='resize':
+            if r['oldEndSector']!=p['endSector']:raise ValueError('Plan row is not the snapshot\'s')
+            slots[n]=('end',p,dict(p,endSector=r['endSector']))
+        elif r['operation']=='format':
+            after=dict(p,typeGuid=r['typeGuid'],attributesHex=r['attributesHex'])
+            if r['gptName'] is not None:after['name']=r['gptName']
+            if after!=p:slots[n]=('type' if r['gptName'] is None else 'type_name',p,after)
+            else:slots[n]=None  # no entry byte changes
+        elif r['operation']!='keep':raise ValueError('Unknown plan operation')
+    for n,r in removed.items():
+        if n not in slots:slots[n]=('entry',r,None)
+    digest=lambda row:None if row is None else entry_digest(row)
+    return normalize_owned({'schemaVersion':2,'newTable':False,'slots':[
+        {'number':n,'mask':slots[n][0],'before':digest(slots[n][1]),'after':digest(slots[n][2])} for n in sorted(slots) if slots[n]]})
+
+
+def proof_states(result, spec, state):
+    """True when a read_disk proof answer has every owned slot (or the new table) in `state`
+    ('before' at admission and at the mutation gate, 'after' once the table is written and
+    before each mkfs). The caller also compares preservationFingerprint with the approved one."""
+    spec=normalize_owned(spec)
+    if spec['newTable']:return result.get('state')==state
+    slots=result.get('slots')
+    return (isinstance(slots,list) and [s['number'] for s in slots]==[s['number'] for s in spec['slots']]
+            and all(s['state']==state for s in slots))
+
+
 def fd_geometry(fd, expected):
     info=os.fstat(fd)
     if not stat.S_ISBLK(info.st_mode) or f'{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}'!=expected['majorMinor']:
@@ -1006,9 +1267,10 @@ def fd_geometry(fd, expected):
     return sector
 
 
-def verify_kernel_layout(snapshot):
-    directory=Path('/sys/dev/block',snapshot['device']['majorMinor']).resolve(strict=True)
-    if not str(directory).startswith('/sys/devices/') or (directory/'dev').read_text().strip()!=snapshot['device']['majorMinor']:
+def kernel_layout(device):
+    """The kernel's partitions of `device`: {number: (start bytes, size bytes)} from sysfs."""
+    directory=Path('/sys/dev/block',device['majorMinor']).resolve(strict=True)
+    if not str(directory).startswith('/sys/devices/') or (directory/'dev').read_text().strip()!=device['majorMinor']:
         raise ValueError('Kernel device changed')
     actual={}
     for child in directory.iterdir():
@@ -1018,6 +1280,11 @@ def verify_kernel_layout(snapshot):
         start=int((child/'start').read_text());size=int((child/'size').read_text())
         if number in actual or size<=0 or start<0:raise ValueError('Ambiguous kernel partition')
         actual[number]=(start*512,size*512)
+    return actual
+
+
+def verify_kernel_layout(snapshot, actual=None):
+    actual=kernel_layout(snapshot['device']) if actual is None else actual
     sector=snapshot['logicalSectorBytes']
     expected={p['number']:(p['startSector']*sector,(p['endSector']-p['startSector']+1)*sector) for p in snapshot['partitions']}
     if actual!=expected:raise ValueError('Kernel and GPT partitions disagree')
@@ -1037,9 +1304,36 @@ def probe_device(path, expected, preserve_slots=None, *, shrunk=None):
     finally:os.close(fd)
 
 
+def probe_device_v2(path, expected, owned=None):
+    """read_disk on the exclusively opened device, read twice. A GPT must match the kernel's
+    partitions; for an 'other' disk the kernel's partitions are part of its fingerprint."""
+    expected=identity(expected)
+    if path!=expected['path']:raise ValueError('Device path mismatch')
+    fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_EXCL)
+    try:
+        sector=fd_geometry(fd,expected);kernel=kernel_layout(expected)
+        read=lambda offset,length:os.pread(fd,length,offset)
+        result=verified_disk(read,expected,sector,owned,kernel=kernel)
+        snapshot=result if owned is None else result['snapshot']
+        if kernel_layout(expected)!=kernel:raise ValueError('Kernel partitions changed')
+        if snapshot['partitionTable']=='gpt':verify_kernel_layout(snapshot,kernel)
+        if fd_geometry(fd,expected)!=sector:raise ValueError('Sector geometry changed')
+        return result
+    finally:os.close(fd)
+
+
 def main():
     try:
-        if os.geteuid()!=0 or len(sys.argv) not in (4,6) or sys.argv[1]!='--probe':return 2
+        if os.geteuid()!=0:return 2
+        if len(sys.argv) in (4,6) and sys.argv[1]=='--probe-v2':
+            owned=None
+            if len(sys.argv)==6:
+                if sys.argv[4]!='--owned' or len(sys.argv[5].encode())>V2_MAX_OWNED_JSON:return 2
+                owned=normalize_owned(json.loads(sys.argv[5]))
+            raw=json.dumps(probe_device_v2(sys.argv[2],json.loads(sys.argv[3]),owned),separators=(',',':'))
+            if len(raw.encode())>(V2_MAX_SNAPSHOT_JSON if owned is None else V2_MAX_PROOF_JSON):return 2
+            sys.stdout.write(raw+'\n');return 0
+        if len(sys.argv) not in (4,6) or sys.argv[1]!='--probe':return 2
         slots=None
         if len(sys.argv)==6:
             if sys.argv[4]=='--preserve-slots':
