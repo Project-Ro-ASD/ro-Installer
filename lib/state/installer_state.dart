@@ -13,7 +13,8 @@ class InstallerState extends ChangeNotifier {
   int _currentStep = 0;
   int get currentStep => _currentStep;
 
-  InstallerState({required this.translations});
+  InstallerState({required this.translations, String? initialLanguage})
+    : selectedLanguage = initialLanguage ?? 'en';
 
   final InstallerTranslationCatalog translations;
 
@@ -61,7 +62,8 @@ class InstallerState extends ChangeNotifier {
       false; // GERÇEK KURULUM MODU: FFI/Sistem komutları DİREKT olarak çalıştırılır!
 
   // ---- 1. Welcome ----
-  String selectedLanguage = 'tr'; // Varsayılan Türkçe
+  // The live session's language (see detectSessionLanguage), else English.
+  String selectedLanguage;
 
   // ---- 7. Disk ----
   String selectedDisk = '';

@@ -17,7 +17,10 @@ void main() {
     testWidgets('localized exit closes only pre-install GUI at $size', (
       tester,
     ) async {
-      final state = InstallerState(translations: catalog);
+      final state = InstallerState(
+        translations: catalog,
+        initialLanguage: 'tr',
+      );
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);

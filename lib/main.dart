@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
+import 'l10n/system_locale.dart';
 import 'l10n/installer_translation_catalog.dart';
 import 'models/install_profile.dart';
 import 'services/command_runner.dart';
@@ -100,7 +101,12 @@ void main() async {
       child: StageWithinScope(
         within: stageWithin,
         child: ChangeNotifierProvider(
-          create: (_) => InstallerState(translations: translationCatalog),
+          create: (_) => InstallerState(
+            translations: translationCatalog,
+            initialLanguage: detectSessionLanguage(Platform.environment, [
+              for (final l in translationCatalog.selectableLocales) l.code,
+            ]),
+          ),
           child: const RoInstallerApp(),
         ),
       ),

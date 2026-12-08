@@ -719,7 +719,7 @@ class _DiskStepState extends State<DiskStep> {
     return AnimatedSwitcher(
       duration: MotionScope.durationOf(context, RoMotion.step),
       switchInCurve: RoMotion.enter,
-      switchOutCurve: Curves.easeIn,
+      switchOutCurve: RoMotion.inOut,
       transitionBuilder: (child, animation) => IgnoreWhileLeaving(
         animation: animation,
         child: FadeTransition(opacity: animation, child: child),

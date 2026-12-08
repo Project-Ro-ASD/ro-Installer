@@ -59,6 +59,11 @@ static void my_application_activate(GApplication* application) {
   gtk_window_fullscreen(window);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
+  // Skia, not Impeller: on Linux GL, Flutter 3.47's Impeller leaves arcs and
+  // lines in CustomPainter un-anti-aliased (flutter/flutter#187537; fixed on
+  // main only). Try Impeller again on the first Flutter upgrade that carries
+  // the fix; Flutter plans to remove this opt-out later.
+  fl_dart_project_set_enable_impeller(project, FALSE);
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 

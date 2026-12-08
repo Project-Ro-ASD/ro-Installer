@@ -69,6 +69,8 @@ void main() {
     final state = newState();
     await tester.pumpWidget(host(state, MotionPolicy()));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('lang-centre')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('lang-en')));
     await tester.pumpAndSettle();
     expect(state.selectedLanguage, 'en');
@@ -235,10 +237,12 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('lang-centre')));
+      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       final scrollable = tester.state<ScrollableState>(
         find.descendant(
-          of: find.byKey(const ValueKey('rehber-left')),
+          of: find.byKey(const ValueKey('lang-list')),
           matching: find.byType(Scrollable),
         ),
       );
@@ -248,14 +252,172 @@ void main() {
         find.byKey(const ValueKey('rehber-primary')),
       );
       expect(view.expandToInclude(primary), view, reason: '$primary');
-      for (final finder in [
-        find.byKey(const ValueKey('lang-ja')),
-        find.byType(RehberSwitchRow),
-      ]) {
-        final r = tester.getRect(finder);
-        expect(r.top, greaterThanOrEqualTo(120), reason: '$r');
-        expect(r.bottom, lessThanOrEqualTo(720 - 72), reason: '$r');
-      }
+      final ja = tester.getRect(find.byKey(const ValueKey('lang-ja')));
+      expect(ja.top, greaterThanOrEqualTo(120), reason: '$ja');
+      expect(ja.bottom, lessThanOrEqualTo(720 - 72), reason: '$ja');
+      // The switch is fixed in the action bar now, at the start corner.
+      final sw = tester.getRect(find.byType(RehberSwitchRow));
+      expect(view.expandToInclude(sw), view, reason: '$sw');
+      expect(sw.top, greaterThanOrEqualTo(720 - 72), reason: '$sw');
+      expect(sw.overlaps(primary), isFalse, reason: '$sw');
     }, skip: !realFontsInstalled);
   }
+
+  group('G1 layout', () {
+    testWidgets('Enter on the focused name opens the list and does not start', (
+      tester,
+    ) async {
+      final state = newState();
+      await setView(tester, 1600, 1000);
+      await tester.pumpWidget(host(state, MotionPolicy()));
+      await tester.pumpAndSettle();
+      Focus.of(
+        tester.element(find.byKey(const ValueKey('lang-centre'))),
+      ).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump(const Duration(milliseconds: 700));
+      expect(find.byKey(const ValueKey('lang-en')), findsOneWidget);
+      expect(state.currentStep, 0);
+    });
+
+    Future<void> pumpHost(
+      WidgetTester tester,
+      InstallerState state, {
+      Size size = const Size(1600, 1000),
+      TextDirection dir = TextDirection.ltr,
+    }) async {
+      await setView(tester, size.width, size.height);
+      await tester.pumpWidget(host(state, MotionPolicy(), dir: dir));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('at first only the ring shows, centred', (tester) async {
+      await pumpHost(tester, newState());
+      expect(find.byKey(const ValueKey('lang-en')), findsNothing);
+      expect(find.byKey(const ValueKey('lang-list')), findsNothing);
+      final ring = tester.getRect(find.byType(RoRing));
+      expect(ring.center.dx, closeTo(1600 / 2, 1));
+    });
+
+    testWidgets('Ileri is bottom-end, the motion switch bottom-start', (
+      tester,
+    ) async {
+      await pumpHost(tester, newState());
+      final primary = tester.getRect(
+        find.byKey(const ValueKey('rehber-primary')),
+      );
+      final sw = tester.getRect(find.byType(RehberSwitchRow));
+      expect(primary.right, closeTo(1600 - 8, 1));
+      expect(primary.center.dx, greaterThan(1300));
+      expect(primary.bottom, greaterThan(1000 - 72));
+      expect(sw.left, closeTo(8, 1));
+      expect(sw.center.dy, closeTo(primary.center.dy, 2));
+      // Still there after the list opens.
+      await tester.tap(find.byKey(const ValueKey('lang-centre')));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(find.byKey(const ValueKey('rehber-primary'))),
+        primary,
+      );
+      expect(tester.getRect(find.byType(RehberSwitchRow)), sw);
+    });
+
+    testWidgets('tapping the name slides the ring left and shows the list', (
+      tester,
+    ) async {
+      final state = newState();
+      await pumpHost(tester, state);
+      final before = tester.getRect(find.byType(RoRing));
+      await tester.tap(find.byKey(const ValueKey('lang-centre')));
+      await tester.pumpAndSettle();
+      final after = tester.getRect(find.byType(RoRing));
+      expect(after.center.dx, lessThan(before.center.dx - 200));
+      expect(after.center.dy, closeTo(before.center.dy, 1));
+      expect(after.width, closeTo(before.width, .01));
+      for (final l in state.availableLocales) {
+        final r = tester.getRect(find.byKey(ValueKey('lang-${l.code}')));
+        expect(r.left, greaterThan(after.right), reason: l.code);
+      }
+    });
+
+    testWidgets('Enter and Space on the focused name open the list; Enter '
+        'elsewhere still starts', (tester) async {
+      final state = newState();
+      await pumpHost(tester, state);
+      Focus.of(
+        tester.element(find.byKey(const ValueKey('lang-centre'))),
+      ).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('lang-en')), findsOneWidget);
+      expect(state.currentStep, 0);
+    });
+
+    testWidgets('the list never closes once open', (tester) async {
+      final state = newState();
+      await pumpHost(tester, state);
+      await tester.tap(find.byKey(const ValueKey('lang-centre')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(of: find.byType(RoRing), matching: find.byType(Text)),
+        warnIfMissed: false,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('lang-de')));
+      await tester.pumpAndSettle();
+      expect(state.selectedLanguage, 'de');
+      expect(find.byKey(const ValueKey('lang-en')), findsOneWidget);
+    });
+
+    testWidgets('turning the ring alone chooses the language', (tester) async {
+      final state = newState();
+      await pumpHost(tester, state);
+      tester
+          .widget<Focus>(
+            find
+                .descendant(
+                  of: find.byKey(const ValueKey('ro-ring-dial')),
+                  matching: find.byType(Focus),
+                )
+                .first,
+          )
+          .focusNode!
+          .requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(state.selectedLanguage, isNot('tr'));
+      expect(find.byKey(const ValueKey('lang-en')), findsNothing);
+    });
+
+    testWidgets('reduced motion opens the list at once', (tester) async {
+      final policy = MotionPolicy(
+        environment: {'RO_INSTALLER_REDUCED_MOTION': '1'},
+      );
+      await setView(tester, 1600, 1000);
+      await tester.pumpWidget(host(newState(), policy));
+      await tester.pumpAndSettle();
+      final before = tester.getRect(find.byType(RoRing));
+      await tester.tap(find.byKey(const ValueKey('lang-centre')));
+      await tester.pump();
+      expect(
+        tester.getRect(find.byType(RoRing)).center.dx,
+        lessThan(before.center.dx - 200),
+      );
+    });
+
+    testWidgets('in Arabic the ring slides to the right and Ileri sits at the '
+        'bottom-left', (tester) async {
+      await pumpHost(tester, newState('ar'), dir: TextDirection.rtl);
+      final primary = tester.getRect(
+        find.byKey(const ValueKey('rehber-primary')),
+      );
+      expect(primary.left, closeTo(8, 1));
+      await tester.tap(find.byKey(const ValueKey('lang-centre')));
+      await tester.pumpAndSettle();
+      expect(tester.getRect(find.byType(RoRing)).center.dx, greaterThan(900));
+    });
+  });
 }

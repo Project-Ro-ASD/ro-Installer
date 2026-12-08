@@ -266,6 +266,7 @@
   "lang_q_sub": "سيُفتح المثبّت وRo-ASD بهذه اللغة.",
   "lang_ring_count": "اللغات المدعومة: {count}",
   "lang_ring_hint": "يمكنك الاختيار أيضاً بتدوير الحلقة",
+  "lang_ring_open_hint": "المس اسم اللغة لعرض القائمة الكاملة",
   "motion_reduce": "تقليل الحركة",
   "motion_reduce_forced": "مفعّل بسبب إعداد النظام",
   "rehber_start": "ابدأ",

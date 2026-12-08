@@ -266,6 +266,7 @@
   "lang_q_sub": "The installer and Ro-ASD will open in this language.",
   "lang_ring_count": "{count} languages supported",
   "lang_ring_hint": "You can also pick by turning the ring",
+  "lang_ring_open_hint": "Tap the language name to see the full list",
   "motion_reduce": "Reduce motion",
   "motion_reduce_forced": "On because of a system setting",
   "rehber_start": "Start",
