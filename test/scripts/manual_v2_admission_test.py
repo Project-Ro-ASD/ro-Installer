@@ -1022,7 +1022,7 @@ class Install(Fixture):
             if change:
                 change(system)
             backend = mock.Mock(return_value={'installed': True})
-            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erase=True, scan=scan), system, scan, backend)
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=[{'number': 2, 'kind': 'linux'}], scan=scan), system, scan, backend)
             effective = backend.call_args.args[0]
             return system, [row['loaderPath'] for row in effective.retained_systems], effective.boot_menu
 
