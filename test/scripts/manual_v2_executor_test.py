@@ -4,6 +4,7 @@ the exact sfdisk scripts (run for real on sparse image files: never a device), t
 ro_installer_partition.py (dry run, write, proof, crash points), R3 (proof_spec_v2 rebuilds the plan),
 the helper's approval/program binding, payload caps and digest gate, the grow engines and the session's
 write guard for them. Synthetic disks, image files and fakes only."""
+import contextlib
 import copy
 import dataclasses
 import hashlib
@@ -93,7 +94,7 @@ class ImageDevice:
 
     def __init__(self, image, device, sector):
         self.path, self.image, self.device, self.sector = '/dev/vda', image, device, sector
-        self.zeroed = []
+        self.zeroed = []; self.held = []  # descriptors handed out by exclusive() (closed after its body)
 
     def read(self, offset, length):
         with open(self.image, 'rb') as stream:
@@ -105,11 +106,19 @@ class ImageDevice:
     def read_ranges(self, ranges):
         return [(offset, self.read(offset, length)) for offset, length in ranges]
 
-    def zero_ends(self, span):
+    @contextlib.contextmanager
+    def exclusive(self):
+        fd = os.open(self.image, os.O_RDWR | os.O_CLOEXEC); self.held.append(fd)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    def zero_ends(self, fd, span):
+        assert fd in self.held
         self.zeroed.append(span)
-        with open(self.image, 'r+b') as stream:
-            for offset in (0, self.device['size'] - span):
-                stream.seek(offset); stream.write(bytes(span))
+        for offset in (0, self.device['size'] - span):
+            os.pwrite(fd, bytes(span), offset)
 
     def digest(self):
         """Every allocated extent of the sparse image (holes read as zero anyway)."""
@@ -133,22 +142,26 @@ class ImageDevice:
 
 
 class Runner:
-    """Real sfdisk/wipefs on image files (the device path is mapped to its image); partprobe and
-    udevadm succeed. `fail` maps a tool to an exit status; every call is recorded."""
+    """Real sfdisk/wipefs on image files (the device path is mapped to its image; /proc/self/fd/N of the
+    device's exclusive descriptor reaches the image through pass_fds, for real); partprobe and udevadm
+    succeed. `fail` maps a tool to an exit status; every call is recorded (`argvs`: argv, timeout, pass_fds)."""
 
     def __init__(self, device, fail=None):
-        self.device, self.fail, self.calls = device, fail or {}, []
+        self.device, self.fail, self.calls, self.argvs = device, fail or {}, [], []
 
-    def __call__(self, argv, stdin, timeout):
+    def __call__(self, argv, stdin, timeout, pass_fds=()):
         tool = argv[0]
-        on_device = self.device.path in argv
-        self.calls.append((tool, 'device' if on_device else 'image', stdin))
+        held = [item for item in argv if item.startswith('/proc/self/fd/')]
+        assert all(int(item.rsplit('/', 1)[1]) in pass_fds for item in held), (argv, pass_fds)
+        on_device = self.device.path in argv or bool(held)
+        self.calls.append((tool, 'device' if on_device else 'image', stdin)); self.argvs.append((list(argv), timeout, tuple(pass_fds)))
         if (tool, 'device' if on_device else 'image') in self.fail:
             return self.fail[(tool, 'device' if on_device else 'image')]
         if tool in ('partprobe', 'udevadm'):
             return 0
         argv = [self.device.image if item == self.device.path else item for item in argv]
-        return subprocess.run([shutil.which(tool), *argv[1:]], input=stdin, text=True, capture_output=True, timeout=timeout).returncode
+        return subprocess.run([shutil.which(tool), *argv[1:]], input=stdin, text=True, capture_output=True, timeout=timeout,
+                              pass_fds=pass_fds).returncode
 
 
 class Base(unittest.TestCase):
@@ -382,7 +395,7 @@ class RealSfdiskOnImages(Base):
                      Case(fixture_disk(4096), NEW_TABLE_OPS, True)):
             with self.subTest(sector=case.snapshot['logicalSectorBytes'], table=case.snapshot['partitionTable']):
                 device, runner = self.check(case)
-                self.assertEqual(device.zeroed, [MIB])
+                self.assertEqual(device.zeroed, [MIB])  # on the held exclusive descriptor (ImageDevice asserts it)
                 order = [(tool, where) for tool, where, _ in runner.calls if tool in ('sfdisk', 'wipefs')]
                 self.assertEqual(order, [('sfdisk', 'image'), ('wipefs', 'device'), ('sfdisk', 'device')])
                 self.assertEqual(gpt.layout_digest(device.proof(None)), case.spec['after'])
@@ -458,6 +471,53 @@ class TableWriter(Base):
         with self.assertRaisesRegex(ValueError, 'Disk signatures could not be wiped'):
             writer.table_step(case.program(), 0, device, runner=runner, base=self.base, attempts=1)
         self.assertNotIn(('sfdisk', 'device'), [(t, w) for t, w, _ in runner.calls])
+
+    def test_device_writes_go_through_the_held_exclusive_descriptor_and_are_never_killed(self):
+        # Task 4b F4/F5: wipefs and sfdisk reach the disk only as /proc/self/fd/N of one O_EXCL descriptor held
+        # from the zeroing to the end of the write (pass_fds), without a timeout; the dry run keeps its timeout
+        # and the rescan its own; partprobe names the disk after the descriptor is closed.
+        for case in (Case(fixture_disk(), MIXED_OPS), Case(fixture_disk(), NEW_TABLE_OPS, True)):
+            device = self.device_for(case); runner = Runner(device); program = case.program()
+            k = next(k for k, s in enumerate(case.steps) if s['kind'] in gpt.V2_TABLE_STEPS)
+            writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+            self.assertEqual(len(device.held), 1)
+            target = '/proc/self/fd/%d' % device.held[0]
+            on_device = [(argv, timeout, fds) for argv, timeout, fds in runner.argvs if argv[0] in ('sfdisk', 'wipefs') and target in argv]
+            self.assertEqual([argv[0] for argv, _, _ in on_device], (["wipefs"] if case.spec["newTable"] else []) + ["sfdisk"])
+            for argv, timeout, fds in on_device:
+                self.assertEqual((timeout, fds, device.path in argv), (None, (device.held[0],), False))
+            if case.spec["newTable"]:
+                self.assertEqual(on_device[0][0], ["wipefs", "--force", "-a", target])
+            dry = [(argv, timeout) for argv, timeout, _ in runner.argvs if argv[0] == 'sfdisk' and target not in argv]
+            self.assertEqual([timeout for _, timeout in dry], [writer.SFDISK_TIMEOUT])
+            rescan = [(argv, timeout) for argv, timeout, _ in runner.argvs if argv[0] in ('partprobe', 'udevadm')]
+            self.assertEqual(rescan, [(['partprobe', '/dev/vda'], writer.RESCAN_TIMEOUT), (['udevadm', 'settle'], writer.RESCAN_TIMEOUT)])
+        self.assertIsNone(writer.WRITE_TIMEOUT)
+
+    def test_run_never_kills_a_write_without_timeout(self):
+        with mock.patch.object(writer.subprocess, 'Popen') as popen:
+            popen.return_value.communicate.return_value = ('', '')
+            popen.return_value.returncode = 0
+            self.assertEqual(writer.run(['sfdisk', '/proc/self/fd/7'], 'x', None, pass_fds=(7,)), 0)
+        self.assertEqual(popen.return_value.communicate.call_args.kwargs, {'timeout': None})
+        self.assertEqual(popen.call_args.kwargs['pass_fds'], (7,))
+        popen.return_value.kill.assert_not_called()
+
+    def test_exclusive_descriptor_is_checked_before_and_after_the_body(self):
+        disk = writer.Device('/dev/vda', {'path': '/dev/vda', 'majorMinor': '252:0', 'size': 1, 'diskSequence': 3})
+        with mock.patch.object(writer.os, 'open', return_value=41) as opened, mock.patch.object(writer.os, 'close') as closed, \
+                mock.patch.object(writer.gpt, 'fd_geometry') as geometry:
+            with disk.exclusive() as fd:
+                self.assertEqual((fd, geometry.call_count), (41, 1))
+            self.assertEqual(geometry.call_count, 2)
+        self.assertTrue(opened.call_args.args[1] & os.O_EXCL and opened.call_args.args[1] & os.O_RDWR)
+        closed.assert_called_once_with(41)
+        with mock.patch.object(writer.os, 'open', return_value=41), mock.patch.object(writer.os, 'close') as closed, \
+                mock.patch.object(writer.gpt, 'fd_geometry', side_effect=[None, ValueError('changed')]):
+            with self.assertRaises(ValueError):
+                with disk.exclusive():
+                    pass
+        closed.assert_called_once_with(41)
 
     def test_dry_run_directory(self):
         case = Case(fixture_disk(), MIXED_OPS)
@@ -629,6 +689,30 @@ class Grow(unittest.TestCase):
         self.assertFalse(session.shrink_write('/usr/bin/python3', ['-I', '/usr/libexec/ro_installer_linuxfs.py', '--grow', 'ntfs', '/dev/vda4', '1']))
         self.assertFalse(session.shrink_write('/usr/bin/python3', ['-I', '/usr/libexec/ro_installer_linuxfs.py', '--shrink', 'xfs', '/dev/vda4', '1', 'a' * 64]))
 
+    def test_session_guards_the_table_writer_as_a_write(self):
+        # Task 4b F4: --table k <disk> <device-json> is a protected write (no timeout, never killed); unlike the
+        # resize CLIs it reads its approval on stdin. --node / --mounts stay ordinary (killable) commands.
+        table = ['-I', '/usr/libexec/ro_installer_partition.py', '--table', '3', '/dev/vda', '{"path":"/dev/vda"}']
+        self.assertTrue(session.protected_write('/usr/bin/python3', table))
+        self.assertTrue(session.table_write('/usr/bin/python3', table))
+        for args in (table[:-1], table + ['x'], [*table[:3], '03', *table[4:]], [*table[:3], '12345', *table[4:]],
+                     [*table[:4], 'vda', table[5]], [*table[:4], '/dev/vda;x', table[5]],
+                     [*table[:2], '--node', *table[3:]], [*table[:2], '--mounts', *table[3:]], table[1:]):
+            self.assertFalse(session.protected_write('/usr/bin/python3', args), args)
+        self.assertFalse(session.protected_write('python3', table))
+        self.assertFalse(session.protected_write('/usr/bin/python3', ['-I', '/tmp/ro_installer_partition.py', *table[2:]]))
+        fields = lambda timeout, stdin: {'op': 'command', 'command': '/usr/bin/python3', 'args': table, 'stdin': stdin, 'timeoutMs': timeout}
+        session.refuse_write_fields('/usr/bin/python3', table, fields(None, '{}'))
+        session.refuse_write_fields('/usr/bin/python3', table, fields(None, None))
+        with self.assertRaisesRegex(RuntimeError, 'must run without timeout'):
+            session.refuse_write_fields('/usr/bin/python3', table, fields(600000, '{}'))
+        grow = ['-I', '/usr/libexec/ro_installer_ntfs.py', '--grow', '/dev/vda3', str(30 * GIB)]
+        self.assertTrue(session.protected_write('/usr/bin/python3', grow))
+        with self.assertRaisesRegex(RuntimeError, 'must run without timeout'):
+            session.refuse_write_fields('/usr/bin/python3', grow, dict(fields(None, 'x'), args=grow))
+        session.refuse_write_fields('/usr/bin/python3', grow, dict(fields(None, None), args=grow))
+        session.refuse_write_fields('sfdisk', ['/dev/vda'], dict(fields(5000, 'x'), command='sfdisk', args=['/dev/vda']))
+
     @unittest.skipUnless(shutil.which('mkfs.ext4') and shutil.which('resize2fs'), 'e2fsprogs missing')
     def test_ext4_grow_on_an_image(self):
         with tempfile.TemporaryDirectory() as td:
@@ -715,6 +799,32 @@ class Grow(unittest.TestCase):
             linuxfs._mounted_grow('btrfs', 3, '/dev/vda2', linuxfs.RW_MOUNT, (linuxfs.BTRFS, 'filesystem', 'resize', '1:max'), 2)
         self.assertEqual([c.args[0] for c in write.call_args_list],
                          [(linuxfs.BTRFS, 'filesystem', 'resize', '1:max', '/run/x'), (linuxfs.BTRFS, 'filesystem', 'sync', '/run/x')])
+
+    def test_btrfs_grow_resizes_the_device_id_its_super_block_names(self):
+        # Task 4b F7: never a hard-coded devid 1; the id comes from the super block read right before the grow.
+        facts = {'volumeBytes': 20 * GIB}
+        for devid in (1, 2, 7):
+            supers = iter([{'devid': devid, 'volumeBytes': 20 * GIB}, {'devid': devid, 'volumeBytes': 30 * GIB}])
+            with mock.patch.object(linuxfs, 'btrfs_superblock', return_value=b'e'), \
+                    mock.patch.object(linuxfs, 'btrfs_super', side_effect=lambda fd: next(supers)), \
+                    mock.patch.object(linuxfs, '_mounted_grow') as grown, mock.patch.object(linuxfs, '_grown'), \
+                    mock.patch.object(linuxfs, 'btrfs_clean', return_value=('clean', '')):
+                self.assertEqual(linuxfs._btrfs_grow(3, '/dev/vda2', facts, b'e', 30 * GIB, 2), 30 * GIB)
+            self.assertEqual(grown.call_args.args[4], (linuxfs.BTRFS, 'filesystem', 'resize', '%d:max' % devid))
+        with mock.patch.object(linuxfs, 'btrfs_superblock', return_value=b'e'), \
+                mock.patch.object(linuxfs, 'btrfs_super', side_effect=ValueError('unreadable')), \
+                mock.patch.object(linuxfs, '_mounted_grow', side_effect=AssertionError('never grown')):
+            with self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                linuxfs._btrfs_grow(3, '/dev/vda2', facts, b'e', 30 * GIB, 2)
+        self.assertEqual(refused.exception.reason, 'unreadable')
+        # The parsed super block carries the id (dump-super's dev_item.devid).
+        dump = '\n'.join(['csum_type\t\t0 (crc32c)', 'csum\t\t\t0xabc [match]', 'bytenr\t\t\t65536', 'flags\t\t\t0x1',
+                          'magic\t\t\t_BHRfS_M [match]', 'fsid\t\t\tf', 'generation\t\t9', 'log_root\t\t0',
+                          'total_bytes\t\t%d' % (20 * GIB), 'bytes_used\t\t1', 'sectorsize\t\t4096', 'num_devices\t\t1',
+                          'incompat_flags\t\t0x0', 'dev_item.fsid\t\tf [match]', 'dev_item.total_bytes\t%d' % (20 * GIB),
+                          'dev_item.devid\t\t1', '']).encode()
+        with mock.patch.object(linuxfs, 'run_tool', return_value=(0, dump)), mock.patch.object(linuxfs, 'node', return_value='/dev/vda2'):
+            self.assertEqual(linuxfs.btrfs_super(3)['devid'], 1)
 
     def test_ntfs_grow(self):
         sector, cluster, old, size = 512, 4096, 30 * GIB, 40 * GIB

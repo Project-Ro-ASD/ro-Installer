@@ -3,7 +3,7 @@
 
 The program (gpt executor_steps_v2) is rebuilt from the source snapshot and the approval on stdin and
 must equal the approval's; nothing else is ever written. Never a file system, a mount or a tool the
-step does not name.
+step does not name (--mount-point only creates an empty directory under /mnt).
 
 --table <k>: before writing, the disk must be exactly in the state the program expects before step
 k (preservation fingerprint and every owned slot's state; the kernel's partitions equal the GPT).
@@ -12,13 +12,34 @@ that holds the disk's current GPT metadata (a new table: an empty image), in a p
 the helper's run directory, never on a device; the proof there must show the state after step k. Only
 then is the same script written to the disk (a new table first zeroes the disk's first and last MiB and
 wipes its signatures), the kernel re-reads the table and the proof on the disk must show the state after
-step k. Answer: {"step": k, "state": "after"}; {"step": k, "refusal": "unchanged"} when it stopped before
+step k. The disk writes (zeroing, wipefs, sfdisk) all go through one descriptor opened O_EXCL and checked
+(identity, size, disk sequence) before and after them; the tools reach it as /proc/self/fd/N (pass_fds),
+never by the /dev name, and they are never killed (the session runs --table as a protected write, like the
+resize CLIs). wipefs gets --force because our own exclusive hold would make its exclusive open fail; sfdisk
+(libfdisk) falls back to a shared open when its exclusive one is busy. partprobe and udevadm run after the
+descriptor is closed, by name (they only make the kernel re-read; they write nothing to the disk). Answer: {"step": k, "state": "after"}; {"step": k, "refusal": "unchanged"} when it stopped before
 its first write; exit 2 without an answer when the disk may have changed.
 
 --node <k>: for a file-system step (shrink, grow, format) only: the disk is in the state before step k
 and the kernel node of the slot has exactly the start and size the program expects there; it can be
 opened exclusively. Answer: {"step": k, "node": "/dev/..."}.
+
+--mounts <k>: k is the program's length (every step ran): the disk is in the final planned state and, for
+every slot the plan mounts (a mount point other than swap), the kernel node whose start and size are the
+plan row's, opened exclusively (nothing holds or mounts it) and re-bound on that descriptor. Answer:
+{"step": k, "mounts": [{"number", "node", "majorMinor"}, ...]} by number. The installer mounts exactly
+these nodes and checks the MAJ:MIN again before and after each mount. Nodes are found by the kernel's start,
+size and disk sequence only (never a name, label or UUID); on the exclusive descriptor the file system
+signature (blkid -p, one unambiguous signature) must be the plan row's file system.
+
+--mount-point <target> <mode> (no input): the mount point directory <target> (/mnt/...) is found or
+created one component at a time relative to the directory already opened, never following a symlink
+(O_NOFOLLOW | O_DIRECTORY on every component, /mnt included, so a link or a non-directory anywhere stops
+it before anything is created through it). A missing component is created 0755 (the last one <mode>);
+an existing last component must be an empty directory (a mount would hide its data). Answer:
+{"created": bool}; exit 2 without an answer on any refusal.
 """
+import contextlib
 import importlib.util
 import json
 import os
@@ -40,8 +61,8 @@ RUN_DIRECTORY = '/run/ro-installer'
 INPUT_LIMIT = gpt.V2_MAX_BACKEND_BYTES
 APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps'}
 TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
-SFDISK_TIMEOUT = 60
-WIPEFS_TIMEOUT = 60
+SFDISK_TIMEOUT = 60          # the dry run on the image only
+WRITE_TIMEOUT = None         # sfdisk / wipefs on the disk: never killed half way
 RESCAN_TIMEOUT = 30
 PROOF_ATTEMPTS = 10
 PROOF_PAUSE = 0.5
@@ -136,21 +157,29 @@ class Device:
         finally:
             os.close(fd)
 
-    def zero_ends(self, span):
+    @contextlib.contextmanager
+    def exclusive(self):
+        """The disk read-write and exclusive (nothing mounts or claims it while held), its identity checked on
+        the descriptor before and after the body. Tools reach it as /proc/self/fd/N."""
         fd = self._open(os.O_RDWR)
         try:
-            for offset in (0, self.device['size'] - span):
-                if os.pwrite(fd, bytes(span), offset) != span:
-                    raise OSError('Short zero write')
-            os.fsync(fd)
+            yield fd
+            gpt.fd_geometry(fd, self.device)
         finally:
             os.close(fd)
 
+    def zero_ends(self, fd, span):
+        for offset in (0, self.device['size'] - span):
+            if os.pwrite(fd, bytes(span), offset) != span:
+                raise OSError('Short zero write')
+        os.fsync(fd)
 
-def run(argv, stdin=None, timeout=SFDISK_TIMEOUT):
-    """One fixed tool; its output goes to stderr (the answer is ours alone). Exit status, -1 on a timeout."""
+
+def run(argv, stdin=None, timeout=SFDISK_TIMEOUT, pass_fds=()):
+    """One fixed tool; its output goes to stderr (the answer is ours alone). Exit status, -1 on a timeout;
+    timeout None: a disk write, waited for however long it takes and never killed."""
     process = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=2, stderr=2,
-                               env=dict(TOOL_ENV), close_fds=True, text=True)
+                               env=dict(TOOL_ENV), close_fds=True, pass_fds=tuple(pass_fds), text=True)
     try:
         process.communicate(stdin, timeout=timeout)
         return process.returncode
@@ -238,13 +267,15 @@ def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PRO
             raise ValueError('Disk changed during the dry run')
     except Exception as error:
         raise Unchanged(str(error)) from None
-    argv, stdin = gpt.sfdisk_step_v2(program.snapshot, program.plan, program.allocation, program.steps, k, disk.path)
-    if program.spec['newTable']:
-        disk.zero_ends(min(program.device['size'], gpt.V2_RAW_SPAN))
-        if runner(['wipefs', '-a', disk.path], None, WIPEFS_TIMEOUT) != 0:
-            raise ValueError('Disk signatures could not be wiped')
-    if runner(argv, stdin, SFDISK_TIMEOUT) != 0:
-        raise ValueError('Table step failed')
+    with disk.exclusive() as fd:
+        target = '/proc/self/fd/%d' % fd
+        argv, stdin = gpt.sfdisk_step_v2(program.snapshot, program.plan, program.allocation, program.steps, k, target)
+        if program.spec['newTable']:
+            disk.zero_ends(fd, min(program.device['size'], gpt.V2_RAW_SPAN))
+            if runner(['wipefs', '--force', '-a', target], None, WRITE_TIMEOUT, pass_fds=(fd,)) != 0:
+                raise ValueError('Disk signatures could not be wiped')
+        if runner(argv, stdin, WRITE_TIMEOUT, pass_fds=(fd,)) != 0:
+            raise ValueError('Table step failed')
     for command in (['partprobe', disk.path], ['udevadm', 'settle']):
         if runner(command, None, RESCAN_TIMEOUT) != 0:
             raise ValueError('Kernel did not re-read the table')
@@ -276,6 +307,85 @@ def node_step(program, k, disk, *, descriptor=None, opener=None):
     return {'step': k, 'node': path}
 
 
+def file_system_type(fd):
+    """blkid -p TYPE of an opened partition (one unambiguous signature, else ValueError)."""
+    manual = manual_module()
+    return manual.blkid_fields(manual.run_probe('signature', fd, manual.probe_fds(fd))).get('TYPE')
+
+
+def mount_nodes(program, k, disk, *, descriptor=None, opener=None, signature=file_system_type):
+    """The kernel node of every slot the plan mounts, once the whole program ran (see the module doc)."""
+    if type(k) is not int or k != len(program.steps):
+        raise ValueError('Mount nodes need the finished program')
+    first = disk.proof(program.spec)
+    if not program.matches(first, k):
+        raise ValueError('Disk is not in the planned final state')
+    layout = {'device': program.device, 'logicalSectorBytes': program.sector}
+    descriptor = descriptor or manual_module().partition_descriptor
+    table, mounts = program.tables[k], []
+    for row in sorted(program.plan['partitions'], key=lambda r: r['number']):
+        if row['mountPoint'] in (None, 'swap'):
+            continue
+        binding = table.get(row['number'])
+        if binding is None or (binding['startSector'], binding['endSector']) != (row['startSector'], row['endSector']):
+            raise ValueError('Mounted slot is not the planned one')
+        path, number = descriptor(layout, binding)
+        if not re.fullmatch('/dev/[A-Za-z0-9_-]{1,128}', path) or not path.startswith(disk.path) or path == disk.path:
+            raise ValueError('Unexpected partition node')
+        fd = (opener or os.open)(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_EXCL)
+        try:
+            if descriptor(layout, binding, fd) != (path, number):
+                raise ValueError('Partition node changed')
+            # Created/formatted rows hold what mkfs wrote; kept/resized rows what admission probed. Either way
+            # the content is re-read here, on the exclusive descriptor, right before mounting.
+            if signature(fd) != row['fileSystem']:
+                raise ValueError('File system is not the planned one')
+            if descriptor(layout, binding, fd) != (path, number):
+                raise ValueError('Partition node changed')
+        finally:
+            os.close(fd)
+        mounts.append({'number': row['number'], 'node': path, 'majorMinor': number})
+    if len({m['node'] for m in mounts}) != len(mounts) or len({m['majorMinor'] for m in mounts}) != len(mounts):
+        raise ValueError('Two mounts share a node')
+    if disk.proof(program.spec) != first:
+        raise ValueError('Disk changed while the nodes were resolved')
+    return {'step': k, 'mounts': mounts}
+
+
+MOUNT_POINT_MODES = {'0555': 0o555, '0700': 0o700, '0755': 0o755, '1777': 0o1777}
+MOUNT_POINT_COMPONENT = re.compile(r'\.?[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+
+
+def mount_point(target, mode, *, root='/'):
+    """Find or create the mount point <target> under /mnt without following a symlink (see the module doc).
+    <root> is the directory the absolute path is resolved in (tests only)."""
+    parts = target.split('/') if isinstance(target, str) else []
+    if (mode not in MOUNT_POINT_MODES or len(parts) < 3 or parts[0] != '' or parts[1] != 'mnt' or len(target) > 512
+            or not all(MOUNT_POINT_COMPONENT.fullmatch(part) for part in parts[2:])):
+        raise ValueError('Invalid mount point')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root, flags)
+    try:
+        created = False
+        for i, part in enumerate(parts[1:], 1):
+            created = False
+            if i > 1:  # /mnt itself is the session's; never created here
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd); created = True
+                except FileExistsError:
+                    pass
+            # ELOOP for a symlink, ENOTDIR for anything else that is not a directory.
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd); fd = child
+            if created:
+                os.fchmod(fd, MOUNT_POINT_MODES[mode] if i == len(parts) - 1 else 0o755)
+        if not created and os.listdir(fd):
+            raise ValueError('Mount point is not empty')
+        return {'created': created}
+    finally:
+        os.close(fd)
+
+
 def manual_module():
     loaded = importlib.util.spec_from_file_location('ro_partition_manual', Path(__file__).with_name('ro_installer_manual.py'))
     module = importlib.util.module_from_spec(loaded)
@@ -287,10 +397,21 @@ def main(argv=None, stdin=None, stdout=None):
     """Exit 0 with the answer; 3 with {"step", "refusal": "unchanged"} (nothing was written); 2 without
     an answer (a table step failed after its first write, or the arguments are not a step)."""
     args = sys.argv[1:] if argv is None else argv
-    if (len(args) != 4 or args[0] not in ('--table', '--node') or not re.fullmatch('0|[1-9][0-9]{0,3}', args[1])
+    stdout = stdout or sys.stdout
+    if args[:1] == ['--mount-point']:
+        try:
+            if len(args) != 3 or os.geteuid() != 0:
+                raise ValueError('Invalid mount point call')
+            result = mount_point(args[1], args[2])
+        except Exception:
+            return 2
+        stdout.write(json.dumps(result, separators=(',', ':')) + '\n')
+        stdout.flush()
+        return 0
+    if (len(args) != 4 or args[0] not in ('--table', '--node', '--mounts') or not re.fullmatch('0|[1-9][0-9]{0,3}', args[1])
             or not re.fullmatch('/dev/[A-Za-z0-9_-]{1,128}', args[2])):
         return 2
-    k = int(args[1]); stdout = stdout or sys.stdout
+    k = int(args[1])
     try:
         if os.geteuid() != 0:
             raise ValueError('Root required')
@@ -299,7 +420,8 @@ def main(argv=None, stdin=None, stdout=None):
             raise ValueError('Executor input too large')
         program = Program(json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object), args[2], json.loads(args[3]))
         disk = Device(args[2], program.device)
-        result = node_step(program, k, disk) if args[0] == '--node' else None
+        result = (node_step(program, k, disk) if args[0] == '--node' else
+                  mount_nodes(program, k, disk) if args[0] == '--mounts' else None)
     except Exception:
         result = {'step': k, 'refusal': 'unchanged'}  # nothing was written
     if result is None:

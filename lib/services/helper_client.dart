@@ -618,13 +618,15 @@ class HelperClient {
   /// A v2 manual install (Task 8 calls it after [validateManualPlanV2]): the
   /// canonical request and the table it was made on; the helper re-admits it,
   /// allocates the identities, builds the executor program and runs the
-  /// backend. [eraseSystems] is the confirmation validation asked for.
+  /// backend. [confirmedErasedSystems] is exactly the
+  /// [ManualV2Validation.erasedSystems] list the user confirmed (empty when
+  /// nothing is erased); the helper refuses the install, and again at its
+  /// ready gate, unless what the plan erases is still exactly that list.
   Future<void> installManualV2(
     ManualPlanV2 plan,
     void Function(double, String) onProgress, {
     required String systemsFingerprint,
-    required bool eraseSystems,
-    List<ManualV2ErasedSystem>? erasedSystems,
+    required List<ManualV2ErasedSystem> confirmedErasedSystems,
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
@@ -639,17 +641,16 @@ class HelperClient {
       'confirmedSystemsFingerprint': systemsFingerprint,
       'tableFingerprint': plan.snapshot.tableFingerprint,
       'manual': plan.request.json,
-      'eraseSystems': eraseSystems,
-      // D3: the list the user confirmed; the helper requires it to equal the
-      // list it derives itself.
-      if (erasedSystems != null)
-        'erasedSystems': [for (final e in erasedSystems) e.json],
+      'confirmedErasedSystems': [
+        for (final row in confirmedErasedSystems) row.json,
+      ],
       'uiLanguage': ?uiLanguage,
       if (onCopyProgress != null) 'includeCopyProgress': true,
       if (onFailureDetail != null) 'includeFailureTail': true,
     };
     if (protocolVersion != 2 ||
         !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        !ManualV2ErasedSystem.canonicalList(confirmedErasedSystems) ||
         uiLanguage != null && !installerUiLanguages.contains(uiLanguage) ||
         utf8.encode(jsonEncode(request)).length >
             ManualPlanV2Rules.maxRequestJson) {

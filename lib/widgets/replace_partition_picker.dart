@@ -119,3 +119,4 @@ List<String> replaceNoteLines(InstallerState state, ReplaceSelection s) {
     if (old.isNotEmpty) state.t('replace_kept_roasd', {'list': old.join(', ')}),
   ];
 }
+

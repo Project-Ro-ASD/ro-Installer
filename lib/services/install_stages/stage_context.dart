@@ -1,5 +1,6 @@
 import '../../models/approved_manual_plan.dart';
 import '../../models/approved_manual_v2_plan.dart';
+import '../../models/manual_v2_mount_layout.dart';
 import '../install_observation.dart';
 import '../copy_progress.dart';
 import '../helper_protocol.dart';
@@ -7,6 +8,7 @@ import '../../models/approved_full_disk_plan.dart';
 import '../../models/approved_free_space_plan.dart';
 import '../../models/detected_systems.dart';
 import '../../models/gpt_disk_snapshot.dart';
+import '../../models/manual_plan_v2.dart';
 import 'dart:convert';
 import '../command_runner.dart';
 import '../mount_session.dart';
@@ -96,6 +98,11 @@ class StageContext {
   /// step, by stage 3 to the end. Null until stage 2 finished.
   int? manualV2NextStep;
 
+  /// A manual v2 install's mount allowlist, bound to the proven nodes: set
+  /// by stage 4 (Task 6's fstab and the finalization read it; its
+  /// `layout.ownsTmp` means no scratch tmpfs on /mnt/tmp).
+  ManualV2BoundMounts? manualV2Mounts;
+
   /// Operating systems that survive this installation (helper-validated).
   /// The backend always supplies this; the default only serves tests and the
   /// helper-less automatic profile path, which retain nothing.
@@ -116,7 +123,15 @@ class StageContext {
   GptDiskSnapshot? verifiedFullDiskLayout;
   CreatedManualLayout? _createdManualLayout;
   CreatedManualLayout? get createdManualLayout => _createdManualLayout;
-  bool get reusesEsp => approvedManualPlan?.plan.esp.formatOnInstall == false;
+  /// The ESP is kept and mounted the protected way (v1 reuse, or a v2 keep
+  /// row at /boot/efi).
+  bool get reusesEsp =>
+      approvedManualPlan?.plan.esp.formatOnInstall == false ||
+      (approvedManualV2Plan?.plan.partitions.any(
+            (p) =>
+                p.mountPoint == '/boot/efi' && p.operation == ManualV2Kind.keep,
+          ) ??
+          false);
   void bindCreatedManualLayout(CreatedManualLayout layout) {
     if (approvedManualPlan == null ||
         !samePlanValue(approvedManualPlan!.json, layout.approved.json)) {

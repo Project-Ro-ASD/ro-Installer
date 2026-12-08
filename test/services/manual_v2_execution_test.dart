@@ -354,6 +354,7 @@ void main() {
       final calls = describe(runner);
       expect(calls.first, startsWith('sh -c'));
       expect(calls.sublist(1), [
+        'lsblk -J -o NAME,TYPE,FSTYPE /dev/vda',
         'probe',
         '--node 0',
         'ro_installer_linuxfs.py --shrink ext4 /dev/vda2 ${20 << 30} '
@@ -368,22 +369,27 @@ void main() {
         '--table 6',
       ]);
       expect(ctx.manualV2NextStep, 7);
-      // Resizes run without a timeout; table steps with theirs.
+      // Resizes and (Task 4b F4) table steps run without a timeout: the
+      // session never kills them half way; node proofs keep theirs.
       for (final (command, args, _, timeout) in runner.calls) {
         if (command == '/usr/bin/python3' &&
             (args.contains('--shrink') || args.contains('--grow'))) {
           expect(timeout, isNull);
         }
-        if (args.contains('--table')) expect(timeout, manualV2TableTimeout);
+        if (args.contains('--table')) expect(timeout, isNull);
+        if (args.contains('--node')) expect(timeout, manualV2NodeTimeout);
       }
       final formatted = await formatApprovedManualV2(ctx);
       expect(formatted.success, isTrue, reason: formatted.message);
+      // Task 4b F5: the node is proven again right before its mkfs.
       expect(describe(runner).sublist(calls.length), [
         '--node 7',
         'wipefs -a /dev/vda5',
+        '--node 7',
         'mkfs.btrfs -f /dev/vda5',
         '--node 8',
         'wipefs -a /dev/vda6',
+        '--node 8',
         'mkfs.ext4 -F -m 5 /dev/vda6',
       ]);
     });
@@ -395,14 +401,18 @@ void main() {
       expect((await partitionApprovedManualV2(ctx)).success, isTrue);
       expect((await formatApprovedManualV2(ctx)).success, isTrue);
       expect(describe(runner).sublist(1).where((c) => !c.startsWith('mkfs')), [
+        'lsblk -J -o NAME,TYPE,FSTYPE /dev/vda',
         'probe',
         '--table 0',
         '--node 1',
         'wipefs -a /dev/vda1',
+        '--node 1',
         '--node 2',
         'wipefs -a /dev/vda2',
+        '--node 2',
         '--node 3',
         'wipefs -a /dev/vda3',
+        '--node 3',
       ]);
       final mixed = ApprovedManualV2Plan.fromJson(approvalOf('mixed'));
       final mixedRunner = ScriptedRunner(FakeDisk(mixed).call);
@@ -417,6 +427,99 @@ void main() {
       ]);
       expect(describe(mixedRunner)[before + 2], '--node 5');
     });
+
+    test(
+      'LVM, RAID, LUKS or multipath on the disk stops before the gate',
+      () async {
+        // Task 4b F1: the same lsblk topology guard as the full-disk and free-space paths.
+        final approved = ApprovedManualV2Plan.fromJson(approvalOf('multi'));
+        String tree(String type, String fs) => jsonEncode({
+          'blockdevices': [
+            {
+              'name': 'vda',
+              'type': 'disk',
+              'fstype': null,
+              'children': [
+                {'name': 'vda2', 'type': 'part', 'fstype': fs},
+                if (type.isNotEmpty)
+                  {
+                    'name': 'vda3',
+                    'type': 'part',
+                    'fstype': fs,
+                    'children': [
+                      {'name': 'md0', 'type': type, 'fstype': null},
+                    ],
+                  },
+              ],
+            },
+          ],
+        });
+        final cases =
+            <
+              String,
+              (
+                CommandResult Function(String, List<String>),
+                Map<String, dynamic>,
+              )
+            >{
+              'lvm member': ((c, a) => ok(c, a, tree('', 'LVM2_member')), {}),
+              'md array': (
+                (c, a) => ok(c, a, tree('raid1', 'linux_raid_member')),
+                {},
+              ),
+              'imsm member': (
+                (c, a) => ok(c, a, tree('', 'isw_raid_member')),
+                {},
+              ),
+              'luks': ((c, a) => ok(c, a, tree('crypt', 'crypto_LUKS')), {}),
+              'lsblk failed': ((c, a) => ok(c, a, '', 1), {}),
+              'lsblk garbage': ((c, a) => ok(c, a, '{'), {}),
+              'known from discovery': (
+                (c, a) => ok(c, a, ''),
+                {
+                  'unsupportedStorageBlockers': ['unsupported_lvm'],
+                },
+              ),
+            };
+        for (final MapEntry(key: name, value: (lsblk, extra))
+            in cases.entries) {
+          final disk = FakeDisk(approved);
+          final runner = ScriptedRunner(
+            (command, args, stdin) => command == 'lsblk'
+                ? lsblk(command, args)
+                : disk.call(command, args, stdin),
+          );
+          final gate = <String>[];
+          final ctx = contextFor(approved, runner, gate: gate);
+          ctx.state.addAll(extra);
+          final result = await partitionApprovedManualV2(ctx);
+          expect(result.success, isFalse, reason: name);
+          expect(gate, isEmpty, reason: name);
+          expect(
+            describe(runner).where((c) => c == 'probe'),
+            isEmpty,
+            reason: name,
+          );
+          expect(
+            describe(runner).where((c) => c.startsWith('--')),
+            isEmpty,
+            reason: name,
+          );
+        }
+        // A plain disk passes.
+        final runner = ScriptedRunner(
+          (command, args, stdin) => command == 'lsblk'
+              ? ok(command, args, tree('', 'ntfs'))
+              : FakeDisk(approved).call(command, args, stdin),
+        );
+        expect(
+          (await partitionApprovedManualV2(
+            contextFor(approved, runner),
+          )).success,
+          isTrue,
+        );
+      },
+    );
 
     test('unsupported until mounting exists: nothing runs at all', () async {
       final approved = ApprovedManualV2Plan.fromJson(approvalOf('multi'));
@@ -519,6 +622,26 @@ void main() {
         expect((await partitionApprovedManualV2(ctx)).success, isTrue);
         expect((await formatApprovedManualV2(ctx)).success, isFalse);
         expect(describe(runner).where((c) => c.startsWith('mkfs')), isEmpty);
+      }
+      // Task 4b F5: nor when the proof right before it fails or names another node.
+      for (final second in [
+        ok('/usr/bin/python3', [], '', 2),
+        ok('/usr/bin/python3', [], '{"step":7,"node":"/dev/vda9"}\n'),
+      ]) {
+        final disk = FakeDisk(approved);
+        var nodes7 = 0;
+        final runner = ScriptedRunner((command, args, stdin) {
+          if (args.length > 3 && args[2] == '--node' && args[3] == '7') {
+            if (++nodes7 == 2) return second;
+          }
+          return disk.call(command, args, stdin);
+        });
+        final ctx = contextFor(approved, runner);
+        expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+        expect((await formatApprovedManualV2(ctx)).success, isFalse);
+        expect(nodes7, 2);
+        expect(describe(runner).where((c) => c.startsWith('mkfs')), isEmpty);
+        expect(describe(runner).last, '--node 7');
       }
     });
   });

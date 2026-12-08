@@ -17,6 +17,7 @@ const manualV2Refusals = [
   'grow_not_free',
   'hibernated',
   'live',
+  'lvm_raid',
   'nothing_to_erase',
   'occupied_esp',
   'other_os',
@@ -62,15 +63,37 @@ final class ManualV2Refusal {
 
 /// Something the plan erases that needs the explicit erase confirmation:
 /// partition [number] (0: the whole disk without a usable GPT) and what is on
-/// it as far as the helper could tell. A new table erases every partition; an
+/// it as far as the helper could tell (`encrypted`: LUKS or BitLocker). A new
+/// table erases every partition; an
 /// existing table only the ones it deletes or formats (an old Linux root, a
 /// Windows C:). The UI names them by [number] in the confirmation dialog.
 final class ManualV2ErasedSystem {
   const ManualV2ErasedSystem(this.number, this.kind);
-  static const kinds = ['linux', 'unknown', 'windows'];
+  static const kinds = ['encrypted', 'linux', 'unknown', 'windows'];
   final int number;
   final String kind;
   Map<String, dynamic> get json => {'number': number, 'kind': kind};
+
+  /// A list the helper can answer (and an install can confirm): known kinds,
+  /// numbers 0..4096, sorted by (number, kind) without repeats, at most one
+  /// row per final and removed entry plus the whole disk.
+  static bool canonicalList(List<ManualV2ErasedSystem> rows) {
+    if (rows.length > 2 * ManualPlanV2Rules.maxPartitions + 1) return false;
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      if (!kinds.contains(row.kind) || row.number < 0 || row.number > 4096) {
+        return false;
+      }
+      if (i > 0) {
+        final last = rows[i - 1];
+        if (last.number > row.number ||
+            last.number == row.number && last.kind.compareTo(row.kind) >= 0) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
 }
 
 /// A v2 manual plan the helper admitted, and the systems it erases.

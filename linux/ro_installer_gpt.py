@@ -50,7 +50,7 @@ V2_SIGNATURE = r'[A-Za-z0-9_+.-]{1,20}'
 # Refusal codes of the helper's v2 manual admission ("Manual plan refused: <code>[ <number>]"); the Dart
 # model (lib/models/manual_v2_validation.dart) has the same list, a test compares them.
 V2_ADMISSION_REFUSALS = ('below_keep_floor', 'busy', 'cannot_shrink', 'dirty', 'erase_systems', 'esp_space', 'esp_unusable',
-                         'fs_mismatch', 'grow_not_free', 'hibernated', 'live', 'nothing_to_erase', 'occupied_esp', 'other_os',
+                         'fs_mismatch', 'grow_not_free', 'hibernated', 'live', 'lvm_raid', 'nothing_to_erase', 'occupied_esp', 'other_os',
                          'resize_tool', 'shares_boot_dir', 'swap_active', 'unreadable', 'unreadable_esp')
 V2_RAW_SPAN = 1048576         # 'other' disks: the first and last MiB are fingerprinted
 V2_MAX_OWNED_SLOTS = 128      # owned slots of one proof spec (64 removed + 64 created numbers at most)
@@ -1155,6 +1155,9 @@ def disk_signature(head, tail, size):
     if (at(head,0,md) or at(head,4096,md) or at(tail,((size-8192)&~4095)-base,md)
             or size>=131072 and at(tail,((size&~65535)-65536)-base,md)):return 'linux_raid_member'
     if size>=1024 and at(tail,len(tail)-1024,b'Intel Raid ISM Cfg Sig. '):return 'isw_raid_member'
+    # DDF: the anchor header's signature in the last or second-last 512-byte block (either byte order).
+    if any(size>=k and at(tail,len(tail)-k,magic) for k in (512,1024) for magic in (b'\xde\x11\xde\x11',b'\x11\xde\x11\xde')):
+        return 'ddf_raid_member'
     for offset,magic,name in ((3,b'NTFS    ','ntfs'),(3,b'EXFAT   ','exfat'),(0,b'XFSB','xfs'),(65600,b'_BHRfS_M','btrfs'),
                               (1080,b'\x53\xef','ext4'),(4086,b'SWAPSPACE2','swap'),(4086,b'SWAP-SPACE','swap'),(32769,b'CD001','iso9660'),
                               (82,b'FAT32   ','vfat'),(54,b'FAT16   ','vfat'),(54,b'FAT12   ','vfat')):

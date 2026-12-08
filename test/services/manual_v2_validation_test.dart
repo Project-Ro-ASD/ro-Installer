@@ -132,8 +132,10 @@ void main() {
     'erased systems only under a confirmed new table, sorted, known slots',
     () async {
       final wipe = plan(newTable: true);
+      // Task 4b F1: LUKS / BitLocker come back as 'encrypted'.
       final erased = [
         {'number': 1, 'kind': 'windows'},
+        {'number': 2, 'kind': 'encrypted'},
         {'number': 3, 'kind': 'unknown'},
         {'number': 3, 'kind': 'windows'},
       ];
@@ -373,7 +375,14 @@ void main() {
   test(
     'install-manual v2 sends the canonical request (Task 8 entry)',
     () async {
-      final p = plan();
+      // Task 4b F2: the install confirms the exact erasedSystems list the
+      // dialog showed (was: eraseSystems true/false).
+      final p = plan(newTable: true);
+      const shown = [
+        ManualV2ErasedSystem(1, 'windows'),
+        ManualV2ErasedSystem(2, 'encrypted'),
+        ManualV2ErasedSystem(3, 'windows'),
+      ];
       final process = f.FakeHelperProcess(
         f.messages([
           h.response('install-manual', {'installed': true}),
@@ -385,7 +394,7 @@ void main() {
             p,
             (_, _) {},
             systemsFingerprint: fingerprint,
-            eraseSystems: true,
+            confirmedErasedSystems: shown,
             uiLanguage: 'tr',
           );
       expect(jsonDecode(process.sent), {
@@ -397,20 +406,56 @@ void main() {
         'confirmedSystemsFingerprint': fingerprint,
         'tableFingerprint': p.snapshot.tableFingerprint,
         'manual': p.request.json,
-        'eraseSystems': true,
+        'confirmedErasedSystems': [
+          {'number': 1, 'kind': 'windows'},
+          {'number': 2, 'kind': 'encrypted'},
+          {'number': 3, 'kind': 'windows'},
+        ],
         'uiLanguage': 'tr',
       });
-      await expectLater(
-        h
-            .client(f.FakeHelperProcess(f.messages([])))
-            .installManualV2(
-              p,
-              (_, _) {},
-              systemsFingerprint: 'x',
-              eraseSystems: false,
-            ),
-        throwsA(f.helperError('INVALID_REQUEST')),
+      final empty = f.FakeHelperProcess(
+        f.messages([
+          h.response('install-manual', {'installed': true}),
+        ]),
       );
+      await h
+          .client(empty)
+          .installManualV2(
+            plan(),
+            (_, _) {},
+            systemsFingerprint: fingerprint,
+            confirmedErasedSystems: const [],
+          );
+      expect(jsonDecode(empty.sent)['confirmedErasedSystems'], isEmpty);
+      // Never sent: a bad fingerprint, or a list the helper could not have
+      // answered (unsorted, repeated, unknown kind, out of range, too long).
+      for (final (systems, erased) in [
+        ('x', const <ManualV2ErasedSystem>[]),
+        (fingerprint, [shown[1], shown[0]]),
+        (fingerprint, [shown[0], shown[0]]),
+        (fingerprint, const [ManualV2ErasedSystem(1, 'mac')]),
+        (fingerprint, const [ManualV2ErasedSystem(-1, 'linux')]),
+        (fingerprint, const [ManualV2ErasedSystem(4097, 'linux')]),
+        (
+          fingerprint,
+          [for (var n = 0; n < 130; n++) ManualV2ErasedSystem(n, 'linux')],
+        ),
+      ]) {
+        final idle = f.FakeHelperProcess(f.messages([]));
+        await expectLater(
+          h
+              .client(idle)
+              .installManualV2(
+                p,
+                (_, _) {},
+                systemsFingerprint: systems,
+                confirmedErasedSystems: erased,
+              ),
+          throwsA(f.helperError('INVALID_REQUEST')),
+          reason: '$systems ${[for (final e in erased) e.json]}',
+        );
+        expect(idle.sent, isEmpty);
+      }
     },
   );
 
