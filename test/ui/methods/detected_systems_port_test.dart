@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/copy_progress.dart';
 import 'package:ro_installer/services/disk_service.dart';
@@ -276,7 +276,7 @@ void main() {
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: InstallingScreen(
+              body: InstallStep(
                 helperClient: _ChangedClient(),
                 exportSession:
                     ({

@@ -356,6 +356,19 @@ class _InstallStepState extends State<InstallStep> {
               ),
             ),
           ),
+        if (_run.systemsChanged)
+          Padding(
+            padding: EdgeInsets.only(top: compact ? 6 : 10),
+            child: Text(
+              _state.t('systems_changed'),
+              key: const ValueKey('install-systems-changed'),
+              style: const TextStyle(
+                fontSize: 14,
+                height: 1.4,
+                color: RoColors.text,
+              ),
+            ),
+          ),
         if (tail.isEmpty)
           Padding(
             padding: EdgeInsets.only(top: compact ? 6 : 10),
@@ -396,23 +409,25 @@ class _InstallStepState extends State<InstallStep> {
               ),
             ),
           ),
-        Padding(
-          padding: EdgeInsets.only(top: compact ? 6 : 10),
-          child: Text(
-            _state.t(
-              failure?.untouched == true
-                  ? 'install_failed_next_untouched'
-                  : 'install_failed_next_touched',
-            ),
-            key: const ValueKey('install-failed-next'),
-            style: TextStyle(
-              fontSize: 14,
-              height: 1.4,
-              fontWeight: FontWeight.w600,
-              color: failure?.untouched == true ? RoColors.ok : RoColors.warn,
+        // "Disks changed" already says what to do (rescan).
+        if (!_run.systemsChanged)
+          Padding(
+            padding: EdgeInsets.only(top: compact ? 6 : 10),
+            child: Text(
+              _state.t(
+                failure?.untouched == true
+                    ? 'install_failed_next_untouched'
+                    : 'install_failed_next_touched',
+              ),
+              key: const ValueKey('install-failed-next'),
+              style: TextStyle(
+                fontSize: 14,
+                height: 1.4,
+                fontWeight: FontWeight.w600,
+                color: failure?.untouched == true ? RoColors.ok : RoColors.warn,
+              ),
             ),
           ),
-        ),
         SizedBox(height: compact ? 4 : 8),
         Wrap(
           spacing: 8,
@@ -623,10 +638,8 @@ class _InstallStepState extends State<InstallStep> {
         context,
         const Duration(milliseconds: 300),
       ),
-      layoutBuilder: (current, previous) => Stack(
-        fit: StackFit.expand,
-        children: [...previous, ?current],
-      ),
+      layoutBuilder: (current, previous) =>
+          Stack(fit: StackFit.expand, children: [...previous, ?current]),
       transitionBuilder: (child, animation) => IgnoreWhileLeaving(
         animation: animation,
         child: FadeTransition(opacity: animation, child: child),
@@ -678,7 +691,8 @@ class _InstallStepState extends State<InstallStep> {
             : 'install_failed_title',
       ),
       body: Builder(
-        builder: (context) => failed ? _failedBody(context) : _runningBody(context),
+        builder: (context) =>
+            failed ? _failedBody(context) : _runningBody(context),
       ),
       ring: RoRing(
         diameter: 420,

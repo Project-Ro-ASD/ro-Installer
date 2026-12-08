@@ -4,7 +4,7 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
-import 'package:ro_installer/screens/disk_selection_screen.dart';
+import 'package:ro_installer/ui/steps/disk_step.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -129,20 +129,13 @@ void main() {
         stdout:
             '{"blockdevices":[{"name":"test","type":"disk","size":128849018880,"model":"Test disk","rm":false,"mountpoints":[null]}]}',
       );
-      state.selectedDisk = '/dev/test';
-      state.selectedDiskDetails = {
-        'name': '/dev/test',
-        'model': 'Test disk',
-        'size': 120 * 1024 * 1024 * 1024,
-      };
-
       await tester.pumpWidget(
         ChangeNotifierProvider.value(
           value: state,
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: DiskSelectionScreen(
+              body: DiskStep(
                 diskService: DiskService(commandRunner: runner),
                 helperClient: _NoSystemsClient(),
               ),
@@ -151,14 +144,19 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      // The disk question, then the method question for that disk.
+      await tester.tap(find.byKey(const ValueKey('disk-/dev/test')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
 
-      expect(find.text('disk_full'), findsOneWidget);
+      expect(find.text('method_full_title'), findsOneWidget);
       expect(find.text('disk_alongside'), findsNothing);
-      expect(find.text('install_type_standard'), findsOneWidget);
+      expect(find.text('install_type_standard'), findsNothing);
       expect(find.text('install_type_advanced'), findsNothing);
       expect(find.text('type_adv_desc'), findsNothing);
       expect(find.text('disk_manual'), findsNothing);
-      expect(find.text('disk_free_space_method'), findsOneWidget);
+      expect(find.text('method_free_title'), findsOneWidget);
       expect(runner.wasCommandCalled('nmcli'), isFalse);
     });
 

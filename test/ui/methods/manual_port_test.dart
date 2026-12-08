@@ -10,7 +10,7 @@ import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -1050,7 +1050,7 @@ void main() {
             child: MaterialApp(
               theme: AppTheme.darkTheme,
               home: Scaffold(
-                body: InstallingScreen(
+                body: InstallStep(
                   helperClient: HelperClient(
                     protocolVersion: 2,
                     start: (_, _) async => process,

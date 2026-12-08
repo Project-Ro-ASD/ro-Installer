@@ -9,7 +9,6 @@ import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
-import 'package:ro_installer/screens/disk_selection_screen.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
@@ -193,54 +192,27 @@ void main() {
     testWidgets('an approval asked after the page left resolves to no', (
       tester,
     ) async {
-      final runner = oneDisk();
-      CommandRunner.setInstance(runner);
-      final state = InstallerState(translations: catalog)..nextStep();
-      final client = FakeClient();
-      final flow = DiskFlowController(
-        state: state,
-        helperClient: client,
-        diskService: DiskService(commandRunner: runner),
-      );
-      addTearDown(flow.dispose);
-      await flow.loadDisks();
-      final show = ValueNotifier(true);
-      bigView(tester);
-      await tester.pumpWidget(
-        ChangeNotifierProvider.value(
-          value: state,
-          child: MaterialApp(
-            theme: AppTheme.darkTheme,
-            home: Scaffold(
-              body: ValueListenableBuilder<bool>(
-                valueListenable: show,
-                builder: (_, visible, _) => visible
-                    ? DiskSelectionScreen(
-                        flow: flow,
-                        showInventory: false,
-                        onBack: () {},
-                        helperClient: client,
-                      )
-                    : const SizedBox(),
-              ),
-            ),
-          ),
-        ),
-      );
+      final h = await host(tester);
+      await tester.tap(devamFinder);
       await tester.pumpAndSettle();
-      client.probeAnswer = Completer();
-      await tester.tap(find.text(state.t('next')));
+      await tester.tap(find.byKey(const ValueKey('method-full')));
+      await tester.pumpAndSettle();
+      await tester.tap(devamFinder);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('summary-erase-check')));
+      await tester.pumpAndSettle();
+      h.client.probeAnswer = Completer();
+      await tester.tap(summaryAction);
       await tester.pump();
-      expect(flow.isConfirming, isTrue);
-      show.value = false;
-      await tester.pumpAndSettle();
-      client.probeAnswer!.complete(client.identity);
+      // The page goes away while the fresh probe is still out.
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      h.client.probeAnswer!.complete(h.client.identity);
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text(state.t('disk_danger_confirm_action')), findsNothing);
-      expect(flow.isConfirming, isFalse);
-      expect(state.confirmedDevice, isNull);
-      expect(state.currentStep, 1);
+      expect(find.text(h.state.t('disk_danger_confirm_action')), findsNothing);
+      expect(h.state.confirmedDevice, isNull);
+      expect(h.state.currentStep, 1);
     });
   });
 
