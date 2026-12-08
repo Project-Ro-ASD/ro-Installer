@@ -124,13 +124,46 @@ _FAT_NAMED = re.compile(r'(\b(?:PART)?UUID(?:="?|: | )|by-uuid/)[0-9a-f]{4}-[0-9
 _MAC = re.compile(r'\b[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}\b', re.I)
 _HOME = re.compile(r'(/home|/run/media)/[^/\s\'"<>:;,]{1,255}')
 _LEADING_PIECE = re.compile(r'^\S*')
+# Disk serials: the serial after the last "_" of a /dev/disk/by-id name
+# (bus and model stay, so do "-0:0" and "-partN"), and udev/smartctl fields.
+_BY_ID_SERIAL = re.compile(r'(/by-id/[\w.:-]{0,255}?_)([A-Za-z0-9.]{1,64}?)((?:-\d{1,3}:\d{1,3})?(?:-part\d{1,4})?)(?![\w.:-])')
+_SERIAL = re.compile(_LEFT + r'((?:ID_SERIAL_SHORT|ID_SERIAL|SERIAL)(?![A-Za-z0-9_])\s*=\s*"?|Serial Number:\s*)[^\s",;]{1,255}', re.I)
+_HOST_KEY = re.compile(_LEFT + r'(host_?name)(\s*[=:]\s*)' + _VALUE, re.I)
+_OCTET = r'(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+_IPV4 = re.compile(r'(?<![\w.])(?:' + _OCTET + r'\.){3}' + _OCTET + r'(?![\w]|\.[0-9])')
+_H6 = r'[0-9a-f]{1,4}'
+_IPV6 = re.compile(r'(?<![\w:.])(?:(?:H:){7}H|(?:H:){1,7}:|(?:H:){1,6}:H|(?:H:){1,5}(?::H){1,2}|(?:H:){1,4}(?::H){1,3}'
+                   r'|(?:H:){1,3}(?::H){1,4}|(?:H:){1,2}(?::H){1,5}|H:(?::H){1,6}|:(?::H){1,7})'
+                   r'(?:%[\w.-]{1,32})?(?![\w:]|\.[0-9])'.replace('H', _H6), re.I)
 
 
-def redact_line(text):
+def host_pattern(name):
+    """The machine's own host name as a whole token; None when there is
+    nothing safe to mask. Inside paths it stays (paths are kept)."""
+    name = (name or '').strip()
+    if len(name) < 3 or name.lower() in ('localhost', 'localhost.localdomain'):return None
+    return re.compile(r'(?<![\w./-])' + re.escape(name) + r'(?![\w/-])', re.I)
+
+
+def own_host_name():
+    try:name = socket.gethostname()
+    except Exception:name = ''
+    if not (name or '').strip():
+        try:name = Path('/etc/hostname').read_text(encoding='utf-8', errors='replace').strip()
+        except Exception:name = ''
+    return name
+
+
+# Read once, when the process starts.
+_HOST = host_pattern(own_host_name())
+
+
+def redact_line(text, host=None):
     """One output line, safe to show: paths and device names stay; UUIDs,
-    volume ids, MACs, e-mails, URL users, secret values and user names are
-    masked; escapes and control characters are dropped. Pure; the helper
-    keeps an identical copy."""
+    volume ids, disk serials, MACs, IP addresses, e-mails, URL users, secret
+    values, the host name and user names are masked; escapes and control
+    characters are dropped. Pure apart from the host name read at start
+    (host overrides it; '' masks none). The helper keeps an identical copy."""
     text = _SURROGATE.sub('\ufffd', text).rstrip('\r\n')
     if '\r' in text:
         # Progress redraws: only the final state of the line.
@@ -144,6 +177,9 @@ def redact_line(text):
     text = _WEAK_SECRET.sub(r'\1\2<redacted>', text)
     text = _KEY.sub(r'\1\2<redacted>', text)
     text = _KEY_FLAG.sub(r'\1\2<redacted>', text)
+    text = _HOST_KEY.sub(r'\1\2<host>', text)
+    text = _BY_ID_SERIAL.sub(r'\1<serial>\3', text)
+    text = _SERIAL.sub(r'\1<serial>', text)
     if '@' in text:
         text = _URL_USER.sub(r'\1<redacted>@', text)
         text = _EMAIL.sub('<email>', text)
@@ -154,6 +190,10 @@ def redact_line(text):
     text = _FAT_NAMED.sub(r'\1<uuid>', text)
     text = _MBR_SIGNATURE.sub('<uuid>', text)
     text = _MAC.sub('<mac>', text)
+    text = _IPV4.sub('<ip>', text)
+    text = _IPV6.sub('<ip>', text)
+    pattern = _HOST if host is None else host_pattern(host)
+    if pattern is not None:text = pattern.sub('<host>', text)
     text = _HOME.sub(r'\1/<user>', text)
     return text.rstrip()
 
@@ -199,23 +239,52 @@ class Tail:
         return [line for line in lines if line]
 
 
+# Commands whose non-zero exit is a normal answer (a probe), never the cause
+# of a failed install: they are never reported as the failing program.
+BENIGN_FAILURE_TOOLS = frozenset(('test', 'findmnt'))
+
+
 class FailureRecord:
-    """The last command that ended with a non-zero status."""
+    """The last command that ended with a non-zero status, per engine stage.
+    The reported one belongs to the stage that was running when the engine
+    failed, so cleanup and probes after it never stand in for the cause."""
     def __init__(self):
         self.lock = threading.Lock()
         self.last = None
+        self.stages = {}
 
     def note(self, command, stage, tail):
         tool = os.path.basename(command) if isinstance(command, str) else ''
+        if tool in BENIGN_FAILURE_TOOLS:return
         if not TOOL_NAME.fullmatch(tool) or redact_line(tool) != tool:tool = 'tool'
         if type(stage) is not int or not FAILURE_STAGE_MIN <= stage <= FAILURE_STAGE_MAX:stage = None
-        with self.lock:self.last = (tool, stage, tail)
+        with self.lock:
+            self.last = (tool, stage, tail)
+            if stage is not None:self.stages[stage] = self.last
 
-    def result(self):
-        with self.lock:last = self.last
+    def result(self, running=None, known=False):
+        """known: running is the engine's stage at failure (None: no stage
+        had started, so the last command before the first stage counts).
+        Unknown (no session record): the last failed command."""
+        with self.lock:last, stages = self.last, dict(self.stages)
+        if known and running is not None:last = stages.get(running)
+        elif known and last is not None and last[1] is not None:last = None
         if last is None:return None
         tool, stage, tail = last
         return {'tool':tool,'stage':stage,'lines':tail.lines() if tail is not None else []}
+
+
+def running_stage(recorder):
+    """(stage, known): the stage the engine was in when it stopped: the
+    failed stage, else the one still open, else the last one started."""
+    report = getattr(recorder, 'report', None)
+    if not isinstance(report, dict):return None, False
+    with recorder.lock:
+        stage = report.get('failedStage') or recorder.current_stage
+        if stage is None:
+            started = [item['stageId'] for item in report['stages'] if item['status'] != 'notStarted']
+            stage = max(started) if started else None
+    return stage, True
 
 
 def note_failure(supervisor, command, status, tail):
@@ -646,7 +715,7 @@ class Supervisor:
 
     @property
     def failed_tail(self):
-        return self.failures.result()
+        return self.failures.result(*running_stage(self.recorder))
 
     def serve(self):
         while not self.stop.is_set():

@@ -679,4 +679,21 @@ class RedactionCopyTests(unittest.TestCase):
         for raw in samples:
             self.assertEqual(helper.redact_line(raw),session.redact_line(raw),repr(raw))
 
+class InstallOnlyFlagTests(legacy.ErrorAssertions,unittest.TestCase):
+    """Final review M3: the install opt-ins are refused on every other operation."""
+    error=V2Tests.error
+    def test_opt_in_flags_are_refused_on_every_read_operation(self):
+        baseline={'audit-live':{},'probe-systems':{},'probe-disk':{'disk':'/dev/vda'},'probe-free-space':{'disk':'/dev/vda'}}
+        for op,extra in baseline.items():
+            data={'protocolVersion':2,'operation':op,**extra}
+            self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).operation,op)
+            for flag in ['includeFailureTail','includeCopyProgress']:
+                with self.subTest(op=op,flag=flag):
+                    self.error('INVALID_REQUEST',helper.parse_request,json.dumps({**data,flag:True}).encode(),version=2)
+        for op in sorted(helper.V2_READ_OPERATIONS-set(baseline)):
+            for flag in ['includeFailureTail','includeCopyProgress']:
+                with self.subTest(op=op,flag=flag):
+                    self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':2,'operation':op,'disk':'/dev/vda',flag:True}).encode(),version=2)
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

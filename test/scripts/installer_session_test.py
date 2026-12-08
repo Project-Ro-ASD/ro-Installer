@@ -854,4 +854,144 @@ class FailureTailFrameTests(unittest.TestCase):
         self.assertRegex(source,r'try:tail\.add\(name,data\)\n\s+except Exception:pass')
 
 
+
+class FailingProgramTests(unittest.TestCase):
+    """Final review I2: the failing program is the last failed command of the
+    stage the engine was in when it failed; probes and later cleanup never are."""
+    def recorder(self,td):
+        import observability_test as observed
+        rec=observed.r.Recorder(directory=td+'/records',owner_uid=os.geteuid())
+        self.addCleanup(rec.close)
+        return rec
+    def stage(self,rec,kind,stage,status='running'):
+        self.assertTrue(rec.observe({'eventType':kind,'stageId':stage,'operationId':'stage.command','status':status,
+                                     'durationMs':0,'exitCode':None,'errorCode':None}))
+    def tail(self,*lines):
+        tail=session.Tail()
+        for line in lines:tail.add('stderr',line+'\n')
+        return tail
+    def supervisor(self,rec):
+        sup=session.Supervisor.__new__(session.Supervisor)
+        sup.recorder=rec;sup.failures=session.FailureRecord()
+        return sup
+    def note(self,sup,command,tail=None,status=1):
+        session.note_failure(sup,command,status,tail)
+
+    def test_cleanup_and_probes_after_a_failed_stage_are_not_the_cause(self):
+        with tempfile.TemporaryDirectory(prefix='p4-final-i2-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',1);self.note(sup,'/usr/bin/blkid');self.stage(rec,'stage.end',1,'success')
+            self.stage(rec,'stage.start',3)
+            self.note(sup,'/usr/sbin/mkfs.btrfs',self.tail('ERROR: device busy'))
+            self.note(sup,'/usr/bin/findmnt');self.note(sup,'test')
+            self.stage(rec,'stage.end',3,'failed')
+            self.note(sup,'/usr/bin/umount',self.tail('umount: target is busy'))   # engine finally, outside a stage
+            self.assertEqual(sup.failed_tail,{'tool':'mkfs.btrfs','stage':3,'lines':['ERROR: device busy']})
+
+    def test_engine_dying_inside_a_stage_uses_that_open_stage(self):
+        with tempfile.TemporaryDirectory(prefix='p4-final-i2-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',4);self.note(sup,'mount',self.tail('mount: bad'))
+            self.note(sup,'findmnt')
+            self.assertEqual(sup.failed_tail['tool'],'mount');self.assertEqual(sup.failed_tail['stage'],4)
+
+    def test_failure_that_was_not_a_command_has_no_program(self):
+        with tempfile.TemporaryDirectory(prefix='p4-final-i2-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',2);self.note(sup,'sgdisk');self.stage(rec,'stage.end',2,'success')
+            self.stage(rec,'stage.start',3);self.stage(rec,'stage.end',3,'failed')   # a verification, not a command
+            self.note(sup,'umount')
+            self.assertIsNone(sup.failed_tail)
+
+    def test_last_started_stage_when_none_failed_or_is_open(self):
+        with tempfile.TemporaryDirectory(prefix='p4-final-i2-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',5);self.note(sup,'rsync',self.tail('rsync: error'));self.stage(rec,'stage.end',5,'success')
+            self.note(sup,'umount')
+            self.assertEqual(sup.failed_tail['tool'],'rsync')
+
+    def test_before_the_first_stage_the_last_failed_command_counts(self):
+        with tempfile.TemporaryDirectory(prefix='p4-final-i2-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.note(sup,'/usr/bin/lsblk',self.tail('lsblk: bad'));self.note(sup,'findmnt')
+            self.assertEqual(sup.failed_tail,{'tool':'lsblk','stage':None,'lines':['lsblk: bad']})
+
+    def test_benign_probes_are_one_named_constant_and_never_recorded(self):
+        self.assertEqual(session.BENIGN_FAILURE_TOOLS,frozenset(('test','findmnt')))
+        record=session.FailureRecord()
+        for command in ('test','/usr/bin/test','/usr/bin/findmnt'):record.note(command,3,None)
+        self.assertIsNone(record.result())
+        self.assertIsNone(record.result(3,True))
+
+
+class RedactionScopeTests(unittest.TestCase):
+    """Final review M4: disk serials, IP addresses and the host name are masked too."""
+    TABLE=[
+        ('/dev/disk/by-id/ata-Samsung_SSD_860_EVO_500GB_S3Z1NB0K123456A-part2 busy','/dev/disk/by-id/ata-Samsung_SSD_860_EVO_500GB_<serial>-part2 busy'),
+        ('ls /dev/disk/by-id/nvme-WDC_WDS500G2B0C-00PXH0_1234567890AB','ls /dev/disk/by-id/nvme-WDC_WDS500G2B0C-00PXH0_<serial>'),
+        ('/dev/disk/by-id/usb-SanDisk_Cruzer_Blade_4C530001234567-0:0-part1','/dev/disk/by-id/usb-SanDisk_Cruzer_Blade_<serial>-0:0-part1'),
+        ('/dev/disk/by-id/wwn-0x5002538e40a1b2c3','/dev/disk/by-id/wwn-<uuid>'),
+        ('E: ID_SERIAL=Samsung_SSD_S3Z1 ID_SERIAL_SHORT=S3Z1NB0K SERIAL="abc12"','E: ID_SERIAL=<serial> ID_SERIAL_SHORT=<serial> SERIAL="<serial>"'),
+        ('Serial Number:    S3Z1NB0K123456A','Serial Number:    <serial>'),
+        ('inet 192.168.1.23/24 brd 192.168.1.255','inet <ip>/24 brd <ip>'),
+        ('ping 10.0.0.1.','ping <ip>.'),
+        ('inet6 fe80::a00:27ff:fe4e:66a1%enp0s3/64','inet6 <ip>/64'),
+        ('2001:0db8:0000:0000:0000:ff00:0042:8329 up','<ip> up'),
+        ('2001:db8::8a2e:370:7334 and ::1','<ip> and <ip>'),
+        ('hostname=myhost HOSTNAME: box1','hostname=<host> HOSTNAME: <host>'),
+        ('Static hostname: myhost','Static hostname: <host>'),
+        ('myhost login: x, myhost.lan, MYHOST','<host> login: x, <host>.lan, <host>'),
+        # Negatives: versions, ranges, file systems, devices, times, paths.
+        ('kernel 6.12.0 grub 2.0.1 v10.0.0.1 1.2.3.4.5 256.1.1.1','kernel 6.12.0 grub 2.0.1 v10.0.0.1 1.2.3.4.5 256.1.1.1'),
+        ('partition 2: 2048-4095 overlaps','partition 2: 2048-4095 overlaps'),
+        ('mkfs.ext4 /dev/sda2 at 12:34:56','mkfs.ext4 /dev/sda2 at 12:34:56'),
+        ('std::string Pass 1: ok','std::string Pass 1: ok'),
+        ('/boot/efi/EFI/myhost/grub.cfg /home2/myhost-data','/boot/efi/EFI/myhost/grub.cfg /home2/myhost-data'),
+        ('myhostname is not myhost-2','myhostname is not myhost-2'),
+    ]
+    def test_table(self):
+        import helper_v2_test
+        helper=helper_v2_test.helper
+        for raw,expected in self.TABLE:
+            with self.subTest(raw=raw):
+                self.assertEqual(session.redact_line(raw,host='myhost'),expected)
+                self.assertEqual(helper.redact_line(raw,host='myhost'),expected)
+
+    def test_host_name_rules(self):
+        for name in ('','  ','ab','localhost','LOCALHOST.localdomain',None):
+            self.assertIsNone(session.host_pattern(name),name)
+        self.assertEqual(session.redact_line('box login',host='box'),'<host> login')
+        self.assertEqual(session.redact_line('myhost login',host=''),'myhost login')
+        # Read once at start, from the same source in both processes.
+        import helper_v2_test
+        self.assertEqual(session.own_host_name(),helper_v2_test.helper.own_host_name())
+        with mock.patch.object(session.socket,'gethostname',return_value=''):
+            with mock.patch.object(session.Path,'read_text',return_value='from-file\n'):
+                self.assertEqual(session.own_host_name(),'from-file')
+        with mock.patch.object(session.socket,'gethostname',side_effect=OSError):
+            with mock.patch.object(session.Path,'read_text',side_effect=OSError):
+                self.assertEqual(session.own_host_name(),'')
+
+    def test_default_uses_the_name_read_at_start(self):
+        with mock.patch.object(session,'_HOST',session.host_pattern('Box-7')):
+            self.assertEqual(session.redact_line('box-7 says hi'),'<host> says hi')
+        with mock.patch.object(session,'_HOST',None):
+            self.assertEqual(session.redact_line('box-7 says hi'),'box-7 says hi')
+
+    def test_new_patterns_stay_fast(self):
+        hostile=['1.'*2048,':'*4096,'a:'*2048,'ab::'*1024,'/by-id/'+'a_'*2040,'1:'*2048,'SERIAL='*585,'hostname '*455,'fe80::'*682,'/by-id/x_'+'a.'*2000]
+        started=time.monotonic()
+        for line in hostile*3:session.redact_line(line,host='myhost')
+        self.assertLess(time.monotonic()-started,2)
+
+
+class FailureTailCodePointTests(unittest.TestCase):
+    """Final review I1: lines are cut to 200 code points (not UTF-16 units)."""
+    def test_astral_line_is_cut_to_200_code_points(self):
+        tail=session.Tail();tail.add('stderr','rsync: '+'\U0001F600'*300+'\n')
+        line=tail.lines()[0]
+        self.assertEqual(len(line),200)
+        self.assertGreater(len(line.encode('utf-16-le'))//2,200)
+
+
 if __name__=='__main__':unittest.main(verbosity=2)
