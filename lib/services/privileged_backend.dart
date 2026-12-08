@@ -1,4 +1,7 @@
 import '../models/approved_manual_plan.dart';
+import '../models/approved_manual_v2_plan.dart';
+import '../models/manual_plan_v2.dart';
+import 'sha256.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -33,10 +36,14 @@ Future<int> runPrivilegedBackend(
     if (!await (rootCheck ?? _isRoot)()) {
       throw const FormatException('Root required');
     }
+    // A manual v2 payload (approval with its program, v2 snapshot) may be up
+    // to the helper's V2_MAX_BACKEND_BYTES; every other one keeps 32768.
     var bytes = 0;
     final bounded = input.map((chunk) {
       bytes += chunk.length;
-      if (bytes > 32768) throw const FormatException('Input limit');
+      if (bytes > backendV2InputLimit) {
+        throw const FormatException('Input limit');
+      }
       return chunk;
     });
     lines = StreamIterator(
@@ -45,9 +52,24 @@ Future<int> runPrivilegedBackend(
     if (!await lines.moveNext().timeout(const Duration(seconds: 5))) {
       throw const FormatException('Missing request');
     }
-    final request = decodeProtocolObject(lines.current);
+    final line = lines.current;
+    final request = decodeProtocolObject(
+      line,
+      limit: ManualPlanV2Rules.maxBackendBytes,
+    );
     final isFree = request['operation'] == 'install-free-space';
     final isManual = request['operation'] == 'install-manual';
+    final source = request['sourceSnapshot'];
+    final isManualV2 =
+        isManual &&
+        source is Map<String, dynamic> &&
+        source['schemaVersion'] == 2;
+    if (!isManualV2 && utf8.encode(line).length > backendInputLimit) {
+      throw const FormatException('Input limit');
+    }
+    // The helper hashes the exact line it wrote (ASCII JSON): the v2
+    // ready/continue pair carries this digest instead of the approval.
+    final payloadDigest = isManualV2 ? sha256Hex(utf8.encode(line)) : null;
     final isReplace = request['operation'] == 'install-replace';
     final isShrink = request['operation'] == 'install-shrink';
     if (!exactFields(request, {
@@ -111,7 +133,17 @@ Future<int> runPrivilegedBackend(
         !samePlanValue(freePlan.plan.snapshot.device.json, identity.json)) {
       throw const FormatException('Free-space identity mismatch');
     }
-    final manualPlan = isManual || isReplace || isShrink
+    final manualV2Plan = isManualV2
+        ? ApprovedManualV2Plan.fromJson({
+            'snapshot': request['sourceSnapshot'],
+            'approval': request['confirmedPlan'],
+          })
+        : null;
+    if (manualV2Plan != null &&
+        !samePlanValue(manualV2Plan.device.json, identity.json)) {
+      throw const FormatException('Manual v2 identity mismatch');
+    }
+    final manualPlan = (isManual && !isManualV2) || isReplace || isShrink
         ? ApprovedManualPlan.fromJson({
             'snapshot': request['sourceSnapshot'],
             'approval': request['confirmedPlan'],
@@ -158,6 +190,7 @@ Future<int> runPrivilegedBackend(
       if (plan != null) '_approvedFullDiskPlan': plan.json,
       if (freePlan != null) '_approvedFreeSpacePlan': freePlan.json,
       if (manualPlan != null) '_approvedManualPlan': manualPlan.json,
+      if (manualV2Plan != null) '_approvedManualV2Plan': manualV2Plan.json,
     };
     publish();
     heartbeat = Timer.periodic(const Duration(seconds: 5), (_) => publish());
@@ -186,19 +219,25 @@ Future<int> runPrivilegedBackend(
         if (authorized) throw const FormatException('Repeated mutation gate');
         if (!matchesApprovedPlan(state, expected: plan) ||
             (freePlan != null && !freePlan.matchesState(state)) ||
-            (manualPlan != null && !manualPlan.matchesState(state))) {
+            (manualPlan != null && !manualPlan.matchesState(state)) ||
+            (manualV2Plan != null && !manualV2Plan.matchesState(state))) {
           throw const FormatException('Stale plan');
         }
         final authorizationLines = lines!;
         emit({
           'protocolVersion': 1,
           'type': 'ready',
-          if (plan != null || freePlan != null || manualPlan != null)
+          if (payloadDigest != null)
+            'payloadDigest': payloadDigest
+          else if (plan != null || freePlan != null || manualPlan != null)
             'confirmedPlan':
                 manualPlan?.approval ?? freePlan?.approval ?? plan!.json,
         });
         if (!await authorizationLines.moveNext().timeout(
-          backendGateTimeout(request['operation'] as String),
+          backendGateTimeout(
+            request['operation'] as String,
+            manualV2Resizes: manualV2Plan?.inspectedResizes,
+          ),
         )) {
           throw const FormatException('Missing authorization');
         }
@@ -207,9 +246,12 @@ Future<int> runPrivilegedBackend(
               'protocolVersion',
               'type',
               'device',
-              if (plan != null || freePlan != null || manualPlan != null)
+              if (payloadDigest != null)
+                'payloadDigest'
+              else if (plan != null || freePlan != null || manualPlan != null)
                 'confirmedPlan',
             }) ||
+            (payloadDigest != null && gate['payloadDigest'] != payloadDigest) ||
             (plan != null &&
                 !samePlanValue(gate['confirmedPlan'], plan.json)) ||
             (freePlan != null &&
@@ -254,18 +296,31 @@ Future<int> runPrivilegedBackend(
   }
 }
 
+/// The backend's input: one payload line plus the continue gate. A manual v2
+/// payload may reach the helper's V2_MAX_BACKEND_BYTES; any other line keeps
+/// [backendInputLimit].
+const backendInputLimit = 32768;
+const backendV2InputLimit = ManualPlanV2Rules.maxBackendBytes + 4096;
+
 /// How long the backend waits for the helper's answer to its ready message:
 /// the helper re-reads the table, the detected systems, the candidates and the
 /// ESP before it answers. Replace repeats all of that (up to ~170 s); shrink
 /// also re-reads the partition's facts, up to 130 s for ext4/Btrfs (~290 s).
-Duration backendGateTimeout(String operation) => Duration(
-  seconds: switch (operation) {
-    'install-replace' => 200,
-    'install-shrink' => 320,
-    'install-manual' => 45,
-    _ => 15,
-  },
-);
+/// A manual v2 install ([manualV2Resizes] set) reruns its whole admission: the
+/// systems scan, the inspection worker (up to 120 s) and one facts engine per
+/// resize other than XFS (up to 130 s each) — the same budget as its
+/// validation (HelperClient.manualV2ValidationTimeout).
+Duration backendGateTimeout(String operation, {int? manualV2Resizes}) =>
+    manualV2Resizes != null
+    ? Duration(seconds: 300 + 130 * manualV2Resizes)
+    : Duration(
+        seconds: switch (operation) {
+          'install-replace' => 200,
+          'install-shrink' => 320,
+          'install-manual' => 45,
+          _ => 15,
+        },
+      );
 
 Future<bool> _isRoot() async {
   final result = await Process.run(

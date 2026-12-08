@@ -1,4 +1,6 @@
 import '../models/approved_manual_plan.dart';
+import '../models/approved_manual_v2_plan.dart';
+import 'install_stages/manual_v2_execution.dart';
 import 'install_observation.dart';
 import 'copy_progress.dart';
 import '../models/approved_full_disk_plan.dart';
@@ -37,6 +39,7 @@ class InstallService {
   InstallOutcome? lastOutcome;
   final InstallObservation Function()? _observationFactory;
   late final InstallArtifactCollector _artifactCollector;
+  final bool _manualV2Supported;
 
   InstallService({
     CommandRunner? commandRunner,
@@ -44,7 +47,11 @@ class InstallService {
     Future<MountSession> Function(CommandRunner)? sessionFactory,
     // Test seam: observes the context handed to the stages.
     void Function(StageContext)? contextObserver,
+    // Test seam: a manual v2 layout is refused before any write until its
+    // mounting, fstab and validation exist (Tasks 5-7).
+    bool manualV2Supported = manualV2MountingImplemented,
   }) : _contextObserver = contextObserver,
+       _manualV2Supported = manualV2Supported,
        _observationFactory = observationFactory,
        _sessionFactory = sessionFactory,
        _commandRunner = commandRunner ?? CommandRunner.instance {
@@ -196,7 +203,9 @@ class InstallService {
         !((state['partitionMethod'] == 'manual' ||
                 state['partitionMethod'] == 'replace' ||
                 state['partitionMethod'] == 'shrink') &&
-            state.containsKey('_approvedManualPlan'))) {
+            state.containsKey('_approvedManualPlan')) &&
+        !(state['partitionMethod'] == 'manual' &&
+            state.containsKey('_approvedManualV2Plan'))) {
       log('Desteklenmeyen kurulum modu; disk işlemleri başlatılmadı.');
       lastOutcome = InstallOutcome(
         primaryFailure: 'UNSUPPORTED_MODE',
@@ -213,6 +222,7 @@ class InstallService {
     ApprovedFullDiskPlan? approvedPlan;
     ApprovedFreeSpacePlan? approvedFreeSpacePlan;
     ApprovedManualPlan? approvedManualPlan;
+    ApprovedManualV2Plan? approvedManualV2Plan;
     var retainedSystems = const <DetectedSystem>[];
     var bootMenuHidden = false;
     try {
@@ -237,7 +247,20 @@ class InstallService {
       }
       // A replace or shrink plan is a manual layout plus the replaced or
       // shrunk entry; its approval only matches its own method.
-      if (state['partitionMethod'] == 'manual' ||
+      if (state['partitionMethod'] == 'manual' &&
+          state.containsKey('_approvedManualV2Plan')) {
+        approvedManualV2Plan = ApprovedManualV2Plan.fromJson(
+          state['_approvedManualV2Plan'],
+        );
+        if (!approvedManualV2Plan.matchesState(state) ||
+            state.containsKey('_approvedManualPlan') ||
+            state.containsKey('_approvedFullDiskPlan') ||
+            state.containsKey('_approvedFreeSpacePlan')) {
+          throw const FormatException('Stale manual v2 plan');
+        }
+      } else if (state.containsKey('_approvedManualV2Plan')) {
+        throw const FormatException('Wrong mode');
+      } else if (state['partitionMethod'] == 'manual' ||
           state['partitionMethod'] == 'replace' ||
           state['partitionMethod'] == 'shrink') {
         approvedManualPlan = ApprovedManualPlan.fromJson(
@@ -278,6 +301,25 @@ class InstallService {
       await observation.finish(
         success: false,
         primary: 'PREFLIGHT_FAILED',
+        cleanup: true,
+        remaining: 0,
+      );
+      return false;
+    }
+    // A v2 manual layout cannot be mounted or finished yet (Tasks 5-7): it is
+    // refused here, before disk preparation and long before any write.
+    if (approvedManualV2Plan != null && !_manualV2Supported) {
+      log(
+        'Elle bölümleme v2 kurulumu henüz desteklenmiyor (bağlama, fstab ve '
+        'doğrulama hazır değil); disk işlemleri başlatılmadı.',
+      );
+      lastOutcome = InstallOutcome(
+        primaryFailure: 'UNSUPPORTED_MODE',
+        cleanup: const CleanupReport(true),
+      );
+      await observation.finish(
+        success: false,
+        primary: 'UNSUPPORTED_MODE',
         cleanup: true,
         remaining: 0,
       );
@@ -451,12 +493,16 @@ class InstallService {
         approvedPlan: approvedPlan,
         approvedFreeSpacePlan: approvedFreeSpacePlan,
         approvedManualPlan: approvedManualPlan,
+        approvedManualV2Plan: approvedManualV2Plan,
+        manualV2Supported: _manualV2Supported,
         beforeFirstMutation: () async {
           if (!matchesApprovedPlan(state, expected: approvedPlan) ||
               (approvedFreeSpacePlan != null &&
                   !approvedFreeSpacePlan.matchesState(state)) ||
               (approvedManualPlan != null &&
-                  !approvedManualPlan.matchesState(state))) {
+                  !approvedManualPlan.matchesState(state)) ||
+              (approvedManualV2Plan != null &&
+                  !approvedManualV2Plan.matchesState(state))) {
             throw const FormatException('Stale plan');
           }
           await mountSession!.validateTarget(disk, commit: true);

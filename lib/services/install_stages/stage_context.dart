@@ -1,4 +1,5 @@
 import '../../models/approved_manual_plan.dart';
+import '../../models/approved_manual_v2_plan.dart';
 import '../install_observation.dart';
 import '../copy_progress.dart';
 import '../helper_protocol.dart';
@@ -42,6 +43,8 @@ class StageContext {
     this.approvedPlan,
     this.approvedFreeSpacePlan,
     this.approvedManualPlan,
+    this.approvedManualV2Plan,
+    this.manualV2Supported = false,
     this.retainedSystems = const [],
     this.bootMenuHidden = false,
   });
@@ -80,6 +83,18 @@ class StageContext {
   final ApprovedFullDiskPlan? approvedPlan;
   final ApprovedFreeSpacePlan? approvedFreeSpacePlan;
   final ApprovedManualPlan? approvedManualPlan;
+
+  /// A manual v2 install's approval (its executor program included).
+  final ApprovedManualV2Plan? approvedManualV2Plan;
+
+  /// Whether a v2 layout can be mounted and finished (Tasks 5-7); until then
+  /// the v2 path refuses before its first write. Tests set it to reach the
+  /// executor.
+  final bool manualV2Supported;
+
+  /// The next step of the v2 program to run: set by stage 2 to its first mkfs
+  /// step, by stage 3 to the end. Null until stage 2 finished.
+  int? manualV2NextStep;
 
   /// Operating systems that survive this installation (helper-validated).
   /// The backend always supplies this; the default only serves tests and the
@@ -212,7 +227,9 @@ class StageContext {
       matchesApprovedPlan(state, expected: approvedPlan) &&
       (approvedFreeSpacePlan == null ||
           approvedFreeSpacePlan!.matchesState(state)) &&
-      (approvedManualPlan == null || approvedManualPlan!.matchesState(state));
+      (approvedManualPlan == null || approvedManualPlan!.matchesState(state)) &&
+      (approvedManualV2Plan == null ||
+          approvedManualV2Plan!.matchesState(state));
   bool get usesStandardStorage =>
       approvedStateMatches &&
       (state['fileSystem'] ?? 'btrfs') == 'btrfs' &&

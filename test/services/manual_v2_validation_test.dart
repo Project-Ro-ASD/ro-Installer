@@ -370,6 +370,50 @@ void main() {
     },
   );
 
+  test(
+    'install-manual v2 sends the canonical request (Task 8 entry)',
+    () async {
+      final p = plan();
+      final process = f.FakeHelperProcess(
+        f.messages([
+          h.response('install-manual', {'installed': true}),
+        ]),
+      );
+      await h
+          .client(process)
+          .installManualV2(
+            p,
+            (_, _) {},
+            systemsFingerprint: fingerprint,
+            eraseSystems: true,
+            uiLanguage: 'tr',
+          );
+      expect(jsonDecode(process.sent), {
+        'protocolVersion': 2,
+        'operation': 'install-manual',
+        'disk': p.snapshot.device.path,
+        'expectedDevice': p.snapshot.device.expected,
+        'confirmDestructive': true,
+        'confirmedSystemsFingerprint': fingerprint,
+        'tableFingerprint': p.snapshot.tableFingerprint,
+        'manual': p.request.json,
+        'eraseSystems': true,
+        'uiLanguage': 'tr',
+      });
+      await expectLater(
+        h
+            .client(f.FakeHelperProcess(f.messages([])))
+            .installManualV2(
+              p,
+              (_, _) {},
+              systemsFingerprint: 'x',
+              eraseSystems: false,
+            ),
+        throwsA(f.helperError('INVALID_REQUEST')),
+      );
+    },
+  );
+
   test('the validation wait grows with every resized partition', () {
     expect(
       HelperClient.manualV2ValidationTimeout(plan()),

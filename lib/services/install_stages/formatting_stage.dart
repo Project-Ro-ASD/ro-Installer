@@ -4,6 +4,7 @@ import '../../models/standard_storage_layout.dart';
 import '../../models/storage_plan.dart';
 import '../storage_topology_guard.dart';
 import 'full_disk_readiness.dart';
+import 'manual_v2_execution.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -25,6 +26,7 @@ class FormattingStage {
     final selectedDisk = ctx.state['selectedDisk'] as String;
     final partitionMethod = ctx.state['partitionMethod'] as String;
     final String rootFs = ctx.state['fileSystem'] ?? 'btrfs';
+    if (ctx.approvedManualV2Plan != null) return formatApprovedManualV2(ctx);
     if (ctx.usesManualLayout) {
       if (!ctx.usesStandardStorage || !await ctx.verifyManualLayoutNow()) {
         return StageResult.fail('Manuel hedefler değişti.');

@@ -615,6 +615,60 @@ class HelperClient {
     }
   }
 
+  /// A v2 manual install (Task 8 calls it after [validateManualPlanV2]): the
+  /// canonical request and the table it was made on; the helper re-admits it,
+  /// allocates the identities, builds the executor program and runs the
+  /// backend. [eraseSystems] is the confirmation validation asked for.
+  Future<void> installManualV2(
+    ManualPlanV2 plan,
+    void Function(double, String) onProgress, {
+    required String systemsFingerprint,
+    required bool eraseSystems,
+    String? uiLanguage,
+    void Function(CopyProgress)? onCopyProgress,
+    void Function(SessionReport?, String)? onReport,
+    void Function(FailureDetail)? onFailureDetail,
+  }) async {
+    final request = {
+      'protocolVersion': 2,
+      'operation': 'install-manual',
+      'disk': plan.snapshot.device.path,
+      'expectedDevice': plan.snapshot.device.expected,
+      'confirmDestructive': true,
+      'confirmedSystemsFingerprint': systemsFingerprint,
+      'tableFingerprint': plan.snapshot.tableFingerprint,
+      'manual': plan.request.json,
+      'eraseSystems': eraseSystems,
+      'uiLanguage': ?uiLanguage,
+      if (onCopyProgress != null) 'includeCopyProgress': true,
+      if (onFailureDetail != null) 'includeFailureTail': true,
+    };
+    if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        uiLanguage != null && !installerUiLanguages.contains(uiLanguage) ||
+        utf8.encode(jsonEncode(request)).length >
+            ManualPlanV2Rules.maxRequestJson) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call(
+      request,
+      onProgress: onProgress,
+      onCopyProgress: onCopyProgress,
+      onReport: onReport,
+      onFailureDetail: onFailureDetail,
+    );
+    if (!exactFields(result, {
+          'protocolVersion',
+          'type',
+          'operation',
+          'ok',
+          'installed',
+        }) ||
+        result['installed'] != true) {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
   Future<void> installReplace(
     ReplaceInstallationPlan plan,
     void Function(double, String) onProgress, {

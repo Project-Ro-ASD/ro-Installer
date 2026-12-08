@@ -26,6 +26,14 @@ class MountingStage {
     if (!ctx.approvedStateMatches) {
       return StageResult.fail('Onaylanan hedef yerleşimi değişti.');
     }
+    // Task 5 builds the v2 mount allowlist; until then a v2 layout is never
+    // mounted (InstallService refuses it before the first write anyway).
+    if (ctx.approvedManualV2Plan != null) {
+      return StageResult.fail(
+        'Elle bölümleme v2 bağlaması henüz desteklenmiyor.',
+        code: 'UNSUPPORTED_MODE',
+      );
+    }
     final selectedDisk = ctx.state['selectedDisk'] as String;
     final partitionMethod = ctx.state['partitionMethod'] as String;
     final String rootFs = ctx.state['fileSystem'] ?? 'btrfs';
