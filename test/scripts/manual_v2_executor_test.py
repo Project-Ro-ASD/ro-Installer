@@ -716,6 +716,32 @@ class Grow(unittest.TestCase):
         self.assertEqual([c.args[0] for c in write.call_args_list],
                          [(linuxfs.BTRFS, 'filesystem', 'resize', '1:max', '/run/x'), (linuxfs.BTRFS, 'filesystem', 'sync', '/run/x')])
 
+    def test_btrfs_grow_resizes_the_device_id_its_super_block_names(self):
+        # Task 4b F7: never a hard-coded devid 1; the id comes from the super block read right before the grow.
+        facts = {'volumeBytes': 20 * GIB}
+        for devid in (1, 2, 7):
+            supers = iter([{'devid': devid, 'volumeBytes': 20 * GIB}, {'devid': devid, 'volumeBytes': 30 * GIB}])
+            with mock.patch.object(linuxfs, 'btrfs_superblock', return_value=b'e'), \
+                    mock.patch.object(linuxfs, 'btrfs_super', side_effect=lambda fd: next(supers)), \
+                    mock.patch.object(linuxfs, '_mounted_grow') as grown, mock.patch.object(linuxfs, '_grown'), \
+                    mock.patch.object(linuxfs, 'btrfs_clean', return_value=('clean', '')):
+                self.assertEqual(linuxfs._btrfs_grow(3, '/dev/vda2', facts, b'e', 30 * GIB, 2), 30 * GIB)
+            self.assertEqual(grown.call_args.args[4], (linuxfs.BTRFS, 'filesystem', 'resize', '%d:max' % devid))
+        with mock.patch.object(linuxfs, 'btrfs_superblock', return_value=b'e'), \
+                mock.patch.object(linuxfs, 'btrfs_super', side_effect=ValueError('unreadable')), \
+                mock.patch.object(linuxfs, '_mounted_grow', side_effect=AssertionError('never grown')):
+            with self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                linuxfs._btrfs_grow(3, '/dev/vda2', facts, b'e', 30 * GIB, 2)
+        self.assertEqual(refused.exception.reason, 'unreadable')
+        # The parsed super block carries the id (dump-super's dev_item.devid).
+        dump = '\n'.join(['csum_type\t\t0 (crc32c)', 'csum\t\t\t0xabc [match]', 'bytenr\t\t\t65536', 'flags\t\t\t0x1',
+                          'magic\t\t\t_BHRfS_M [match]', 'fsid\t\t\tf', 'generation\t\t9', 'log_root\t\t0',
+                          'total_bytes\t\t%d' % (20 * GIB), 'bytes_used\t\t1', 'sectorsize\t\t4096', 'num_devices\t\t1',
+                          'incompat_flags\t\t0x0', 'dev_item.fsid\t\tf [match]', 'dev_item.total_bytes\t%d' % (20 * GIB),
+                          'dev_item.devid\t\t1', '']).encode()
+        with mock.patch.object(linuxfs, 'run_tool', return_value=(0, dump)), mock.patch.object(linuxfs, 'node', return_value='/dev/vda2'):
+            self.assertEqual(linuxfs.btrfs_super(3)['devid'], 1)
+
     def test_ntfs_grow(self):
         sector, cluster, old, size = 512, 4096, 30 * GIB, 40 * GIB
         boot = bytearray(sector); boot[3:11] = b'NTFS    '; boot[510:512] = b'\x55\xaa'

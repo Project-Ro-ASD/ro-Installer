@@ -423,7 +423,8 @@ def btrfs_super(fd):
             or _int(fields['dev_item.total_bytes']) != total or not 0 < total <= MAX_BYTES):
         raise ValueError('Unsupported Btrfs layout')
     return {'sectorBytes': sector, 'volumeBytes': total, 'fsid': fields['fsid'],
-            'generation': _int(fields['generation']), 'bytesUsed': _int(fields['bytes_used'])}
+            'generation': _int(fields['generation']), 'bytesUsed': _int(fields['bytes_used']),
+            'devid': _int(fields['dev_item.devid'])}
 
 
 def parse_min_dev_size(raw):
@@ -836,7 +837,12 @@ def _mounted_grow(fs, fd, device, options, argv, log_fd):
 def _btrfs_grow(fd, device, facts, evidence, size, log_fd):
     if btrfs_superblock(fd) != evidence:
         raise LinuxFsRefusal('changed')
-    _mounted_grow('btrfs', fd, device, RW_MOUNT, (BTRFS, 'filesystem', 'resize', '1:max'), log_fd)
+    try:
+        # The device id this super block names (btrfs_super accepts only 1 today; never assumed here).
+        devid = btrfs_super(fd)['devid']
+    except (ValueError, OSError, UnicodeError):
+        raise LinuxFsRefusal('unreadable') from None
+    _mounted_grow('btrfs', fd, device, RW_MOUNT, (BTRFS, 'filesystem', 'resize', f'{devid}:max'), log_fd)
     try:
         after = btrfs_super(fd)['volumeBytes']
     except (ValueError, OSError, UnicodeError) as error:
