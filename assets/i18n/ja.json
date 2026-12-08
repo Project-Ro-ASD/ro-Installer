@@ -266,6 +266,7 @@
   "lang_q_sub": "インストーラーと Ro-ASD はこの言語で開きます。",
   "lang_ring_count": "{count} 言語に対応しています",
   "lang_ring_hint": "リングを回して選ぶこともできます",
+  "lang_ring_open_hint": "言語名をタップすると一覧が表示されます",
   "motion_reduce": "動きを減らす",
   "motion_reduce_forced": "システム設定によりオンになっています",
   "rehber_start": "開始",
