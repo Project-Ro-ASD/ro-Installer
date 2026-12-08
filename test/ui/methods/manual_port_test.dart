@@ -14,6 +14,7 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/ui/controls/morph_button.dart';
 import 'package:ro_installer/ui/flow/manual_v2_draft.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/steps/install_step.dart';
@@ -233,4 +234,299 @@ void main() {
       expect(state.confirmedManualV2, isNull);
     },
   );
+
+  testWidgets('three roles in one gap default to ESP, /boot, rest = root', (
+    tester,
+  ) async {
+    final state = await showManual(tester, emptyProbe());
+    await fill(tester);
+    final plan = state.selectedManualV2!.plan;
+    final ops = plan.request.operations;
+    expect(ops.every((o) => o.isCreate), isTrue);
+    expect(ops.map((o) => o.mountPoint), ['/boot/efi', '/boot', '/']);
+    expect(ops.map((o) => o.sizeMiB).take(2), [600, 1024]);
+    expect(ops[0].flags, ['esp']);
+    expect(ops[2].fileSystem, 'btrfs');
+    final p = plan.partitions;
+    expect(p[1].startSector, p[0].endSector + 1);
+    expect(p[2].startSector, p[1].endSector + 1);
+    // The root takes the rest of the gap.
+    expect(plan.lastUsableSector - p[2].endSector, lessThan(2048));
+  });
+
+  testWidgets('with no free space boot and root stay unselected', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe(value: fullDisk()));
+    await fill(tester);
+    expect(state.selectedManualV2, isNull);
+    expect(find.text(state.t('m2_note_nospace')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('m2-req-m2_req_root_err')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('m2-req-m2_req_esp_err')), findsOneWidget);
+  });
+
+  testWidgets('a partition chosen for one role is not offered to another', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    await selectRow(tester, 4);
+    await openEdit(tester);
+    await tapKey(tester, 'm2-mount-/');
+    await saveSheet(tester);
+    // The root already has the place: the plan is refused and says which.
+    expect(state.selectedManualV2, isNull);
+    expect(reqText(tester, 'm2_req_dup_err'), contains('/'));
+    expect(
+      state.t('m2_req_dup_err_d', {'mounts': '/'}),
+      contains('only one partition'),
+    );
+  });
+
+  testWidgets('existing candidates show filesystem and label', (tester) async {
+    final probe = V2Probe(value: linuxDisk());
+    probe.content = {
+      1: {'label': 'SYSTEM'},
+      2: {'label': 'old-root'},
+    };
+    await showManual(tester, probe);
+    expect(rowText(tester, 1), contains('FAT32'));
+    expect(rowText(tester, 1), contains('EFI'));
+    expect(rowText(tester, 2), contains('ext4'));
+    expect(rowText(tester, 2), contains('old root'));
+    expect(rowText(tester, 4), contains('swap'));
+  });
+
+  testWidgets('a target the helper would refuse is explained, not offered', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe());
+    // The protected MSR can neither be deleted nor edited into a system path.
+    await selectRow(tester, 2);
+    expect(tester.widget<OutlinedButton>(key('m2-delete')).onPressed, isNull);
+    expect(rowText(tester, 2), contains(state.t('m2_badge_locked')));
+    // An NTFS partition cannot be /home as it is: it is formatted, and the
+    // sheet says so; the switch cannot be turned off.
+    await selectRow(tester, 3);
+    await openEdit(tester);
+    await tapKey(tester, 'm2-mount-/home');
+    expect(find.text(state.t('m2_panel_format_forced')), findsOneWidget);
+    expect(find.byKey(const ValueKey('m2-format-note')), findsOneWidget);
+    await tester.tap(key('m2-format'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('m2-format-note')), findsOneWidget);
+    // Windows' MSR offers no way to set a mount point either.
+    await tapKey(tester, 'm2-cancel');
+  });
+
+  for (final stateName in ['unrecognized', 'unknown', 'busy']) {
+    testWidgets('an ESP that is $stateName is shown, the choice is left open', (
+      tester,
+    ) async {
+      final probe = V2Probe()
+        ..content = {
+          1: {
+            'state': stateName,
+            'fileSystem': null,
+            'label': null,
+            'usable': false,
+          },
+        };
+      final state = await showManual(tester, probe);
+      // Shown, protected: neither deleted nor formatted.
+      expect(rowText(tester, 1), contains(state.t('m2_badge_locked')));
+      await selectRow(tester, 1);
+      expect(tester.widget<OutlinedButton>(key('m2-delete')).onPressed, isNull);
+      // Nothing is chosen for the user; the suggestion makes a new one.
+      expect(state.selectedManualV2, isNull);
+      await fill(tester);
+      final ops = state.selectedManualV2!.plan.request.operations;
+      expect(
+        ops.firstWhere((o) => o.mountPoint == '/boot/efi').isCreate,
+        isTrue,
+      );
+    });
+  }
+
+  testWidgets('a readable ESP that is no FAT32 still allows a new one', (
+    tester,
+  ) async {
+    final probe = V2Probe()
+      ..content = {
+        1: {'fileSystem': 'ext4', 'usable': false},
+      };
+    final state = await showManual(tester, probe);
+    await fill(tester);
+    final efi = state.selectedManualV2!.plan.request.operations.firstWhere(
+      (o) => o.mountPoint == '/boot/efi',
+    );
+    expect(efi.isCreate, isTrue);
+    expect(efi.sizeMiB, 600);
+  });
+
+  testWidgets('without one usable target the hint is shown as well', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe(value: fullDisk()));
+    await fill(tester);
+    expect(find.byKey(const ValueKey('m2-note')), findsOneWidget);
+    expect(state.selectedManualV2, isNull);
+    expect(find.byKey(const ValueKey('m2-free-0')), findsNothing);
+  });
+
+  testWidgets('warnings name exactly what happens to existing partitions', (
+    tester,
+  ) async {
+    final probe = V2Probe(value: linuxDisk())
+      ..erased = [
+        {'number': 2, 'kind': 'linux'},
+      ];
+    final state = await showManual(tester, probe);
+    // Reusing nothing and erasing nothing: no red.
+    expect(find.byKey(const ValueKey('m2-risk')), findsNothing);
+    await selectRow(tester, 2);
+    await tapKey(tester, 'm2-delete');
+    expect(find.byKey(const ValueKey('m2-risk')), findsOneWidget);
+    await fill(tester);
+    await devam(tester);
+    // The helper said the old Linux root is erased: asked again with the
+    // confirmation flag, and the Summary lists it.
+    expect(probe.erasedFlags, [false, true]);
+    expect(
+      find.textContaining(
+        state.t('m2_sum_erased_linux', {'part': '/dev/vda2'}),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('/dev/vda2'), findsWidgets);
+    expect(find.byKey(const ValueKey('summary-erase-check')), findsOneWidget);
+    // The consent is a tick; without it nothing is confirmed.
+    expect(summaryAction, findsOneWidget);
+    expect(tester.widget<RoMorphButton>(summaryAction).onPressed, isNull);
+    await approveSummary(tester);
+    expect(state.currentStep, 2);
+    expect(state.confirmedManualV2!.eraseSystems, isTrue);
+    expect(state.confirmedManualV2!.erasedSystems.single.number, 2);
+  });
+
+  testWidgets('a small EFI partition is shown with the reason, never chosen', (
+    tester,
+  ) async {
+    final small = GptDiskSnapshot.fromJson(
+      snapshotV2([(1, 1, 50, espType, 'EFI'), (2, 51, 1000, dataType, 'data')]),
+    );
+    final probe = V2Probe(value: small)
+      ..content = {
+        1: {'fileSystem': 'vfat'},
+      };
+    final state = await showManual(tester, probe);
+    await fill(tester);
+    final ops = state.selectedManualV2!.plan.request.operations;
+    final efi = ops.firstWhere((o) => o.mountPoint == '/boot/efi');
+    expect(efi.isCreate, isTrue, reason: 'the 50 MB EFI is not chosen');
+    // Chosen by hand it is allowed, with the reason beside it.
+    await selectRow(tester, 1);
+    await openEdit(tester);
+    await tapKey(tester, 'm2-mount-/boot/efi');
+    await saveSheet(tester);
+    expect(
+      reqText(tester, 'm2_req_espfree_warn'),
+      contains(state.t('m2_req_espfree_warn')),
+    );
+    expect(reqText(tester, 'm2_req_espfree_warn'), contains('50 MB'));
+  });
+
+  testWidgets('a disk without possible targets needs no second helper call', (
+    tester,
+  ) async {
+    final empty = emptyProbe();
+    final state = await showManual(tester, empty);
+    expect(empty.calls, ['probe']);
+    expect(empty.calls, isNot(contains('describe')));
+    await fill(tester);
+    expect(state.selectedManualV2, isNotNull);
+  });
+
+  testWidgets('a failed or outdated description offers nothing', (
+    tester,
+  ) async {
+    final probe = V2Probe()
+      ..describeError = const HelperException('DEVICE_CHANGED');
+    final state = await showManual(tester, probe);
+    // Display only: the screen opens, but the EFI partition is not trusted.
+    expect(find.byKey(const ValueKey('m2-requirements')), findsOneWidget);
+    expect(rowText(tester, 1), contains(state.t('m2_badge_locked')));
+    await fill(tester);
+    expect(
+      state.selectedManualV2!.plan.request.operations
+          .firstWhere((o) => o.mountPoint == '/boot/efi')
+          .isCreate,
+      isTrue,
+    );
+  });
+
+  testWidgets('an outdated description shows nothing', (tester) async {
+    final late = V2Probe(), gate = Completer<void>();
+    late.describing = gate.future;
+    final other = await pumpDiskStep(tester, helper: late);
+    await openMethods(tester);
+    await pickMethod(tester, 'manual');
+    await tester.tap(primary);
+    await tester.pump();
+    other.updatePartitionMethod('full');
+    other.updatePartitionMethod('manual');
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(other.selectedManualV2, isNull);
+    expect(find.byKey(const ValueKey('m2-requirements')), findsNothing);
+  });
+
+  testWidgets('the description never enters the plan', (tester) async {
+    final plans = <String>[];
+    for (final label in ['alpha', 'beta‮<script>']) {
+      final probe = V2Probe()
+        ..content = {
+          1: {'label': label.length > 24 ? null : label},
+        };
+      final state = await showManual(tester, probe);
+      await fill(tester);
+      plans.add(jsonEncode(state.selectedManualV2!.plan.request.json));
+      await tester.pumpWidget(const SizedBox());
+    }
+    expect(plans[0], plans[1]);
+    expect(plans[0], isNot(contains('alpha')));
+  });
+
+  testWidgets('moving one role keeps the values typed for the others', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    int sizeOf(String mount) => state.selectedManualV2!.plan.request.operations
+        .firstWhere((o) => o.isCreate && o.mountPoint == mount)
+        .sizeMiB!;
+    // Type a smaller root.
+    await selectRow(tester, 5);
+    await openEdit(tester);
+    await typeSize(tester, '60');
+    await saveSheet(tester);
+    expect(sizeOf('/'), 61440);
+    // Editing /boot afterwards leaves the typed root alone.
+    await selectRow(tester, 4);
+    await openEdit(tester);
+    await tapKey(tester, 'm2-advanced');
+    await tapKey(tester, 'm2-opt-noatime');
+    await saveSheet(tester);
+    expect(sizeOf('/'), 61440);
+    expect(sizeOf('/boot'), 1024);
+    expect(
+      state.selectedManualV2!.plan.request.operations
+          .firstWhere((o) => o.mountPoint == '/boot')
+          .mountOptions,
+      ['noatime'],
+    );
+  });
 }
