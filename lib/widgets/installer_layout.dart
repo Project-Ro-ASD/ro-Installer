@@ -123,7 +123,7 @@ class InstallerLayout extends StatelessWidget {
                 child: AnimatedSwitcher(
                   duration: duration,
                   switchInCurve: RoMotion.enter,
-                  switchOutCurve: Curves.easeIn,
+                  switchOutCurve: RoMotion.inOut,
                   transitionBuilder: (child, animation) => IgnoreWhileLeaving(
                     animation: animation,
                     child: FadeTransition(

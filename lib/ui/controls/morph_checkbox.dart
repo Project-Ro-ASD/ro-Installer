@@ -92,7 +92,7 @@ class _RoMorphCheckboxState extends State<RoMorphCheckbox> {
                     if (value && !reduced) const _Ping(),
                     AnimatedScale(
                       duration: morph,
-                      curve: Curves.easeOutBack,
+                      curve: RoMotion.overshoot,
                       scale: value ? 1.12 : 1,
                       child: AnimatedContainer(
                         duration: morph,
@@ -114,7 +114,7 @@ class _RoMorphCheckboxState extends State<RoMorphCheckbox> {
                               : const Duration(milliseconds: 400),
                           curve: reduced
                               ? Curves.linear
-                              : const Interval(.33, 1, curve: Curves.easeOut),
+                              : const Interval(.33, 1, curve: RoMotion.out),
                           builder: (context, t, _) =>
                               CustomPaint(painter: _TickPainter(t)),
                         ),
@@ -156,7 +156,7 @@ class _Ping extends StatelessWidget {
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: const Duration(milliseconds: 600),
-      curve: Curves.easeOut,
+      curve: RoMotion.out,
       builder: (context, t, _) => IgnorePointer(
         child: Opacity(
           opacity: (1 - t) * .8,

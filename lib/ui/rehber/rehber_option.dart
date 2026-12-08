@@ -289,7 +289,7 @@ class _RehberSwitchRowState extends State<RehberSwitchRow> {
         children: [
           AnimatedPositionedDirectional(
             duration: slideDuration,
-            curve: const Cubic(.34, 1.56, .64, 1),
+            curve: RoMotion.overshoot,
             start: on ? 19 : 3,
             top: 3,
             child: AnimatedContainer(

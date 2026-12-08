@@ -28,6 +28,19 @@ abstract final class RoMotion {
   static const Duration morph = Duration(milliseconds: 550);
   static const Duration ring = Duration(milliseconds: 550);
   static const Duration reduced = Duration(milliseconds: 150);
-  static const Curve enter = Cubic(0.22, 1, 0.36, 1);
-  static const Curve morphCurve = Cubic(0.65, 0, 0.35, 1);
+
+  // Curves of the approved prototype (prototip-v1.html). Everything in lib/ui
+  // takes its easing from here; only continuous or linear motion (progress
+  // spin, finish screen) stays outside.
+  /// Things arriving or settling: fast start, long soft landing.
+  static const Curve out = Cubic(0.22, 1, 0.36, 1);
+
+  /// Shape changes (button, checkbox, leaving screens): slow-fast-slow.
+  static const Curve inOut = Cubic(0.65, 0, 0.35, 1);
+
+  /// A small overshoot for toggles and checkbox pops.
+  static const Curve overshoot = Cubic(0.34, 1.56, 0.64, 1);
+
+  static const Curve enter = out;
+  static const Curve morphCurve = inOut;
 }
