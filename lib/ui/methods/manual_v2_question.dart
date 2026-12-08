@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/gpt_disk_snapshot.dart';
@@ -15,6 +16,40 @@ import '../ring/ring.dart';
 import '../tokens.dart';
 import 'layout_ring.dart';
 import 'manual_v2_panel.dart';
+
+/// The widest a confirmation dialog of this screen is drawn.
+const double manualV2DialogMaxWidth = 560;
+
+/// The smallest share of the ring a slice is drawn with, so a 16 MB partition
+/// stays visible beside a 250 GB one, and the share of the selected slice.
+const double manualV2RingMinShare = .022;
+const double manualV2RingMinSelectedShare = .04;
+
+/// The ring's slice values for [bytes]: real proportions, except that every
+/// slice has at least [manualV2RingMinShare] of the ring ([selected]: at
+/// least [manualV2RingMinSelectedShare]); the big slices give up the room.
+List<double> manualV2RingShares(List<int> bytes, int selected) {
+  final total = bytes.fold<int>(0, (a, b) => a + b);
+  if (total <= 0) return [for (final _ in bytes) 1.0];
+  final shares = [for (final b in bytes) b / total];
+  double floor(int i) =>
+      i == selected ? manualV2RingMinSelectedShare : manualV2RingMinShare;
+  var smallSum = 0.0, bigSum = 0.0;
+  for (var i = 0; i < shares.length; i++) {
+    if (shares[i] < floor(i)) {
+      smallSum += floor(i);
+    } else {
+      bigSum += shares[i];
+    }
+  }
+  // Too many slivers to give each a minimum: keep the real proportions.
+  if (smallSum == 0 || smallSum > .5 || bigSum <= 0) return shares;
+  final scale = (1 - smallSum) / bigSum;
+  return [
+    for (var i = 0; i < shares.length; i++)
+      shares[i] < floor(i) ? floor(i) : shares[i] * scale,
+  ];
+}
 
 /// The colour a partition has on the ring and in the list, by its role.
 Color manualV2Color(DraftPart p) {
@@ -76,10 +111,64 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
   String? _note;
   bool _homeShown = false;
 
+  /// The build context of each list row and of the disk header (to scroll
+  /// them clear of the pinned toolbar).
+  final _rowContexts = <Object, BuildContext>{};
+  BuildContext? _headerContext;
+
+  /// After this frame: scrolls the left region so the object of [context]
+  /// is below the pinned toolbar and above the bottom edge. Flutter's own
+  /// "scroll into view" (focus traversal) knows nothing of the toolbar.
+  void _revealLater(BuildContext? Function() context) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final c = context();
+      if (c == null || !c.mounted) return;
+      final ro = c.findRenderObject();
+      final viewport = ro is RenderBox && ro.attached
+          ? RenderAbstractViewport.maybeOf(ro)
+          : null;
+      final scrollable = Scrollable.maybeOf(c);
+      if (viewport == null || scrollable == null) return;
+      final position = scrollable.position;
+      final top = viewport.getOffsetToReveal(ro!, 0).offset;
+      final bottom = viewport.getOffsetToReveal(ro, 1).offset;
+      final lo = (top - rehberPinnedBarHeight).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      final hi = bottom.clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      var target = position.pixels;
+      if (position.pixels > lo) {
+        target = lo;
+      } else if (position.pixels < hi) {
+        target = hi > lo ? lo : hi;
+      }
+      if ((target - position.pixels).abs() > .5) {
+        position.animateTo(
+          target,
+          duration: const Duration(milliseconds: 200),
+          curve: RoMotion.out,
+        );
+      }
+    });
+  }
+
   ManualV2Flow get _manual => widget.flow.manualV2Flow;
   InstallerState get _s => widget.state;
   String _t(String key, [Map<String, String> params = const {}]) =>
       _s.t(key, params);
+  bool get _rtl => Directionality.of(context) == TextDirection.rtl;
+
+  /// Technical Latin text (paths, sizes, file systems) keeps its order in a
+  /// right-to-left paragraph.
+  String _ltr(String text) => isolateLtr(text, rtl: _rtl);
+
+  /// A whole technical line (no words of the UI language) as one isolate.
+  String _iso(String text) => _rtl ? '\u2066$text\u2069' : text;
   bool get _enabled =>
       !widget.flow.isConfirming && !widget.busy && !_manual.validating;
 
@@ -149,6 +238,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
     context: context,
     builder: (context) => AlertDialog(
       key: ValueKey('$keyPrefix-dialog'),
+      constraints: const BoxConstraints(maxWidth: manualV2DialogMaxWidth),
       title: Text(title),
       content: SingleChildScrollView(child: Text(body)),
       actions: [
@@ -337,7 +427,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           borderRadius: BorderRadius.circular(12),
         ),
         child: Text(
-          text,
+          _ltr(text),
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w700,
@@ -347,8 +437,6 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       );
 
   Widget _row(ManualV2Draft d, DraftRow row, bool selected) {
-    final rtl = Directionality.of(context) == TextDirection.rtl;
-    String ltr(String text) => isolateLtr(text, rtl: rtl);
     final Color swatch;
     final List<Widget> top;
     final List<Widget> bottom;
@@ -369,7 +457,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           ),
         ),
         Text(
-          manualV2SizeText(gap.sizeBytes(d.sector)),
+          _ltr(manualV2SizeText(gap.sizeBytes(d.sector))),
           style: const TextStyle(fontSize: 13.5, color: RoColors.muted),
         ),
       ];
@@ -379,13 +467,15 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
             children: [
               Expanded(
                 child: Text(
-                  _t('m2_row_will_delete', {
-                    'part': _nameOf(d, p),
-                    'name': sanitizeDiskText(p.name),
-                    'size': manualV2SizeText(
-                      (p.endSector - p.startSector + 1) * d.sector,
-                    ),
-                  }),
+                  _ltr(
+                    _t('m2_row_will_delete', {
+                      'part': _nameOf(d, p),
+                      'name': sanitizeDiskText(p.name),
+                      'size': manualV2SizeText(
+                        (p.endSector - p.startSector + 1) * d.sector,
+                      ),
+                    }),
+                  ),
                   style: const TextStyle(
                     fontSize: 12.5,
                     color: RoColors.danger,
@@ -402,7 +492,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
         if (gap.deleted.isEmpty)
           Text(
             _t('m2_row_unused'),
-            style: const TextStyle(fontSize: 12.5, color: RoColors.faint),
+            style: const TextStyle(fontSize: 12.5, color: RoColors.disabled),
           ),
       ];
     } else {
@@ -417,7 +507,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
             TextSpan(
               children: [
                 TextSpan(
-                  text: _nameOf(d, p),
+                  text: p.isNew ? _nameOf(d, p) : _iso(_nameOf(d, p)),
                   style: const TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
@@ -429,7 +519,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
                     text: '  “\u2068$label\u2069”',
                     style: const TextStyle(
                       fontSize: 12.5,
-                      color: RoColors.faint,
+                      color: RoColors.disabled,
                     ),
                   ),
               ],
@@ -451,78 +541,99 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       ];
       bottom = [
         Text(
-          ltr(parts.join(' · ')),
+          _iso(parts.join(' · ')),
           style: const TextStyle(fontSize: 12.5, color: RoColors.muted),
         ),
+        if (p.lockKey != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: Text(
+              _t(p.lockKey!),
+              key: ValueKey('m2-lock-${p.id}'),
+              style: const TextStyle(
+                fontSize: 12.5,
+                height: 1.35,
+                color: RoColors.muted,
+              ),
+            ),
+          ),
       ];
     }
+    final rowKey = _keyOf(row);
     return Semantics(
       container: true,
       selected: selected,
       button: true,
       child: Focus(
         onKeyEvent: (_, event) => _rowKey(event),
+        onFocusChange: (has) {
+          if (has) _revealLater(() => _rowContexts[rowKey]);
+        },
         child: Builder(
-          builder: (context) => GestureDetector(
-            key: key,
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              Focus.of(context).requestFocus();
-              setState(() => _sel = _keyOf(row));
-            },
-            child: Container(
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
-              decoration: BoxDecoration(
-                color: selected ? RoColors.raised : RoColors.surface,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: selected ? RoColors.accent : Colors.transparent,
-                  width: 1.5,
+          builder: (context) {
+            _rowContexts[rowKey] = context;
+            return GestureDetector(
+              key: key,
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                Focus.of(context).requestFocus();
+                setState(() => _sel = rowKey);
+              },
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+                decoration: BoxDecoration(
+                  color: selected ? RoColors.raised : RoColors.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: selected ? RoColors.accent : Colors.transparent,
+                    width: 1.5,
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      margin: const EdgeInsets.only(top: 3),
+                      width: 14,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: row.isFree && row.gap!.deleted.isNotEmpty
+                            ? RoColors.danger.withValues(alpha: .5)
+                            : swatch,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              ...top.map(
+                                (w) => w is Expanded
+                                    ? w
+                                    : Padding(
+                                        padding:
+                                            const EdgeInsetsDirectional.only(
+                                              start: 8,
+                                            ),
+                                        child: w,
+                                      ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          ...bottom,
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    margin: const EdgeInsets.only(top: 3),
-                    width: 14,
-                    height: 14,
-                    decoration: BoxDecoration(
-                      color: row.isFree && row.gap!.deleted.isNotEmpty
-                          ? RoColors.danger.withValues(alpha: .5)
-                          : swatch,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            ...top.map(
-                              (w) => w is Expanded
-                                  ? w
-                                  : Padding(
-                                      padding: const EdgeInsetsDirectional.only(
-                                        start: 8,
-                                      ),
-                                      child: w,
-                                    ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 3),
-                        ...bottom,
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+            );
+          },
         ),
       ),
     );
@@ -541,9 +652,13 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
     final i = rows.indexOf(sel);
     final k = event.logicalKey;
     if (k == LogicalKeyboardKey.arrowDown && i < rows.length - 1) {
-      setState(() => _sel = _keyOf(rows[i + 1]));
+      final next = _keyOf(rows[i + 1]);
+      setState(() => _sel = next);
+      _revealLater(() => _rowContexts[next]);
     } else if (k == LogicalKeyboardKey.arrowUp && i > 0) {
-      setState(() => _sel = _keyOf(rows[i - 1]));
+      final next = _keyOf(rows[i - 1]);
+      setState(() => _sel = next);
+      _revealLater(() => _rowContexts[next]);
     } else if (k == LogicalKeyboardKey.enter ||
         k == LogicalKeyboardKey.numpadEnter) {
       if (sel.isFree) {
@@ -576,6 +691,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           label: Text(label),
           style: OutlinedButton.styleFrom(
             foregroundColor: RoColors.text,
+            disabledForegroundColor: RoColors.disabled,
             side: BorderSide.none,
             backgroundColor: RoColors.surface,
             visualDensity: VisualDensity.compact,
@@ -634,21 +750,34 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              '${_s.selectedDisk} · ${formatGb(d.diskBytes)} · $table',
+              _iso('${_s.selectedDisk} · ${formatGb(d.diskBytes)} · $table'),
               style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
             ),
           ),
           if (!d.tableForced)
-            OutlinedButton(
-              key: const ValueKey('m2-wipe'),
-              onPressed: _enabled ? _wipe : null,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: RoColors.text,
-                side: BorderSide.none,
-                backgroundColor: RoColors.raised,
-                visualDensity: VisualDensity.compact,
+            Focus(
+              canRequestFocus: false,
+              skipTraversal: true,
+              onFocusChange: (has) {
+                if (has) _revealLater(() => _headerContext);
+              },
+              child: Builder(
+                builder: (context) {
+                  _headerContext = context;
+                  return OutlinedButton(
+                    key: const ValueKey('m2-wipe'),
+                    onPressed: _enabled ? _wipe : null,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: RoColors.text,
+                      disabledForegroundColor: RoColors.disabled,
+                      side: BorderSide.none,
+                      backgroundColor: RoColors.raised,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(_t('m2_wipe')),
+                  );
+                },
               ),
-              child: Text(_t('m2_wipe')),
             ),
         ],
       ),
@@ -665,7 +794,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           borderRadius: BorderRadius.circular(10),
         ),
         child: Text(
-          text,
+          _ltr(text),
           style: TextStyle(fontSize: 13.5, height: 1.4, color: color),
         ),
       );
@@ -694,7 +823,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       ReqLevel.ok: ('✓', RoColors.ok),
       ReqLevel.warn: ('⚠', RoColors.warn),
       ReqLevel.err: ('✕', RoColors.danger),
-      ReqLevel.idle: ('·', RoColors.faint),
+      ReqLevel.idle: ('·', RoColors.disabled),
     };
     return Container(
       key: const ValueKey('m2-requirements'),
@@ -764,7 +893,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          _reqText(r),
+                          _ltr(_reqText(r)),
                           style: TextStyle(
                             fontSize: 13.5,
                             fontWeight: r.level == ReqLevel.idle
@@ -772,13 +901,13 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
                                 : FontWeight.w600,
                             height: 1.35,
                             color: r.level == ReqLevel.idle
-                                ? RoColors.faint
+                                ? RoColors.disabled
                                 : RoColors.text,
                           ),
                         ),
                         if (r.level == ReqLevel.err || r.level == ReqLevel.warn)
                           Text(
-                            _reqText(r, detail: true),
+                            _ltr(_reqText(r, detail: true)),
                             style: TextStyle(
                               fontSize: 13,
                               height: 1.4,
@@ -798,8 +927,9 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
     );
   }
 
+  /// What the left region shows under the list: the scan's progress, or the
+  /// way to scan again. (What stops Devam is in the action bar: [_statusBar].)
   Widget _status() {
-    final error = widget.error;
     if (_manual.loading) {
       return Row(
         children: [
@@ -817,54 +947,129 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
         ],
       );
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (_manual.validating)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Text(
-              _t('m2_validating'),
-              key: const ValueKey('m2-validating'),
-              style: const TextStyle(fontSize: 14, color: RoColors.accentSoft),
-            ),
-          ),
-        if (error != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Text(
-              manualV2ErrorText(
-                _s,
-                error,
-                kept: _manual.draft?.keptMountedNumbers ?? const {},
-              ),
-              key: const ValueKey('m2-error'),
-              style: const TextStyle(
-                fontSize: 14,
-                height: 1.4,
-                color: RoColors.danger,
-              ),
-            ),
-          ),
-        if (_manual.draft == null)
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: TextButton.icon(
-              key: const ValueKey('m2-rescan'),
-              onPressed: _enabled ? _rescan : null,
-              icon: const Icon(Icons.refresh_rounded, size: 18),
-              label: Text(_t('disk_free_space_probe')),
-              style: TextButton.styleFrom(
-                foregroundColor: RoColors.accentSoft,
-                visualDensity: VisualDensity.compact,
-              ),
-            ),
-          ),
-      ],
+    if (_manual.draft != null) return const SizedBox.shrink();
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: TextButton.icon(
+        key: const ValueKey('m2-rescan'),
+        onPressed: _enabled ? _rescan : null,
+        icon: const Icon(Icons.refresh_rounded, size: 18),
+        label: Text(_t('disk_free_space_probe')),
+        style: TextButton.styleFrom(
+          foregroundColor: RoColors.accentSoft,
+          visualDensity: VisualDensity.compact,
+        ),
+      ),
     );
   }
 
-  Widget _body(ManualV2Draft? d, DraftRow? sel, List<DraftRow> rows) {
+  /// The reason Devam is not (or no longer) possible, pinned in the action
+  /// bar next to Devam: the admission's refusal, or the first blocking
+  /// requirement with its explanation. A live region, so it is announced as
+  /// it appears. Null when nothing stops Devam.
+  Widget? _statusBar() {
+    if (_manual.loading) return null;
+    final error = widget.error;
+    Widget? child;
+    if (_manual.validating) {
+      child = Text(
+        _t('m2_validating'),
+        key: const ValueKey('m2-validating'),
+        style: const TextStyle(fontSize: 14, color: RoColors.accentSoft),
+      );
+    } else if (error != null) {
+      child = Text(
+        _ltr(
+          manualV2ErrorText(
+            _s,
+            error,
+            kept: _manual.draft?.keptMountedNumbers ?? const {},
+          ),
+        ),
+        key: const ValueKey('m2-error'),
+        maxLines: 4,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          fontSize: 13.5,
+          height: 1.3,
+          color: RoColors.danger,
+        ),
+      );
+    } else if (_manual.draft != null) {
+      final blocking = [
+        for (final r in _manual.requirements)
+          if (r.level == ReqLevel.err) r,
+      ];
+      if (blocking.isNotEmpty) {
+        final first = blocking.first;
+        final more = blocking.length > 1
+            ? '  (${_ltr(_t('m2_req_errs', {'n': '${blocking.length}'}))})'
+            : '';
+        child = Row(
+          key: const ValueKey('m2-block-reason'),
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 20,
+              height: 20,
+              margin: const EdgeInsetsDirectional.only(end: 8, top: 1),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: RoColors.danger.withValues(alpha: .16),
+                shape: BoxShape.circle,
+              ),
+              child: const Text(
+                '✕',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  color: RoColors.danger,
+                ),
+              ),
+            ),
+            Flexible(
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: _ltr(_reqText(first)),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: RoColors.text,
+                      ),
+                    ),
+                    if (more.isNotEmpty)
+                      TextSpan(
+                        text: more,
+                        style: const TextStyle(color: RoColors.danger),
+                      ),
+                    TextSpan(
+                      text: '\n${_ltr(_reqText(first, detail: true))}',
+                      style: const TextStyle(color: Color(0xFFFFB2A8)),
+                    ),
+                  ],
+                ),
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13, height: 1.25),
+              ),
+            ),
+          ],
+        );
+      }
+    }
+    if (child == null) return null;
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: KeyedSubtree(key: const ValueKey('m2-status'), child: child),
+    );
+  }
+
+  /// Everything above the toolbar: the storage banner, the disk and its
+  /// banners (or, with no table read, the scan's progress).
+  Widget _bodyTop(ManualV2Draft? d) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -893,26 +1098,31 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
               color: RoColors.warn,
               key: const ValueKey('m2-forced-banner'),
             ),
-          const SizedBox(height: 12),
-          _toolbar(d, sel),
-          if (_note != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(
-                _note!,
-                key: const ValueKey('m2-note'),
-                style: const TextStyle(
-                  fontSize: 13,
-                  color: RoColors.accentSoft,
-                ),
-              ),
+          const SizedBox(height: 4),
+        ] else
+          _status(),
+      ],
+    );
+  }
+
+  /// The note, the partition list and the requirement box.
+  Widget _bodyAfter(ManualV2Draft d, DraftRow? sel, List<DraftRow> rows) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_note != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              _note!,
+              key: const ValueKey('m2-note'),
+              style: const TextStyle(fontSize: 13, color: RoColors.accentSoft),
             ),
-          const SizedBox(height: 10),
-          for (final row in rows) _row(d, row, identical(row, sel)),
-          const SizedBox(height: 6),
-          _requirements(_manual.requirements),
-          const SizedBox(height: 10),
-        ],
+          ),
+        for (final row in rows) _row(d, row, identical(row, sel)),
+        const SizedBox(height: 6),
+        _requirements(_manual.requirements),
+        const SizedBox(height: 10),
         _status(),
       ],
     );
@@ -925,8 +1135,13 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
         segments: [RingSegment(1, RoColors.surface)],
       );
     }
+    final shares = manualV2RingShares([
+      for (final row in rows)
+        row.isFree ? row.gap!.sizeBytes(d.sector) : d.bytesOf(row.part!),
+    ], rows.indexWhere((r) => identical(r, sel)));
     final segments = <RingSegment>[];
-    for (final row in rows) {
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
       final selected = identical(row, sel);
       final color = row.isFree
           ? (row.gap!.deleted.isNotEmpty
@@ -935,9 +1150,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           : manualV2Color(row.part!);
       segments.add(
         RingSegment(
-          row.isFree
-              ? (row.gap!.sizeBytes(d.sector)).toDouble()
-              : d.bytesOf(row.part!).toDouble(),
+          shares[i],
           color,
           emphasized: selected,
           hatched: row.isFree && row.gap!.deleted.isNotEmpty,
@@ -966,9 +1179,17 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       diameter: 420,
       segments: segments,
       onSegmentTap: (i) {
-        if (i >= 0 && i < rows.length) setState(() => _sel = _keyOf(rows[i]));
+        if (i < 0 || i >= rows.length) return;
+        final next = _keyOf(rows[i]);
+        setState(() => _sel = next);
+        _revealLater(() => _rowContexts[next]);
       },
-      center: ringCenter(manualV2SizeText(bytes), '$name\n$caption'),
+      center: ringCenter(
+        _ltr(manualV2SizeText(bytes)),
+        '${_ltr(name)}\n${_ltr(caption)}',
+        // "Shrinks: 100 GB → 80.0 GB" may need a second line.
+        captionLines: 3,
+      ),
     );
   }
 
@@ -1033,7 +1254,10 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
     return RehberScaffold(
       answers: widget.answers,
       title: _t('manual_q_title'),
-      body: _body(d, sel, rows),
+      body: _bodyTop(d),
+      pinned: d == null ? null : _toolbar(d, sel),
+      afterPinned: d == null ? null : _bodyAfter(d, sel, rows),
+      status: _statusBar(),
       ring: _ring(d, rows, sel),
       underRing: _under(d),
       underRingHeight: 200,

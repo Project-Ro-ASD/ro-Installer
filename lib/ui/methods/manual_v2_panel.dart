@@ -6,6 +6,7 @@ import '../../state/installer_state.dart';
 import '../controls/morph_checkbox.dart';
 import '../flow/manual_v2_draft.dart';
 import '../flow/manual_v2_lines.dart';
+import '../format.dart';
 import '../tokens.dart';
 
 /// Sizes below a whole GB read better in MB.
@@ -98,6 +99,11 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
   InstallerState get s => widget.state;
   String t(String key, [Map<String, String> params = const {}]) =>
       s.t(key, params);
+
+  /// Technical Latin text (paths, sizes, file systems) keeps its order in a
+  /// right-to-left paragraph.
+  String ltr(String text) =>
+      isolateLtr(text, rtl: Directionality.of(context) == TextDirection.rtl);
 
   late final _custom = TextEditingController(
     text: manualV2Mounts.contains(p.mount) ? '' : (p.mount ?? ''),
@@ -217,22 +223,34 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
       child: Container(
         height: 34,
         padding: const EdgeInsets.symmetric(horizontal: 13),
-        alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: on ? RoColors.raised : RoColors.surface,
+          color: on
+              ? const Color(0xFF2E2848)
+              : onTap == null
+              ? RoColors.surface
+              : const Color(0xFF242234),
           borderRadius: BorderRadius.circular(17),
           border: Border.all(
-            color: on ? RoColors.accent : Colors.transparent,
+            color: on
+                ? RoColors.accent
+                : onTap == null
+                ? const Color(0xFF2A2935)
+                : const Color(0xFF3F3C57),
             width: 1.5,
           ),
         ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-            fontFamily: mono ? 'monospace' : null,
-            color: onTap == null ? RoColors.faint : RoColors.text,
+        // Only as wide as the label (a Container with an alignment would
+        // take the whole row).
+        child: Center(
+          widthFactor: 1,
+          child: Text(
+            ltr(label),
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              fontFamily: mono ? 'monospace' : null,
+              color: onTap == null ? RoColors.disabled : RoColors.text,
+            ),
           ),
         ),
       ),
@@ -255,7 +273,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
       Padding(
         padding: const EdgeInsets.only(top: 7),
         child: Text(
-          text,
+          ltr(text),
           key: key,
           style: TextStyle(fontSize: 12.5, height: 1.4, color: color),
         ),
@@ -271,14 +289,16 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
           borderRadius: BorderRadius.circular(10),
         ),
         child: Text(
-          text,
+          ltr(text),
           style: TextStyle(fontSize: 13, height: 1.4, color: color),
         ),
       );
 
   InputDecoration _field(String hint) => InputDecoration(
     hintText: hint,
+    hintStyle: const TextStyle(color: RoColors.disabled),
     isDense: true,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
     filled: true,
     fillColor: RoColors.surface,
     border: OutlineInputBorder(
@@ -366,7 +386,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                     ManualPlanV2Rules.customFileSystems)
                 .contains(p.existingFs));
     return Padding(
-      padding: const EdgeInsets.only(top: 20),
+      padding: const EdgeInsets.only(top: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -421,7 +441,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
     final allowed = fileSystemsFor(p.mount);
     const all = ['btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'none'];
     return Padding(
-      padding: const EdgeInsets.only(top: 20),
+      padding: const EdgeInsets.only(top: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -465,7 +485,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
     final grow = !p.isNew && b != null && _mib > _curMiB;
     final bytes = _mib * 1024 * 1024;
     return Padding(
-      padding: const EdgeInsets.only(top: 20),
+      padding: const EdgeInsets.only(top: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -481,6 +501,9 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                   key: const ValueKey('m2-size'),
                   controller: _size,
                   enabled: b != null,
+                  style: TextStyle(
+                    color: b == null ? RoColors.disabled : RoColors.text,
+                  ),
                   decoration: _field('GB'),
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
@@ -523,6 +546,12 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                         ? 'm2_size_locked_format'
                         : 'm2_size_locked',
                   )
+                // An old partition: the UI does not know its used space, so
+                // how small it may get is only checked at Devam.
+                : !p.isNew && b.$1 < _curMiB
+                ? t('m2_size_range_check', {
+                    'max': manualV2SizeText(b.$2 * 1024 * 1024),
+                  })
                 : t('m2_size_range', {
                     'min': manualV2SizeText(b.$1 * 1024 * 1024),
                     'max': manualV2SizeText(b.$2 * 1024 * 1024),
@@ -556,7 +585,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
   Widget _flagsSection() {
     if (!_formatted) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.only(top: 20),
+      padding: const EdgeInsets.only(top: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -568,7 +597,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                 key: ValueKey('m2-flag-$f'),
                 value: p.flags.contains(f),
                 enabled: _flagAllowed(f),
-                label: '$f — ${t('m2_flag_$f')}',
+                label: ltr('$f — ${t('m2_flag_$f')}'),
                 onChanged: (v) {
                   _flagsTouched = true;
                   v ? p.flags.add(f) : p.flags.remove(f);
@@ -602,7 +631,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
   Widget _advanced() {
     final fmt = _formatted;
     return Padding(
-      padding: const EdgeInsets.only(top: 20),
+      padding: const EdgeInsets.only(top: 16),
       child: Material(
         color: RoColors.surface,
         borderRadius: BorderRadius.circular(12),
@@ -743,7 +772,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            widget.subtitle,
+                            ltr(widget.subtitle),
                             style: const TextStyle(
                               fontSize: 13,
                               color: RoColors.muted,

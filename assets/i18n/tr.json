@@ -563,5 +563,15 @@
   "m2_req_espmount_err": "Korunan EFI bölümü yalnızca /boot/efi olabilir",
   "m2_req_espmount_err_d": "{parts}: başka sistemler bundan açılıyor olabilir. /boot/efi olarak kullan ya da bağlama noktası verme.",
   "m2_req_copied_err": "{mount}, yeni sistemin dosyaları için çok küçük",
-  "m2_req_copied_err_d": "{mount} şu an {size}; kurulumun oraya koyacağı dosyalar en az {need} MiB istiyor. Bu sınır ileride yeniden ölçülecek."
+  "m2_req_copied_err_d": "{mount} şu an {size}; kurulumun oraya koyacağı dosyalar en az {need} MiB istiyor. Bu sınır ileride yeniden ölçülecek.",
+  "m2_lock_esp": "Başka sistemler bu bölümden açılıyor. Biçimlendirilmez, silinmez.",
+  "m2_lock_msr": "Windows burada küçük bir ayrılmış alan tutuyor. Olduğu gibi kalır.",
+  "m2_lock_recovery": "Windows'un kurtarma araçları burada. Olduğu gibi kalır.",
+  "m2_lock_generic": "Sistem bu bölümü korumalı olarak işaretlemiş. Olduğu gibi kalır.",
+  "m2_size_range_check": "En çok {max} seçebilirsin. Daha küçüğü, Devam'a bastığında içindeki dosyalara göre denetlenir.",
+  "m2_sum_os_windows": "üzerinde bir Windows sistemi var",
+  "m2_sum_os_linux": "üzerinde bir Linux sistemi var",
+  "m2_sum_os_unknown": "üzerinde tanınmayan bir sistemin verisi var",
+  "m2_sum_os_encrypted": "şifreli bir bölüm; verisi geri getirilemez",
+  "m2_sum_newpart": "Yeni bölüm ({short})"
 }

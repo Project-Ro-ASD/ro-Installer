@@ -563,5 +563,15 @@
   "m2_req_espmount_err": "残す EFI パーティションは /boot/efi にしかできません",
   "m2_req_espmount_err_d": "{parts}: 他のシステムがここから起動しているかもしれません。/boot/efi として使うか、マウントポイントなしにしてください。",
   "m2_req_copied_err": "{mount} は新しいシステムのファイルには小さすぎます",
-  "m2_req_copied_err_d": "{mount} は {size} です。インストールがそこに置くファイルには最低 {need} MiB 必要です。この上限は後で測り直します。"
+  "m2_req_copied_err_d": "{mount} は {size} です。インストールがそこに置くファイルには最低 {need} MiB 必要です。この上限は後で測り直します。",
+  "m2_lock_esp": "他のシステムがこのパーティションから起動します。フォーマットも削除もされません。",
+  "m2_lock_msr": "Windows が小さな予約領域をここに置いています。そのまま残ります。",
+  "m2_lock_recovery": "Windows の回復ツールがここにあります。そのまま残ります。",
+  "m2_lock_generic": "システムがこのパーティションを保護対象にしています。そのまま残ります。",
+  "m2_size_range_check": "最大 {max} まで選べます。それより小さくする場合は、「続ける」を押したときに中のファイルに照らして確認されます。",
+  "m2_sum_os_windows": "Windows が入っています",
+  "m2_sum_os_linux": "Linux が入っています",
+  "m2_sum_os_unknown": "不明なシステムのデータが入っています",
+  "m2_sum_os_encrypted": "暗号化されています。データは復元できません",
+  "m2_sum_newpart": "新しいパーティション ({short})"
 }

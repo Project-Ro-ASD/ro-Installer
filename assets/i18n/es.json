@@ -563,5 +563,15 @@
   "m2_req_espmount_err": "Una partición EFI conservada solo puede ser /boot/efi",
   "m2_req_espmount_err_d": "{parts}: otros sistemas pueden arrancar desde ella. Úsala como /boot/efi o déjala sin punto de montaje.",
   "m2_req_copied_err": "{mount} es demasiado pequeña para los archivos del nuevo sistema",
-  "m2_req_copied_err_d": "{mount} tiene {size}; los archivos que la instalación pone ahí necesitan al menos {need} MiB. Este límite se volverá a medir más adelante."
+  "m2_req_copied_err_d": "{mount} tiene {size}; los archivos que la instalación pone ahí necesitan al menos {need} MiB. Este límite se volverá a medir más adelante.",
+  "m2_lock_esp": "Otros sistemas arrancan desde esta partición. Nunca se formatea ni se elimina.",
+  "m2_lock_msr": "Windows guarda aquí una pequeña zona reservada. Se queda como está.",
+  "m2_lock_recovery": "Aquí están las herramientas de recuperación de Windows. Se queda como está.",
+  "m2_lock_generic": "El sistema marcó esta partición como protegida. Se queda como está.",
+  "m2_size_range_check": "Puedes elegir hasta {max}. Un tamaño menor se comprueba con los archivos que contiene al pulsar Continuar.",
+  "m2_sum_os_windows": "contiene un sistema Windows",
+  "m2_sum_os_linux": "contiene un sistema Linux",
+  "m2_sum_os_unknown": "contiene datos de un sistema desconocido",
+  "m2_sum_os_encrypted": "está cifrada; sus datos no se pueden recuperar",
+  "m2_sum_newpart": "partición nueva ({short})"
 }

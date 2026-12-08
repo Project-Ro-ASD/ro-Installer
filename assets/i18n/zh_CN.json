@@ -563,5 +563,15 @@
   "m2_req_espmount_err": "保留的 EFI 分区只能作为 /boot/efi",
   "m2_req_espmount_err_d": "{parts}：其他系统可能从它启动。请将其用作 /boot/efi，或不为它设挂载点。",
   "m2_req_copied_err": "{mount} 太小，放不下新系统的文件",
-  "m2_req_copied_err_d": "{mount} 为 {size}；安装要放在那里的文件至少需要 {need} MiB。这个限制以后会重新测量。"
+  "m2_req_copied_err_d": "{mount} 为 {size}；安装要放在那里的文件至少需要 {need} MiB。这个限制以后会重新测量。",
+  "m2_lock_esp": "其他系统从这个分区启动。它永远不会被格式化或删除。",
+  "m2_lock_msr": "Windows 在这里保留了一小块预留区域。它保持原样。",
+  "m2_lock_recovery": "Windows 恢复工具在这里。它保持原样。",
+  "m2_lock_generic": "系统将这个分区标记为受保护。它保持原样。",
+  "m2_size_range_check": "最大可选 {max}。更小的大小会在你点击“继续”时，根据其中的文件进行检查。",
+  "m2_sum_os_windows": "其上有 Windows 系统",
+  "m2_sum_os_linux": "其上有 Linux 系统",
+  "m2_sum_os_unknown": "其上有未知系统的数据",
+  "m2_sum_os_encrypted": "它已加密，数据无法恢复",
+  "m2_sum_newpart": "新分区 ({short})"
 }

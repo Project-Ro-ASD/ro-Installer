@@ -17,6 +17,7 @@ import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/ui/controls/morph_button.dart';
 import 'package:ro_installer/ui/flow/manual_v2_draft.dart';
+import 'package:ro_installer/ui/format.dart';
 import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/steps/install_step.dart';
 
@@ -397,10 +398,10 @@ void main() {
     // The helper said the old Linux root is erased: asked again with the
     // confirmation flag, and the Summary lists it.
     expect(probe.erasedFlags, [false, true]);
+    // One red line for the partition: it deletes /dev/vda2 and says a Linux
+    // system is on it (UI fixes V10; it used to be a second line).
     expect(
-      find.textContaining(
-        state.t('m2_sum_erased_linux', {'part': '/dev/vda2'}),
-      ),
+      find.textContaining(state.t('m2_sum_os_linux')),
       findsOneWidget,
     );
     expect(find.textContaining('/dev/vda2'), findsWidgets);
@@ -653,6 +654,9 @@ void main() {
           viewport: size,
           locale: locale,
         );
+        // Right-to-left screens isolate the Latin runs of their texts.
+        String shown(String text) =>
+            isolateLtr(text, rtl: locale == 'ar' || locale == 'fa');
         expect(tester.takeException(), isNull);
         final view = Offset.zero & size;
         for (final k in const [
@@ -660,7 +664,7 @@ void main() {
           'm2_req_root_err_d',
           'm2_req_esp_err_d',
         ]) {
-          final text = find.text(state.t(k));
+          final text = find.text(shown(state.t(k)));
           expect(text, findsOneWidget, reason: k);
           expect(tester.getRect(text).height, greaterThanOrEqualTo(13));
           expectNaturalSize(tester, text, k);
@@ -671,7 +675,7 @@ void main() {
         await fill(tester);
         expect(tester.takeException(), isNull);
         for (final k in const ['m2_req_boot_ok', 'm2_req_btrfs_ok']) {
-          final text = find.text(state.t(k));
+          final text = find.text(shown(state.t(k)));
           expect(text, findsOneWidget, reason: k);
           expectNaturalSize(tester, text, k);
         }
@@ -721,7 +725,7 @@ void main() {
     expect(
       find.textContaining(
         state.t('m2_sum_create', {
-          'part': '/dev/vda4',
+          'part': state.t('m2_sum_newpart', {'short': 'vda4'}),
           'size': '2.0 GB',
           'fs': 'ext4',
           'mount': '/boot',

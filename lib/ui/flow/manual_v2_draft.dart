@@ -147,6 +147,18 @@ final class DraftPart {
   String? get finalFs => formatted ? fs : existingFs;
   bool get protected => locked || foreignEsp;
 
+  /// The i18n key of the reason a protected partition cannot be changed (null
+  /// when it is not protected).
+  String? get lockKey {
+    if (isNew || !protected) return null;
+    if (foreignEsp) return 'm2_lock_esp';
+    return switch (typeGuid) {
+      ManualInstallationPlan.msrTypeGuid => 'm2_lock_msr',
+      ManualInstallationPlan.recoveryTypeGuid => 'm2_lock_recovery',
+      _ => 'm2_lock_generic',
+    };
+  }
+
   DraftPart _copy({int? id}) {
     final c = DraftPart._(
       id: id ?? this.id,
@@ -641,11 +653,22 @@ class ManualV2Draft {
       !p.isNew && !p.deleted && p.sizeMiB != null && endOf(p) > p.endSector;
 
   /// "Öneri ile doldur": ESP (an existing one is reused, else a new
-  /// 600 MiB), /boot 1 GiB and / in the rest of the largest free range. Every
-  /// earlier mount, new partition and resize is dropped first; deletions stay.
+  /// 600 MiB), /boot ([manualV2BootMiB]) and / in the rest of the largest free
+  /// range. New partitions and the old partitions' mounts at /, /boot and
+  /// /boot/efi are dropped first; deletions stay, and so does what the user
+  /// chose for an old partition elsewhere (a kept /home, a data partition).
   FillResult fillRecommended({bool newEsp = false}) {
     _parts.removeWhere((p) => p.isNew);
     for (final p in _parts) {
+      // What the user decided about an old partition outside the suggested
+      // places (a kept /home, a data partition, a swap) stays; the places
+      // the suggestion fills itself start over.
+      if (!p.isNew &&
+          !p.deleted &&
+          p.mount != null &&
+          !const {'/', '/boot', '/boot/efi'}.contains(p.mount)) {
+        continue;
+      }
       p
         ..mount = null
         ..format = false
@@ -894,7 +917,9 @@ class ManualV2Draft {
     // block (the install would refuse them after the dialog).
     if (root == null) {
       add(ReqLevel.idle, 'm2_req_btrfs_idle');
-      add(ReqLevel.idle, 'm2_req_rootfloor_idle');
+      add(ReqLevel.idle, 'm2_req_rootfloor_idle', {
+        'need': '${manualV2RootFloorMiB ~/ 1024}',
+      });
       add(ReqLevel.idle, 'm2_req_boot_idle');
     } else {
       _fsOf(root) == 'btrfs'
