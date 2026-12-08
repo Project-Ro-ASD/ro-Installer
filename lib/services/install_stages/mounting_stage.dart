@@ -1,5 +1,6 @@
 import '../../models/standard_storage_layout.dart';
 import 'leftover_cleanup.dart';
+import 'manual_v2_mounting.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -26,14 +27,8 @@ class MountingStage {
     if (!ctx.approvedStateMatches) {
       return StageResult.fail('Onaylanan hedef yerleşimi değişti.');
     }
-    // Task 5 builds the v2 mount allowlist; until then a v2 layout is never
-    // mounted (InstallService refuses it before the first write anyway).
-    if (ctx.approvedManualV2Plan != null) {
-      return StageResult.fail(
-        'Elle bölümleme v2 bağlaması henüz desteklenmiyor.',
-        code: 'UNSUPPORTED_MODE',
-      );
-    }
+    // A v2 layout mounts its own allowlist, generated from the plan.
+    if (ctx.approvedManualV2Plan != null) return mountApprovedManualV2(ctx);
     final selectedDisk = ctx.state['selectedDisk'] as String;
     final partitionMethod = ctx.state['partitionMethod'] as String;
     final String rootFs = ctx.state['fileSystem'] ?? 'btrfs';

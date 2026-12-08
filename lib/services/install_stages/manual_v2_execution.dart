@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../../models/approved_manual_v2_plan.dart';
 import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_mount_layout.dart';
 import '../helper_protocol.dart';
 import '../storage_topology_guard.dart';
 import 'stage_context.dart';
@@ -11,6 +12,9 @@ import 'stage_result.dart';
 /// (Tasks 5-7). Until then every v2 install fails closed before its first
 /// write (InstallService, and again here before the mutation gate); tests
 /// exercise the executor through [StageContext.manualV2Supported].
+/// Task 5 mounts a v2 layout (stage 4, `mountApprovedManualV2`); fstab,
+/// finalization, validation and handoff (Task 6) and non-Btrfs roots (Task 7)
+/// are still missing, so this stays false: one switch for the whole path.
 const manualV2MountingImplemented = false;
 
 /// The manual v2 table writer (one table step, or one file-system step's
@@ -113,12 +117,13 @@ List<String>? manualV2MkfsCommand(ManualPlanV2Partition row, String node) {
 }
 
 /// One call of the table writer: (exit status, its one-line answer or null).
-Future<(int, Map<String, dynamic>?)> _writer(
+Future<(int, Map<String, dynamic>?)> manualV2Writer(
   StageContext ctx,
   ApprovedManualV2Plan approved,
   String mode,
-  int step,
-) async {
+  int step, {
+  int limit = 1024,
+}) async {
   final result = await ctx.commandRunner.run(
     '/usr/bin/python3',
     [
@@ -137,7 +142,7 @@ Future<(int, Map<String, dynamic>?)> _writer(
   try {
     return (
       result.exitCode,
-      decodeProtocolObject(result.stdout.trim(), limit: 1024),
+      decodeProtocolObject(result.stdout.trim(), limit: limit),
     );
   } catch (_) {
     return (result.exitCode, null);
@@ -151,7 +156,7 @@ Future<String?> _verifiedNode(
   ApprovedManualV2Plan approved,
   int step,
 ) async {
-  final (code, answer) = await _writer(ctx, approved, '--node', step);
+  final (code, answer) = await manualV2Writer(ctx, approved, '--node', step);
   final disk = approved.device.path;
   final node = answer?['node'];
   if (code != 0 ||
@@ -220,6 +225,17 @@ Future<StageResult> partitionApprovedManualV2(StageContext ctx) async {
     return StageResult.fail(
       'Elle bölümleme v2 kurulumu henüz desteklenmiyor (bağlama, fstab ve '
       'doğrulama hazır değil); disk değiştirilmedi.',
+      code: 'UNSUPPORTED_MODE',
+    );
+  }
+  // A layout stage 4 cannot mount (a non-Btrfs root, a mount point below a
+  // read-only mount) is refused here, before the first write.
+  try {
+    ManualV2MountLayout.fromPlan(approved.plan);
+  } on FormatException {
+    return StageResult.fail(
+      'Bu elle bölümleme düzeni henüz bağlanamıyor (yalnızca Btrfs kök); '
+      'disk değiştirilmedi.',
       code: 'UNSUPPORTED_MODE',
     );
   }
@@ -297,7 +313,7 @@ Future<StageResult?> _tableStep(
   ApprovedManualV2Plan approved,
   int k,
 ) async {
-  final (code, answer) = await _writer(ctx, approved, '--table', k);
+  final (code, answer) = await manualV2Writer(ctx, approved, '--table', k);
   if (code == 0 &&
       answer != null &&
       exactFields(answer, {'step', 'state'}) &&
