@@ -10,7 +10,7 @@ import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -862,6 +862,33 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(state.t('manual_guide_title')), findsNothing);
   });
+  test('no signature is never called empty, unconfirmed never damaged', () {
+    const words = {
+      'en': (['empty', 'blank'], ['damaged', 'spans']),
+      'tr': (['boş'], ['hasarlı', 'yayılmış']),
+      'de': (['leer'], ['beschädigt']),
+    };
+    for (final MapEntry(key: code, value: (empty, damaged)) in words.entries) {
+      for (final word in empty) {
+        expect(
+          catalog.translate(code, 'manual_fs_none'),
+          isNot(contains(word)),
+        );
+      }
+      for (final word in damaged) {
+        expect(
+          catalog.translate(code, 'manual_fs_btrfs'),
+          isNot(contains(word)),
+        );
+      }
+    }
+    for (final locale in catalog.locales) {
+      expect(
+        catalog.translate(locale.code, 'manual_fs_btrfs'),
+        contains('Btrfs'),
+      );
+    }
+  });
   test('the guidance states the limits the planner enforces', () {
     const mib = 1048576;
     final limits = {
@@ -1050,7 +1077,7 @@ void main() {
             child: MaterialApp(
               theme: AppTheme.darkTheme,
               home: Scaffold(
-                body: InstallingScreen(
+                body: InstallStep(
                   helperClient: HelperClient(
                     protocolVersion: 2,
                     start: (_, _) async => process,

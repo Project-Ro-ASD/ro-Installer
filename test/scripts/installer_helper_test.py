@@ -757,8 +757,8 @@ class LauncherSessionTests(unittest.TestCase):
     def test_no_root_gui_or_generic_sudo_routing(self):
         main = (ROOT / "lib/main.dart").read_text()
         runner = (ROOT / "lib/services/command_runner.dart").read_text()
-        installing = (ROOT / "lib/screens/installing_screen.dart").read_text()
-        # The GUI install run moved out of the screen into its controller.
+        installing = (ROOT / "lib/ui/steps/install_step.dart").read_text()
+        # The GUI install run lives in its controller, not in the screen.
         run = (ROOT / "lib/ui/flow/install_run_controller.dart").read_text()
         self.assertNotIn("RO_INSTALLER_COMMAND_SUDO", main + runner)
         self.assertNotIn("pkexec", main)

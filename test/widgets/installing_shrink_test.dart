@@ -8,7 +8,7 @@ import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/shrink_installation_plan.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -62,7 +62,7 @@ void main() {
         child: MaterialApp(
           theme: AppTheme.darkTheme,
           home: Scaffold(
-            body: InstallingScreen(
+            body: InstallStep(
               helperClient: HelperClient(
                 protocolVersion: 2,
                 start: (_, _) async => process,
@@ -159,7 +159,7 @@ void main() {
         }
         await tester.pump(const Duration(seconds: 1));
         expect(exported, isTrue);
-        expect(find.text(state.t('install_badge_success')), findsOneWidget);
+        expect(find.text(state.t('done_title')), findsOneWidget);
         // Only Windows checks its disk after its volume was shrunk.
         expect(
           find.text(state.t('shrink_chkdsk_note')),
@@ -260,7 +260,21 @@ void main() {
         }
         await tester.pump(const Duration(seconds: 1));
         expect(exported, isTrue);
-        expect(find.text(state.t('install_badge_failure')), findsOneWidget);
+        expect(find.text(state.t('install_failed_title')), findsOneWidget);
+        // A shrink failure is explained by its own note: no "your disk may
+        // be changed" line next to "Windows unchanged". With no failure
+        // detail from the helper the line is the neutral one, not that
+        // warning either.
+        final next = find.byKey(const ValueKey('install-failed-next'));
+        if (primary.startsWith('SHRINK_')) {
+          expect(next, findsNothing);
+        } else {
+          expect(
+            tester.widget<Text>(next).data,
+            state.t('install_failed_next_unknown'),
+          );
+        }
+        expect(find.text(state.t('install_failed_next_touched')), findsNothing);
         // Exactly the text of this failure, never another shrink text.
         for (final entry in shrinkTexts.entries) {
           expect(

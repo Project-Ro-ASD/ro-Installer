@@ -19,6 +19,7 @@ import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/ui/motion_policy.dart';
 import 'package:ro_installer/ui/shell/stage_progress.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
+import 'package:ro_installer/ui/steps/done_step.dart';
 import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/widgets/installer_layout.dart';
 
@@ -143,7 +144,8 @@ void main() {
     // Leave the run unfinished; the controller's timers are the app's.
     client.done.complete();
     await t.pump(const Duration(seconds: 2));
-    await t.pumpAndSettle();
+    // The finish screen's ambient lights never stop: no pumpAndSettle.
+    await t.pump(const Duration(seconds: 4));
   });
 
   testWidgets('tap and Enter during the morph do nothing extra', (t) async {
@@ -171,7 +173,8 @@ void main() {
     expect(client.installs, 1, reason: 'one install start');
     client.done.complete();
     await t.pump(const Duration(seconds: 2));
-    await t.pumpAndSettle();
+    // The finish screen's ambient lights never stop: no pumpAndSettle.
+    await t.pump(const Duration(seconds: 4));
   });
 
   testWidgets('reduced motion: 150 ms fade, no spinning arc', (t) async {
@@ -213,7 +216,9 @@ void main() {
       final client = _Client()
         ..probeAnswer = Completer()
         ..fail = fail;
-      await _host(t, client);
+      // The finish screen's ambient lights move on purpose; with reduced
+      // motion (the policy the lights obey) nothing may tick once it ended.
+      await _host(t, client, reduced: !fail);
       await _toSummary(t);
       await t.tap(summaryAction);
       await t.pump();
@@ -229,4 +234,28 @@ void main() {
       expect(SchedulerBinding.instance.transientCallbackCount, 0);
     });
   }
+
+  testWidgets('with normal motion only the finish screen ticks, and it ends', (
+    t,
+  ) async {
+    final client = _Client()..probeAnswer = Completer();
+    await _host(t, client);
+    await _toSummary(t);
+    await t.tap(summaryAction);
+    await t.pump();
+    client.probeAnswer!.complete(client.identity);
+    await t.pump();
+    await t.pump(const Duration(seconds: 2));
+    client.done.complete();
+    await t.pump(const Duration(seconds: 1));
+    await t.pump(const Duration(seconds: 4));
+    // The ambient lights are the finish screen's own ticker.
+    expect(find.byType(DoneView), findsOneWidget);
+    expect(t.hasRunningAnimations, isTrue);
+    // Without it nothing else runs.
+    await t.pumpWidget(const SizedBox());
+    await t.pump(const Duration(seconds: 1));
+    expect(t.binding.hasScheduledFrame, isFalse);
+    expect(SchedulerBinding.instance.transientCallbackCount, 0);
+  });
 }

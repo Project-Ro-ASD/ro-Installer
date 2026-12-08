@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/copy_progress.dart';
 import 'package:ro_installer/services/disk_service.dart';
@@ -16,6 +16,7 @@ import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/services/session_report.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/widgets/helper_error_text.dart';
 
 import 'harness.dart';
 
@@ -276,7 +277,7 @@ void main() {
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: InstallingScreen(
+              body: InstallStep(
                 helperClient: _ChangedClient(),
                 exportSession:
                     ({
@@ -310,6 +311,39 @@ void main() {
       state.dispose();
     },
   );
+
+  test('manual ESP refusals map to their own texts', () {
+    final state = InstallerState(translations: catalog)
+      ..selectedLanguage = 'en';
+    expect(
+      helperErrorText(
+        state,
+        const HelperException(
+          'INVALID_REQUEST',
+          'ESP contains another operating system.',
+        ),
+      ),
+      state.t('manual_esp_has_os'),
+    );
+    expect(
+      helperErrorText(
+        state,
+        const HelperException(
+          'INVALID_REQUEST',
+          'ESP could not be inspected and cannot be formatted.',
+        ),
+      ),
+      state.t('manual_esp_unreadable'),
+    );
+    expect(
+      helperErrorText(state, const HelperException('INVALID_REQUEST')),
+      '${state.t('helper_error')} (INVALID_REQUEST)',
+    );
+    expect(
+      helperErrorText(state, const HelperException('DEVICE_CHANGED')),
+      '${state.t('helper_error')} (DEVICE_CHANGED)',
+    );
+  });
 }
 
 class _ChangedClient extends HelperClient {

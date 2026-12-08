@@ -1,14 +1,19 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
-import 'package:ro_installer/screens/disk_selection_screen.dart';
+import 'package:ro_installer/ui/steps/disk_step.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/theme/app_theme.dart';
@@ -129,20 +134,13 @@ void main() {
         stdout:
             '{"blockdevices":[{"name":"test","type":"disk","size":128849018880,"model":"Test disk","rm":false,"mountpoints":[null]}]}',
       );
-      state.selectedDisk = '/dev/test';
-      state.selectedDiskDetails = {
-        'name': '/dev/test',
-        'model': 'Test disk',
-        'size': 120 * 1024 * 1024 * 1024,
-      };
-
       await tester.pumpWidget(
         ChangeNotifierProvider.value(
           value: state,
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: DiskSelectionScreen(
+              body: DiskStep(
                 diskService: DiskService(commandRunner: runner),
                 helperClient: _NoSystemsClient(),
               ),
@@ -151,16 +149,54 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      // The disk question, then the method question for that disk.
+      await tester.tap(find.byKey(const ValueKey('disk-/dev/test')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('rehber-primary')));
+      await tester.pumpAndSettle();
 
-      expect(find.text('disk_full'), findsOneWidget);
+      expect(find.text('method_full_title'), findsOneWidget);
       expect(find.text('disk_alongside'), findsNothing);
-      expect(find.text('install_type_standard'), findsOneWidget);
+      expect(find.text('install_type_standard'), findsNothing);
       expect(find.text('install_type_advanced'), findsNothing);
       expect(find.text('type_adv_desc'), findsNothing);
       expect(find.text('disk_manual'), findsNothing);
-      expect(find.text('disk_free_space_method'), findsOneWidget);
+      expect(find.text('method_free_title'), findsOneWidget);
       expect(runner.wasCommandCalled('nmcli'), isFalse);
     });
+
+  test(
+    'manual approval is immutable across language changes and blocked while installing',
+    () {
+      final state = InstallerState(translations: _catalog())
+        ..selectedDisk = '/dev/vda'
+        ..partitionMethod = 'manual';
+      final plan = ManualInstallationPlan.build(
+        snapshot: _existingSnapshot(),
+        esp: const ManualPartitionChoice.existing(
+          number: 1,
+          formatOnInstall: false,
+        ),
+        boot: const ManualPartitionChoice.existing(
+          number: 8,
+          formatOnInstall: true,
+        ),
+        root: const ManualPartitionChoice.existing(
+          number: 2,
+          formatOnInstall: true,
+        ),
+      );
+      expect(state.selectManualPlan(plan), true);
+      final revision = state.diskSelectionRevision;
+      state.updateLanguage('tr');
+      expect(state.confirmManualPlan(plan, revision), true);
+      state.beginInstallation();
+      expect(state.selectManualPlan(plan), false);
+      state.updatePartitionMethod('full');
+      expect(state.confirmedManualPlan, same(plan));
+      expect(state.partitionMethod, 'manual');
+    },
+  );
 
     test('navigation follows the shortened wizard and stops at Install', () {
       for (final step in expectedSteps) {
@@ -279,3 +315,8 @@ class _NoSystemsClient extends HelperClient {
     'systemsFingerprint': 'ab' * 32,
   });
 }
+
+GptDiskSnapshot _existingSnapshot() => GptDiskSnapshot.fromJson(
+  (jsonDecode(File('test/fixtures/manual_ownership_v1.json').readAsStringSync())
+      as List)[0]['snapshot'],
+);

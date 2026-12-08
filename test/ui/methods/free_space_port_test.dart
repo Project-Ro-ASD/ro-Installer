@@ -7,7 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/free_space_installation_plan.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -146,7 +146,7 @@ void main() {
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: InstallingScreen(
+              body: InstallStep(
                 helperClient: HelperClient(
                   protocolVersion: 2,
                   start: (_, _) async => process,
@@ -174,7 +174,7 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       await tester.pump(const Duration(seconds: 1));
       expect(exported, true);
-      expect(find.text(state.t('install_badge_success')), findsOneWidget);
+      expect(find.text(state.t('done_title')), findsOneWidget);
       final request = jsonDecode(process.sent);
       expect(request['operation'], 'install-free-space');
       expect(request['confirmedPlan'], plan.intentJson);

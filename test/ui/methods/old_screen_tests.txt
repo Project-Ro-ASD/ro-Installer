@@ -1,0 +1,86 @@
+detected_systems_test.dart	no systems shows the hidden boot menu hint
+detected_systems_test.dart	windows on another disk is kept with the BitLocker note
+detected_systems_test.dart	free space mode keeps systems on the target disk
+detected_systems_test.dart	full mode erases target disk systems and repeats them in the dialog
+detected_systems_test.dart	cancelling the dialog does not set the fingerprint
+detected_systems_test.dart	unreadable partitions keep the menu visible and do not block
+detected_systems_test.dart	unreadable entries on the erased disk are ignored in full mode
+detected_systems_test.dart	unreadable entries on the target disk count in free space mode
+detected_systems_test.dart	a failed scan blocks install until a rescan succeeds
+detected_systems_test.dart	rescan clears a previously confirmed fingerprint
+detected_systems_test.dart	device changed at install offers a rescan back to the disk step
+disk_selection_screen_test.dart	confirmation uses fresh helper identity and never probes listing
+disk_selection_screen_test.dart	a dialog cannot approve a selection changed away and back
+disk_selection_screen_test.dart	discovery error=$failure is distinct from successful empty inventory
+free_space_screen_test.dart	free-space scan, cancel and approval retain a typed proposal
+free_space_screen_test.dart	stale scan cannot replace a selection changed away and back
+free_space_screen_test.dart	changed mode invalidates an open free-space confirmation
+free_space_screen_test.dart	install screen sends a compact free-space request and requires terminal success
+manual_screen_test.dart	manual proposal validates before confirmation and sends only typed intent
+manual_screen_test.dart	invalid or overlapping new ranges revoke the proposal
+manual_screen_test.dart	pending inventory cannot survive a mode revision
+manual_screen_test.dart	helper refusal never opens an approval dialog
+manual_screen_test.dart	manual ESP refusal "${entry.value}" is explained
+manual_screen_test.dart	away and back invalidates a pending manual validation
+manual_screen_test.dart	existing EFI defaults to preservation and formatting is explicit
+manual_screen_test.dart	three roles in one gap default to ESP, /boot, rest = root
+manual_screen_test.dart	with no free space boot and root stay unselected
+manual_screen_test.dart	a partition chosen for one role is not offered to another
+manual_screen_test.dart	existing candidates show filesystem and label
+manual_screen_test.dart	a target the helper would refuse is explained, not offered
+manual_screen_test.dart	an ESP that is $stateName is shown, the choice is left open
+manual_screen_test.dart	a readable ESP that is no FAT32 still allows a new one
+manual_screen_test.dart	without one usable target the hint is shown as well
+manual_screen_test.dart	warnings name exactly what happens to existing partitions
+manual_screen_test.dart	a small EFI partition is shown with the reason, never chosen
+manual_screen_test.dart	a disk without possible targets needs no second helper call
+manual_screen_test.dart	a failed or outdated description offers nothing
+manual_screen_test.dart	the description never enters the plan
+manual_screen_test.dart	moving one role keeps the values typed for the others
+manual_screen_test.dart	values that would overlap are laid out again
+manual_screen_test.dart	a small role takes the smallest piece beside typed ranges
+manual_screen_test.dart	a new scan forgets typed values
+manual_screen_test.dart	choosing a gap lays out every role in it again
+manual_screen_test.dart	the layout guidance is shown above the roles, without hover
+manual_screen_test.dart	guidance fits $locale at ${size.width}x${size.height}
+manual_screen_test.dart	a role without any candidate shows the hint
+manual_screen_test.dart	/boot below 2 GiB revokes the proposal
+manual_screen_test.dart	the confirmation names /boot and its partition
+manual_screen_test.dart	a changed selection cannot accept an already open dialog
+manual_screen_test.dart	manual editor and confirmation fit $locale at 1600x1000
+manual_screen_test.dart	install screen requires manual terminal installed=$installed
+manual_screen_test.dart	compact manual controls remain usable at 1000x800
+replace_screen_test.dart	rows that cannot be replaced are greyed with their reason
+replace_screen_test.dart	every reason has a text in every language
+replace_screen_test.dart	picking shows layout, leftovers and warnings; the tick gates next
+replace_screen_test.dart	cancelling the dialog confirms nothing
+replace_screen_test.dart	an EFI/fedora that is not provably ours blocks the install
+replace_screen_test.dart	two ESPs make the whole option unavailable with its text
+replace_screen_test.dart	a systems rescan drops the pick and the tick
+replace_screen_test.dart	a refused validation leaves nothing selected
+replace_screen_test.dart	leaving the method and coming back leaves next disabled
+replace_screen_test.dart	the dialog names label, size, leftovers, linked /boot and old Ro-ASD
+replace_screen_test.dart	a /boot partition that is not on this disk is said so
+shrink_screen_test.dart	rows that cannot be shrunk are greyed with what to do
+shrink_screen_test.dart	a $fs row shows its file system
+shrink_screen_test.dart	the $reason row says what to do
+shrink_screen_test.dart	shares_boot_dir is shown on the shrinkable-looking system row
+shrink_screen_test.dart	$fs $reason row uses its own wording
+shrink_screen_test.dart	Windows lines stay off a Linux row
+shrink_screen_test.dart	neutral texts name no single system in any language
+shrink_screen_test.dart	every reason has a text in every language
+shrink_screen_test.dart	the slider spans the row bounds and starts at the default
+shrink_screen_test.dart	the field clamps to the bounds and moves the slider
+shrink_screen_test.dart	the helper gets the clamped size; the tick gates next
+shrink_screen_test.dart	changing the size or the row takes the plan and tick away
+shrink_screen_test.dart	cancelling the dialog confirms nothing
+shrink_screen_test.dart	a resumable row has one size and says so
+shrink_screen_test.dart	a recovery partition right after N is said to stay as it is
+shrink_screen_test.dart	two ESPs make the whole option unavailable with its text
+shrink_screen_test.dart	a refused validation leaves nothing selected
+shrink_screen_test.dart	a systems rescan drops the plan and the tick
+shrink_screen_test.dart	leaving the method and coming back leaves next disabled
+manual_screen_test.dart	no signature is never called empty, unconfirmed never damaged
+manual_screen_test.dart	the guidance states the limits the planner enforces
+manual_screen_test.dart	manual approval is immutable across language changes and blocked while installing
+detected_systems_test.dart	manual ESP refusals map to their own texts

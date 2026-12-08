@@ -53,7 +53,6 @@ void main() {
     // The install screen (Phase 4).
     'install_step_title',
     'install_do_not_power_off',
-    'install_success_title',
     'install_failed_title',
     'install_failed_at',
     'install_failed_hint',

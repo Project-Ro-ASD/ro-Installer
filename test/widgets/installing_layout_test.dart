@@ -4,14 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/widgets/installer_layout.dart';
-import 'package:ro_installer/widgets/nebula_ui.dart';
+import 'package:ro_installer/ui/controls/morph_button.dart';
 import '../services/helper_client_test.dart' as f;
 import '../services/helper_v2_test.dart' as v2;
 
@@ -62,7 +62,7 @@ void main() {
                   child: child!,
                 ),
                 home: InstallerLayout(
-                  child: InstallingScreen(
+                  child: InstallStep(
                     helperClient: HelperClient(
                       protocolVersion: 2,
                       start: (_, _) async => process,
@@ -94,19 +94,18 @@ void main() {
           expect(
             find.text(
               state.t(
-                success ? 'install_badge_success' : 'install_badge_failure',
+                success ? 'done_title' : 'install_failed_title',
               ),
             ),
             findsOneWidget,
           );
           expect(tester.takeException(), isNull);
           // Completion actions remain reachable in the real constrained shell.
-          final action = find.byWidgetPredicate(
-            (w) => success
-                ? w is NebulaPrimaryButton &&
-                      w.label == state.t('install_ready_reboot_button')
-                : w is NebulaSecondaryButton &&
-                      w.label == state.t('install_inspect_logs'),
+          final action = find.byKey(const ValueKey('install-action'));
+          // Success: the restart button; failure: the log inspector.
+          expect(
+            tester.widget<RoMorphButton>(action).label,
+            success ? state.t('install_restart') : state.t('install_inspect_logs'),
           );
           final outcomeAction = action.first;
           await tester.ensureVisible(outcomeAction);
@@ -114,7 +113,7 @@ void main() {
           expect(outcomeAction.hitTestable(), findsOneWidget);
           if (success) {
             expect(
-              tester.widget<NebulaPrimaryButton>(outcomeAction).onPressed,
+              tester.widget<RoMorphButton>(outcomeAction).onPressed,
               isNotNull,
             );
           } else {

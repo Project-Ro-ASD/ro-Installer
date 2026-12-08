@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/copy_progress.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
@@ -14,7 +14,8 @@ import 'package:ro_installer/models/replace_installation_plan.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
-import 'package:ro_installer/widgets/nebula_ui.dart';
+import 'package:ro_installer/ui/controls/morph_button.dart';
+import 'package:ro_installer/ui/format.dart';
 import '../services/helper_client_test.dart' as f;
 import '../services/helper_v2_test.dart' as v2;
 
@@ -42,7 +43,7 @@ void main() {
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: InstallingScreen(
+              body: InstallStep(
                 helperClient: HelperClient(
                   protocolVersion: 2,
                   start: (_, _) async {
@@ -74,7 +75,7 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(starts, 0);
       expect(exported, true);
-      expect(find.text(state.t('install_badge_failure')), findsOneWidget);
+      expect(find.text(state.t('install_failed_title')), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -103,7 +104,7 @@ void main() {
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: InstallingScreen(
+              body: InstallStep(
                 helperClient: HelperClient(
                   protocolVersion: 2,
                   start: (_, _) async => process,
@@ -146,16 +147,31 @@ void main() {
       send(value.toJson(version: 2));
       await tester.pump();
       await tester.pump();
-      expect(find.textContaining('4.0 KiB'), findsOneWidget);
+      expect(find.byWidgetPredicate(
+          (w) =>
+              w is Text &&
+              w.key == const ValueKey('install-job') &&
+              (w.data ?? '').contains(formatGb(4096)),
+        ), findsOneWidget);
       expect(find.textContaining('~0:12'), findsOneWidget);
-      expect(find.text(state.t('install_badge_active')), findsOneWidget);
+      expect(find.text(state.t('install_step_title')), findsOneWidget);
       expect(jsonDecode(process.sent)['includeCopyProgress'], true);
       await tester.pump(const Duration(seconds: 3));
-      expect(find.textContaining('4.0 KiB'), findsNothing);
+      expect(find.byWidgetPredicate(
+          (w) =>
+              w is Text &&
+              w.key == const ValueKey('install-job') &&
+              (w.data ?? '').contains(formatGb(4096)),
+        ), findsNothing);
       send(value.toJson(version: 2));
       await tester.pump();
       await tester.pump();
-      expect(find.textContaining('4.0 KiB'), findsOneWidget);
+      expect(find.byWidgetPredicate(
+          (w) =>
+              w is Text &&
+              w.key == const ValueKey('install-job') &&
+              (w.data ?? '').contains(formatGb(4096)),
+        ), findsOneWidget);
       send({
         'protocolVersion': 2,
         'type': 'progress',
@@ -165,19 +181,24 @@ void main() {
       });
       await tester.pump();
       await tester.pump();
-      expect(find.textContaining('4.0 KiB'), findsNothing);
+      expect(find.byWidgetPredicate(
+          (w) =>
+              w is Text &&
+              w.key == const ValueKey('install-job') &&
+              (w.data ?? '').contains(formatGb(4096)),
+        ), findsNothing);
       send(v2.terminal());
       await stream.close();
       for (
         var i = 0;
         i < 20 &&
-            find.text(state.t('install_badge_success')).evaluate().isEmpty;
+            find.text(state.t('done_title')).evaluate().isEmpty;
         i++
       ) {
         await tester.pump(const Duration(milliseconds: 100));
       }
       expect(
-        find.text(state.t('install_badge_success')),
+        find.text(state.t('done_title')),
         findsOneWidget,
         reason: tester
             .widgetList<Text>(find.byType(Text))
@@ -259,7 +280,7 @@ void main() {
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: InstallingScreen(
+              body: InstallStep(
                 helperClient: HelperClient(
                   protocolVersion: 2,
                   start: (_, args) async {
@@ -342,7 +363,7 @@ void main() {
       expect(
         find.text(
           state.t(
-            successful ? 'install_badge_success' : 'install_badge_failure',
+            successful ? 'done_title' : 'install_failed_title',
           ),
         ),
         findsOneWidget,
@@ -352,17 +373,13 @@ void main() {
         mode == 'leftover-failed' ? findsOneWidget : findsNothing,
       );
       if (mode == 'pending-export') {
-        final button = find.byWidgetPredicate(
-          (w) =>
-              w is NebulaPrimaryButton &&
-              w.label == state.t('install_ready_reboot_button'),
-        );
-        expect(tester.widget<NebulaPrimaryButton>(button).onPressed, isNull);
+        final button = find.byKey(const ValueKey('install-action'));
+        expect(tester.widget<RoMorphButton>(button).onPressed, isNull);
         pending.complete(
           const InstallLogExportResult(success: false, error: 'EXPORT_FAILED'),
         );
         await tester.pump();
-        expect(tester.widget<NebulaPrimaryButton>(button).onPressed, isNotNull);
+        expect(tester.widget<RoMorphButton>(button).onPressed, isNotNull);
       }
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -409,7 +426,7 @@ void main() {
         child: MaterialApp(
           theme: AppTheme.darkTheme,
           home: Scaffold(
-            body: InstallingScreen(
+            body: InstallStep(
               helperClient: HelperClient(
                 protocolVersion: 2,
                 start: (_, _) async => process,

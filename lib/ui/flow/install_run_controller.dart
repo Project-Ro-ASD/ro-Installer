@@ -46,6 +46,8 @@ class InstallRunController extends ChangeNotifier {
   InstallationTerminalState _terminal = InstallationTerminalState.running;
   bool get _isFinished => _terminal != InstallationTerminalState.running;
   bool _isExporting = false;
+  DateTime? _startedAt;
+  DateTime? _finishedAt;
   SessionReport? _sessionReport;
   FailureDetail? _failure;
   CopyProgress? _copyProgress;
@@ -145,7 +147,7 @@ class InstallRunController extends ChangeNotifier {
   Future<void> start() async {
     if (_started) return;
     _started = true;
-    final startedAt = DateTime.now();
+    _startedAt = DateTime.now();
 
     if (_statusText.isEmpty) {
       _statusKey = 'install_progress_initial';
@@ -352,6 +354,7 @@ class InstallRunController extends ChangeNotifier {
     _isExporting = true;
     _copyExpiry?.cancel();
     _copyProgress = null;
+    _finishedAt = DateTime.now();
     _terminal = success
         ? InstallationTerminalState.succeeded
         : InstallationTerminalState.failed;
@@ -372,34 +375,8 @@ class InstallRunController extends ChangeNotifier {
         ),
       );
     }
-    final finishedAt = DateTime.now();
     try {
-      final exportResult =
-          await (exportSession ??
-              InstallLogExportService.instance.exportSession)(
-            startedAt: startedAt,
-            finishedAt: finishedAt,
-            success: success,
-            finalStatus: _statusText,
-            statusHistory: _statusHistory,
-            technicalLogs: _technicalLogs,
-            installContext: {
-              if (_sessionReport != null) 'sessionReport': _sessionReport!.json,
-              'reportStatus': _reportStatus,
-              'selectedDisk': state.selectedDisk,
-              'partitionMethod': state.partitionMethod,
-              'fileSystem': state.fileSystem,
-              'selectedFreeSpace': state.selectedFreeSpace,
-              'selectedLanguage': state.selectedLanguage,
-              'linuxDiskSizeGB': state.linuxDiskSizeGB,
-              'hasExistingEfi': state.hasExistingEfi,
-              'shrinkCandidatePartition': state.shrinkCandidatePartition,
-              'shrinkCandidateFs': state.shrinkCandidateFs,
-              'unsupportedStorageBlockers': state.unsupportedStorageBlockers,
-              'unsupportedStorageDetails': state.unsupportedStorageDetails,
-            },
-          );
-
+      final exportResult = await _exportSession(_finishedAt!, success);
       if (exportResult.success) {
         pushLog('[LOG] Oturum kaydı yazıldı: ${exportResult.logPath}');
         pushLog('[LOG] Oturum özeti yazıldı: ${exportResult.summaryPath}');
@@ -409,6 +386,68 @@ class InstallRunController extends ChangeNotifier {
       }
     } catch (_) {
       pushLog('[LOG] Oturum dışa aktarımı tamamlanamadı.');
+    } finally {
+      if (!_disposed) {
+        _isExporting = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<InstallLogExportResult> _exportSession(
+    DateTime finishedAt,
+    bool success,
+  ) {
+    return (exportSession ?? InstallLogExportService.instance.exportSession)(
+      startedAt: _startedAt ?? finishedAt,
+      finishedAt: finishedAt,
+      success: success,
+      finalStatus: _statusText,
+      statusHistory: _statusHistory,
+      technicalLogs: _technicalLogs,
+      installContext: {
+        if (_sessionReport != null) 'sessionReport': _sessionReport!.json,
+        'reportStatus': _reportStatus,
+        'selectedDisk': state.selectedDisk,
+        'partitionMethod': state.partitionMethod,
+        'fileSystem': state.fileSystem,
+        'selectedFreeSpace': state.selectedFreeSpace,
+        'selectedLanguage': state.selectedLanguage,
+        'linuxDiskSizeGB': state.linuxDiskSizeGB,
+        'hasExistingEfi': state.hasExistingEfi,
+        'shrinkCandidatePartition': state.shrinkCandidatePartition,
+        'shrinkCandidateFs': state.shrinkCandidateFs,
+        'unsupportedStorageBlockers': state.unsupportedStorageBlockers,
+        'unsupportedStorageDetails': state.unsupportedStorageDetails,
+      },
+    );
+  }
+
+  /// The "export logs" button of the error screen: writes the session record
+  /// again, on request, with everything logged since. Null while a run is
+  /// going or an export is already under way; a thrown export is a failed
+  /// result, never an exception.
+  Future<InstallLogExportResult?> exportLogs() async {
+    if (_disposed || !_isFinished || _isExporting) return null;
+    _isExporting = true;
+    notifyListeners();
+    try {
+      final result = await _exportSession(
+        _finishedAt ?? DateTime.now(),
+        _terminal == InstallationTerminalState.succeeded,
+      );
+      pushLog(
+        result.success
+            ? '[LOG] Oturum kaydı yazıldı: ${result.logPath}'
+            : '[LOG] Oturum dışa aktarımı başarısız: ${result.error}',
+      );
+      return result;
+    } catch (_) {
+      pushLog('[LOG] Oturum dışa aktarımı tamamlanamadı.');
+      return const InstallLogExportResult(
+        success: false,
+        error: 'export failed',
+      );
     } finally {
       if (!_disposed) {
         _isExporting = false;

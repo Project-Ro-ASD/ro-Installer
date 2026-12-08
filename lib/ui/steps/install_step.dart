@@ -18,6 +18,7 @@ import '../rehber/rehber_scaffold.dart';
 import '../ring/ring.dart';
 import '../shell/stage_progress.dart';
 import '../tokens.dart';
+import 'done_step.dart';
 
 /// The run of each [InstallerState]: it outlives the screen, so a rebuilt or
 /// remounted [InstallStep] shows the installation that is already running (or
@@ -55,6 +56,7 @@ class _InstallStepState extends State<InstallStep> {
   StageWithin? _rail;
   bool _rebooting = false;
   bool _copied = false;
+  String? _exportMessage;
 
   @override
   void initState() {
@@ -109,7 +111,9 @@ class _InstallStepState extends State<InstallStep> {
     if (!mounted) return;
     final rail = _rail = StageWithinScope.read(context);
     rail?.report('Install', _run.progress);
-    rail?.stageOverride = 3;
+    // The rail reaches "Tamam" with the finish screen; a failure stays at
+    // "Kurulum".
+    rail?.stageOverride = _success ? 4 : 3;
   }
 
   bool get _finished => _run.terminal != InstallationTerminalState.running;
@@ -212,6 +216,20 @@ class _InstallStepState extends State<InstallStep> {
     if (mounted) setState(() => _copied = true);
   }
 
+  /// Writes the session record again, on request (it is also written once
+  /// when the run ends), and says where it went.
+  Future<void> _exportLogs() async {
+    final result = await _run.exportLogs();
+    if (!mounted || result == null) return;
+    setState(
+      () => _exportMessage = result.success
+          ? _state.t('install_export_done', {
+              'path': _ltr(result.logPath ?? ''),
+            })
+          : _state.t('install_export_failed'),
+    );
+  }
+
   static TextStyle _mono(double size) => TextStyle(
     fontFamily: 'monospace',
     fontFamilyFallback: const ['DejaVu Sans Mono', 'Liberation Mono'],
@@ -223,7 +241,7 @@ class _InstallStepState extends State<InstallStep> {
   String _stageName(int engine) =>
       _state.t(userStageKey(userStageOf(engine), shrink: _shrink));
 
-  Widget _stageRow(int index) {
+  Widget _stageRow(BuildContext context, int index) {
     final current = userStageOf(_run.stage);
     final failedHere = _finished && !_success && index == current;
     final done = index == 0 || _success || index < current;
@@ -277,31 +295,33 @@ class _InstallStepState extends State<InstallStep> {
     );
   }
 
-  Widget _runningBody() {
+  Widget _runningBody(BuildContext context) {
     final lines = installLines(_run.events, _state.t, shrink: _shrink);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (var i = 0; i < installUserStages; i++) _stageRow(i),
+        for (var i = 0; i < installUserStages; i++) _stageRow(context, i),
         SizedBox(height: RehberDensity.compactOf(context) ? 8 : 14),
-        for (final line in lines)
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              _ltr(line),
-              key: const ValueKey('install-line'),
-              style: const TextStyle(
-                fontSize: 12.5,
-                height: 1.3,
-                color: RoColors.muted,
+        // Nothing to follow once the run is over.
+        if (!_finished)
+          for (final line in lines)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                _ltr(line),
+                key: const ValueKey('install-line'),
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  height: 1.3,
+                  color: RoColors.muted,
+                ),
               ),
             ),
-          ),
       ],
     );
   }
 
-  Widget _failedBody() {
+  Widget _failedBody(BuildContext context) {
     final failure = _run.failure;
     final compact = RehberDensity.compactOf(context);
     final tail = failure == null
@@ -336,6 +356,19 @@ class _InstallStepState extends State<InstallStep> {
               ),
             ),
           ),
+        if (_run.systemsChanged)
+          Padding(
+            padding: EdgeInsets.only(top: compact ? 6 : 10),
+            child: Text(
+              _state.t('systems_changed'),
+              key: const ValueKey('install-systems-changed'),
+              style: const TextStyle(
+                fontSize: 14,
+                height: 1.4,
+                color: RoColors.text,
+              ),
+            ),
+          ),
         if (tail.isEmpty)
           Padding(
             padding: EdgeInsets.only(top: compact ? 6 : 10),
@@ -367,7 +400,8 @@ class _InstallStepState extends State<InstallStep> {
                     Text(
                       '\u2066$line\u2069',
                       textDirection: TextDirection.ltr,
-                      maxLines: 3,
+                      // "Copy all" and the exported record keep the whole line.
+                      maxLines: compact ? 2 : 3,
                       overflow: TextOverflow.ellipsis,
                       style: _mono(11),
                     ),
@@ -375,10 +409,43 @@ class _InstallStepState extends State<InstallStep> {
               ),
             ),
           ),
+        // "Disks changed" says what to do (rescan) and so does the shrink
+        // note (what happened to the volume); neither gets a second, maybe
+        // contradicting, line.
+        if (!_run.systemsChanged && !_shrinkFailure)
+          Padding(
+            padding: EdgeInsets.only(top: compact ? 6 : 10),
+            child: Text(
+              _state.t(
+                failure == null
+                    ? 'install_failed_next_unknown'
+                    : failure.untouched
+                    ? 'install_failed_next_untouched'
+                    : 'install_failed_next_touched',
+              ),
+              key: const ValueKey('install-failed-next'),
+              style: TextStyle(
+                fontSize: 14,
+                height: 1.4,
+                fontWeight: FontWeight.w600,
+                color: failure == null
+                    ? RoColors.muted
+                    : failure.untouched
+                    ? RoColors.ok
+                    : RoColors.warn,
+              ),
+            ),
+          ),
         SizedBox(height: compact ? 4 : 8),
         Wrap(
           spacing: 8,
           children: [
+            TextButton.icon(
+              key: const ValueKey('install-export'),
+              onPressed: _run.exporting ? null : _exportLogs,
+              icon: const Icon(Icons.save_alt_rounded, size: 16),
+              label: Text(_state.t('install_export_logs')),
+            ),
             if (failure != null)
               TextButton.icon(
                 key: const ValueKey('install-copy-all'),
@@ -398,6 +465,19 @@ class _InstallStepState extends State<InstallStep> {
               ),
           ],
         ),
+        if (_exportMessage != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              _exportMessage!,
+              key: const ValueKey('install-export-result'),
+              style: const TextStyle(
+                fontSize: 12.5,
+                height: 1.3,
+                color: RoColors.muted,
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -407,7 +487,7 @@ class _InstallStepState extends State<InstallStep> {
   String _job() {
     if (_finished) {
       // A failure is explained once, on the left (stage, program, lines).
-      return _success ? _run.statusText : '';
+      return '';
     }
     final copy = _run.copy;
     if (copy != null) {
@@ -430,6 +510,11 @@ class _InstallStepState extends State<InstallStep> {
     if (eta == null) return '—';
     return '~${eta ~/ 60}:${(eta % 60).toString().padLeft(2, '0')}';
   }
+
+  /// The helper named a shrink failure: [_terminalNote] says what happened to
+  /// the volume.
+  bool get _shrinkFailure =>
+      '${_run.report?.json['primaryError']}'.startsWith('SHRINK_');
 
   /// What a finished or failed install must still tell the user.
   String? _terminalNote() {
@@ -534,46 +619,81 @@ class _InstallStepState extends State<InstallStep> {
     );
   }
 
+  Widget _done() {
+    final status = _run.statusKey == 'install_ready_reboot_status'
+        ? null
+        : _run.statusText;
+    return DoneView(
+      key: const ValueKey('install-done'),
+      title: _state.t('done_title'),
+      body: _state.t('done_body'),
+      note: _terminalNote(),
+      restartLabel: _state.t(
+        _rebooting ? 'install_rebooting' : 'install_restart',
+      ),
+      onRestart: _run.exporting ? null : _reboot,
+      restarting: _rebooting,
+      status: status == null || status.isEmpty ? null : _ltr(status),
+      exportLabel: _state.t('install_export_logs'),
+      onExport: _run.exporting || _rebooting ? null : _exportLogs,
+      exportResult: _exportMessage,
+      logsLabel: _state.t('install_inspect_logs'),
+      onLogs: _showLogs,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    // The ring fades out and the finish screen takes its place; the
+    // installation view keeps its key so a rebuild never restarts it.
+    return AnimatedSwitcher(
+      duration: MotionScope.durationOf(
+        context,
+        const Duration(milliseconds: 300),
+      ),
+      layoutBuilder: (current, previous) =>
+          Stack(fit: StackFit.expand, children: [...previous, ?current]),
+      transitionBuilder: (child, animation) => IgnoreWhileLeaving(
+        animation: animation,
+        child: FadeTransition(opacity: animation, child: child),
+      ),
+      child: _success
+          ? _done()
+          : KeyedSubtree(
+              key: const ValueKey('install-run'),
+              child: _scaffold(context),
+            ),
+    );
+  }
+
+  Widget _scaffold(BuildContext context) {
     final progress = _run.progress.clamp(0.0, 1.0);
     final percent = (progress * 100).floor();
-    final color = !_finished
-        ? RoColors.accent
-        : _success
-        ? RoColors.ok
-        : RoColors.danger;
-    final failed = _finished && !_success;
+    // A successful run is the finish screen (see build); this is the running
+    // and the failed installation.
+    final color = !_finished ? RoColors.accent : RoColors.danger;
+    final failed = _finished;
     final caption = !_finished
         ? _stageName(_run.stage)
-        : _success
-        ? _state.t('stage_done')
         : _state.t('install_ring_failed');
     final inspect = _showLogs;
     final rescan = _run.systemsChanged && failed;
     final VoidCallback? onPrimary = !_finished
         ? null
-        : _success
-        ? (_run.exporting ? null : _reboot)
         : rescan
         ? _state.returnToDiskSelection
         : inspect;
     final primaryLabel = !_finished
         ? _state.t('installing')
-        : _success
-        ? _state.t(_rebooting ? 'install_rebooting' : 'install_restart')
         : _state.t(rescan ? 'systems_rescan' : 'install_inspect_logs');
     return RehberScaffold(
       answers: const [],
       title: _state.t(
-        !_finished
-            ? 'install_step_title'
-            : _success
-            ? 'install_success_title'
-            : 'install_failed_title',
+        !_finished ? 'install_step_title' : 'install_failed_title',
       ),
       body: Builder(
-        builder: (context) => failed ? _failedBody() : _runningBody(),
+        builder: (context) =>
+            failed ? _failedBody(context) : _runningBody(context),
       ),
       ring: RoRing(
         diameter: 420,
@@ -590,15 +710,12 @@ class _InstallStepState extends State<InstallStep> {
       onBack: null,
       primaryLabel: primaryLabel,
       primaryKey: const ValueKey('install-action'),
-      primaryIcon: _success
-          ? Icons.restart_alt_rounded
-          : Icons.arrow_forward_rounded,
+      primaryIcon: Icons.arrow_forward_rounded,
       primaryDanger: false,
       onPrimary: onPrimary,
       // The spinner never stops turning: with reduced motion the running
       // button is just disabled.
-      primaryBusy:
-          (!_finished && !MotionScope.reducedOf(context)) || _rebooting,
+      primaryBusy: !_finished && !MotionScope.reducedOf(context),
     );
   }
 }

@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
-import 'package:ro_installer/screens/installing_screen.dart';
+import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -91,7 +91,7 @@ void main() {
           child: MaterialApp(
             theme: AppTheme.darkTheme,
             home: Scaffold(
-              body: InstallingScreen(
+              body: InstallStep(
                 helperClient: client,
                 exportSession:
                     ({
@@ -133,13 +133,13 @@ void main() {
       expect(exported, [success]);
       expect(
         find.text(
-          state.t(success ? 'install_badge_success' : 'install_badge_failure'),
+          state.t(success ? 'done_title' : 'install_failed_title'),
         ),
         findsOneWidget,
       );
       expect(
         find.text(
-          state.t(success ? 'install_badge_failure' : 'install_badge_success'),
+          state.t(success ? 'install_failed_title' : 'done_title'),
         ),
         findsNothing,
       );
