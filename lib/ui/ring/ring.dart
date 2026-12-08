@@ -74,7 +74,55 @@ const double _strokeEmphasized = 62;
 const double _bandInner = 110;
 const double _bandOuter = 215;
 const double _gap = 5;
-const double _knob = 14;
+const double _knob = 12;
+const double _knobStroke = 4;
+const double _corner = 9;
+
+/// A slice of the ring as one path: radii [inner]..[outer], from angle
+/// [from] to [to] (radians, clockwise from 12 o'clock), every corner rounded
+/// with radius [corner] (reduced for slices too thin to fit it).
+@visibleForTesting
+Path roundedSlice(
+  Offset centre,
+  double inner,
+  double outer,
+  double from,
+  double to,
+  double corner,
+) {
+  Offset pt(double r, double a) =>
+      centre + Offset(math.sin(a), -math.cos(a)) * r;
+  final outerRect = Rect.fromCircle(center: centre, radius: outer);
+  final innerRect = Rect.fromCircle(center: centre, radius: inner);
+  var c = math.min(corner, (outer - inner) / 2 - .01);
+  double phiOuter(double c) => math.asin(c / (outer - c));
+  double phiInner(double c) => math.asin(c / (inner + c));
+  while (c > .5 && to - from <= 2 * math.max(phiOuter(c), phiInner(c)) + 1e-6) {
+    c *= .8;
+  }
+  if (c <= .5) {
+    return Path()
+      ..arcTo(outerRect, from - math.pi / 2, to - from, true)
+      ..arcTo(innerRect, to - math.pi / 2, from - to, false)
+      ..close();
+  }
+  final po = phiOuter(c);
+  final pi = phiInner(c);
+  final r = Radius.circular(c);
+  final edgeOuter = math.sqrt((outer - c) * (outer - c) - c * c);
+  final edgeInner = math.sqrt((inner + c) * (inner + c) - c * c);
+  return Path()
+    ..moveTo(pt(outer, from + po).dx, pt(outer, from + po).dy)
+    ..arcTo(outerRect, from + po - math.pi / 2, (to - po) - (from + po), false)
+    ..arcToPoint(pt(edgeOuter, to), radius: r)
+    ..lineTo(pt(edgeInner, to).dx, pt(edgeInner, to).dy)
+    ..arcToPoint(pt(inner, to - pi), radius: r)
+    ..arcTo(innerRect, to - pi - math.pi / 2, (from + pi) - (to - pi), false)
+    ..arcToPoint(pt(edgeInner, from), radius: r)
+    ..lineTo(pt(edgeOuter, from).dx, pt(edgeOuter, from).dy)
+    ..arcToPoint(pt(outer, from + po), radius: r)
+    ..close();
+}
 
 /// The fraction (0..1, clockwise from 12 o'clock) under [local], or null when
 /// [local] is not on the ring's band.
@@ -383,7 +431,6 @@ class _RingPainter extends CustomPainter {
     final scale = size.shortestSide / _unit;
     final centre = size.center(Offset.zero);
     final radius = _radius * scale;
-    final rect = Rect.fromCircle(center: centre, radius: radius);
     // The track and the slices are drawn as paths, not with drawCircle /
     // drawArc / drawDRRect: Impeller's GLES backend renders those fast paths
     // with right-triangle wedges in the corners of the ring's bounding box
@@ -401,10 +448,7 @@ class _RingPainter extends CustomPainter {
     for (final arc in arcs) {
       final length = arc.length > gap ? arc.length - gap : arc.length * .5;
       if (length > 0.0005) {
-        final paint = Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = (arc.emphasized ? _strokeEmphasized : _stroke) * scale
-          ..color = arc.color;
+        final paint = Paint()..color = arc.color;
         if (arc.hatched) {
           paint.shader = ui.Gradient.linear(
             Offset.zero,
@@ -419,11 +463,17 @@ class _RingPainter extends CustomPainter {
             TileMode.repeated,
           );
         }
+        final bandHalf =
+            (arc.emphasized ? _strokeEmphasized : _stroke) * scale / 2;
+        final from = start * 2 * math.pi;
         canvas.drawPath(
-          Path()..addArc(
-            rect,
-            -math.pi / 2 + start * 2 * math.pi,
-            length * 2 * math.pi,
+          roundedSlice(
+            centre,
+            radius - bandHalf,
+            radius + bandHalf,
+            from,
+            from + length * 2 * math.pi,
+            _corner * scale,
           ),
           paint,
         );
@@ -443,19 +493,19 @@ class _RingPainter extends CustomPainter {
         ..addOval(Rect.fromCircle(center: c, radius: r - width / 2));
       if (focused) {
         canvas.drawPath(
-          band(at, (_knob + 7) * scale, 3 * scale),
+          band(at, (_knob + 6) * scale, 3 * scale),
           Paint()..color = RoColors.accent2,
         );
       }
       canvas.drawPath(
-        disc(at + Offset(0, 2 * scale), _knob * scale),
+        disc(at + Offset(0, 1.5 * scale), _knob * scale),
         Paint()
           ..color = Colors.black54
-          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 4 * scale),
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, 3 * scale),
       );
       canvas.drawPath(disc(at, _knob * scale), Paint()..color = Colors.white);
       canvas.drawPath(
-        band(at, _knob * scale, 4 * scale),
+        band(at, _knob * scale, _knobStroke * scale),
         Paint()..color = RoColors.accent,
       );
     }

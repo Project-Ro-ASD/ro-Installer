@@ -386,4 +386,163 @@ void main() {
     await tester.tapAt(box.topLeft + const Offset(375, 210));
     expect(taps, [1]);
   });
+
+  // G4: the knob, its shadow and the focus halo stay inside the ring's band,
+  // and the ends of a slice are rounded (no square cut).
+  group('ring drawing stays inside the ring', () {
+    const bg = Color(0xFF0F0E14);
+
+    Future<(int Function(double, double), Rect)> draw(
+      WidgetTester tester, {
+      required double diameter,
+      required double fraction,
+      required bool focused,
+      List<RingSegment>? segments,
+    }) async {
+      tester.view.physicalSize = Size(diameter + 100, diameter + 100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final key = GlobalKey();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RepaintBoundary(
+            key: key,
+            child: ColoredBox(
+              color: bg,
+              child: Center(
+                child: RoRing(
+                  diameter: diameter,
+                  segments:
+                      segments ??
+                      const [
+                        RingSegment(4, RoColors.accent),
+                        RingSegment(8, RoColors.surface),
+                      ],
+                  dial: RingDial(
+                    fraction: fraction,
+                    onFraction: (_) {},
+                    semanticLabel: 'x',
+                    semanticValue: 'y',
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      if (focused) {
+        tester
+            .widget<Focus>(
+              find
+                  .descendant(
+                    of: find.byKey(const ValueKey('ro-ring-dial')),
+                    matching: find.byType(Focus),
+                  )
+                  .first,
+            )
+            .focusNode!
+            .requestFocus();
+      }
+      await tester.pumpAndSettle();
+      final box = tester.getRect(find.byType(RoRing));
+      late int Function(double, double) pixel;
+      await tester.runAsync(() async {
+        final boundary =
+            key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+        final image = await boundary.toImage();
+        final data = (await image.toByteData())!;
+        final copy = data.buffer.asUint8List().sublist(0);
+        final w = image.width;
+        pixel = (x, y) {
+          final o = (y.floor() * w + x.floor()) * 4;
+          return (copy[o] << 16) | (copy[o + 1] << 8) | copy[o + 2];
+        };
+      });
+      return (pixel, box);
+    }
+
+    for (final diameter in [420.0, 300.0]) {
+      for (final focused in [false, true]) {
+        for (final fraction in [0.0, .2, .5, .77]) {
+          testWidgets(
+            'nothing paints outside the band at ${diameter.toInt()} px, '
+            'fraction $fraction${focused ? ', focused' : ''}',
+            (tester) async {
+              final (pixel, box) = await draw(
+                tester,
+                diameter: diameter,
+                fraction: fraction,
+                focused: focused,
+              );
+              final s = diameter / 420;
+              final c = box.center;
+              final want = bg.toARGB32() & 0xFFFFFF;
+              var checked = 0;
+              for (var a = 0.0; a < 360; a += 0.5) {
+                final rad = a * math.pi / 180;
+                for (final r in [190.0 * s + 1.5, 200 * s, 208 * s]) {
+                  final x = c.dx + math.sin(rad) * r;
+                  final y = c.dy - math.cos(rad) * r;
+                  expect(
+                    pixel(x, y),
+                    want,
+                    reason: 'outside the ring at $a deg, r=$r',
+                  );
+                  checked++;
+                }
+              }
+              expect(checked, greaterThan(1000));
+            },
+          );
+        }
+      }
+    }
+
+    testWidgets('knob, shadow and halo fit well inside the band thickness', (
+      tester,
+    ) async {
+      final (pixel, box) = await draw(
+        tester,
+        diameter: 420,
+        fraction: .77,
+        focused: true,
+      );
+      final c = box.center;
+      final angle = .77 * 2 * math.pi;
+      final knob = c + Offset(math.sin(angle), -math.cos(angle)) * 165;
+      final track = RoColors.surface.toARGB32() & 0xFFFFFF;
+      var checked = 0;
+      // Every band pixel 21..24 px from the knob's centre is plain track.
+      for (var a = 0.0; a < 360; a += 1) {
+        final rad = a * math.pi / 180;
+        for (final d in [21.0, 22.5, 24.0]) {
+          final p = knob + Offset(math.sin(rad), -math.cos(rad)) * d;
+          final fromCentre = (p - c).distance;
+          if (fromCentre < 142 || fromCentre > 188) continue;
+          expect(pixel(p.dx, p.dy), track, reason: 'a=$a d=$d at $p');
+          checked++;
+        }
+      }
+      expect(checked, greaterThan(100));
+    });
+
+    testWidgets('the start of the first slice is rounded, not cut square', (
+      tester,
+    ) async {
+      final (pixel, box) = await draw(
+        tester,
+        diameter: 420,
+        fraction: .5,
+        focused: false,
+      );
+      final c = box.center;
+      final accent = RoColors.accent.toARGB32() & 0xFFFFFF;
+      // The outer corner of a square cut would sit at 12 o'clock, radius 190.
+      expect(pixel(c.dx + 1.5, c.dy - 188), isNot(accent));
+      expect(pixel(c.dx + 1.5, c.dy - 142), isNot(accent));
+      // Further in the slice is solid.
+      expect(pixel(c.dx + 30, c.dy - 163), accent);
+      expect(pixel(c.dx + 1.5 + 10, c.dy - 165), accent);
+    });
+  });
 }
