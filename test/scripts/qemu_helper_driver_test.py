@@ -267,6 +267,239 @@ class ShrinkFlowTests(unittest.TestCase):
         self.assertNotIn('install-shrink', calls)
 
 
+V2_DEVICE = dict(IDENTITY, size=64 * 1024 ** 3)
+
+
+def v2_snapshot(partitions, form='gpt'):
+    if form == 'other':
+        return {'schemaVersion': 2, 'partitionTable': 'other', 'device': dict(V2_DEVICE), 'logicalSectorBytes': 512,
+                'tableFingerprint': TABLE, 'partitions': [], 'reason': 'blank', 'kernelPartitions': [], 'signature': None}
+    return {'schemaVersion': 2, 'partitionTable': 'gpt', 'device': dict(V2_DEVICE), 'logicalSectorBytes': 512,
+            'firstUsableSector': 2048, 'lastUsableSector': 134217694, 'entryCount': 128, 'entryBytes': 128,
+            'primaryEntriesLba': 2, 'backupEntriesLba': 134217695, 'diskGuid': '6e5ad67b-723a-41db-bcb7-7a4743a50e17',
+            'tableFingerprint': TABLE, 'partitions': partitions}
+
+
+def v2_row(number, start_mib, size_mib, name='x', type_guid='0fc63daf-8483-4772-8e79-3d69d8477de4'):
+    return {'number': number, 'startSector': start_mib * 2048, 'endSector': (start_mib + size_mib) * 2048 - 1,
+            'typeGuid': type_guid, 'partitionGuid': '%08x-2222-4333-8444-555555555555' % number,
+            'attributesHex': '0000000000000000', 'name': name}
+
+
+class ManualV2Tests(unittest.TestCase):
+    """The manual v2 driver: the plan language resolves to what the helper's planner accepts; the request order and
+    the refusal grading are what the harness depends on. No VM."""
+
+    def plan(self, snapshot, spec, floors=None):
+        request = driver.canonical_v2_request(driver.resolve_v2_spec(spec, snapshot, floors))
+        return request, gpt.manual_plan_v2(snapshot, request)
+
+    def test_blank_disk_new_table_fill_and_prev(self):
+        spec = {'newTable': True, 'operations': [
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 600, 'fileSystem': 'vfat', 'mountPoint': '/boot/efi',
+             'label': 'RoASD_EFI', 'gptName': 'RoASD_EFI', 'flags': ['esp']},
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 2048, 'fileSystem': 'ext4', 'mountPoint': '/boot'},
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 'fill', 'fileSystem': 'btrfs', 'mountPoint': '/'}]}
+        request, plan = self.plan(v2_snapshot([], 'other'), spec)
+        self.assertEqual([op['startMiB'] for op in request['operations']], [1, 601, 2649])
+        self.assertLess(plan['lastUsableSector'] - plan['partitions'][-1]['endSector'], 2048)
+        self.assertEqual(request['operations'][1]['reservedPercent'], 5)
+
+    def test_neighbour_sizes_and_after(self):
+        snap = v2_snapshot([v2_row(1, 1, 600, type_guid='c12a7328-f81f-11d2-ba4b-00a0c93ec93b'), v2_row(2, 601, 4096),
+                            v2_row(3, 4697, 3072),
+                            v2_row(4, 7769, 4096, type_guid='ebd0a0a2-b9e5-4433-87c0-68b6b72699c7')])
+        spec = {'newTable': False, 'operations': [
+            {'kind': 'keep', 'number': 1, 'fileSystem': 'vfat', 'mountPoint': '/boot/efi'},
+            {'kind': 'resize', 'number': 2, 'sizeMiB': {'through': 3}, 'fileSystem': 'ext4', 'mountPoint': None},
+            {'kind': 'delete', 'number': 3},
+            {'kind': 'resize', 'number': 4, 'sizeMiB': {'deltaMiB': -1024}, 'fileSystem': 'ntfs', 'mountPoint': None},
+            {'kind': 'create', 'startMiB': {'after': 4}, 'sizeMiB': 2048, 'fileSystem': 'ext4', 'mountPoint': '/boot'},
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 'fill', 'fileSystem': 'btrfs', 'mountPoint': '/'}]}
+        request, plan = self.plan(snap, spec)
+        grown = next(op for op in request['operations'] if op['kind'] == 'resize' and op['number'] == 2)
+        self.assertEqual(grown['sizeMiB'], 4096 + 3072)
+        shrunk = next(op for op in request['operations'] if op['kind'] == 'resize' and op['number'] == 4)
+        self.assertEqual(shrunk['sizeMiB'], 3072)
+        self.assertEqual([r['number'] for r in plan['removed']], [3])
+        boot = next(op for op in request['operations'] if op.get('mountPoint') == '/boot')
+        self.assertEqual(boot['startMiB'], 7769 + 3072)
+
+    def test_keep_floor_plus_and_errors(self):
+        snap = v2_snapshot([v2_row(1, 1, 600), v2_row(2, 601, 20000)])
+        spec = {'newTable': False, 'operations': [
+            {'kind': 'resize', 'number': 2, 'sizeMiB': {'keepFloorPlusMiB': 512}, 'fileSystem': 'ntfs', 'mountPoint': None}]}
+        self.assertTrue(driver.v2_needs_floors(spec))
+        request = driver.resolve_v2_spec(spec, snap, {2: 10 * 1024 ** 3 + 1})
+        self.assertEqual(request['operations'][0]['sizeMiB'], 10240 + 1 + 512)
+        with self.assertRaises(driver.DriverError):
+            driver.resolve_v2_spec(spec, snap, {})
+        with self.assertRaises(driver.DriverError):
+            driver.resolve_v2_spec({'operations': [{'kind': 'resize', 'number': 9, 'sizeMiB': {'through': 1}}]}, snap)
+        with self.assertRaises(driver.DriverError):
+            driver.resolve_v2_spec({'operations': [{'kind': 'frobnicate'}]}, snap)
+
+    def test_4096_byte_sector_disk_uses_one_mib_starts(self):
+        snap = dict(v2_snapshot([], 'other'), logicalSectorBytes=4096)
+        request = driver.resolve_v2_spec({'newTable': True, 'operations': [
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 600, 'fileSystem': 'vfat', 'mountPoint': '/boot/efi', 'flags': ['esp']},
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 'fill', 'fileSystem': 'btrfs', 'mountPoint': '/'}]}, snap)
+        self.assertEqual([op['startMiB'] for op in request['operations']], [1, 601])
+        # the usable range ends at total - 16384/4096 - 2 sectors: the fill stops on the last whole MiB inside it
+        total = 64 * 1024 ** 3 // 4096
+        self.assertEqual(request['operations'][1]['sizeMiB'], (total - 4 - 2 + 1 - 601 * 256) // 256)
+        self.assertEqual(gpt.manual_plan_v2(snap, driver.canonical_v2_request(request))['logicalSectorBytes'], 4096)
+
+    def test_requests_are_accepted_by_the_helper(self):
+        snap = v2_snapshot([], 'other')
+        manual = driver.canonical_v2_request(driver.resolve_v2_spec({'newTable': True, 'operations': [
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 600, 'fileSystem': 'vfat', 'mountPoint': '/boot/efi', 'flags': ['esp']},
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 2048, 'fileSystem': 'ext4', 'mountPoint': '/boot'},
+            {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 'fill', 'fileSystem': 'btrfs', 'mountPoint': '/'}]}, snap))
+        self.assertEqual(parse(driver.probe_manual_v2_request('/dev/vda')).operation, 'probe-manual-v2')
+        self.assertEqual(parse(driver.validate_manual_v2_request(snap, manual, FINGERPRINT, False)).operation,
+                         'validate-manual-plan')
+        install = parse(driver.install_manual_v2_request(
+            snap, manual, FINGERPRINT, [{'number': 2, 'kind': 'linux'}, {'number': 0, 'kind': 'unknown'}]))
+        self.assertEqual(install.operation, 'install-manual')
+
+    def test_refusal_parsing(self):
+        parse_refusal = lambda text, code='INVALID_REQUEST': driver.parse_refusal(driver.DriverError(code, text))
+        self.assertEqual(parse_refusal('Manual plan refused: lvm_raid 2'), ('lvm_raid', 2))
+        self.assertEqual(parse_refusal('Manual plan refused: erase_systems'), ('erase_systems', None))
+        self.assertEqual(parse_refusal('Manual plan invalid: overlap'), ('overlap', None))
+        self.assertIsNone(parse_refusal('Device changed', 'DEVICE_CHANGED'))
+        self.assertIsNone(parse_refusal('Manual plan refused: dirty 3', 'DEVICE_CHANGED'))
+        self.assertEqual(driver.parse_expected_refusal('lvm_raid:2'), ('lvm_raid', 2))
+        self.assertEqual(driver.parse_expected_refusal('erase_systems'), ('erase_systems', None))
+
+    def args(self, **kw):
+        base = dict(disk='/dev/vda', v2_plan='', ui_language='en', expect_refusal='', confirm_erase=False, expect_erased=None,
+                    list_erased=False, expect_install_failure=False)
+        return types.SimpleNamespace(**{**base, **kw})
+
+    def run_flow(self, spec, answers, **kw):
+        """answers: operation (validate with eraseSystems: 'validate-manual-plan:erase') -> the answers in the order asked."""
+        import os
+        import tempfile
+        calls, sink = [], Sink()
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as handle:
+            json.dump(spec, handle)
+        self.addCleanup(os.unlink, handle.name)
+        queue = {key: list(value) for key, value in answers.items()}
+
+        def helper(request, out):
+            key = request['operation']
+            if key == 'validate-manual-plan' and request['eraseSystems']:
+                key += ':erase'
+            calls.append(key)
+            value = queue[key].pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        error = None
+        try:
+            driver.run_manual_v2(self.args(v2_plan=handle.name, **kw), sink, helper, FINGERPRINT)
+        except driver.DriverError as caught:
+            error = caught
+        return calls, sink, error
+
+    SPEC = {'newTable': True, 'operations': [
+        {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 600, 'fileSystem': 'vfat', 'mountPoint': '/boot/efi', 'flags': ['esp']},
+        {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 2048, 'fileSystem': 'ext4', 'mountPoint': '/boot'},
+        {'kind': 'create', 'startMiB': 'prev', 'sizeMiB': 'fill', 'fileSystem': 'btrfs', 'mountPoint': '/'}]}
+    PLAN = {'mode': 'manual', 'partitions': [], 'removed': [], 'newTable': True}
+
+    def refused(self, text):
+        return driver.DriverError('INVALID_REQUEST', text)
+
+    def snap(self):
+        return {'snapshot': v2_snapshot([], 'other')}
+
+    def test_plain_install_flow(self):
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [{'plan': self.PLAN, 'erasedSystems': []}],
+            'install-manual': [{'installed': True}]}, expect_erased='')
+        self.assertIsNone(error)
+        self.assertEqual(calls, ['probe-manual-v2', 'validate-manual-plan', 'install-manual'])
+        self.assertEqual(sink.lines[-1], 'INSTALL_OK operation=install-manual')
+
+    def test_erase_flow_asks_again_and_installs_the_confirmed_list(self):
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [self.refused('Manual plan refused: erase_systems')],
+            'validate-manual-plan:erase': [{'plan': self.PLAN, 'erasedSystems': [{'number': 2, 'kind': 'linux'}]}],
+            'install-manual': [{'installed': True}]}, confirm_erase=True, expect_erased='2:linux')
+        self.assertIsNone(error)
+        self.assertEqual(calls, ['probe-manual-v2', 'validate-manual-plan', 'validate-manual-plan:erase', 'install-manual'])
+        # without --confirm-erase the refusal is the end of the run
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [self.refused('Manual plan refused: erase_systems')]})
+        self.assertEqual(error.code, 'INVALID_REQUEST')
+        self.assertNotIn('install-manual', calls)
+
+    def test_wrong_erased_list_stops_before_the_install(self):
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [{'plan': self.PLAN, 'erasedSystems': [{'number': 3, 'kind': 'windows'}]}]},
+            expect_erased='2:linux')
+        self.assertEqual(error.code, 'UNEXPECTED_ERASED')
+        self.assertNotIn('install-manual', calls)
+
+    def test_expected_refusal_needs_both_validation_and_install_to_refuse(self):
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [self.refused('Manual plan refused: lvm_raid 2')],
+            'install-manual': [self.refused('Manual plan refused: lvm_raid 2')]}, expect_refusal='lvm_raid:2')
+        self.assertIsNone(error)
+        self.assertEqual(sink.lines[-1], 'REFUSED_INSTALL code=lvm_raid number=2')
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()], 'validate-manual-plan': [self.refused('Manual plan refused: dirty 2')]},
+            expect_refusal='lvm_raid:2')
+        self.assertEqual(error.code, 'UNEXPECTED_REFUSAL')
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [{'plan': {'mode': 'manual'}, 'erasedSystems': []}]}, expect_refusal='lvm_raid:2')
+        self.assertEqual(error.code, 'UNEXPECTED_ACCEPT')
+        self.assertNotIn('install-manual', calls)
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()], 'validate-manual-plan': [self.refused('Manual plan refused: lvm_raid 2')],
+            'install-manual': [{'installed': True}]}, expect_refusal='lvm_raid:2')
+        self.assertEqual(error.code, 'UNEXPECTED_ACCEPT')
+
+    def test_list_erased_prints_what_the_confirmation_would_erase(self):
+        calls, sink, error = self.run_flow(self.SPEC, {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [self.refused('Manual plan refused: erase_systems')],
+            'validate-manual-plan:erase': [{'plan': {}, 'erasedSystems': [{'number': 0, 'kind': 'unknown'}]}],
+            'install-manual': [self.refused('Manual plan refused: erase_systems')]},
+            expect_refusal='erase_systems', list_erased=True)
+        self.assertIsNone(error)
+        self.assertIn('V2_ERASED 0:unknown', sink.lines)
+
+    def test_install_failure_before_a_write_is_recorded(self):
+        answers = lambda last: {'probe-manual-v2': [self.snap()],
+                                'validate-manual-plan': [{'plan': self.PLAN, 'erasedSystems': []}], 'install-manual': [last]}
+        calls, sink, error = self.run_flow(self.SPEC, answers(driver.DriverError('INSTALL_FAILED', 'LVM')),
+                                           expect_install_failure=True)
+        self.assertIsNone(error)
+        self.assertTrue(sink.lines[-1].startswith('INSTALL_REFUSED code=INSTALL_FAILED'))
+        calls, sink, error = self.run_flow(self.SPEC, answers({'installed': True}), expect_install_failure=True)
+        self.assertEqual(error.code, 'UNEXPECTED_ACCEPT')
+
+    def test_large_v2_frames_are_read_but_other_frames_keep_the_limit(self):
+        big = json.dumps({'protocolVersion': 2, 'type': 'result', 'operation': 'probe-manual-v2', 'ok': True,
+                          'snapshot': {'pad': 'x' * 100000}})
+        result = driver.call(driver.probe_manual_v2_request('/dev/vda'), Sink(), spawn=lambda *a, **k: FakeProcess([big]))
+        self.assertTrue(result['ok'])
+        other = json.dumps({'protocolVersion': 2, 'type': 'result', 'operation': 'probe-systems', 'ok': True,
+                            'pad': 'x' * 100000})
+        with self.assertRaises(driver.DriverError):
+            driver.call(driver.probe_systems_request(), Sink(), spawn=lambda *a, **k: FakeProcess([other]))
+
+
 class FakeProcess:
     def __init__(self, lines, status=0):
         self.stdin = io.BytesIO()

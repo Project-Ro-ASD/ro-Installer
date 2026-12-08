@@ -51,12 +51,29 @@ set -Eeuo pipefail
 #       (the journal is never replayed), the whole disk byte-identical
 #   l5  as an ext4 data disk like s6: the guest powers off at the partition-table write, right after
 #       the resize succeeded; a second live boot reinstalls: "resumable", resized:false, install ends
+#   u1..u9  manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
+#       the packaged helper admits it and runs the real backend, stages 1-9). Named u here because m1..m3 above
+#       are the old manual-v1 scenarios; the campaign calls them M1..M9. RO_U_CASE picks a variant:
+#   u1  blank disk, new table: new ESP, ext4 /boot (2 GiB), Btrfs root, swap, separate /var (ext4) and /tmp (XFS):
+#       boots, stage 8 passed, swap active, no resume=
+#   u2  as u1 with an ext4 root; u3 an XFS root (xfs.ko in every initramfs)
+#   u4  prepared Windows disk (RO_DISK1_FROM, like s1): keep the ESP, shrink C:, create /boot + root; Windows still starts
+#   u5  grow NTFS, ext4, Btrfs and XFS, each into the space a deleted neighbour leaves (RO_U_CASE=all|ntfs|ext4|btrfs|xfs)
+#   u6  fake old Ubuntu (ESP with EFI/ubuntu, ext4 root, ext4 /home): format the root as Btrfs /, keep /home;
+#       the old menu entry is dropped (D1), the files of /home are unchanged
+#   u7  one plan: delete + shrink + grow + create; RO_U_CASE=crash: the guest powers off after the 2nd table write,
+#       a second live boot re-plans and the install ends (untouched partitions unchanged)
+#   u8  refusals, disk byte-identical (RO_U_CASE=mbr|lvm|lvmkeep|luks|hiber)
+#   u9  RO_U_CASE=4k (4096-byte logical sectors) | clone (kept ext4 with a duplicate UUID: PARTUUID in fstab) |
+#       ntfs (kept NTFS at a custom path: ntfs3, ro, nofail, partition byte-identical)
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
 #   RO_RUN_TAG        name added to the run directory
 #   RO_KEEP_UNBOOTED  keep a copy of the installed disk before its first boot
 #   RO_ENFORCING      live system enforcing while the installer runs
+#   RO_U_CASE         u5, u7, u8, u9: the variant (see above)
+#   RO_U_CRASH_AFTER  u7 crash: the guest powers off after this table write (default 2)
 #   RO_ESP_MIB        size of the pre-made ESP (t3, m2, m3)
 #   RO_SREL           put loader/entries.srel (type1) on the pre-made ESP
 #   RO_NTFS           NTFS image written into the fake Windows data partition
@@ -77,10 +94,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5|s1..s6|l1..l5 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5|s1..s6|l1..l5|u1..u9 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5, u1..u9 (see header of this script).
+  --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
+                         stop (no ISO, RPM or KVM needed; for u1..u9).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -115,6 +134,7 @@ DISK_SIZE="64G"
 INSTALL_TIMEOUT=2400
 SESSION_WAIT=150
 SECURE_BOOT=0
+PREPARE_ONLY=0
 # The target as the live system sees it. v1 puts the ISO on the first virtio slot.
 LIVE_TARGET=/dev/vda
 
@@ -130,18 +150,35 @@ while [[ $# -gt 0 ]]; do
     --install-timeout) [[ $# -ge 2 ]] || fail "--install-timeout needs a value."; INSTALL_TIMEOUT="$2"; shift 2 ;;
     --session-wait) [[ $# -ge 2 ]] || fail "--session-wait needs a value."; SESSION_WAIT="$2"; shift 2 ;;
     --secure-boot) SECURE_BOOT=1; shift ;;
+    --prepare-only) PREPARE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "Unknown argument: $1" ;;
   esac
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5, u1..u9. Got: ${SCENARIO:-<none>}" ;;
+esac
+# u scenarios: the variant, checked here so a typo never runs half a campaign.
+U_CASE="${RO_U_CASE:-}"
+case "${SCENARIO}:${U_CASE}" in
+  u5:|u5:all) U_CASE=all ;;
+  u5:ntfs|u5:ext4|u5:btrfs|u5:xfs) ;;
+  u7:|u7:plain) U_CASE=plain ;;
+  u7:crash) ;;
+  u8:mbr|u8:lvm|u8:lvmkeep|u8:luks|u8:hiber) ;;
+  u9:4k|u9:clone|u9:ntfs) ;;
+  u[1-4]:|u6:) ;;
+  u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
 WINHW=0
-[[ ${SCENARIO} =~ ^(w1|r1|s1|s2|s5)$ ]] && WINHW=1
+[[ ${SCENARIO} =~ ^(w1|r1|s1|s2|s5|u4)$ || ${SCENARIO}:${U_CASE} == u8:hiber ]] && WINHW=1
+# 4096-byte logical sectors (u9:4k): the disk is a virtio-blk device with that block size; offline readers get the size.
+DISK_SECTOR=512
+[[ ${SCENARIO}:${U_CASE} == u9:4k ]] && DISK_SECTOR=4096
+export RO_DISK_SECTOR=${DISK_SECTOR}
 # Replace scenarios: the partition slot that is replaced, the expected leftover
 # folder actions and the systems the live probe must find.
 REPL_N=""
@@ -178,6 +215,7 @@ UBUNTU_UUID=6d1f0a52-3b7e-4c9a-8d21-9a4c7e5b1f30
 for numeric in MEMORY_MB CPU_COUNT INSTALL_TIMEOUT SESSION_WAIT; do
   [[ "${!numeric}" =~ ^[0-9]+$ ]] || fail "${numeric} must be numeric. Got: ${!numeric}"
 done
+if (( ! PREPARE_ONLY )); then
 [[ -n "${ISO_PATH}" ]] ||
   fail "An external Compose-produced test ISO is required. Pass --iso PATH or set RO_ASD_TEST_ISO."
 [[ -f "${ISO_PATH}" && -r "${ISO_PATH}" ]] || fail "ISO not found or unreadable: ${ISO_PATH}"
@@ -186,11 +224,12 @@ if [[ -z "${RPM_PATH}" && -f "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt" ]]; 
   RPM_PATH="$(head -n 1 "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt")"
 fi
 [[ -n "${RPM_PATH}" && -f "${RPM_PATH}" ]] || fail "RPM not found; build with scripts/01-build-rpm.sh or pass --rpm PATH."
-
+[[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
+fi
 for cmd in qemu-system-x86_64 python3 sfdisk truncate debugfs; do
+  (( PREPARE_ONLY )) && [[ ${cmd} == qemu-system-x86_64 ]] && continue
   command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."
 done
-[[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
 OVMF_CODE=""
 if (( SECURE_BOOT )); then CODE_NAME=OVMF_CODE.secboot.fd; VARS_NAME=OVMF_VARS.secboot.fd
 else CODE_NAME=OVMF_CODE.fd; VARS_NAME=OVMF_VARS.fd; fi
@@ -206,7 +245,7 @@ for dir in /usr/share/edk2/ovmf /usr/share/OVMF /usr/share/edk2/ovmf/x64; do
     OVMF_CODE="${dir}/${CODE_NAME}"; OVMF_VARS="${dir}/${VARS_NAME}"; break
   fi
 done
-[[ -n "${OVMF_CODE}" ]] || fail "${CODE_NAME}/${VARS_NAME} not found (edk2-ovmf)."
+[[ -n "${OVMF_CODE}" ]] || (( PREPARE_ONLY )) || fail "${CODE_NAME}/${VARS_NAME} not found (edk2-ovmf)."
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 RUN_REL="outputs/vm/bootmenu-${SCENARIO}${RO_RUN_TAG:+-${RO_RUN_TAG}}-${STAMP}"
@@ -231,8 +270,38 @@ QEMU_PID=""
 FAILURES=0
 # s5, s6 and l5 end a live run on purpose (QEMU killed / guest powered off): which kind.
 EXPECT_KILL="${EXPECT_KILL:-}"
-# s6 and l5 boot the live ISO twice; phase 2 is the reinstall.
+# s6 and l5 boot the live ISO twice; phase 2 is the reinstall. u7 crash does the same after a power cut.
 PHASE=1
+TWO_PHASE=0
+[[ ${SCENARIO} =~ ^(s6|l5)$ || ${SCENARIO}:${U_CASE} == u7:crash ]] && TWO_PHASE=1
+
+# Manual v2 (u1..u9): what the driver plans and what the booted system must show (the plan itself is written
+# with the disk, see write_u_plan). FH_SKIP: the pre-existing slots the plan changes (left out of the byte compare).
+U_MENU=hidden; U_ROOT=btrfs; U_SWAPS=0; U_SYSTEMS=none; U_MOUNTS="/:btrfs /boot:ext4 /boot/efi:vfat"
+U_DRIVER_EXTRA="--expect-erased ''"; U_FSTAB_RE=(); U_FSTAB_ABSENT=(); FH_SKIP=""; U_TRAP=""
+case "${SCENARIO}:${U_CASE}" in
+  u1:*) U_SWAPS=1; U_MOUNTS="${U_MOUNTS} /var:ext4 /tmp:xfs"; U_FSTAB_RE=('^(UUID|PARTUUID)=[^ ]+ +none +swap ' '^(UUID|PARTUUID)=[^ ]+ +/tmp +xfs ') ;;
+  u2:*) U_ROOT=ext4; U_MOUNTS="/:ext4 /boot:ext4 /boot/efi:vfat" ;;
+  u3:*) U_ROOT=xfs; U_MOUNTS="/:xfs /boot:ext4 /boot/efi:vfat" ;;
+  u4:*) U_MENU=visible; U_SYSTEMS=windows; FH_SKIP=3 ;;
+  u5:all) FH_SKIP='2|3|4|5|6|7|8|9' ;;
+  u5:ntfs) FH_SKIP='2|3' ;;
+  u5:ext4) FH_SKIP='4|5' ;;
+  u5:btrfs) FH_SKIP='6|7' ;;
+  u5:xfs) FH_SKIP='8|9' ;;
+  u6:*) U_SYSTEMS=any; FH_SKIP='2|3'; U_MOUNTS="${U_MOUNTS} /home:ext4"; U_DRIVER_EXTRA="--confirm-erase --expect-erased 2:linux"
+        U_FSTAB_RE=('^(UUID|PARTUUID)=[^ ]+ +/home +ext4 ') ;;
+  u7:*) FH_SKIP='2|3|4'; [[ ${U_CASE} != crash ]] || { U_TRAP="${RO_U_CRASH_AFTER:-2}"; EXPECT_KILL=trap; } ;;
+  u8:mbr) U_SYSTEMS=any; U_DRIVER_EXTRA="--expect-refusal erase_systems --list-erased" ;;
+  u8:lvm) U_SYSTEMS=any; U_DRIVER_EXTRA="--expect-refusal lvm_raid:2" ;;
+  u8:luks) U_SYSTEMS=any; U_DRIVER_EXTRA="--expect-refusal unreadable:2" ;;
+  u8:lvmkeep) U_SYSTEMS=any; U_DRIVER_EXTRA="--expect-erased '' --expect-install-failure" ;;
+  u8:hiber) U_SYSTEMS=windows; U_DRIVER_EXTRA="--expect-refusal hibernated:3" ;;
+  u9:clone) FH_SKIP='2|3'; U_MOUNTS="${U_MOUNTS} /home:ext4 /data:ext4"
+        U_FSTAB_RE=('^PARTUUID=[^ ]+ +/home +ext4 ' '^PARTUUID=[^ ]+ +/data +ext4 ')
+        U_FSTAB_ABSENT=('^UUID=3b1f0a52-9b7e-4c9a-8d21-9a4c7e5b1f77 ') ;;
+  u9:ntfs) U_MOUNTS="${U_MOUNTS} /windata:ntfs3"; U_FSTAB_RE=(' /windata +ntfs3 [^ ]*\bro\b' ' /windata +ntfs3 [^ ]*\bnofail\b') ;;
+esac
 
 cleanup() {
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -404,6 +473,8 @@ start_qemu() {
   (( ! SECURE_BOOT )) || machine=(-machine q35,smm=on
     -global driver=cfi.pflash01,property=secure,value=on -global ICH9-LPC.disable_s3=1)
   local drives=(-drive "file=${DISK1},format=raw,if=virtio,cache=unsafe")
+  (( DISK_SECTOR == 512 )) || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
+    -device "virtio-blk-pci,drive=d1,logical_block_size=${DISK_SECTOR},physical_block_size=${DISK_SECTOR}")
   # Windows has no virtio driver: its disk stays on SATA, as it was installed.
   (( ! WINHW )) || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
     -device ide-hd,drive=d1,bus=ide.0,bootindex=1)
@@ -449,7 +520,8 @@ PY
 
 fh_filter() {
   # The replaced slot changes on purpose: leave it out of every comparison.
-  if [[ -n "${REPL_N}" ]]; then grep -v "^${REPL_N} "; else cat; fi
+  if [[ -n "${FH_SKIP}" ]]; then grep -vE "^(${FH_SKIP}) "
+  elif [[ -n "${REPL_N}" ]]; then grep -v "^${REPL_N} "; else cat; fi
 }
 
 foreign_hash() {
@@ -459,14 +531,15 @@ foreign_hash() {
   python3 - "${DISK1}" "${RUN_DIR}/foreign-parts.json" > "${out}" <<'PY'
 import hashlib, json, os, subprocess, sys
 img, keep = sys.argv[1:]
-run = subprocess.run(['sfdisk', '-J', img], capture_output=True, text=True)
+ss = int(os.environ.get('RO_DISK_SECTOR', '512'))
+run = subprocess.run(['sfdisk', '--sector-size', str(ss), '-J', img], capture_output=True, text=True)
 now = json.loads(run.stdout)['partitiontable']['partitions'] if run.returncode == 0 and run.stdout else []
 if not os.path.exists(keep): json.dump(now, open(keep, 'w'))
 rows = {p['node']: p for p in now}
 for p in json.load(open(keep)):
     h = hashlib.sha256()
     with open(img, 'rb') as f:
-        f.seek(p['start'] * 512); left = p['size'] * 512
+        f.seek(p['start'] * ss); left = p['size'] * ss
         while left:
             b = f.read(min(left, 1 << 22)); left -= len(b); h.update(b)
     print(p['node'].rsplit('img', 1)[1], h.hexdigest(), json.dumps(rows.get(p['node']), sort_keys=True))
@@ -504,8 +577,8 @@ parse_env_values() {
 boot_offset() {
   # Byte offset of the one partition named RoASD_Boot on the disk 1 image.
   python3 - "${DISK1}" <<'PY'
-import json, subprocess, sys
-table = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)
+import json, os, subprocess, sys
+table = json.loads(subprocess.run(['sfdisk', '--sector-size', os.environ.get('RO_DISK_SECTOR', '512'), '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)
 parts = [p for p in table['partitiontable']['partitions'] if p.get('name') == 'RoASD_Boot']
 if len(parts) == 1 and parts[0]['type'].upper() == '0FC63DAF-8483-4772-8E79-3D69D8477DE4':
     print(parts[0]['start'] * table['partitiontable'].get('sectorsize', 512))
@@ -998,6 +1071,7 @@ boot_live_and_install() {
     m3) mode='manual --existing-esp 1 --format-esp' ;;
     m2) mode='manual --existing-esp 1'; expect=windows ;;
     r?) mode="replace ${REPL_DRIVER}"; expect=${REPL_SYSTEMS} ;;
+    u?) mode="manual-v2 --v2-plan ${GUEST_STAGE}/$([[ ${PHASE} == 2 ]] && echo v2-plan2.json || echo v2-plan.json) ${U_DRIVER_EXTRA}"; expect=${U_SYSTEMS} ;;
     [sl]?) mode="shrink ${REPL_DRIVER}"; expect=${REPL_SYSTEMS}
       # The second live boot of s6 and l5 must find the interrupted shrink and resume it.
       [[ ! ${SCENARIO} =~ ^(s6|l5)$ || ${PHASE} != 2 ]] || mode="${mode} --expect-state resumable" ;;
@@ -1006,6 +1080,7 @@ boot_live_and_install() {
   # (the 9p share) exists, so stage everything in tmpfs and unmount first.
   guest 300 "mkdir -p ${HOST_MOUNT} ${GUEST_STAGE} && mount -t 9p -o trans=virtio hostshare ${HOST_MOUNT} &&
     cp ${HOST_MOUNT}/${RUN_REL}/ro-installer.rpm ${HOST_MOUNT}/scripts/qemu-helper-driver.py ${GUEST_STAGE}/ &&
+    { cp ${HOST_MOUNT}/${RUN_REL}/v2-plan.json ${HOST_MOUNT}/${RUN_REL}/v2-plan2.json ${HOST_MOUNT}/${RUN_REL}/sfdisk-trap.sh ${GUEST_STAGE}/ 2>/dev/null || true; } &&
     mkdir -p ${GUEST_STAGE}/extra && cp -r ${HOST_MOUNT}/${RUN_REL}/extra-rpms/. ${GUEST_STAGE}/extra/ &&
     umount ${HOST_MOUNT} &&
     for pkg in ${GUEST_STAGE}/extra/*.rpm; do
@@ -1037,7 +1112,7 @@ while :; do
 done
 WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
-  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125])$ && ${PHASE} == 1 ]]; then
+  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125]|u[1-79])$ && ${PHASE} == 1 ]]; then
     esp_manifest before || record FAIL "${SCENARIO}: the ESP could not be listed before the install"
   fi
   if [[ ${SCENARIO} =~ ^(s6|l5)$ && ${PHASE} == 1 ]]; then
@@ -1046,6 +1121,19 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     guest 60 "echo 1 > /proc/sys/kernel/sysrq && mv /usr/sbin/sfdisk /usr/sbin/sfdisk.real &&
       printf '%s\n' '#!/bin/sh' 'case \" \$* \" in *\" -N \"*) echo RO_S6_TRAP > /dev/ttyS0; sync; echo o > /proc/sysrq-trigger; sleep 600;; esac' 'exec /usr/sbin/sfdisk.real \"\$@\"' > /usr/sbin/sfdisk &&
       chmod 755 /usr/sbin/sfdisk && cat /usr/sbin/sfdisk" || fail "could not install the s6 sfdisk trap."
+  fi
+  if [[ -n "${U_TRAP}" && ${PHASE} == 1 ]]; then
+    # A disposable live overlay: the U_TRAP-th write of a table step (sfdisk on the writer's /proc/self/fd/N) powers
+    # the guest off at once, after that sfdisk has succeeded. The dry runs on the scratch image do not count.
+    guest 60 "echo 1 > /proc/sys/kernel/sysrq && mv /usr/sbin/sfdisk /usr/sbin/sfdisk.real &&
+      cp ${GUEST_STAGE}/sfdisk-trap.sh /usr/sbin/sfdisk && chmod 755 /usr/sbin/sfdisk && rm -f /run/ro-trap-count && cat /usr/sbin/sfdisk" ||
+      fail "could not install the sfdisk trap."
+  fi
+  if [[ ${SCENARIO}:${U_CASE} =~ ^u8:(lvm|lvmkeep|luks)$ ]]; then
+    # The fake LVM label / the LUKS header must look like the real thing to blkid, or this refusal proves nothing.
+    guest_to "${RUN_DIR}/u8-blkid.txt" 60 "blkid -p -o value -s TYPE ${LIVE_TARGET}2" || true
+    if grep -aqE '^(LVM2_member|crypto_LUKS)$' "${RUN_DIR}/u8-blkid.txt"; then record PASS "${SCENARIO} ${U_CASE}: blkid in the live system recognises the prepared partition ($(head -n 1 "${RUN_DIR}/u8-blkid.txt"))"
+    else record FAIL "${SCENARIO} ${U_CASE}: HARNESS: blkid does not recognise the prepared partition (u8-blkid.txt); the refusal below proves nothing"; fi
   fi
   if [[ ${SCENARIO} == r1 ]]; then
     # The fake Ubuntu's firmware entry, made from inside the live VM like a real install would.
@@ -1094,7 +1182,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     return 1
   fi
   if [[ ${status} -eq 0 ]]; then
-    record PASS "install: $(grep -aE 'INSTALL_OK|DESCRIBE_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+    record PASS "install: $(grep -aE 'INSTALL_OK|DESCRIBE_OK|REFUSED_INSTALL|INSTALL_REFUSED' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
   elif grep -aq 'progress stage=9' "${RUN_DIR}/driver-qga.log" &&
       grep -aq 'RO_DRIVER FAIL' "${RUN_DIR}/driver-qga.log"; then
     # Stages 1-8 (incl. post-install validation) passed and only the cleanup
@@ -1113,15 +1201,21 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     return 1
   fi
   record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
-  if [[ ${SCENARIO} =~ ^(r3|s2|l3|l4)$ ]]; then
+  if [[ ${SCENARIO} =~ ^(r3|s2|l3|l4|u8)$ ]]; then
     # Refused before any write: nothing else to do in the live system (the plan line is not expected either).
-    [[ ${SCENARIO} == r3 ]] || check_refusal_log
+    case "${SCENARIO}" in r3) ;; u8) check_u8_log ;; *) check_refusal_log ;; esac
     guest 60 "sync" || true
     qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || true
     wait_qemu_exit 180 || fail "Live VM did not power off."
     return 0
   fi
-  live_grubenv "after-install" || true
+  if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks
+  else live_grubenv "after-install" || true; fi
+  if [[ ${SCENARIO} =~ ^u[1-79]$ ]]; then
+    esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
+    check_esp_manifest
+    save_driver_serial "phase${PHASE}"
+  fi
   if [[ ${SCENARIO} =~ ^r[1-5]$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
@@ -1289,7 +1383,7 @@ check_windows_entry() {
     record FAIL "${label}: no \"Windows\" entry in the menu text"
   fi
   shot "menu-${label}"
-  if [[ ${SCENARIO} =~ ^(r1|s1)$ ]]; then
+  if [[ ${SCENARIO} =~ ^(r1|s1|u4)$ ]]; then
     # The replaced Ubuntu was proven a leftover (s1 never had one): only Windows may stay in the menu.
     menu_entries "${BOOT_SERIAL}" > "${RUN_DIR}/menu-entries-${label}.txt"
     if ! grep -aq 'Windows' "${RUN_DIR}/menu-entries-${label}.txt"; then record FAIL "${label}: the menu entry block does not list Windows (menu-entries-${label}.txt)"
@@ -1302,7 +1396,7 @@ check_windows_entry() {
   if (( WINHW )); then
     # Signed by Microsoft: it must start with Secure Boot on as well.
     # After a shrink Windows runs chkdsk on the resized volume first.
-    if wait_serial "${BOOT_SERIAL}" 'RO_WINDOWS_UP' $([[ ${SCENARIO} =~ ^s ]] && echo 1200 || echo 420); then
+    if wait_serial "${BOOT_SERIAL}" 'RO_WINDOWS_UP' $([[ ${SCENARIO} =~ ^(s|u4) ]] && echo 1200 || echo 420); then
       record PASS "${label}: the \"Windows\" entry started the real Windows (RO_WINDOWS_UP on COM1)"
     else
       record FAIL "${label}: real Windows did not report RO_WINDOWS_UP after its menu entry"
@@ -1382,11 +1476,517 @@ scenario_t4() {
     record FAIL "boot3: /boot/grub2/grubenv is no longer a regular 1024-byte file"
 }
 
+# ---- Manual partitioning v2 (scenarios u1..u9) -------------------------------------------------------------
+# The driver sends a v2 plan exactly like the GUI (probe-manual-v2, validate-manual-plan, install-manual); the
+# packaged helper admits it and runs the real backend (mount, fstab, bootloader, validation = Dart stages 1-9).
+# Verdicts: the disk image offline (scripts/qemu-v2-grade.py), then the installed system's own boot.
+
+U_FILES="${RUN_DIR}/u-files.txt"
+GIB=$((1024 * 1024 * 1024))
+
+put_fs() {
+  # put_fs IMAGE N FS LABEL SRC_DIR [UUID]: the file system of GPT slot N, filled from the top-level files of SRC_DIR
+  # (ext4 straight into the slot, the others in a scratch volume that is copied in; no root). Hashes -> u-files.txt.
+  local img="$1" n="$2" fs="$3" label="$4" src="$5" uuid="${6:-}" start size scratch="${RUN_DIR}/put-volume.img" name proto
+  read -r start size < <(part_geom "${img}" "${n}") || fail "slot ${n} not in ${img}"
+  case "${fs}" in
+    ext4) mkfs_ext4_in "${img}" "${n}" "${label}" "${uuid:-$(cat /proc/sys/kernel/random/uuid)}" "${src}" ;;
+    btrfs)
+      truncate -s $((size * 512)) "${scratch}"
+      mkfs.btrfs -q -f -L "${label}" --rootdir "${src}" "${scratch}" >/dev/null || fail "mkfs.btrfs failed for slot ${n}." ;;
+    xfs)
+      proto="${RUN_DIR}/put-proto"
+      { printf '/dev/null\n0 0\nd--755 0 0\n'; for name in "${src}"/*; do printf '%s ---644 0 0 %s\n' "$(basename "${name}")" "${name}"; done; printf '$\n'; } > "${proto}"
+      truncate -s $((size * 512)) "${scratch}"
+      mkfs.xfs -q -f -L "${label}" -p "${proto}" "${scratch}" || fail "mkfs.xfs failed for slot ${n}." ;;
+    ntfs)
+      truncate -s $((size * 512)) "${scratch}"
+      mkntfs -F -Q -q -L "${label}" "${scratch}" >/dev/null 2>&1 || fail "mkntfs failed for slot ${n}."
+      for name in "${src}"/*; do ntfscp "${scratch}" "${name}" "/$(basename "${name}")" >/dev/null 2>&1 || fail "ntfscp could not write ${name}."; done ;;
+    *) fail "put_fs: ${fs}" ;;
+  esac
+  if [[ -f "${scratch}" ]]; then
+    dd if="${scratch}" of="${img}" bs=4M oflag=seek_bytes seek=$((start * 512)) conv=notrunc,sparse status=none
+    rm -f "${scratch}" "${proto:-}"
+  fi
+  while IFS= read -r name; do
+    printf '%s %s %s %s\n' "${n}" "${fs}" "$(sha256sum < "${src}/${name}" | cut -d' ' -f1)" "/${name}" >> "${U_FILES}"
+  done < <(cd "${src}" && find . -type f -printf '%P\n' | sort)
+}
+
+u_data_dir() {
+  # u_data_dir DIR MIB: a random big file and a small text file
+  mkdir -p "$1"; head -c $(( $2 * 1048576 )) /dev/urandom > "$1/big.bin"; cp "${REPO_ROOT}/linux/ro-installer-helper" "$1/small.txt"
+}
+
+u_esp() {
+  # u_esp IMAGE START_SECTOR SECTORS SERIAL: a blank FAT32 ESP (no system on it)
+  MTOOLS_SKIP_CHECK=1 mformat -i "$1@@$(( $2 * 512 ))" -F -T "$3" -h 64 -s 32 -N "$4" -v OLDESP ::
+}
+
+u_table() {
+  # u_table SCRIPT: a 512-byte-sector GPT from an sfdisk script on a fresh sparse DISK1
+  truncate -s "${DISK_SIZE}" "${DISK1}"
+  printf '%s\n' "$1" | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}" || fail "${SCENARIO}: the disk (${DISK_SIZE}) is too small for this layout."
+}
+
+U_ESP_T=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+U_LIN_T=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+U_NTFS_T=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+U_LVM_T=E6D6D379-F507-44C2-A23C-238F2A3DF928
+U_ESP_SECTORS=1228800
+
+make_u5_disk() {
+  # ESP, then four data volumes (NTFS, ext4, Btrfs, XFS) each followed by a throw-away ext4 that the plan deletes.
+  local script="label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=4G, type=${U_NTFS_T}, name=\"u5-ntfs\"
+size=3G, type=${U_LIN_T}, name=\"u5-old1\"
+size=4G, type=${U_LIN_T}, name=\"u5-ext4\"
+size=3G, type=${U_LIN_T}, name=\"u5-old2\"
+size=4G, type=${U_LIN_T}, name=\"u5-btrfs\"
+size=3G, type=${U_LIN_T}, name=\"u5-old3\"
+size=4G, type=${U_LIN_T}, name=\"u5-xfs\"
+size=3G, type=${U_LIN_T}, name=\"u5-old4\""
+  u_table "${script}"
+  u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E0005
+  local fs n dir
+  for fs in ntfs:2 ext4:4 btrfs:6 xfs:8; do
+    n=${fs#*:}; fs=${fs%:*}
+    dir="${RUN_DIR}/u5-src-${fs}"; u_data_dir "${dir}" 64
+    put_fs "${DISK1}" "${n}" "${fs}" "u5${fs}" "${dir}"
+    # the neighbour a delete frees: plain ext4 with one file
+    dir="${RUN_DIR}/u5-old-${fs}"; u_data_dir "${dir}" 16
+    put_fs "${DISK1}" "$((n + 1))" ext4 "u5old${n}" "${dir}"
+    rm -rf "${RUN_DIR}/u5-src-${fs}" "${RUN_DIR}/u5-old-${fs}"
+  done
+  # the neighbours' files are not graded (they are deleted): keep only the four data volumes' hashes
+  grep -E '^(2|4|6|8) ' "${U_FILES}" > "${U_FILES}.keep" && mv "${U_FILES}.keep" "${U_FILES}"
+}
+
+make_u6_disk() {
+  # The old Ubuntu: ESP with the stub EFI/ubuntu, ext4 root (os-release, kernel), ext4 /home with a user's files.
+  u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=45G, type=${U_LIN_T}, name=\"ubuntu-root\"
+size=14G, type=${U_LIN_T}, name=\"ubuntu-home\""
+  u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E0006
+  UBUNTU_FILLER_MIB=64 make_fake_ubuntu "${DISK1}" 2 1 with-cfg
+  mkdir -p "${RUN_DIR}/u6-home/user"; head -c $((128 * 1048576)) /dev/urandom > "${RUN_DIR}/u6-home/user/doc.bin"
+  cp "${REPO_ROOT}/linux/ro-installer-helper" "${RUN_DIR}/u6-home/user/note.txt"
+  mkfs_ext4_in "${DISK1}" 3 ubuntu-home 7c1e3a52-5d7e-4c9a-8d21-9a4c7e5b1f31 "${RUN_DIR}/u6-home"
+  local f
+  for f in user/doc.bin user/note.txt; do printf '3 ext4 %s /%s\n' "$(sha256sum < "${RUN_DIR}/u6-home/${f}" | cut -d' ' -f1)" "${f}" >> "${U_FILES}"; done
+}
+
+make_u7_disk() {
+  # ESP, ext4 that grows into its deleted neighbour, the neighbour, an NTFS volume that shrinks; free space behind it.
+  u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=6G, type=${U_LIN_T}, name=\"u7-grow\"
+size=4G, type=${U_LIN_T}, name=\"u7-old\"
+size=24G, type=${U_NTFS_T}, name=\"u7-ntfs\""
+  u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E0007
+  u_data_dir "${RUN_DIR}/u7-grow" 64; put_fs "${DISK1}" 2 ext4 u7grow "${RUN_DIR}/u7-grow"
+  u_data_dir "${RUN_DIR}/u7-old" 16;  put_fs "${DISK1}" 3 ext4 u7old "${RUN_DIR}/u7-old"
+  u_data_dir "${RUN_DIR}/u7-ntfs" 200; put_fs "${DISK1}" 4 ntfs u7ntfs "${RUN_DIR}/u7-ntfs"
+  grep -E '^(2|4) ' "${U_FILES}" > "${U_FILES}.keep" && mv "${U_FILES}.keep" "${U_FILES}"
+}
+
+make_u8_disk() {
+  # The refusal disks; whole-before.txt is the proof that nothing was written.
+  local start size
+  case "${U_CASE}" in
+    mbr)
+      truncate -s "${DISK_SIZE}" "${DISK1}"
+      printf 'label: dos\nstart=2048, size=204800, type=ef\nsize=6G, type=7\n' | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
+      MTOOLS_SKIP_CHECK=1 mformat -i "${DISK1}@@1048576" -F -T 204800 -h 64 -s 32 -N 5A1E0008 -v WINESP ::
+      mkdir -p "${RUN_DIR}/u8-esp"; head -c 8192 /dev/urandom > "${RUN_DIR}/u8-esp/bootmgfw.efi"
+      MTOOLS_SKIP_CHECK=1 mmd -i "${DISK1}@@1048576" ::/EFI ::/EFI/Microsoft ::/EFI/Microsoft/Boot
+      MTOOLS_SKIP_CHECK=1 mcopy -i "${DISK1}@@1048576" "${RUN_DIR}/u8-esp/bootmgfw.efi" ::/EFI/Microsoft/Boot/
+      read -r start size < <(python3 -c "
+import json, subprocess, sys
+p = json.loads(subprocess.run(['sfdisk', '-J', sys.argv[1]], capture_output=True, text=True).stdout)['partitiontable']['partitions'][1]
+print(p['start'], p['size'])" "${DISK1}")
+      local scratch="${RUN_DIR}/u8-ntfs.img"
+      truncate -s $((size * 512)) "${scratch}"; mkntfs -F -Q -q -L oldwin "${scratch}" >/dev/null 2>&1 || fail "mkntfs failed."
+      dd if="${scratch}" of="${DISK1}" bs=4M oflag=seek_bytes seek=$((start * 512)) conv=notrunc,sparse status=none; rm -f "${scratch}" ;;
+    lvm|lvmkeep)
+      u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=20G, type=${U_LVM_T}, name=\"lvm-pv\""
+      u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E0009
+      read -r start size < <(part_geom "${DISK1}" 2)
+      # A real LVM2 label (LABELONE, sector 1, LVM2 001, the LVM CRC) so that blkid reports LVM2_member.
+      python3 - "${DISK1}" "$((start * 512))" <<'PY'
+import struct, sys
+img, base = sys.argv[1], int(sys.argv[2])
+crctab = [0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
+          0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c]
+def crc(data, c=0xf597a6cf):
+    for b in data:
+        c ^= b
+        c = (c >> 4) ^ crctab[c & 0xf]
+        c = (c >> 4) ^ crctab[c & 0xf]
+    return c & 0xffffffff
+sector = bytearray(512)
+sector[0:8] = b'LABELONE'
+struct.pack_into('<Q', sector, 8, 1)
+struct.pack_into('<I', sector, 20, 32)
+sector[24:32] = b'LVM2 001'
+sector[32:64] = b'RoTeStPvUuIdRoTeStPvUuIdRoTeStPv'
+struct.pack_into('<Q', sector, 64, 20 * 1024 ** 3)
+struct.pack_into('<I', sector, 16, crc(bytes(sector[20:])))
+with open(img, 'r+b') as f:
+    f.seek(base + 512); f.write(sector)
+PY
+      ;;
+    luks)
+      u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=20G, type=${U_LIN_T}, name=\"secret\""
+      u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E000A
+      read -r start size < <(part_geom "${DISK1}" 2)
+      truncate -s $((size * 512)) "${RUN_DIR}/luks.img"; head -c 64 /dev/urandom > "${RUN_DIR}/luks.key"
+      cryptsetup luksFormat --batch-mode --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 \
+        --key-file "${RUN_DIR}/luks.key" "${RUN_DIR}/luks.img" || fail "cryptsetup luksFormat failed on the scratch file."
+      dd if="${RUN_DIR}/luks.img" of="${DISK1}" bs=1M seek=$((start * 512 / 1048576)) count=32 conv=notrunc status=none
+      rm -f "${RUN_DIR}/luks.img" "${RUN_DIR}/luks.key" ;;
+  esac
+  sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt"
+}
+
+make_u9_disk() {
+  local dir start size
+  case "${U_CASE}" in
+    4k) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+    clone)
+      u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=4G, type=${U_LIN_T}, name=\"u9-home\"
+size=4G, type=${U_LIN_T}, name=\"u9-clone\""
+      u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E000B
+      dir="${RUN_DIR}/u9-src"; u_data_dir "${dir}" 64
+      put_fs "${DISK1}" 2 ext4 u9data "${dir}" 3b1f0a52-9b7e-4c9a-8d21-9a4c7e5b1f77
+      # slot 3 is a byte copy of slot 2: the same file system UUID on two partitions
+      read -r start size < <(part_geom "${DISK1}" 2)
+      local start3 size3; read -r start3 size3 < <(part_geom "${DISK1}" 3)
+      dd if="${DISK1}" of="${DISK1}" bs=4M iflag=skip_bytes,count_bytes oflag=seek_bytes skip=$((start * 512)) seek=$((start3 * 512)) count=$((size * 512)) conv=notrunc,sparse status=none
+      sed -n 's/^2 /3 /p' "${U_FILES}" > "${U_FILES}.copy"; cat "${U_FILES}.copy" >> "${U_FILES}"; rm -f "${U_FILES}.copy" ;;
+    ntfs)
+      u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=8G, type=${U_NTFS_T}, name=\"u9-windata\""
+      u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E000C
+      dir="${RUN_DIR}/u9-src"; u_data_dir "${dir}" 100
+      put_fs "${DISK1}" 2 ntfs windata "${dir}" ;;
+  esac
+}
+
+# The plan files (JSON, the driver resolves the symbolic sizes; see resolve_v2_spec in qemu-helper-driver.py).
+U_OP_ESP='{"kind":"create","startMiB":"prev","sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}'
+u_op_boot() { printf '{"kind":"create","startMiB":%s,"sizeMiB":2048,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot"}' "$1"; }
+u_op_root() { printf '{"kind":"create","startMiB":%s,"sizeMiB":"fill","fileSystem":"%s","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":%s}' "$1" "$2" "${3:-[]}"; }
+U_OP_KEEP_ESP='{"kind":"keep","number":1,"fileSystem":"vfat","mountPoint":"/boot/efi","mountOptions":[]}'
+u_plan() {
+  # u_plan FILE NEWTABLE OP...
+  local file="$1" new="$2" first=1 op; shift 2
+  { printf '{"newTable":%s,"operations":[' "${new}"
+    for op in "$@"; do (( first )) || printf ','; first=0; printf '%s' "${op}"; done
+    printf ']}\n'; } > "${file}"
+}
+
+write_u_plan() {
+  local f="${RUN_DIR}/v2-plan.json" btrfs_opts='["compress=zstd:1","noatime"]'
+  case "${SCENARIO}:${U_CASE}" in
+    u1:*) u_plan "${f}" true "${U_OP_ESP}" \
+      "$(u_op_boot '"prev"')" \
+      '{"kind":"create","startMiB":"prev","sizeMiB":2048,"fileSystem":"swap","mountPoint":"swap","label":"RoASD_Swap","gptName":"RoASD_Swap"}' \
+      '{"kind":"create","startMiB":"prev","sizeMiB":8192,"fileSystem":"ext4","mountPoint":"/var","label":"RoASD_Var","gptName":"RoASD_Var","mountOptions":["noatime"]}' \
+      '{"kind":"create","startMiB":"prev","sizeMiB":2048,"fileSystem":"xfs","mountPoint":"/tmp","label":"RoASD_Tmp","gptName":"RoASD_Tmp"}' \
+      "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u2:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' ext4 '["noatime"]')" ;;
+    u3:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' xfs '["noatime"]')" ;;
+    u4:*) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
+      '{"kind":"resize","number":3,"sizeMiB":{"keepFloorPlusMiB":2048},"fileSystem":"ntfs","mountPoint":null,"mountOptions":[]}' \
+      "$(u_op_boot '{"after":3}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u5:*)
+      local ops=("${U_OP_KEEP_ESP}") grown_last=0 fs pair a b
+      for pair in ntfs:2:3 ext4:4:5 btrfs:6:7 xfs:8:9; do
+        fs=${pair%%:*}; pair=${pair#*:}; a=${pair%:*}; b=${pair#*:}
+        [[ ${U_CASE} == all || ${U_CASE} == "${fs}" ]] || continue
+        ops+=("{\"kind\":\"resize\",\"number\":${a},\"sizeMiB\":{\"through\":${b}},\"fileSystem\":\"${fs}\",\"mountPoint\":null,\"mountOptions\":[]}"
+              "{\"kind\":\"delete\",\"number\":${b}}")
+        grown_last=${a}
+      done
+      # behind the last grown volume when every neighbour is gone, behind the last slot otherwise
+      local after=9; [[ ${U_CASE} == all || ${U_CASE} == xfs ]] && after=${grown_last}
+      ops+=("$(u_op_boot "{\"after\":${after}}")" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")")
+      u_plan "${f}" false "${ops[@]}" ;;
+    u6:*) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
+      '{"kind":"format","number":2,"fileSystem":"btrfs","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":["compress=zstd:1","noatime"]}' \
+      '{"kind":"keep","number":3,"fileSystem":"ext4","mountPoint":"/home","mountOptions":["noatime"]}' \
+      "$(u_op_boot '{"after":3}')" ;;
+    u7:*)
+      local pre="${U_OP_KEEP_ESP}" grow='{"kind":"resize","number":2,"sizeMiB":{"untilStartOf":4},"fileSystem":"ext4","mountPoint":null,"mountOptions":[]}'
+      local shrink='{"kind":"resize","number":4,"sizeMiB":{"keepFloorPlusMiB":512},"fileSystem":"ntfs","mountPoint":null,"mountOptions":[]}'
+      u_plan "${f}" false "${pre}" "${grow}" '{"kind":"delete","number":3}' "${shrink}" \
+        "$(u_op_boot '{"after":4}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")"
+      # the re-plan after the power cut: slot 3 is gone and slot 4 is already shrunk
+      u_plan "${RUN_DIR}/v2-plan2.json" false "${pre}" "${grow}" "$(u_op_boot '{"after":4}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u8:mbr) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u8:lvm|u8:luks) u_plan "${f}" false "${U_OP_KEEP_ESP}" '{"kind":"delete","number":2}' \
+      "$(u_op_boot '{"after":1}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u8:lvmkeep) u_plan "${f}" false "${U_OP_KEEP_ESP}" "$(u_op_boot '{"after":2}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u8:hiber) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
+      '{"kind":"resize","number":3,"sizeMiB":{"deltaMiB":-20480},"fileSystem":"ntfs","mountPoint":null,"mountOptions":[]}' \
+      "$(u_op_boot '{"after":3}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u9:4k) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u9:clone) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
+      '{"kind":"keep","number":2,"fileSystem":"ext4","mountPoint":"/home","mountOptions":[]}' \
+      '{"kind":"keep","number":3,"fileSystem":"ext4","mountPoint":"/data","mountOptions":[]}' \
+      "$(u_op_boot '{"after":3}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u9:ntfs) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
+      '{"kind":"keep","number":2,"fileSystem":"ntfs","mountPoint":"/windata","mountOptions":[]}' \
+      "$(u_op_boot '{"after":2}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+  esac
+}
+
+u_grade_lines() {
+  # u_grade_lines LABEL CMD...: run the grader; every PASS/FAIL line becomes a result line, a crash a FAIL.
+  local label="$1" out rc=0 line; shift
+  out="$("$@" 2>&1)" || rc=$?
+  while IFS= read -r line; do
+    case "${line}" in PASS\ *) record PASS "${line#PASS }" ;; FAIL\ *) record FAIL "${line#FAIL }" ;; *) [[ -z "${line}" ]] || record INFO "${label}: ${line}" ;; esac
+  done <<< "${out}"
+  if (( rc != 0 )) && ! grep -aq '^FAIL ' <<< "${out}"; then record FAIL "${label}: the grader exited ${rc} without a verdict (${out:0:200})"; fi
+  if ! grep -aq '^PASS ' <<< "${out}" && (( rc == 0 )); then record FAIL "${label}: the grader printed no verdict"; fi
+}
+
+u_offline_checks() {
+  # The disk image after the install: table against the helper's own plan, file systems, files.
+  u_grade_lines "table" python3 "${SCRIPT_DIR}/qemu-v2-grade.py" table "${DISK1}" --before "${RUN_DIR}/foreign-parts.json" --run "${RUN_DIR}" --sector "${DISK_SECTOR}" $([[ ${SCENARIO} != u4 ]] || echo --no-fsck)
+  if [[ -s "${U_FILES}" ]]; then
+    u_grade_lines "files" python3 "${SCRIPT_DIR}/qemu-v2-grade.py" files "${DISK1}" --list "${U_FILES}" --run "${RUN_DIR}" --sector "${DISK_SECTOR}"
+  fi
+}
+
+check_v2_install_log() {
+  # The driver's own lines: the plan the helper validated, and that the backend went through stage 8 (validation) and 9.
+  local log="${RUN_DIR}/driver-qga.log"
+  grep -aq 'RO_DRIVER V2_PLAN ' "${log}" && record PASS "${SCENARIO}: the helper validated the v2 plan (V2_PLAN)" || record FAIL "${SCENARIO}: no V2_PLAN line in the driver log"
+  if grep -aq 'RO_DRIVER progress stage=8 ' "${log}" && grep -aq 'RO_DRIVER progress stage=9 ' "${log}" && grep -aq 'RO_DRIVER INSTALL_OK operation=install-manual' "${log}"; then
+    record PASS "${SCENARIO}: stage 8 (post-install validation) passed and the install finished (stage 9)"
+  elif grep -aq 'UNSUPPORTED_MODE' "${log}"; then
+    record FAIL "${SCENARIO}: UNSUPPORTED_MODE: the RPM was built without --dart-define=RO_MANUAL_V2=true (harness/campaign build step)"
+  else record FAIL "${SCENARIO}: the install did not reach stage 8 and 9 (driver-qga.log)"; fi
+}
+
+check_u8_log() {
+  local log="${RUN_DIR}/driver-qga.log" code line
+  case "${U_CASE}" in
+    mbr) code='erase_systems number=-' ;;
+    lvm) code='lvm_raid number=2' ;;
+    luks) code='unreadable number=2' ;;
+    hiber) code='hibernated number=3' ;;
+    lvmkeep) code='' ;;
+  esac
+  if [[ -n "${code}" ]]; then
+    if grep -aq "RO_DRIVER REFUSED code=${code}[[:space:]]*\$" "${log}" && grep -aq "RO_DRIVER REFUSED_INSTALL code=${code}[[:space:]]*\$" "${log}"; then
+      record PASS "${SCENARIO} ${U_CASE}: validation and install both refused with ${code}"
+    else record FAIL "${SCENARIO} ${U_CASE}: no matching REFUSED / REFUSED_INSTALL pair for ${code} (driver-qga.log)"; fi
+  fi
+  if [[ ${U_CASE} == mbr ]]; then
+    line="$(grep -a 'RO_DRIVER V2_ERASED ' "${log}" | tail -n 1 | sed 's/.*V2_ERASED //')"
+    if [[ -n "${line}" && "${line}" != "-" ]]; then record PASS "u8 mbr: with the confirmation request the helper lists what would be erased: ${line}"
+    else record FAIL "u8 mbr: the helper listed nothing to erase for a disk with an MBR Windows (V2_ERASED ${line:-missing})"; fi
+  fi
+  if [[ ${U_CASE} == lvmkeep ]]; then
+    line="$(grep -a 'RO_DRIVER INSTALL_REFUSED ' "${log}" | tail -n 1 | sed 's/.*INSTALL_REFUSED //')"
+    if [[ -n "${line}" ]]; then record PASS "u8 lvmkeep: the install was stopped before any write (${line:0:120})"
+    else record FAIL "u8 lvmkeep: the install was not refused"; fi
+    local top; top="$(grep -ao 'progress stage=[0-9]*' "${log}" | sed 's/.*=//' | sort -n | tail -n 1)"
+    if [[ -z "${top}" || ${top} -le 2 ]]; then record PASS "u8 lvmkeep: the backend never got past stage ${top:-0} (partitioning guard)"
+    else record FAIL "u8 lvmkeep: the backend reached stage ${top} although the disk holds an LVM member"; fi
+  fi
+}
+
+live_probe_v2() {
+  # live_probe_v2 LABEL: in the live guest, mount the installed /boot and root read-only; the v2 counterpart of live_grubenv.
+  local label="$1" out="${RUN_DIR}/grubenv-file-${label}.txt" ropts=ro
+  [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
+  [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
+  guest_to "${out}" 120 "t=/run/ro-env-probe; mkdir -p \$t
+    echo '### layout'; lsblk -nrpo NAME,PARTLABEL,PARTTYPE,FSTYPE,SIZE ${LIVE_TARGET}
+    boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
+    [ \$(printf '%s\n' \"\$boot\" | grep -c .) -eq 1 ] || exit 1
+    mount -o ro \"\$boot\" \$t || exit 1
+    echo '### stat'; stat -c '%F %s %n' \$t/grub2/grubenv
+    echo '### file'; cat \$t/grub2/grubenv | tr -d '#'
+    echo '### boot'; ls -la \$t \$t/loader/entries
+    echo '### bls'; grep -hE '^(version|linux|initrd) ' \$t/loader/entries/*.conf
+    umount \$t
+    root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
+    [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] || exit 1
+    mount -o ${ropts} \"\$root\" \$t || exit 1
+    if [ -e \$t/.autorelabel ]; then echo 'AUTORELABEL present'; else echo 'AUTORELABEL absent'; fi
+    echo '### fstab'; cat \$t/etc/fstab
+    umount \$t" || { record FAIL "${label}: the installed /boot and root could not be read in the live guest (see ${out})"; return 1; }
+  GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
+  record INFO "grubenv ${label} (file, from the live guest): ${GRUBENV_FILE_VALUES}"
+  check_plain_env "grubenv ${label} (live)" "${GRUBENV_FILE_VALUES}"
+  if grep -aqE '^regular file 1024 ' "${out}"; then record PASS "${label}: grubenv is a regular 1024-byte file"
+  else record FAIL "${label}: grubenv is not a regular 1024-byte file"; fi
+  if grep -aqx 'AUTORELABEL absent' "${out}"; then record PASS "${label}: labels were written during the install (no /.autorelabel)"
+  else record FAIL "${label}: /.autorelabel is left; the first boot would restart itself"; fi
+  if grep -aE '^(linux|initrd) ' "${out}" | tr ' ' '\n' | grep -aqE '^/(boot|root)(/|$)'; then record FAIL "${label}: a BLS entry names a path below /boot or /root"
+  elif grep -aqE '^linux /vmlinuz-' "${out}" && grep -aqE '^initrd /initramfs-' "${out}"; then record PASS "${label}: BLS entries use paths relative to /boot"
+  else record FAIL "${label}: no BLS entry with /vmlinuz- and /initramfs- paths"; fi
+  if grep -aE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" >/dev/null; then record PASS "${label}: /boot is a 2 GiB ext4 partition named RoASD_Boot"
+  else record FAIL "${label}: no 2 GiB ext4 RoASD_Boot partition in the layout (see ${out})"; fi
+}
+
+u_live_checks() {
+  # In the live guest, right after the install: the evidence listing; the XFS volumes' files (XFS cannot be read offline);
+  # u8 never gets here.
+  guest_to "${RUN_DIR}/lsblk-after-install.txt" 60 "lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTTYPE,PARTUUID,UUID ${LIVE_TARGET}; blockdev --getss ${LIVE_TARGET}" || true
+  local slot fs hash path
+  while read -r slot fs hash path; do
+    [[ ${fs} == xfs ]] || continue
+    if guest_to "${RUN_DIR}/u-xfs-guest.txt" 120 "t=/run/ro-xfs-probe; mkdir -p \$t
+      dev=\$(lsblk -nrpo NAME,PARTN ${LIVE_TARGET} | awk '\$2==${slot}{print \$1}'); [ -n \"\$dev\" ]
+      mount -o ro \"\$dev\" \$t && cd \$t && printf '%s  %s\n' '${hash}' '${path#/}' | sha256sum -c -; rc=\$?; cd /; umount \$t; exit \$rc" < /dev/null; then
+      record PASS "v2 files: slot ${slot} xfs ${path} is unchanged (read in the live guest)"
+    else record FAIL "v2 files: slot ${slot} xfs ${path} differs or the XFS volume cannot be mounted (u-xfs-guest.txt)"; fi
+  done < "${U_FILES}" 2>/dev/null || true
+}
+
+v2_inspect() {
+  # v2_inspect LABEL: in the booted installed system: cmdline, fstab, mounts, swap, initramfs, evidence.
+  local label="$1" mount_row line swaps
+  guest_to "${RUN_DIR}/cmdline-${label}.txt" 30 "cat /proc/cmdline; echo '### bls'; grep -h '^options' /boot/loader/entries/*.conf" || true
+  guest_to "${RUN_DIR}/fstab-${label}.txt" 30 "cat /etc/fstab" || true
+  guest_to "${RUN_DIR}/mounts-${label}.txt" 30 "findmnt -rn -o TARGET,FSTYPE,OPTIONS" || true
+  guest_to "${RUN_DIR}/swaps-${label}.txt" 30 "swapon --noheadings --show=NAME,TYPE" || true
+  guest_to "${RUN_DIR}/lsblk-${label}.txt" 30 "lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTUUID,UUID,MOUNTPOINTS; blockdev --getss ${LIVE_TARGET}" || true
+  guest_to "${RUN_DIR}/system-${label}.txt" 60 "systemctl is-system-running; systemctl --failed --no-legend --plain; ls /etc/grub.d" || true
+  local cmd="${RUN_DIR}/cmdline-${label}.txt"
+  if grep -aq 'resume=' "${cmd}"; then record FAIL "${label}: resume= is on the kernel command line or in a BLS entry (see cmdline-${label}.txt)"
+  else record PASS "${label}: no resume= on the kernel command line or in a BLS entry"; fi
+  grep -aq 'systemd.gpt_auto=0' "${cmd}" && record PASS "${label}: systemd.gpt_auto=0 on the kernel command line" || record FAIL "${label}: systemd.gpt_auto=0 missing"
+  grep -aqE 'root=(UUID|PARTUUID)=' "${cmd}" && record PASS "${label}: the root is named by UUID or PARTUUID" || record FAIL "${label}: no root=UUID/PARTUUID on the command line"
+  if [[ ${U_ROOT} == btrfs ]]; then
+    grep -aq 'rootflags=subvol=root' "${cmd}" && record PASS "${label}: rootflags=subvol=root for the Btrfs root" || record FAIL "${label}: rootflags=subvol=root missing for a Btrfs root"
+  else
+    grep -aq 'rootflags=' "${cmd}" && record FAIL "${label}: rootflags= although the root is ${U_ROOT}" || record PASS "${label}: no rootflags for the ${U_ROOT} root"
+  fi
+  local missing=""
+  for mount_row in ${U_MOUNTS}; do
+    grep -aqE "^${mount_row%%:*} ${mount_row#*:} " "${RUN_DIR}/mounts-${label}.txt" || missing+=" ${mount_row}"
+  done
+  [[ -z "${missing}" ]] && record PASS "${label}: every planned mount is there with its file system (${U_MOUNTS})" || record FAIL "${label}: missing mounts:${missing} (mounts-${label}.txt)"
+  swaps="$(grep -acE '^/dev/(vd|sd|nvme)' "${RUN_DIR}/swaps-${label}.txt" || true)"
+  if [[ ${swaps} == "${U_SWAPS}" ]]; then record PASS "${label}: ${U_SWAPS} swap partition(s) active"
+  else record FAIL "${label}: ${swaps} swap partition(s) active, expected ${U_SWAPS} (swaps-${label}.txt)"; fi
+  for line in "${U_FSTAB_RE[@]}"; do
+    grep -aqE "${line}" "${RUN_DIR}/fstab-${label}.txt" && record PASS "${label}: fstab has a line matching ${line}" || record FAIL "${label}: no fstab line matching ${line} (fstab-${label}.txt)"
+  done
+  for line in "${U_FSTAB_ABSENT[@]}"; do
+    grep -aqE "${line}" "${RUN_DIR}/fstab-${label}.txt" && record FAIL "${label}: fstab has a line matching ${line} (fstab-${label}.txt)" || record PASS "${label}: no fstab line matching ${line}"
+  done
+  record INFO "${label}: systemd says $(head -n 1 "${RUN_DIR}/system-${label}.txt" | tr -d '\0'); failed units: $(sed -n '2,$p' "${RUN_DIR}/system-${label}.txt" | grep -a 'failed' | tr -s ' ' | cut -d' ' -f1 | tr '\n' ' ')"
+  case "${SCENARIO}:${U_CASE}" in
+    u3:*)
+      guest_to "${RUN_DIR}/xfs-initramfs-${label}.txt" 120 "for i in /boot/initramfs-*.img; do n=\$(lsinitrd \"\$i\" 2>/dev/null | grep -c 'kernel/fs/xfs/xfs\\.ko'); echo \"\$i \$n\"; done" || true
+      if [[ -s "${RUN_DIR}/xfs-initramfs-${label}.txt" ]] && ! grep -aqE ' 0$' "${RUN_DIR}/xfs-initramfs-${label}.txt"; then
+        record PASS "${label}: xfs.ko is in every initramfs ($(wc -l < "${RUN_DIR}/xfs-initramfs-${label}.txt") images)"
+      else record FAIL "${label}: an initramfs lacks xfs.ko (xfs-initramfs-${label}.txt)"; fi ;;
+    u6:*)
+      if grep -aq '41_ro_other_systems' "${RUN_DIR}/system-${label}.txt"; then record FAIL "u6: 41_ro_other_systems exists: the erased Ubuntu is still a menu entry (D1)"
+      else record PASS "u6: no 41_ro_other_systems: the erased Ubuntu is not in the boot menu (D1)"; fi
+      guest_to "${RUN_DIR}/u6-home-${label}.txt" 60 "ls -la /home /home/user; cd /home/user && sha256sum doc.bin note.txt" || true
+      while read -r _ _ hash path; do
+        grep -aq "^${hash}  ${path#/user/}\$" "${RUN_DIR}/u6-home-${label}.txt" && record PASS "u6: /home${path} reads unchanged in the booted system" || record FAIL "u6: /home${path} differs in the booted system (u6-home-${label}.txt)"
+      done < "${U_FILES}" ;;
+    u9:4k)
+      [[ "$(tail -n 1 "${RUN_DIR}/lsblk-${label}.txt" | tr -d '\r\0 ')" == 4096 ]] && record PASS "u9 4k: the installed system sees 4096-byte logical sectors" || record FAIL "u9 4k: the guest does not see 4096-byte sectors (lsblk-${label}.txt)" ;;
+    u9:ntfs)
+      guest_to "${RUN_DIR}/u9-ntfs-${label}.txt" 60 "ls -la /windata; cd /windata && sha256sum big.bin small.txt; findmnt -rn -o OPTIONS /windata" || true
+      while read -r _ _ hash path; do
+        grep -aq "^${hash}  ${path#/}\$" "${RUN_DIR}/u9-ntfs-${label}.txt" && record PASS "u9 ntfs: ${path} reads unchanged from the read-only NTFS" || record FAIL "u9 ntfs: ${path} differs on the NTFS mount (u9-ntfs-${label}.txt)"
+      done < "${U_FILES}" ;;
+  esac
+}
+
+u_after_boot_offline() {
+  # After the first boot has been powered off: the kept volumes must still be clean (the mounts above are ro or ext4-clean).
+  case "${SCENARIO}:${U_CASE}" in
+    u6:*|u9:clone) u_grade_lines "fsck after boot" python3 "${SCRIPT_DIR}/qemu-v2-grade.py" table "${DISK1}" --before "${RUN_DIR}/foreign-parts.json" --run "${RUN_DIR}" --sector "${DISK_SECTOR}" ;;
+  esac
+}
+
+u_boot_checks() {
+  # u_boot_checks hidden|visible: the first boot of the installed disk and what the system looks like from inside.
+  local menu="$1"
+  if [[ ${menu} == hidden ]]; then
+    check_hidden_boot boot1 || { power_off; return 1; }
+  else
+    boot_installed boot1
+    wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120 && record PASS "boot1: GRUB menu shown on serial" || record FAIL "boot1: menu not shown"
+    sleep 1; shot menu-boot1-roasd; keys --combo ret
+    wait_booted boot1 || { power_off; return 1; }
+    sleep 45; shot screen-boot1
+  fi
+  v2_inspect boot1
+  power_off
+}
+
+u_finish() {
+  # Everything after a finished v2 install, for u1..u7 and u9 (u8 never installs).
+  check_v2_install_log
+  u_offline_checks
+  read_grubenv "after-install" || true
+  if [[ ${U_MENU} == hidden ]]; then
+    live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" || record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
+    u_boot_checks hidden || true
+    u_after_boot_offline
+  else
+    live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although another system is kept" || record PASS "install: no menu_auto_hide (visible policy)"
+    u_boot_checks visible || true
+    check_windows_entry boot2
+    foreign_hash after-boots
+  fi
+}
+
+u_plan_selfcheck() {
+  # --prepare-only: the plan against the disk just built, with the helper's own planner (no VM).
+  local plan="${RUN_DIR}/v2-plan.json" line
+  python3 "${SCRIPT_DIR}/qemu-v2-grade.py" plan "${DISK1}" --plan "${plan}" --sector "${DISK_SECTOR}" || fail "${SCENARIO}: the plan does not resolve against its own disk (above)."
+  if [[ -f "${RUN_DIR}/v2-plan2.json" ]]; then
+    # The re-plan is for the table after the power cut (slot 3 deleted, slot 4 shrunk): make that table in a copy.
+    cp --reflink=auto --sparse=always "${DISK1}" "${RUN_DIR}/disk-cut.img"
+    sfdisk --quiet --no-reread --no-tell-kernel --delete "${RUN_DIR}/disk-cut.img" 3
+    printf 'size=12G\n' | sfdisk --quiet --no-reread --no-tell-kernel -N 4 "${RUN_DIR}/disk-cut.img"
+    python3 "${SCRIPT_DIR}/qemu-v2-grade.py" plan "${RUN_DIR}/disk-cut.img" --plan "${RUN_DIR}/v2-plan2.json" --sector "${DISK_SECTOR}" ||
+      fail "${SCENARIO}: the re-plan does not resolve against the table after the power cut (above)."
+    rm -f "${RUN_DIR}/disk-cut.img"
+  fi
+}
+
+
+check_u7_interrupted() {
+  # After the power cut: slot 3 deleted, slot 4 shrunk (clean), slots 1 and 2 untouched, no Ro-ASD partition yet.
+  u_grade_lines "interrupted" python3 "${SCRIPT_DIR}/qemu-v2-grade.py" interrupted "${DISK1}" --before "${RUN_DIR}/foreign-parts.json" \
+    --deleted 3 --shrunk 4 --intact 1,2 --run "${RUN_DIR}" --sector "${DISK_SECTOR}"
+  if grep -aq 'RO_S6_TRAP' "${RUN_DIR}/serial-live-phase1.log" 2>/dev/null; then record PASS "u7: the table write the guest was cut at really happened (sfdisk trap fired)"
+  else record FAIL "u7: no sfdisk trap in the first live run (serial-live-phase1.log)"; fi
+}
+
 info "Scenario ${SCENARIO}; run directory ${RUN_DIR}"
 record INFO "scenario=${SCENARIO} secure_boot=${SECURE_BOOT} iso=${ISO_PATH} rpm=${RPM_PATH} extra=${EXTRA_RPMS[*]:-none} git=$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-cp -f "${OVMF_VARS}" "${VARS}"
+(( PREPARE_ONLY )) || cp -f "${OVMF_VARS}" "${VARS}"
 case "${SCENARIO}" in
-  w1|r1|s1|s2|s5) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "${SCENARIO} needs RO_DISK1_FROM (an installed Windows disk)."
+  w1|r1|s1|s2|s5|u4) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "${SCENARIO} needs RO_DISK1_FROM (an installed Windows disk)."
     cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; chmod u+w "${DISK1}"
     [[ -z "${RO_VARS_FROM:-}" ]] || cp -f "${RO_VARS_FROM}" "${VARS}"
     [[ -z "${RO_TPM_FROM:-}" ]] || cp -r "${RO_TPM_FROM}" "${RUN_DIR}/tpm"; chmod -R u+w "${RUN_DIR}/tpm"
@@ -1396,7 +1996,7 @@ case "${SCENARIO}" in
         sfdisk --quiet --append --no-reread --no-tell-kernel "${DISK1}" || fail "no room for the fake Ubuntu partition (grow the copy)."
       make_fake_ubuntu "${DISK1}" 5 1 with-cfg
     fi
-    if [[ ${SCENARIO} =~ ^s ]]; then
+    if [[ ${SCENARIO} =~ ^(s|u4) ]]; then
       # The prepared disk (scripts/qemu-prepare-windows.sh), never the original win.img.
       check_windows_c_size "${DISK1}" 3
       [[ ${SCENARIO} != s5 || -n "${RO_VARS_FROM:-}" ]] ||
@@ -1409,6 +2009,36 @@ case "${SCENARIO}" in
       fi
     fi ;;
   s3|s4|s6) make_ntfs_data_disk ;;
+  u1|u2|u3) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+  u5) make_u5_disk ;;
+  u6) make_u6_disk ;;
+  u7) make_u7_disk
+    if [[ -n "${U_TRAP}" ]]; then
+      # sfdisk wrapper for the disposable live overlay (installed by boot_live_and_install)
+      cat > "${RUN_DIR}/sfdisk-trap.sh" <<TRAP
+#!/bin/sh
+/usr/sbin/sfdisk.real "\$@"
+rc=\$?
+case " \$* " in
+  *" /proc/self/fd/"*)
+    if [ \$rc -eq 0 ]; then
+      n=\$(cat /run/ro-trap-count 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > /run/ro-trap-count
+      if [ \$n -eq ${U_TRAP} ]; then echo RO_S6_TRAP > /dev/ttyS0; sync; echo o > /proc/sysrq-trigger; sleep 600; fi
+    fi ;;
+esac
+exit \$rc
+TRAP
+    fi ;;
+  u8) if [[ ${U_CASE} == hiber ]]; then
+      [[ -f "${RO_DISK1_FROM:-}" ]] || fail "u8 hiber needs RO_DISK1_FROM (the prepared Windows disk)."
+      cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; chmod u+w "${DISK1}"
+      [[ -z "${RO_VARS_FROM:-}" ]] || cp -f "${RO_VARS_FROM}" "${VARS}"
+      [[ -z "${RO_TPM_FROM:-}" ]] || { cp -r "${RO_TPM_FROM}" "${RUN_DIR}/tpm"; chmod -R u+w "${RUN_DIR}/tpm"; }
+      check_windows_c_size "${DISK1}" 3
+      patch_hiberfil "${DISK1}" 3
+      sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt"
+    else make_u8_disk; fi ;;
+  u9) make_u9_disk ;;
   l1) make_l1_disk ;;
   l2|l5) make_linux_data_disk "$([[ ${SCENARIO} == l2 ]] && echo btrfs || echo ext4)" ;;
   l3) make_linux_data_disk xfs; sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
@@ -1465,15 +2095,22 @@ case "${SCENARIO}" in
 esac
 [[ "${SCENARIO}" != t2 ]] || "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK2}" --disk-size 2G
 
+if [[ ${SCENARIO} =~ ^u ]]; then
+  write_u_plan
+  record INFO "u plan: $(tr -d '\n' < "${RUN_DIR}/v2-plan.json" | cut -c1-600)"
+  if (( PREPARE_ONLY )); then u_plan_selfcheck; info "prepare-only: ${DISK1} and ${RUN_DIR}/v2-plan.json are ready."; exit 0; fi
+fi
+(( ! PREPARE_ONLY )) || { info "prepare-only: ${DISK1} is ready."; exit 0; }
+
 foreign_hash before
 install_ok=0
 boot_live_and_install && install_ok=1
-[[ ${SCENARIO} =~ ^(t[14]|v1|s6|l5)$ ]] || foreign_hash after-install
+[[ ${SCENARIO} =~ ^(t[14]|v1)$ ]] || (( TWO_PHASE )) || foreign_hash after-install
 if (( install_ok )) && [[ ${SCENARIO} =~ ^r[1245]$ ]]; then check_replace_range; fi
-if (( install_ok )) && [[ ${SCENARIO} =~ ^(s6|l5)$ ]]; then
-  # Phase 1 ended at the table write; the second live boot reinstalls and must resume.
+if (( install_ok )) && (( TWO_PHASE )); then
+  # Phase 1 ended at the table write; the second live boot reinstalls and must resume (u7: re-plan).
   foreign_hash after-interrupt
-  check_shrink_table interrupted
+  if [[ ${SCENARIO} == u7 ]]; then check_u7_interrupted; else check_shrink_table interrupted; fi
   [[ ${SCENARIO} != l5 ]] || check_linux_fs interrupted
   PHASE=2; install_ok=0
   boot_live_and_install && install_ok=1
@@ -1484,7 +2121,8 @@ if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^l[125]$ ]]; then check_linux_fs done; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
-    r3|s2|l3|l4)
+    u[1-79]) u_finish ;;
+    r3|s2|l3|l4|u8)
       # Refused: not one byte of the disk may differ.
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
       cmp -s "${RUN_DIR}/whole-before.txt" "${RUN_DIR}/whole-after.txt" &&
