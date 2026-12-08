@@ -90,6 +90,8 @@ class V2System:
         self.fs = {}; self.facts = {}
         self.tools = set(helper.MANUAL_V2_TOOLS.values())
         self.calls = []; self.after_evidence = None
+        # D1 replace evidence: {number: replaced identity}, {(esp, folder): stub}; 'fail' makes the worker fail.
+        self.identities = {}; self.stubs = {}; self.evidence_fails = False
 
     def platform_supported(self):
         return True
@@ -128,6 +130,18 @@ class V2System:
 
     def shrink_filesystem(self, snapshot, source):
         return self.fs[source['number']]
+
+    def replace_evidence(self, device, request):
+        self.calls.append(('replace-evidence', request['replaced'], request['esp'], tuple(request['directories'])))
+        if self.evidence_fails:
+            helper.fail('AMBIGUOUS_TOPOLOGY', 'Replace evidence failed.')
+        snapshot = self.disk.v2(kernel=self.kernel)
+        replaced = None if request['replaced'] is None else self.identities.get(
+            request['replaced'], {'fsUuid': None, 'fsUnique': False, 'partUnique': True})
+        esp = None if request['esp'] is None else {
+            'availableBytes': 400 * MIB, 'requiredBytes': 100 * MIB,
+            'directories': [{'directory': d, 'stub': self.stubs.get((request['esp'], d)), 'bytes': 0} for d in request['directories']]}
+        return {'tableFingerprint': snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
 
     def inspect_ntfs(self, snapshot, source):
         self.calls.append(('facts', source['number']))
@@ -816,6 +830,70 @@ class Install(Fixture):
     def windows_system(self):
         system = V2System(fixture_disk()); system.rows[3] = {'state': 'ok', 'fileSystem': 'ntfs', 'system': 'windows'}
         return system
+
+    def test_erased_root_leaves_the_boot_menu_when_its_stub_proves_it(self):
+        # D1 (Task 6): an existing-table plan formats the old Ubuntu root (2); the ESP's EFI/ubuntu stub names that
+        # root's file-system UUID (or its PARTUUID), unique on the computer: Ubuntu leaves the menu. Windows (no GRUB
+        # stub), a stub naming something else, a UUID that exists twice or failing evidence keep the system.
+        root_uuid = '0b6c3f4e-1111-4222-8333-444455556666'
+        root_guid = '66666666-6666-4666-8666-666666666666'
+        ubuntu = esp_system(kind='linux', directory='ubuntu')
+        windows = esp_system(kind='windows', directory='Microsoft')
+        elsewhere = esp_system(kind='linux', directory='debian', disk='/dev/sdz', guid='99999999-9999-4999-8999-999999999999')
+        scan = scan_with([ubuntu, windows, elsewhere])
+
+        def install(change=None):
+            system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
+            system.identities[2] = {'fsUuid': root_uuid, 'fsUnique': True, 'partUnique': True}
+            system.stubs[(1, 'ubuntu')] = {'kind': 'fs', 'uuid': root_uuid}
+            if change:
+                change(system)
+            backend = mock.Mock(return_value={'installed': True})
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erase=True, scan=scan), system, scan, backend)
+            effective = backend.call_args.args[0]
+            return system, [row['loaderPath'] for row in effective.retained_systems], effective.boot_menu
+
+        system, retained, menu = install()
+        self.assertEqual((retained, menu), ([windows['loaderPath'], elsewhere['loaderPath']], 'visible'))
+        # Read-only evidence of the erased partition and of the target ESP's folders; nothing else.
+        self.assertEqual([c for c in system.calls if isinstance(c, tuple) and c[0] == 'replace-evidence'],
+                         [('replace-evidence', 2, None, ()), ('replace-evidence', None, 1, ('Microsoft', 'ubuntu'))])
+        _, retained, _ = install(lambda s: s.stubs.update({(1, 'ubuntu'): {'kind': 'part', 'uuid': root_guid}}))
+        self.assertEqual(retained, [windows['loaderPath'], elsewhere['loaderPath']])
+        everything = [ubuntu['loaderPath'], windows['loaderPath'], elsewhere['loaderPath']]
+        for name, change in {
+            'stub names another file system': lambda s: s.stubs.update({(1, 'ubuntu'): {'kind': 'fs', 'uuid': '1' * 8 + '-1111-4111-8111-' + '1' * 12}}),
+            'file-system UUID exists twice': lambda s: s.identities[2].update(fsUnique=False),
+            'PARTUUID exists twice': lambda s: (s.stubs.update({(1, 'ubuntu'): {'kind': 'part', 'uuid': root_guid}}),
+                                                s.identities[2].update(partUnique=False)),
+            'no stub': lambda s: s.stubs.clear(),
+            'evidence fails': lambda s: setattr(s, 'evidence_fails', True),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(install(change)[1], everything)
+
+    def test_erased_loaders_skip_new_tables_and_untouched_disks(self):
+        system = V2System(linux_disk())
+        scan = scan_with([esp_system(kind='linux', directory='ubuntu')])
+        backend = mock.Mock(return_value={'installed': True})
+        # Nothing erased (only a keep of /home and creates): no evidence read, every system stays.
+        ops = [ESP_KEEP, HOME_KEEP, create(143880, 1024, 'ext4', '/boot'), create(144904, 40000, 'btrfs', '/')]
+        self.run_handle(install_request(system.disk, ops, scan=scan), system, scan, backend)
+        self.assertFalse(any(isinstance(c, tuple) and c[0] == 'replace-evidence' for c in system.calls))
+        self.assertEqual(backend.call_args.args[0].retained_systems, scan['systems'])
+        # A new table drops the whole target disk elsewhere (retained_systems): no evidence is read here.
+        system.identities[2] = {'fsUuid': '0b6c3f4e-1111-4222-8333-444455556666', 'fsUnique': True, 'partUnique': True}
+        system.stubs[(1, 'ubuntu')] = {'kind': 'fs', 'uuid': '0b6c3f4e-1111-4222-8333-444455556666'}
+        calls = len(system.calls)
+        self.assertEqual(helper.manual_v2_erased_loaders(system, system.device(), system.disk.v2(),
+                                                         {'newTable': True, 'removed': [{'number': 2}], 'partitions': []},
+                                                         scan, '/dev/vda'),
+                         frozenset())
+        self.assertEqual(len(system.calls), calls)
+        self.assertEqual(helper.manual_v2_erased_loaders(system, system.device(), system.disk.v2(),
+                                                         {'newTable': False, 'removed': [{'number': 2}], 'partitions': []},
+                                                         scan, '/dev/vda'),
+                         frozenset({(1, 'ubuntu')}))
 
     def test_ready_gate_dispatches_v2_to_the_readmission(self):
         request = dataclasses.replace(self.parse(install_request(linux_disk(), OLD_LINUX_OPS)), confirmed_plan={'v2': True},
