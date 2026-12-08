@@ -37,7 +37,7 @@ class _RoMorphCheckboxState extends State<RoMorphCheckbox> {
     final reduced = MotionScope.reducedOf(context);
     final morph = reduced ? RoMotion.reduced : RoMotion.morph;
     void toggle() => widget.onChanged(!value);
-    final accent = enabled ? RoColors.accent : RoColors.faint;
+    final accent = enabled ? RoColors.accent : RoColors.disabled;
     return Semantics(
       container: true,
       checked: value,
@@ -103,7 +103,7 @@ class _RoMorphCheckboxState extends State<RoMorphCheckbox> {
                           color: value ? accent : Colors.transparent,
                           borderRadius: BorderRadius.circular(value ? 10 : 6),
                           border: Border.all(
-                            color: value ? accent : RoColors.faint,
+                            color: value ? accent : RoColors.disabled,
                             width: 2,
                           ),
                         ),
@@ -132,7 +132,7 @@ class _RoMorphCheckboxState extends State<RoMorphCheckbox> {
                       fontSize: 14,
                       height: 1.45,
                       color: !enabled
-                          ? RoColors.faint
+                          ? RoColors.disabled
                           : value
                           ? RoColors.text
                           : RoColors.muted,

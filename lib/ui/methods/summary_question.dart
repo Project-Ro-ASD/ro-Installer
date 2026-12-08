@@ -338,7 +338,10 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
         final snapshot = plan.snapshot;
         final sector = snapshot.logicalSectorBytes;
         int size(int a, int b) => (b - a + 1) * sector;
-        var made = 0, erased = 0;
+        var erased = 0;
+        // What Ro-ASD occupies: new and formatted partitions, each sector once
+        // (a deleted partition and the new one in its place do not add up).
+        final roRanges = <(int, int)>[];
         final marks = <LayoutMark>[];
         if (snapshot is! GptDiskSnapshot || plan.newTable) {
           erased = snapshot.device.size;
@@ -360,7 +363,7 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
           for (final p in plan.partitions) {
             final bytes = size(p.startSector, p.endSector);
             if (p.operation == ManualV2Kind.create) {
-              made += bytes;
+              roRanges.add((p.startSector, p.endSector));
               marks.add(
                 LayoutMark(
                   startSector: p.startSector,
@@ -371,6 +374,7 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
               );
             } else if (p.operation == ManualV2Kind.format) {
               erased += bytes;
+              roRanges.add((p.startSector, p.endSector));
               marks.add(
                 LayoutMark(
                   startSector: p.startSector,
@@ -383,16 +387,24 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
             }
           }
         }
+        roRanges.sort((a, b) => a.$1.compareTo(b.$1));
+        var occupied = 0, reached = -1;
+        for (final (a, b) in roRanges) {
+          final from = a > reached ? a : reached + 1;
+          if (b >= from) occupied += (b - from + 1) * sector;
+          if (b > reached) reached = b;
+        }
         return (
           painted: snapshot is GptDiskSnapshot && !plan.newTable
               ? paintLayout(DiskLayout.fromSnapshot(snapshot), marks)
               : null,
-          bytes: made + erased,
+          bytes: occupied,
           caption: ro,
           legend: [
             if (erased > 0)
               (color: RoColors.danger, name: erase, bytes: erased),
-            if (made > 0) (color: RoColors.accent, name: ro, bytes: made),
+            if (occupied > 0)
+              (color: RoColors.accent, name: ro, bytes: occupied),
           ],
         );
       case 'manual':

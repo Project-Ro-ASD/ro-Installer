@@ -10,6 +10,7 @@ import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/flow/manual_v2_draft.dart';
 import 'package:ro_installer/ui/flow/manual_v2_lines.dart';
 import 'package:ro_installer/ui/flow/summary_view.dart';
+import 'package:ro_installer/ui/ring/ring.dart';
 import 'package:ro_installer/ui/tokens.dart';
 
 import 'manual_v2_harness.dart';
@@ -61,9 +62,16 @@ void main() {
         lines.firstWhere((l) => l.text.contains(contains)).tone;
     expect(toneOf('Delete /dev/vda2'), SummaryTone.erase);
     expect(toneOf('Shrink /dev/vda3'), SummaryTone.erase);
-    expect(toneOf('Create /dev/vda'), SummaryTone.ro);
+    expect(toneOf('Create new partition'), SummaryTone.ro);
     expect(toneOf('Keep /dev/vda1'), SummaryTone.keep);
-    expect(toneOf('Linux system on /dev/vda2'), SummaryTone.erase);
+    // The erased system is told on the delete line of its partition (one red
+    // line per partition, UI fixes V10), not on a second line.
+    expect(toneOf('Delete /dev/vda2'), SummaryTone.erase);
+    expect(
+      lines.firstWhere((l) => l.text.startsWith('Delete /dev/vda2')).text,
+      contains('a Linux system is on it'),
+    );
+    expect(lines.where((l) => l.text.contains('/dev/vda2')).length, 1);
     expect(manualV2Risky(selection), isTrue);
     // Growing is information, not red.
     final grown = linuxDraft();
@@ -118,8 +126,11 @@ void main() {
         ],
       ),
     );
-    expect(lines.last.text, contains('encrypted partition'));
-    expect(lines.last.tone, SummaryTone.erase);
+    // Merged into the delete line of /dev/vda3 (V10).
+    final del = lines.firstWhere((l) => l.text.startsWith('Delete /dev/vda3'));
+    expect(del.text, contains('encrypted'));
+    expect(del.tone, SummaryTone.erase);
+    expect(lines.where((l) => l.text.contains('/dev/vda3')).length, 1);
   });
 
   testWidgets('the Summary draws delete, format and shrink lines in red', (
@@ -150,6 +161,54 @@ void main() {
         .widgetList<Text>(find.byType(Text))
         .where((t) => (t.data ?? '').startsWith('Keep /dev/vda1'));
     expect(keep.single.style!.color, RoColors.text);
+  });
+
+  testWidgets('the Summary names new partitions as new and counts the disk '
+      'once', (tester) async {
+    final probe = V2Probe()
+      ..erased = [
+        {'number': 3, 'kind': 'windows'},
+      ];
+    final state = await showManual(
+      tester,
+      probe,
+      viewport: const Size(1600, 1000),
+    );
+    await selectRow(tester, 3);
+    await tapKey(tester, 'm2-delete');
+    await fill(tester);
+    await devam(tester);
+    final texts = [
+      for (final t in tester.widgetList<Text>(find.byType(Text))) t.data ?? '',
+    ];
+    // V9: the deleted vda3 and the new partition in its place are told apart.
+    expect(
+      texts.where(
+        (t) => t.contains(state.t('m2_sum_newpart', {'short': 'vda3'})),
+      ),
+      hasLength(1),
+    );
+    expect(texts.where((t) => t.contains('/dev/vda3')), hasLength(1));
+    // V10: one red line for vda3, with the system on it.
+    final red = texts.firstWhere((t) => t.contains('/dev/vda3'));
+    expect(red, contains(state.t('m2_sum_os_windows')));
+    expect(
+      texts.any(
+        (t) => t == state.t('m2_sum_erased_windows', {'part': '/dev/vda3'}),
+      ),
+      isFalse,
+    );
+    // V8: what Ro-ASD takes on a 256 GB disk is at most the disk (the old
+    // 100 GB partition and the new ones in its place are one area).
+    final ring = find.descendant(
+      of: find.byType(RoRing),
+      matching: find.byType(Text),
+    );
+    final centre = [
+      for (final t in tester.widgetList<Text>(ring)) t.data ?? '',
+    ];
+    expect(centre.any((t) => t == '256 GB'), isTrue, reason: '$centre');
+    expect(texts.any((t) => t.contains('356')), isFalse);
   });
 
   test('all new texts exist in 12 languages with the same placeholders', () {

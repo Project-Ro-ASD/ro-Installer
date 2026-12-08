@@ -563,5 +563,15 @@
   "m2_req_espmount_err": "Eine behaltene EFI-Partition kann nur /boot/efi sein",
   "m2_req_espmount_err_d": "{parts}: andere Systeme starten vielleicht davon. Nutze sie als /boot/efi oder lass sie ohne Einhängepunkt.",
   "m2_req_copied_err": "{mount} ist zu klein für die Dateien des neuen Systems",
-  "m2_req_copied_err_d": "{mount} hat {size}; die Dateien, die die Installation dort ablegt, brauchen mindestens {need} MiB. Diese Grenze wird später neu gemessen."
+  "m2_req_copied_err_d": "{mount} hat {size}; die Dateien, die die Installation dort ablegt, brauchen mindestens {need} MiB. Diese Grenze wird später neu gemessen.",
+  "m2_lock_esp": "Andere Systeme starten von dieser Partition. Sie wird nie formatiert oder gelöscht.",
+  "m2_lock_msr": "Windows hält hier einen kleinen reservierten Bereich. Er bleibt, wie er ist.",
+  "m2_lock_recovery": "Hier liegen die Windows-Wiederherstellungstools. Die Partition bleibt, wie sie ist.",
+  "m2_lock_generic": "Das System hat diese Partition als geschützt markiert. Sie bleibt, wie sie ist.",
+  "m2_size_range_check": "Du kannst höchstens {max} wählen. Weniger wird anhand der Dateien darauf geprüft, wenn du auf Weiter drückst.",
+  "m2_sum_os_windows": "darauf liegt ein Windows-System",
+  "m2_sum_os_linux": "darauf liegt ein Linux-System",
+  "m2_sum_os_unknown": "darauf liegen Daten eines unbekannten Systems",
+  "m2_sum_os_encrypted": "sie ist verschlüsselt; ihre Daten lassen sich nicht wiederherstellen",
+  "m2_sum_newpart": "Neue Partition ({short})"
 }

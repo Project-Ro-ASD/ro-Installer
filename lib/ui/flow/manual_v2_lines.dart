@@ -47,6 +47,21 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
   String size(int a, int b) => formatGb((b - a + 1) * sector);
   String name(int n) => manualV2PartName(disk, n);
   final lines = <SummaryLine>[SummaryLine(SummaryTone.info, disk)];
+  // The systems the helper says are erased, by partition number: a line that
+  // deletes, formats or shrinks that partition carries the system with it
+  // instead of a second red line for the same partition.
+  final erasedBy = {
+    for (final e in selection.erasedSystems)
+      if (e.number != 0) e.number: e,
+  };
+  final merged = <int>{};
+  String withSystem(int number, String line) {
+    final e = erasedBy[number];
+    if (e == null) return line;
+    merged.add(number);
+    return '$line — ${s.t('m2_sum_os_${e.kind}')}';
+  }
+
   if (plan.newTable) {
     lines.add(SummaryLine(SummaryTone.erase, s.t('m2_sum_newtable')));
   }
@@ -55,16 +70,19 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
     lines.add(
       SummaryLine(
         SummaryTone.erase,
-        plan.newTable
-            ? s.t('m2_sum_removed', {
-                'part': name(p.number),
-                'size': size(p.startSector, p.endSector),
-              })
-            : s.t('m2_sum_delete', {
-                'part': name(p.number),
-                'size': size(p.startSector, p.endSector),
-                'name': label.isEmpty ? '' : ' “$label”',
-              }),
+        withSystem(
+          p.number,
+          plan.newTable
+              ? s.t('m2_sum_removed', {
+                  'part': name(p.number),
+                  'size': size(p.startSector, p.endSector),
+                })
+              : s.t('m2_sum_delete', {
+                  'part': name(p.number),
+                  'size': size(p.startSector, p.endSector),
+                  'name': label.isEmpty ? '' : ' “$label”',
+                }),
+        ),
       ),
     );
   }
@@ -77,20 +95,46 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
     };
     switch (p.operation) {
       case ManualV2Kind.create:
-        lines.add(SummaryLine(SummaryTone.ro, s.t('m2_sum_create', params)));
+        // A new partition is not "/dev/vda3" (an old one may have had that
+        // number): it is named as new.
+        lines.add(
+          SummaryLine(
+            SummaryTone.ro,
+            s.t('m2_sum_create', {
+              ...params,
+              'part': s.t('m2_sum_newpart', {
+                'short': name(p.number).replaceFirst('/dev/', ''),
+              }),
+            }),
+          ),
+        );
       case ManualV2Kind.format:
-        lines.add(SummaryLine(SummaryTone.erase, s.t('m2_sum_format', params)));
+        lines.add(
+          SummaryLine(
+            SummaryTone.erase,
+            withSystem(p.number, s.t('m2_sum_format', params)),
+          ),
+        );
       case ManualV2Kind.resize:
         final shrink = p.endSector < p.oldEndSector!;
         final from = size(p.startSector, p.oldEndSector!);
         lines.add(
           SummaryLine(
             shrink ? SummaryTone.erase : SummaryTone.info,
-            s.t(shrink ? 'm2_sum_shrink' : 'm2_sum_grow', {
-              ...params,
-              'from': from,
-              'to': params['size']!,
-            }),
+            shrink
+                ? withSystem(
+                    p.number,
+                    s.t('m2_sum_shrink', {
+                      ...params,
+                      'from': from,
+                      'to': params['size']!,
+                    }),
+                  )
+                : s.t('m2_sum_grow', {
+                    ...params,
+                    'from': from,
+                    'to': params['size']!,
+                  }),
           ),
         );
       case ManualV2Kind.keep:
@@ -100,6 +144,7 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
     }
   }
   for (final e in selection.erasedSystems) {
+    if (merged.contains(e.number)) continue;
     lines.add(
       SummaryLine(
         SummaryTone.erase,
