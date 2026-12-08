@@ -93,8 +93,13 @@ class InstallRunController extends ChangeNotifier {
   /// Grows by one with every [pushLog]; views follow the log tail with it.
   int get logRevision => _logRevision;
 
+  /// Whether [dispose] ran; a disposed run never starts or reports again.
+  bool get isDisposed => _disposed;
+
+  /// Idempotent: the view and the state's teardown may both dispose a run.
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     _copyExpiry?.cancel();
     super.dispose();
@@ -328,6 +333,9 @@ class InstallRunController extends ChangeNotifier {
       }
       success = true;
     } on HelperException catch (error) {
+      // The code first, on a line of its own: the translated text after it
+      // can contain words the log redactor masks (with the rest of the line).
+      pushLog('[HELPER] code=${error.code}');
       if (error.code == 'DEVICE_CHANGED') {
         // Admission refused the install because the disks differ from the
         // scan the user confirmed; offer a rescan instead of a dead end.

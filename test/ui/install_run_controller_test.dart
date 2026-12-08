@@ -10,7 +10,9 @@ import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/models/replace_installation_plan.dart';
 import 'package:ro_installer/models/shrink_installation_plan.dart';
+import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/copy_progress.dart';
+import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -478,4 +480,59 @@ void main() {
     c.dispose();
     state.dispose();
   });
+
+  // Final review I4: in English the helper_error text contains
+  // "authorization", and the redactor masks the rest of that line with the
+  // code. The code is therefore logged first, on its own line.
+  test('every helper error code survives the log redactor on its own line', () {
+    for (final code in {
+      ...helperErrorCodes,
+      'AUTH_CANCELLED',
+      'AUTH_DENIED',
+      'HELPER_FAILED',
+      'MISSING_CONFIRMATION',
+      'PKEXEC_UNAVAILABLE',
+      'PROTOCOL_ERROR',
+      'TIMEOUT',
+      'TRANSPORT_ERROR',
+      'OUTPUT_LIMIT',
+    }) {
+      expect(
+        SecretRedactor.redactText('[HELPER] code=$code'),
+        '[HELPER] code=$code',
+      );
+    }
+  });
+
+  for (final language in ['en', 'tr']) {
+    testWidgets('$language: the helper error code is in the technical log', (
+      tester,
+    ) async {
+      final state = confirmed('full', confirm: false)
+        ..selectedLanguage = language;
+      final c = controller(state);
+      unawaited(c.start());
+      await finish(tester, c);
+      expect(starts[0], 0);
+      final code = c.technicalLogs.indexOf(
+        '[HELPER] code=MISSING_CONFIRMATION',
+      );
+      expect(code, isNot(-1));
+      // The translated line still follows it (masked or not).
+      expect(
+        c.technicalLogs[code + 1],
+        SecretRedactor.redactText(
+          '${state.t('helper_error')} (MISSING_CONFIRMATION)',
+        ),
+      );
+      if (language == 'en') {
+        expect(
+          c.technicalLogs[code + 1],
+          isNot(contains('MISSING_CONFIRMATION')),
+        );
+      }
+      c.dispose();
+      state.dispose();
+    });
+  }
 }

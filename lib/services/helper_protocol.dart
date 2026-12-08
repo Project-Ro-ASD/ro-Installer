@@ -90,7 +90,9 @@ final class FailureDetail {
         stage != null && (stage is! int || stage < 1 || stage > 9) ||
         lines is! List ||
         lines.length > 20 ||
-        lines.any((line) => line is! String || line.length > 200)) {
+        // 200 characters as the helper counts them: Unicode code points,
+        // not UTF-16 units (an emoji is one character, two units).
+        lines.any((line) => line is! String || line.runes.length > 200)) {
       throw const FormatException('Invalid failure-detail');
     }
     return FailureDetail(
