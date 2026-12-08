@@ -1,0 +1,703 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:ro_installer/models/approved_manual_v2_plan.dart';
+import 'package:ro_installer/models/installer_handoff.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_mount_layout.dart';
+import 'package:ro_installer/models/manual_v2_target.dart';
+import 'package:ro_installer/services/command_runner.dart';
+import 'package:ro_installer/services/install_service.dart';
+import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
+import 'package:ro_installer/services/install_stages/file_copy_stage.dart';
+import 'package:ro_installer/services/install_stages/manual_v2_identities.dart';
+import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
+import 'package:ro_installer/services/install_stages/selinux_relabel.dart';
+import 'package:ro_installer/services/install_stages/stage_context.dart';
+import 'package:ro_installer/services/install_stages/target_finalization_stage.dart';
+import 'package:ro_installer/services/mount_session.dart';
+import 'package:test/test.dart';
+
+/// Approvals exactly as the helper builds them (test/scripts/manual_v2_executor_oracle.py).
+late final Map<String, dynamic> oracle;
+ApprovedManualV2Plan approvalOf(String name) => ApprovedManualV2Plan.fromJson(
+  jsonDecode(jsonEncode(oracle[name])) as Map<String, dynamic>,
+);
+
+/// A kept ESP is mounted the protected way; this session says it still is.
+class ProtectedSession extends SimulatedMountSession {
+  ProtectedSession(super.runner);
+  @override
+  Future<bool> verifyProtectedEsp() async => true;
+}
+
+/// The target as a healthy v2 install leaves it: every row `/dev/vda<n>` with
+/// UUID uuid(n); each override breaks one aspect.
+class Target extends CommandRunner {
+  Target(this.approved) : layout = ManualV2MountLayout.fromPlan(approved.plan);
+  final ApprovedManualV2Plan approved;
+  final ManualV2MountLayout layout;
+  final calls = <(String, List<String>)>[];
+  final writes = <String, String>{};
+  final files = <String, String>{};
+
+  /// node -> blkid -p export text.
+  final probe = <String, String>{};
+
+  /// `UUID=x` / `PARTUUID=x` -> devices blkid finds.
+  final devices = <String, List<String>>{};
+
+  /// mount target -> findmnt FSTYPE,UUID,FSROOT,SOURCE line.
+  final mounts = <String, String>{};
+
+  /// node -> wipefs TYPE lines.
+  final signatures = <String, String>{};
+  final failing = <String>{};
+  String rootMount = 'btrfs /root';
+  String? rootUuid;
+
+  String node(int n) => '/dev/vda$n';
+  ManualPlanV2Partition row(int n) =>
+      approved.plan.partitions.firstWhere((p) => p.number == n);
+  String guidOf(int n) =>
+      row(n).partitionGuid ??
+      ((approved.approval['allocationGuids'] as Map)['partitions'] as Map)['$n']
+          as String;
+
+  CommandResult answer(
+    String command,
+    List<String> args,
+    String stdout, [
+    int code = 0,
+  ]) => CommandResult(
+    command: command,
+    args: args,
+    exitCode: code,
+    stdout: stdout,
+    stderr: '',
+    started: true,
+  );
+
+  @override
+  Future<CommandResult> run(
+    String command,
+    List<String> args, {
+    bool isMock = false,
+    CommandLogCallback? onLog,
+    Duration? timeout,
+    String? stdinText,
+  }) async {
+    calls.add((command, args));
+    final line = '$command ${args.join(' ')}';
+    if (failing.any(line.startsWith)) return answer(command, args, '', 1);
+    if (stdinText != null) {
+      writes[args.last] = stdinText;
+      return answer(command, args, '');
+    }
+    final rows = [
+      for (final p in approved.plan.partitions)
+        if (p.mountPoint != null) p.number,
+    ];
+    if (command == 'blkid' && args.first == '-c') {
+      final token = args.last;
+      if (devices.containsKey(token)) {
+        return answer(command, args, devices[token]!.join('\n'));
+      }
+      for (final n in rows) {
+        if (token == 'PARTUUID=${guidOf(n)}' || token == 'UUID=${uuid(n)}') {
+          return answer(command, args, '${node(n)}\n');
+        }
+      }
+      return answer(command, args, '', 2);
+    }
+    if (command == 'blkid' && args.first == '-p') {
+      final n = int.parse(args.last.substring('/dev/vda'.length));
+      return answer(
+        command,
+        args,
+        probe[args.last] ??
+            'DEVNAME=${args.last}\nUUID=${uuid(n)}\nTYPE=${row(n).fileSystem}\n'
+                'PART_ENTRY_SCHEME=gpt\nPART_ENTRY_UUID=${guidOf(n)}\n',
+      );
+    }
+    if (command == 'wipefs') {
+      final n = int.parse(args.last.substring('/dev/vda'.length));
+      return answer(
+        command,
+        args,
+        signatures[args.last] ?? '${row(n).fileSystem}\n',
+      );
+    }
+    if (command == 'cat') {
+      final path = args.single;
+      return answer(command, args, files[path] ?? writes[path] ?? '');
+    }
+    if (command == 'findmnt') {
+      if (args.join(' ') == '--json --list --output TARGET,FSTYPE') {
+        return answer(
+          command,
+          args,
+          '{"filesystems":[{"target":"/","fstype":"overlay"}]}',
+        );
+      }
+      if (args.length == 5 && args[2] == 'FSTYPE,UUID,FSROOT,SOURCE') {
+        final target = args.last;
+        if (mounts.containsKey(target)) {
+          return answer(command, args, mounts[target]!);
+        }
+        final m = layout.mounts.firstWhere((m) => m.target == target);
+        final root = m.subvolume == null ? '/' : '/${m.subvolume}';
+        return answer(
+          command,
+          args,
+          '${m.type} ${uuid(m.number)} $root '
+          '${m.subvolume == null ? node(m.number) : '${node(m.number)}[$root]'}\n',
+        );
+      }
+      if (args.join(' ') == '-rn -o FSTYPE,FSROOT --mountpoint /mnt') {
+        return answer(command, args, rootMount);
+      }
+      if (args.join(' ') == bootMountQuery.join(' ')) {
+        return answer(command, args, '${node(bootNumber)} ext4 /');
+      }
+      if (args.join(' ') == '-rn -o SOURCE /mnt/boot/efi') {
+        return answer(command, args, node(espNumber));
+      }
+      if (args.join(' ') == '-rn -o UUID /mnt') {
+        return answer(command, args, rootUuid ?? uuid(rootNumber));
+      }
+      if (args.join(' ') == '-rn -o UUID --mountpoint /mnt/boot') {
+        return answer(command, args, uuid(bootNumber));
+      }
+    }
+    if (command == 'chroot' && args.contains('list')) {
+      return answer(command, args, 'boot_success=1\n');
+    }
+    if (command == 'chroot' && args.contains('-qa')) {
+      return answer(command, args, 'bash\n');
+    }
+    if (command == 'stat') return answer(command, args, '755\n');
+    return answer(command, args, '');
+  }
+
+  int numberAt(String point) =>
+      approved.plan.partitions.firstWhere((p) => p.mountPoint == point).number;
+  int get rootNumber => numberAt('/');
+  int get bootNumber => numberAt('/boot');
+  int get espNumber => numberAt('/boot/efi');
+}
+
+StageContext contextFor(
+  Target target, {
+  bool bind = true,
+  bool supported = true,
+}) {
+  final approved = target.approved;
+  final ctx = StageContext(
+    state: {
+      'selectedDisk': approved.device.path,
+      'partitionMethod': 'manual',
+      'fileSystem': 'btrfs',
+      'selectedLanguage': 'tr',
+      '_approvedManualV2Plan': approved.json,
+    },
+    log: (_) {},
+    onProgress: (_, _) {},
+    commandRunner: target,
+    runCmd:
+        (
+          cmd,
+          args,
+          log, {
+          bool isMock = false,
+          List<int> allowedExitCodes = const [0],
+        }) async {
+          final result = await target.run(cmd, args);
+          return result.started && allowedExitCodes.contains(result.exitCode);
+        },
+    mountSession: ProtectedSession(target),
+    approvedManualV2Plan: approved,
+    manualV2Supported: supported,
+  );
+  if (bind) {
+    ctx.manualV2Mounts = ManualV2BoundMounts.bind(
+      target.layout,
+      approved.device.path,
+      approved.steps.length,
+      {
+        'step': approved.steps.length,
+        'mounts': [
+          for (final n in target.layout.numbers.toList()..sort())
+            {'number': n, 'node': '/dev/vda$n', 'majorMinor': '252:$n'},
+        ],
+      },
+    );
+  }
+  return ctx;
+}
+
+Map<int, ManualV2Identity> expectedIds(Target t) => {
+  for (final row in t.approved.plan.partitions)
+    if (row.mountPoint != null)
+      row.number: ManualV2Identity(
+        '/dev/vda${row.number}',
+        uuid(row.number),
+        t.guidOf(row.number),
+      ),
+};
+
+/// Stage 6 then 7 on a healthy target; returns the context for stage 8.
+Future<StageContext> finished(Target t) async {
+  final ctx = contextFor(t);
+  final finalization = await const TargetFinalizationStage().execute(ctx);
+  expect(finalization.success, true, reason: finalization.message);
+  t.files['/mnt/etc/default/grub'] = 'GRUB_DISABLE_OS_PROBER=true\n';
+  t.files['/mnt/boot/grub2/grub.cfg'] = 'blscfg\n';
+  final boot = await const BootloaderStage().execute(ctx);
+  expect(boot.success, true, reason: boot.message);
+  for (final path in [installerSeedPath, installMetadataPath]) {
+    t.files['/mnt$path'] = t.writes['/mnt$path']!;
+  }
+  return ctx;
+}
+
+String uuid(int n) =>
+    '${n.toString().padLeft(8, '0')}-1111-2222-3333-444444444444';
+
+void main() {
+  setUpAll(() async {
+    final result = await Process.run('python3', [
+      'test/scripts/manual_v2_executor_oracle.py',
+    ]);
+    expect(result.exitCode, 0, reason: result.stderr.toString());
+    oracle = jsonDecode(result.stdout as String) as Map<String, dynamic>;
+  });
+
+  group('identities after mkfs', () {
+    test(
+      'mounted rows by their proven node, swap by its unique PARTUUID',
+      () async {
+        final t = Target(approvalOf('mixed'));
+        final ids = await readManualV2Identities(contextFor(t));
+        expect(ids, expectedIds(t));
+        // The swap row's node came from its PARTUUID on the target disk.
+        expect(
+          t.calls,
+          contains(
+            isA<(String, List<String>)>().having(
+              (c) => c.$2.join(' '),
+              'args',
+              '-c /dev/null -o device -t PARTUUID=${t.guidOf(8)}',
+            ),
+          ),
+        );
+      },
+    );
+
+    test('a cloned kept file system is named by its unique PARTUUID', () async {
+      final t = Target(approvalOf('kept'));
+      t.devices['UUID=${uuid(2)}'] = ['/dev/vda2', '/dev/sdb1'];
+      final ids = await readManualV2Identities(contextFor(t));
+      expect(ids![2]!.byPartition, true);
+      expect(ids[2]!.spec, 'PARTUUID=${t.guidOf(2)}');
+      expect(ids[6]!.byPartition, false);
+    });
+
+    final refusals = <String, void Function(Target)>{
+      'duplicate Btrfs UUID': (t) =>
+          t.devices['UUID=${uuid(6)}'] = ['/dev/vda6', '/dev/sdb2'],
+      'duplicate /boot UUID': (t) =>
+          t.devices['UUID=${uuid(5)}'] = ['/dev/vda5', '/dev/sdb2'],
+      'duplicate UUID and PARTUUID': (t) {
+        t.devices['UUID=${uuid(2)}'] = ['/dev/vda2', '/dev/sdb1'];
+        t.devices['PARTUUID=${t.guidOf(2)}'] = ['/dev/vda2', '/dev/sdb1'];
+      },
+      'UUID not on the node': (t) =>
+          t.devices['UUID=${uuid(2)}'] = ['/dev/sdb1'],
+      'wrong file-system type': (t) => t.probe['/dev/vda2'] =
+          'UUID=${uuid(2)}\nTYPE=xfs\nPART_ENTRY_UUID=${t.guidOf(2)}\n',
+      'wrong partition GUID': (t) => t.probe['/dev/vda2'] =
+          'UUID=${uuid(2)}\nTYPE=ext4\nPART_ENTRY_UUID=${t.guidOf(3)}\n',
+      'no UUID': (t) =>
+          t.probe['/dev/vda2'] = 'TYPE=ext4\nPART_ENTRY_UUID=${t.guidOf(2)}\n',
+      'repeated key': (t) => t.probe['/dev/vda2'] =
+          'UUID=${uuid(2)}\nUUID=${uuid(9)}\nTYPE=ext4\nPART_ENTRY_UUID=${t.guidOf(2)}\n',
+      'swap on another disk': (t) {
+        t.devices['PARTUUID=${t.guidOf(7)}'] = ['/dev/sdb7'];
+        t.devices['UUID=${uuid(7)}'] = ['/dev/sdb7'];
+      },
+      'swap PARTUUID twice': (t) =>
+          t.devices['PARTUUID=${t.guidOf(7)}'] = ['/dev/vda7', '/dev/sdb7'],
+      'blkid fails': (t) => t.failing.add('blkid -p'),
+    };
+    for (final entry in refusals.entries) {
+      test('refused: ${entry.key}', () async {
+        final t = Target(approvalOf('kept'));
+        entry.value(t);
+        expect(await readManualV2Identities(contextFor(t)), isNull);
+      });
+    }
+  });
+
+  group('stage 5', () {
+    test('the copy never enters kept data mounts', () async {
+      for (final (name, excluded) in [
+        ('kept', ['/srv', '/win']),
+        ('mixed', <String>[]),
+      ]) {
+        final t = Target(approvalOf(name));
+        final result = await const FileCopyStage().execute(contextFor(t));
+        expect(result.success, true, reason: result.message);
+        final main = t.calls.firstWhere(
+          (c) => c.$1 == 'rsync' && c.$2.last == '/mnt/',
+        );
+        final mine = [
+          for (final path in excluded) ...[
+            '--exclude=$path/*',
+            '--exclude=$path',
+          ],
+        ];
+        final index = main.$2.indexOf('/');
+        expect(main.$2.sublist(index - mine.length, index), mine, reason: name);
+        expect(
+          main.$2.where((a) => a.startsWith('--exclude=/srv')).length,
+          mine.isEmpty ? 0 : 2,
+        );
+      }
+    });
+  });
+
+  group('stage 6', () {
+    test(
+      'fstab and metadata come from the plan and the read identities',
+      () async {
+        final t = Target(approvalOf('mixed'));
+        final ctx = contextFor(t);
+        final result = await const TargetFinalizationStage().execute(ctx);
+        expect(result.success, true, reason: result.message);
+        final target = ctx.manualV2Target!;
+        expect(ctx.manualV2Identities, expectedIds(t));
+        expect(t.writes['/mnt/etc/fstab'], target.fstab(expectedIds(t)));
+        expect(
+          t.writes['/mnt$installMetadataPath'],
+          '${jsonEncode(target.metadata())}\n',
+        );
+        expect(
+          t.calls.any((c) => c.$1 == 'mount' && c.$2.contains('tmpfs')),
+          true,
+        );
+      },
+    );
+
+    test('a plan with its own /tmp gets no scratch tmpfs', () async {
+      final t = Target(approvalOf('separate'));
+      final result = await const TargetFinalizationStage().execute(
+        contextFor(t),
+      );
+      expect(result.success, true, reason: result.message);
+      expect(t.calls.any((c) => c.$2.contains('tmpfs')), false);
+    });
+
+    test('unreadable identities stop before fstab is written', () async {
+      final t = Target(approvalOf('mixed'));
+      t.devices['UUID=${uuid(6)}'] = ['/dev/vda6', '/dev/sdb2'];
+      final result = await const TargetFinalizationStage().execute(
+        contextFor(t),
+      );
+      expect(result.success, false);
+      expect(t.writes.containsKey('/mnt/etc/fstab'), false);
+    });
+
+    for (final (name, bind, supported) in [
+      ('without mounts', false, true),
+      ('while unsupported', true, false),
+    ]) {
+      test('a v2 layout $name is refused before any command', () async {
+        final t = Target(approvalOf('mixed'));
+        final result = await const TargetFinalizationStage().execute(
+          contextFor(t, bind: bind, supported: supported),
+        );
+        expect(result.success, false);
+        expect(t.calls, isEmpty);
+      });
+    }
+  });
+
+  group('stage 7', () {
+    test(
+      'cmdline from the root identity; firmware entry on the plan ESP',
+      () async {
+        final t = Target(approvalOf('mixed'));
+        await finished(t);
+        expect(
+          t.calls.map((c) => '${c.$1} ${c.$2.join(' ')}'),
+          containsAll([
+            'sh -c echo "root=UUID=${uuid(6)} ro rootflags=subvol=root '
+                'systemd.gpt_auto=0 rhgb quiet" > /mnt/etc/kernel/cmdline',
+            r'efibootmgr -c -d /dev/vda -p 1 -L Ro-ASD -l \EFI\fedora\shimx64.efi',
+          ]),
+        );
+      },
+    );
+
+    test('a root whose UUID changed since stage 6 is refused', () async {
+      final t = Target(approvalOf('mixed'));
+      final ctx = contextFor(t);
+      expect(
+        (await const TargetFinalizationStage().execute(ctx)).success,
+        true,
+      );
+      t.rootUuid = uuid(9);
+      expect((await const BootloaderStage().execute(ctx)).success, false);
+      expect(t.calls.any((c) => c.$1 == 'efibootmgr'), false);
+    });
+
+    test('a root not mounted as the root subvolume is refused', () async {
+      final t = Target(approvalOf('mixed'));
+      final ctx = contextFor(t);
+      expect(
+        (await const TargetFinalizationStage().execute(ctx)).success,
+        true,
+      );
+      t.rootMount = 'btrfs /';
+      expect((await const BootloaderStage().execute(ctx)).success, false);
+    });
+
+    test('without stage 6 identities nothing is written', () async {
+      final t = Target(approvalOf('mixed'));
+      expect(
+        (await const BootloaderStage().execute(contextFor(t))).success,
+        false,
+      );
+      expect(t.calls.any((c) => c.$1 == 'sh'), false);
+    });
+  });
+
+  group('stage 8', () {
+    for (final name in ['mixed', 'kept', 'separate']) {
+      test('a healthy $name target validates', () async {
+        final t = Target(approvalOf(name));
+        final ctx = await finished(t);
+        final result = await const PostInstallValidationStage().execute(ctx);
+        expect(result.success, true, reason: result.message);
+        final target = ctx.manualV2Target!;
+        final bls = t.calls.singleWhere(
+          (c) => c.$1 == 'chroot' && c.$2.contains('bls-validation'),
+        );
+        expect(bls.$2, [
+          '/mnt',
+          'sh',
+          '-c',
+          postInstallBlsValidationScriptV2,
+          'bls-validation',
+          'root=UUID=${uuid(target.root.number)}',
+          'rootflags=subvol=root',
+          'systemd.gpt_auto=0',
+        ]);
+        // Every file system this install made has exactly its own signature.
+        expect(
+          [
+            for (final c in t.calls)
+              if (c.$1 == 'wipefs') c.$2.last,
+          ],
+          [
+            for (final r in target.rows)
+              if (r.formatted) '/dev/vda${r.number}',
+          ],
+        );
+        expect(
+          t.calls.any(
+            (c) => c.$2.contains(postInstallStandardStorageValidationScript),
+          ),
+          false,
+        );
+      });
+    }
+
+    final failures = <String, void Function(Target, StageContext)>{
+      'fstab edited': (t, _) => t.files['/mnt/etc/fstab'] =
+          '${t.writes['/mnt/etc/fstab']}UUID=X /x ext4 defaults 0 0\n',
+      'identity changed since stage 6': (t, _) => t.probe['/dev/vda7'] =
+          'UUID=${uuid(77)}\nTYPE=xfs\nPART_ENTRY_UUID=${t.guidOf(7)}\n',
+      'wrong subvolume': (t, _) => t.mounts['/mnt/var/log'] =
+          'btrfs ${uuid(6)} /var_cache /dev/vda6[/var_cache]',
+      'wrong file system': (t, _) =>
+          t.mounts['/mnt/home'] = 'ext4 ${uuid(7)} / /dev/vda7',
+      'bind-mounted subdirectory': (t, _) =>
+          t.mounts['/mnt/home'] = 'xfs ${uuid(7)} /sub /dev/vda7',
+      'swap read from another node than in stage 6': (t, _) {
+        t.devices['PARTUUID=${t.guidOf(8)}'] = ['/dev/vda88'];
+        t.devices['UUID=${uuid(8)}'] = ['/dev/vda88'];
+        t.probe['/dev/vda88'] =
+            'UUID=${uuid(8)}\nTYPE=swap\nPART_ENTRY_UUID=${t.guidOf(8)}\n';
+      },
+      'wrong source': (t, _) =>
+          t.mounts['/mnt/home'] = 'xfs ${uuid(7)} / /dev/vda9',
+      'wrong UUID': (t, _) =>
+          t.mounts['/mnt/boot'] = 'ext4 ${uuid(9)} / /dev/vda5',
+      'two mounts on one point': (t, _) => t.mounts['/mnt/boot'] =
+          'ext4 ${uuid(5)} / /dev/vda5\next4 ${uuid(5)} / /dev/vda5',
+      'old signature left': (t, _) =>
+          t.signatures['/dev/vda6'] = 'btrfs\nntfs\n',
+      'metadata v1': (t, _) => t.files['/mnt$installMetadataPath'] = jsonEncode(
+        installMetadata(mode: 'manual'),
+      ),
+    };
+    for (final entry in failures.entries) {
+      test('refused: ${entry.key}', () async {
+        final t = Target(approvalOf('mixed'));
+        final ctx = await finished(t);
+        entry.value(t, ctx);
+        expect(
+          (await const PostInstallValidationStage().execute(ctx)).success,
+          false,
+        );
+      });
+    }
+  });
+
+  group('SELinux relabel', () {
+    test('every mounted Linux file system of the plan is relabelled; FAT and '
+        'NTFS are excluded', () async {
+      final t = Target(approvalOf('kept'));
+      final ctx = contextFor(t);
+      t.files['/mnt/etc/selinux/config'] = 'SELINUXTYPE=targeted\n';
+      final table = [
+        for (final m in t.layout.mounts)
+          '/dev/vda${m.number} ${m.mountPoint} ${m.type} '
+              '${m.type == 'vfat' || m.type == 'ntfs3' ? 'ro' : 'rw,seclabel'} 0 0',
+        'proc /proc proc rw 0 0',
+      ].join('\n');
+      final runner = _Relabel(t, table);
+      final relabel = await relabelTarget(
+        StageContext(
+          state: ctx.state,
+          log: (_) {},
+          onProgress: (_, _) {},
+          commandRunner: runner,
+          runCmd: ctx.runCmd,
+          approvedManualV2Plan: t.approved,
+          manualV2Supported: true,
+        )..manualV2Mounts = ctx.manualV2Mounts,
+      );
+      expect(relabel, SelinuxRelabel.done);
+      final setfiles = runner.setfiles.first;
+      expect(setfiles.sublist(setfiles.length - 7), [
+        '/',
+        '/boot',
+        '/home',
+        '/srv',
+        '/var/cache',
+        '/var/log',
+        '/var/tmp',
+      ]);
+      expect(setfiles.join(' '), contains('-e /win'));
+      expect(setfiles.join(' '), contains('-e /boot/efi'));
+    });
+
+    test('a plan mount without labels falls back to the first boot', () async {
+      final t = Target(approvalOf('kept'));
+      final ctx = contextFor(t);
+      final table = [
+        for (final m in t.layout.mounts)
+          '/dev/vda${m.number} ${m.mountPoint} ${m.type} '
+              '${m.mountPoint == '/srv' ? 'rw' : 'rw,seclabel'} 0 0',
+      ].join('\n');
+      final runner = _Relabel(t, table);
+      final relabel = await relabelTarget(
+        StageContext(
+          state: ctx.state,
+          log: (_) {},
+          onProgress: (_, _) {},
+          commandRunner: runner,
+          runCmd: ctx.runCmd,
+          approvedManualV2Plan: t.approved,
+          manualV2Supported: true,
+        )..manualV2Mounts = ctx.manualV2Mounts,
+      );
+      expect(relabel, SelinuxRelabel.firstBoot);
+      expect(runner.setfiles, isEmpty);
+    });
+  });
+
+  group('install service', () {
+    test(
+      'a layout without a separate /boot is refused before any command',
+      () async {
+        final runner = _Recorder();
+        final service = InstallService(
+          commandRunner: runner,
+          manualV2Supported: true,
+        );
+        final ok = await service.runInstall(
+          {
+            'selectedDisk': '/dev/vda',
+            'partitionMethod': 'manual',
+            'fileSystem': 'btrfs',
+            '_approvedManualV2Plan': jsonDecode(
+              jsonEncode(oracle['growIntoDeleted']),
+            ),
+          },
+          (_, _) {},
+          (_) {},
+          isMock: true,
+        );
+        expect(ok, isFalse);
+        expect(service.lastOutcome?.primaryFailure, 'UNSUPPORTED_MODE');
+        expect(runner.calls, isEmpty);
+      },
+    );
+  });
+}
+
+class _Recorder extends CommandRunner {
+  final calls = <String>[];
+  @override
+  Future<CommandResult> run(
+    String command,
+    List<String> args, {
+    bool isMock = false,
+    CommandLogCallback? onLog,
+    Duration? timeout,
+    String? stdinText,
+  }) async {
+    calls.add(command);
+    return CommandResult(
+      command: command,
+      args: args,
+      exitCode: 0,
+      stdout: '',
+      stderr: '',
+      started: true,
+    );
+  }
+}
+
+class _Relabel extends CommandRunner {
+  _Relabel(this.target, this.table);
+  final Target target;
+  final String table;
+  final setfiles = <List<String>>[];
+  @override
+  Future<CommandResult> run(
+    String command,
+    List<String> args, {
+    bool isMock = false,
+    CommandLogCallback? onLog,
+    Duration? timeout,
+    String? stdinText,
+  }) async {
+    var stdout = '';
+    if (command == 'cat') stdout = 'SELINUXTYPE=targeted\n';
+    if (command == 'chroot' && args.contains('/proc/mounts')) stdout = table;
+    if (command == 'chroot' && args.contains('setfiles')) setfiles.add(args);
+    return CommandResult(
+      command: command,
+      args: args,
+      exitCode: 0,
+      stdout: stdout,
+      stderr: '',
+      started: true,
+    );
+  }
+}

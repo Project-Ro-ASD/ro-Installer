@@ -1,3 +1,4 @@
+import 'approved_full_disk_plan.dart' show samePlanValue;
 import 'standard_storage_layout.dart';
 
 const installerSeedPath = '/var/lib/ro-asd/firstboot/installer-seed-v1.json';
@@ -17,10 +18,13 @@ Map<String, dynamic> installMetadata({String mode = 'full'}) => {
 };
 
 /// Exact allowlists keep provenance and the firstboot hint free of identity/secrets.
+/// [expectedMetadata]: a manual v2 install's metadata (`ManualV2Target.metadata`,
+/// layout_schema_version 2), which must then match exactly.
 bool isValidInstallerHandoff(
   Object? seed,
   Object? metadata, {
   String expectedMode = 'full',
+  Map<String, dynamic>? expectedMetadata,
 }) {
   if (!const [
     'full',
@@ -38,6 +42,11 @@ bool isValidInstallerHandoff(
       language is! String ||
       language.trim().isEmpty) {
     return false;
+  }
+  if (expectedMetadata != null) {
+    return expectedMode == 'manual' &&
+        expectedMetadata['layout_schema_version'] == 2 &&
+        samePlanValue(metadata, expectedMetadata);
   }
   final expected = installMetadata(mode: expectedMode);
   if (metadata.length != expected.length ||

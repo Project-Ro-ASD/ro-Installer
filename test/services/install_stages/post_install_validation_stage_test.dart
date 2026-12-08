@@ -1639,4 +1639,97 @@ void main() {
       );
     });
   });
+
+  group('manual v2 BLS options', () {
+    late TechnicalTarget target;
+    setUp(() {
+      target = TechnicalTarget();
+      target.kernel('6.17.1-300.fc43.x86_64');
+    });
+    tearDown(() => target.dispose());
+    const btrfs = [
+      'root=UUID=$rootUuid',
+      'rootflags=subvol=root',
+      'systemd.gpt_auto=0',
+    ];
+    void options(String value) {
+      for (final path in [
+        'etc/kernel/cmdline',
+        'boot/loader/entries/arbitrary-6.17.1-300.fc43.x86_64.conf',
+      ]) {
+        target.replace(
+          path,
+          'root=UUID=$rootUuid ro rootflags=subvol=root rhgb quiet',
+          value,
+        );
+      }
+    }
+
+    Future<int> run(List<String> args) async => (await target.run(
+      postInstallBlsValidationScriptV2,
+      args: args,
+    )).exitCode;
+
+    test('v2 shares v1 except the option check', () {
+      expect(
+        postInstallBlsValidationScriptV2,
+        isNot(postInstallBlsValidationScript),
+      );
+      expect(
+        postInstallBlsValidationScriptV2.split('resolve_boot_path() {').last,
+        postInstallBlsValidationScript.split('resolve_boot_path() {').last,
+      );
+      expect(
+        postInstallBlsValidationScriptV2.split('root_arg="\$1"').first,
+        postInstallBlsValidationScript.split('root_uuid="\$1"').first,
+      );
+    });
+    test('Btrfs root with gpt-auto off passes', () async {
+      options(
+        'root=UUID=$rootUuid ro rootflags=subvol=root systemd.gpt_auto=0 rhgb quiet',
+      );
+      expect(await run(btrfs), 0);
+    });
+    test('PARTUUID root passes when that is the expected token', () async {
+      options(
+        'root=PARTUUID=abc ro rootflags=subvol=root systemd.gpt_auto=0 rhgb quiet',
+      );
+      expect(await run(['root=PARTUUID=abc', ...btrfs.skip(1)]), 0);
+      expect(await run(btrfs), isNot(0));
+    });
+    for (final bad in {
+      'missing gpt-auto':
+          'root=UUID=$rootUuid ro rootflags=subvol=root rhgb quiet',
+      'gpt-auto twice':
+          'root=UUID=$rootUuid ro rootflags=subvol=root systemd.gpt_auto=0 systemd.gpt_auto=0 quiet',
+      'resume':
+          'root=UUID=$rootUuid ro rootflags=subvol=root systemd.gpt_auto=0 resume=UUID=x quiet',
+      'second root':
+          'root=UUID=$rootUuid root=UUID=x ro rootflags=subvol=root systemd.gpt_auto=0',
+      'other rootflags':
+          'root=UUID=$rootUuid ro rootflags=subvol=home systemd.gpt_auto=0',
+      'no rootflags': 'root=UUID=$rootUuid ro systemd.gpt_auto=0 rhgb quiet',
+    }.entries) {
+      test('Btrfs root rejects ${bad.key}', () async {
+        options(bad.value);
+        expect(await run(btrfs), isNot(0));
+      });
+    }
+    test(
+      'without expected flags (non-Btrfs root) no rootflags passes',
+      () async {
+        options('root=UUID=$rootUuid ro systemd.gpt_auto=0 rhgb quiet');
+        expect(await run(['root=UUID=$rootUuid', '', 'systemd.gpt_auto=0']), 0);
+      },
+    );
+    test('without expected flags any rootflags fails', () async {
+      options(
+        'root=UUID=$rootUuid ro rootflags=subvol=root systemd.gpt_auto=0 rhgb quiet',
+      );
+      expect(
+        await run(['root=UUID=$rootUuid', '', 'systemd.gpt_auto=0']),
+        isNot(0),
+      );
+    });
+  });
 }
