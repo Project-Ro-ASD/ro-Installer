@@ -143,7 +143,8 @@ void main() {
     // Leave the run unfinished; the controller's timers are the app's.
     client.done.complete();
     await t.pump(const Duration(seconds: 2));
-    await t.pumpAndSettle();
+    // The finish screen's ambient lights never stop: no pumpAndSettle.
+    await t.pump(const Duration(seconds: 4));
   });
 
   testWidgets('tap and Enter during the morph do nothing extra', (t) async {
@@ -171,7 +172,8 @@ void main() {
     expect(client.installs, 1, reason: 'one install start');
     client.done.complete();
     await t.pump(const Duration(seconds: 2));
-    await t.pumpAndSettle();
+    // The finish screen's ambient lights never stop: no pumpAndSettle.
+    await t.pump(const Duration(seconds: 4));
   });
 
   testWidgets('reduced motion: 150 ms fade, no spinning arc', (t) async {
@@ -213,7 +215,9 @@ void main() {
       final client = _Client()
         ..probeAnswer = Completer()
         ..fail = fail;
-      await _host(t, client);
+      // The finish screen's ambient lights move on purpose; with reduced
+      // motion (the policy the lights obey) nothing may tick once it ended.
+      await _host(t, client, reduced: !fail);
       await _toSummary(t);
       await t.tap(summaryAction);
       await t.pump();

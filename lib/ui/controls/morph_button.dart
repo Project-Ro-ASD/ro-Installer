@@ -12,6 +12,7 @@ class RoMorphButton extends StatefulWidget {
     required this.onPressed,
     this.icon = Icons.arrow_forward_rounded,
     this.busy = false,
+    this.collapsed = false,
     this.danger = false,
     this.autofocus = false,
   });
@@ -20,6 +21,11 @@ class RoMorphButton extends StatefulWidget {
   final VoidCallback? onPressed;
   final IconData? icon;
   final bool busy;
+
+  /// A bare dot (no spinner, no taps): the pill's start for an entrance, e.g.
+  /// the finish screen's restart button. Set to false and it grows into the
+  /// pill, the way [busy] shrinks it.
+  final bool collapsed;
   final bool danger;
   final bool autofocus;
 
@@ -47,9 +53,10 @@ class _RoMorphButtonState extends State<RoMorphButton> {
     const height = RoMorphButton.height;
     final reduced = MotionScope.reducedOf(context);
     final duration = reduced ? RoMotion.reduced : RoMotion.morph;
-    final enabled = onPressed != null && !busy;
+    final collapsed = widget.collapsed;
+    final enabled = onPressed != null && !busy && !collapsed;
     final colour = widget.danger ? RoColors.danger : RoColors.accent;
-    final radius = BorderRadius.circular(busy ? height / 2 : 12);
+    final radius = BorderRadius.circular(busy || collapsed ? height / 2 : 12);
     final label = Text(
       widget.label,
       maxLines: 1,
@@ -72,6 +79,10 @@ class _RoMorphButtonState extends State<RoMorphButton> {
           ],
         ],
       ),
+    );
+    final dot = const SizedBox.square(
+      key: ValueKey('morph-dot'),
+      dimension: height,
     );
     final spinner = SizedBox.square(
       key: const ValueKey('morph-spinner'),
@@ -99,7 +110,7 @@ class _RoMorphButtonState extends State<RoMorphButton> {
       onTap: enabled ? onPressed : null,
       child: AnimatedOpacity(
         duration: duration,
-        opacity: onPressed == null && !busy ? .35 : 1,
+        opacity: onPressed == null && !busy && !collapsed ? .35 : 1,
         child: AnimatedContainer(
           duration: duration,
           curve: RoMotion.morphCurve,
@@ -115,7 +126,13 @@ class _RoMorphButtonState extends State<RoMorphButton> {
               child: AnimatedSize(
                 duration: duration,
                 curve: RoMotion.morphCurve,
-                child: ExcludeSemantics(child: busy ? spinner : idle),
+                child: ExcludeSemantics(
+                  child: busy
+                      ? spinner
+                      : collapsed
+                      ? dot
+                      : idle,
+                ),
               ),
             ),
           ),

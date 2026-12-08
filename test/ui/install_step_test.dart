@@ -81,6 +81,7 @@ Widget _app(
   required double chrome,
   Key? key,
   bool disableAnimations = false,
+  SessionExporter exporter = _noExport,
 }) => ChangeNotifierProvider.value(
   value: state,
   child: StageWithinScope(
@@ -103,7 +104,7 @@ Widget _app(
                 child: InstallStep(
                   key: key,
                   helperClient: helper,
-                  exportSession: _noExport,
+                  exportSession: exporter,
                 ),
               ),
             ],
@@ -122,6 +123,7 @@ Future<_Pumped> _pump(
   bool disableAnimations = false,
   bool settle = true,
   bool wait = true,
+  SessionExporter exporter = _noExport,
 }) async {
   _catalog ??= await t.runAsync(InstallerTranslationCatalog.loadBundled);
   final runner = FakeCommandRunner();
@@ -153,6 +155,7 @@ Future<_Pumped> _pump(
       rtl: language == 'ar',
       chrome: chrome,
       disableAnimations: disableAnimations,
+      exporter: exporter,
     ),
   );
   if (!wait) return _Pumped(state, helper, within);
@@ -165,6 +168,14 @@ Future<_Pumped> _pump(
     await t.pump(const Duration(seconds: 1));
   }
   return _Pumped(state, helper, within);
+}
+
+/// Lets everything that is going to happen happen: the finish screen's
+/// ambient lights never stop, so `pumpAndSettle` would not return.
+Future<void> _finish(WidgetTester t) async {
+  for (var i = 0; i < 35; i++) {
+    await t.pump(const Duration(milliseconds: 100));
+  }
 }
 
 /// A run that reports [stageKey] at [fraction] and then waits for [gate].
@@ -210,7 +221,7 @@ void main() {
       findsNothing,
     );
     gate.complete();
-    await t.pumpAndSettle();
+    await _finish(t);
   });
 
   testWidgets('the last three lines follow the helper', (t) async {
@@ -235,16 +246,115 @@ void main() {
     expect(lines, hasLength(3));
     expect(lines.last, contains(formatGb(3 * 1073741824)));
     gate.complete();
-    await t.pumpAndSettle();
+    await _finish(t);
+  });
+
+  testWidgets('the rail stands at Tamam on success and at Kurulum on failure', (
+    t,
+  ) async {
+    final ok = await _pump(t, (progress, copy, failure) async {
+      progress(.9, 'install_stage_cleanup');
+    });
+    await _finish(t);
+    expect(ok.within.stageOverride, 4);
+    expect(find.byKey(const ValueKey('install-line')), findsNothing);
+    await t.pumpWidget(const SizedBox.shrink());
+
+    final bad = await _pump(
+      t,
+      _fail(
+        FailureDetail(untouched: true, tool: 'sfdisk', stage: 3, lines: ['x']),
+      ),
+    );
+    await _finish(t);
+    expect(bad.within.stageOverride, 3);
+    expect(find.byKey(const ValueKey('install-line')), findsNothing);
+  });
+
+  for (final untouched in [true, false]) {
+    testWidgets('the error screen says what to do next (untouched: $untouched)', (
+      t,
+    ) async {
+      await _pump(
+        t,
+        _fail(
+          FailureDetail(
+            untouched: untouched,
+            tool: 'sfdisk',
+            stage: 3,
+            lines: ['boom'],
+          ),
+        ),
+      );
+      final next = find.byKey(const ValueKey('install-failed-next'));
+      expect(next, findsOneWidget);
+      final text = (t.widget<Text>(next).data)!;
+      final state = Provider.of<InstallerState>(
+        t.element(find.byType(InstallStep)),
+        listen: false,
+      );
+      expect(
+        text,
+        state.t(
+          untouched
+              ? 'install_failed_next_untouched'
+              : 'install_failed_next_touched',
+        ),
+      );
+      expect(find.byKey(const ValueKey('install-export')), findsOneWidget);
+      expect(find.byKey(const ValueKey('install-copy-all')), findsOneWidget);
+    });
+  }
+
+  testWidgets('export logs writes the record again and shows where', (t) async {
+    final calls = <bool>[];
+    Future<InstallLogExportResult> exporter({
+      required DateTime startedAt,
+      required DateTime finishedAt,
+      required bool success,
+      required String finalStatus,
+      required List<String> statusHistory,
+      required List<String> technicalLogs,
+      required Map<String, dynamic> installContext,
+    }) async {
+      calls.add(success);
+      return calls.length < 3
+          ? const InstallLogExportResult(success: false)
+          : const InstallLogExportResult(success: true, logPath: '/tmp/x.log');
+    }
+
+    await _pump(
+      t,
+      _fail(
+        FailureDetail(untouched: false, tool: 'sfdisk', stage: 3, lines: ['a']),
+      ),
+      exporter: exporter,
+    );
+    await _finish(t);
+    expect(calls, [false], reason: 'the automatic export at the end');
+    await t.tap(find.byKey(const ValueKey('install-export')));
+    await t.pump();
+    await t.pump();
+    expect(calls, [false, false]);
+    expect(find.text('Kayıtlar dışa aktarılamadı.'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('install-export')));
+    await t.pump();
+    await t.pump();
+    expect(calls, [false, false, false], reason: "the outcome stays failed");
+    expect(find.textContaining('/tmp/x.log'), findsOneWidget);
   });
 
   testWidgets('success shows the reboot button that reboots', (t) async {
     final p = await _pump(t, (progress, copy, failure) async {
       progress(.9, 'install_stage_cleanup');
     });
-    expect(find.text('Kurulum bitti.'), findsOneWidget);
+    await _finish(t);
+    // The finish screen has taken the ring's place: no "Kurulum bitti." list,
+    // no percent; the rail stands at "Tamam".
+    expect(find.text('Hazırsın.'), findsOneWidget);
     expect(find.text('Yeniden başlat'), findsOneWidget);
-    expect(find.text('%100'), findsOneWidget);
+    expect(find.text('%100'), findsNothing);
+    expect(p.within.stageOverride, 4);
     expect(p.helper.calls, 1);
     await t.tap(find.byKey(const ValueKey('install-action')));
     // The button spins until the machine goes down.
@@ -323,7 +433,7 @@ void main() {
         ),
       );
       await t.tap(find.byKey(const ValueKey('install-copy-all')));
-      await t.pumpAndSettle();
+      await _finish(t);
       expect(copied, isNotNull);
       expect(copied, contains('mkfs.btrfs'));
       expect(copied, contains('Bölümler oluşturuluyor'));
@@ -378,7 +488,7 @@ void main() {
     );
     expect(find.text('Son hata veren program: umount'), findsOneWidget);
     await t.tap(find.byKey(const ValueKey('install-copy-all')));
-    await t.pumpAndSettle();
+    await _finish(t);
     expect(copied, contains(failedAt));
     expect(copied, contains('Son hata veren program: umount'));
   });
@@ -409,7 +519,7 @@ void main() {
     });
     final first = debugInstallRunOf(p.state)!;
     await t.tap(find.byKey(const ValueKey('install-action')));
-    await t.pumpAndSettle();
+    await _finish(t);
     expect(p.state.installationActive, isFalse);
     expect(first.isDisposed, isFalse);
     // The user confirms again and comes back to the install step.
@@ -474,7 +584,7 @@ void main() {
     });
     expect(find.text('Yeniden tara'), findsOneWidget);
     await t.tap(find.byKey(const ValueKey('install-action')));
-    await t.pumpAndSettle();
+    await _finish(t);
     expect(p.state.installationActive, isFalse);
   });
 
@@ -496,7 +606,7 @@ void main() {
     expect(p.helper.calls, 1);
     expect(find.text('%50'), findsOneWidget);
     gate.complete();
-    await t.pumpAndSettle();
+    await _finish(t);
     // A finished (still active) install is shown again as finished.
     await t.pumpWidget(
       _app(
@@ -510,7 +620,7 @@ void main() {
     );
     await t.pump(const Duration(seconds: 3));
     expect(p.helper.calls, 1);
-    expect(find.text('Kurulum bitti.'), findsOneWidget);
+    expect(find.text('Hazırsın.'), findsOneWidget);
   });
 
   testWidgets('remounting inside the start delay does not start twice', (
@@ -537,7 +647,7 @@ void main() {
     await t.pump(const Duration(seconds: 3));
     expect(p.helper.calls, 1);
     gate.complete();
-    await t.pumpAndSettle();
+    await _finish(t);
     expect(p.helper.calls, 1);
   });
 
@@ -551,7 +661,7 @@ void main() {
     expect(t.hasRunningAnimations, isFalse);
     expect(find.byKey(const ValueKey('morph-spinner')), findsNothing);
     gate.complete();
-    await t.pumpAndSettle();
+    await _finish(t);
   });
 
   group('layout at 1280x720', () {
@@ -584,6 +694,33 @@ void main() {
             .isNotEmpty) {
           continue;
         }
+        final text = find.byWidget(element.widget);
+        final label = (element.widget as Text).data ?? '';
+        expect(view.expandToInclude(t.getRect(text)), view, reason: label);
+        expectNaturalSize(t, text, label);
+      }
+    }
+
+    /// The finish screen: nothing scrolls, nothing is shrunk or cut off.
+    void expectDoneFits(WidgetTester t) {
+      expect(t.takeException(), isNull);
+      final done = find.byKey(const ValueKey('install-done'));
+      expect(done, findsOneWidget);
+      final scrollable = t.state<ScrollableState>(
+        find.descendant(of: done, matching: find.byType(Scrollable)),
+      );
+      expect(scrollable.position.maxScrollExtent, 0, reason: 'done scrolls');
+      expect(
+        find.descendant(of: done, matching: find.byType(FittedBox)),
+        findsNothing,
+      );
+      final view = Offset.zero & _view;
+      final action = t.getRect(find.byKey(const ValueKey('install-action')));
+      expect(view.expandToInclude(action), view, reason: 'action');
+      for (final element
+          in find
+              .descendant(of: done, matching: find.byType(Text))
+              .evaluate()) {
         final text = find.byWidget(element.widget);
         final label = (element.widget as Text).data ?? '';
         expect(view.expandToInclude(t.getRect(text)), view, reason: label);
@@ -647,8 +784,8 @@ void main() {
           );
           expectFits(t, tail: false);
           gate.complete();
-          await t.pumpAndSettle();
-          expectFits(t, tail: false);
+          await _finish(t);
+          expectDoneFits(t);
         }, skip: !realFontsInstalled);
       }
     }

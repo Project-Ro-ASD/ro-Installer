@@ -9,10 +9,13 @@ import '../tokens.dart';
 ///
 /// A step screen that shows a later stage inside its own step (the disk
 /// step's Summary is stage 2, "Özet") sets [StageWithin.stageOverride]; a
-/// running install is stage 3 whatever it says.
+/// running install is stage 3 whatever it says, except that the finish
+/// screen's 4 is honoured (the install is over by then).
 int stageFor(InstallerState state, [StageWithin? within]) {
   final override = within?.stageOverride;
-  if (override != null && !state.installationActive) return override;
+  if (override != null && (!state.installationActive || override >= 3)) {
+    return override;
+  }
   switch (state.steps[state.currentStep]) {
     case 'Welcome':
       return 0;

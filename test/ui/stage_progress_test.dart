@@ -44,6 +44,12 @@ void main() {
       ..nextStep()
       ..beginInstallation();
     expect(stageFor(state, within), 3);
+    // The finish screen's "Tamam" is honoured even though the state still
+    // calls the install active; a failure keeps stage 3.
+    within.stageOverride = 4;
+    expect(stageFor(state, within), 4);
+    within.stageOverride = 3;
+    expect(stageFor(state, within), 3);
     state.dispose();
     within.dispose();
   });

@@ -208,7 +208,7 @@ void main() {
         });
         await stream.close();
         await settle(tester, () => exported);
-        expect(find.text(state.t('install_success_title')), findsOneWidget);
+        expect(find.text(state.t('done_title')), findsOneWidget);
         // Only Windows checks its disk after its volume was shrunk.
         expect(
           find.text(state.t('shrink_chkdsk_note')),
@@ -363,9 +363,7 @@ void main() {
       await settle(tester, () => exported);
       expect(jsonDecode(process.sent)['uiLanguage'], state.selectedLanguage);
       expect(
-        find.text(
-          state.t(successful ? 'install_success_title' : 'install_failed_title'),
-        ),
+        find.text(state.t(successful ? 'done_title' : 'install_failed_title')),
         findsOneWidget,
       );
       expect(
@@ -377,6 +375,9 @@ void main() {
       if (mode == 'pending-export') {
         // Reboot waits for the session export.
         final runner = CommandRunner.instance as FakeCommandRunner;
+        // The button grows out of its dot last; wait for the whole finale,
+        // so that only the pending export is what holds the reboot back.
+        await tester.pump(const Duration(seconds: 3));
         await tester.tap(find.byKey(const ValueKey('install-action')));
         await tester.pump();
         expect(
