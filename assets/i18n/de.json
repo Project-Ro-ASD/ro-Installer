@@ -443,7 +443,7 @@
   "m2_panel_err_size": "Die Größe liegt außerhalb des erlaubten Bereichs.",
   "m2_panel_flags": "Flags",
   "m2_panel_format": "Formatieren",
-  "m2_panel_format_forced": "Dieses Dateisystem passt dafür nicht, deshalb wird die Partition formatiert. Ihre Dateien werden gelöscht.",
+  "m2_panel_format_forced": "Dieses Dateisystem passt dafür nicht, deshalb wird die Partition formatiert. Die Dateien darauf werden gelöscht.",
   "m2_panel_format_locked": "Diese Partition enthält Startdateien eines anderen Systems (oder war nicht lesbar). Sie wird nie formatiert oder verschoben.",
   "m2_panel_format_note": "Alles auf {part} wird beim Start der Installation gelöscht.",
   "m2_panel_format_off": "Aus: die Dateien darauf bleiben unverändert.",

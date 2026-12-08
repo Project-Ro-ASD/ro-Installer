@@ -270,7 +270,7 @@ void main() {
         t,
       ) async {
         await loadRealFonts();
-        final probe = v2.V2Probe();
+        final probe = v2.V2Probe(value: v2.linuxDisk());
         await v2.showManual(
           t,
           probe,

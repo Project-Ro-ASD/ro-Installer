@@ -81,6 +81,7 @@ class _HeldListing extends FakeCommandRunner {
 }
 
 class CountingManual extends v2.V2Probe {
+  CountingManual() : super(value: v2.linuxDisk());
   int validations = 0;
   @override
   Future<ManualV2Validation> validateManualPlanV2(
@@ -97,7 +98,7 @@ class CountingManual extends v2.V2Probe {
   }
 }
 
-/// Manual question on the Windows disk, the suggestion applied, the EFI
+/// Manual question on the old-Linux disk, the suggestion applied, the EFI
 /// partition formatted when [formatEsp]; Devam not pressed.
 Future<InstallerState> manualReady(
   WidgetTester t,

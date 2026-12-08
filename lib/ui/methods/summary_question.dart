@@ -143,8 +143,12 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
             style: TextStyle(
               fontSize: 13.5,
               height: 1.35,
+              // A manual plan's deletes, formats and shrinks read red.
               color: line.tone == SummaryTone.info
                   ? RoColors.muted
+                  : line.tone == SummaryTone.erase &&
+                        _view.planRef is ManualV2Selection
+                  ? RoColors.danger
                   : RoColors.text,
             ),
           ),

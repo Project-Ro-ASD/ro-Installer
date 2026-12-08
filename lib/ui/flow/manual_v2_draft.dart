@@ -267,6 +267,7 @@ class ManualV2Draft {
 
   void _load() {
     _parts.clear();
+    _next = 1;
     _wiped = false;
     for (final p in snapshot.partitions) {
       final isEsp = p.typeGuid == ManualInstallationPlan.espTypeGuid;
