@@ -256,16 +256,12 @@ class VerifiedMountSession implements MountSession {
 
   /// All three are null until a layout is bound.
   String? get _espPart =>
-      _manualLayout?.espPath ??
-      _freeLayout?.espPath ??
-      _fullPart(1);
+      _manualLayout?.espPath ?? _freeLayout?.espPath ?? _fullPart(1);
 
   String? get _bootPart =>
       _manualLayout?.bootPath ?? _freeLayout?.bootPath ?? _fullPart(2);
   String? get _rootPart =>
-      _manualLayout?.rootPath ??
-      _freeLayout?.rootPath ??
-      _fullPart(3);
+      _manualLayout?.rootPath ?? _freeLayout?.rootPath ?? _fullPart(3);
 
   /// The final root subvolume, not the temporary top-level (subvolid=5) mount.
   bool get _rootMounted => _owned.values.any(
@@ -274,8 +270,7 @@ class VerifiedMountSession implements MountSession {
   bool get _bootMounted => _owned.values.any(
     (m) => m.target == bootTarget && m.type == 'ext4' && m.root == '/',
   );
-  bool get _espParentMounted =>
-      _rootMounted && _bootMounted;
+  bool get _espParentMounted => _rootMounted && _bootMounted;
 
   @override
   void useFullDiskLayout() {

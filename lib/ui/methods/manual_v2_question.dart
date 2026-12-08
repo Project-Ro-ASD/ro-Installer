@@ -1,0 +1,1003 @@
+import 'package:flutter/material.dart';
+
+import '../../models/gpt_disk_snapshot.dart';
+import '../../services/helper_client.dart';
+import '../../state/installer_state.dart';
+import '../flow/disk_flow_controller.dart';
+import '../flow/manual_v2_draft.dart';
+import '../flow/manual_v2_errors.dart';
+import '../flow/manual_v2_flow.dart';
+import '../flow/manual_v2_lines.dart';
+import '../format.dart';
+import '../rehber/rehber_scaffold.dart';
+import '../ring/ring.dart';
+import '../tokens.dart';
+import 'layout_ring.dart';
+import 'manual_v2_panel.dart';
+
+/// The colour a partition has on the ring and in the list, by its role.
+Color manualV2Color(DraftPart p) {
+  final fs = p.finalFs;
+  return switch (p.mount) {
+    '/' => RoColors.accent,
+    '/home' => const Color(0xFF6EE7B7),
+    '/boot' => RoColors.warn,
+    'swap' => const Color(0xFFFF6FB1),
+    '/boot/efi' => RoColors.accent2,
+    final String _ => const Color(0xFF7AA2FF),
+    null =>
+      fs == 'swap'
+          ? const Color(0xFFFF6FB1)
+          : p.isEsp
+          ? RoColors.accent2
+          : fs == 'ntfs'
+          ? RoColors.windows
+          : fs == null || fs == 'none'
+          ? const Color(0xFF6A6880)
+          : const Color(0xFFC9C7D6),
+  };
+}
+
+/// "Bölümleri sen seç" (v2): the partition list, the requirement box and the
+/// ring. Prototype v3 is the design. The disk is read when the question opens
+/// (the caller starts [ManualV2Flow.scan]); the edit sheet is
+/// [showManualV2Panel].
+class ManualV2QuestionView extends StatefulWidget {
+  const ManualV2QuestionView({
+    super.key,
+    required this.flow,
+    required this.state,
+    required this.answers,
+    required this.onContinue,
+    required this.onBack,
+    required this.busy,
+    required this.error,
+  });
+
+  final DiskFlowController flow;
+  final InstallerState state;
+  final List<RehberAnswer> answers;
+
+  /// Null while Devam is not possible.
+  final VoidCallback? onContinue;
+  final VoidCallback? onBack;
+  final bool busy;
+
+  /// The helper error of the scan or of the admission, if it failed.
+  final HelperException? error;
+
+  @override
+  State<ManualV2QuestionView> createState() => _ManualV2QuestionViewState();
+}
+
+class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
+  Object? _sel;
+  String? _note;
+  bool _homeShown = false;
+
+  ManualV2Flow get _manual => widget.flow.manualV2Flow;
+  InstallerState get _s => widget.state;
+  String _t(String key, [Map<String, String> params = const {}]) =>
+      _s.t(key, params);
+  bool get _enabled =>
+      !widget.flow.isConfirming && !widget.busy && !_manual.validating;
+
+  Object _keyOf(DraftRow r) =>
+      r.isFree ? 'free:${r.gap!.startSector}' : r.part!.id;
+
+  DraftRow? _selected(List<DraftRow> rows) {
+    for (final r in rows) {
+      if (_keyOf(r) == _sel) return r;
+    }
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _maybeAskHome();
+  }
+
+  @override
+  void didUpdateWidget(ManualV2QuestionView old) {
+    super.didUpdateWidget(old);
+    _maybeAskHome();
+  }
+
+  /// The old /home question, once per scan, after the frame that shows the
+  /// list (never from build itself).
+  void _maybeAskHome() {
+    final offer = _manual.homeOffer;
+    if (offer == null || _homeShown) return;
+    _homeShown = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final current = _manual.homeOffer;
+      final draft = _manual.draft;
+      if (current == null || draft == null) {
+        _homeShown = false;
+        return;
+      }
+      final use = await _confirm(
+        title: _t('m2_home_title'),
+        body: _t('m2_home_body', {
+          'part': manualV2PartName(_s.selectedDisk, current.number!),
+          'fs': manualV2FsText(current.existingFs ?? ''),
+          'size': manualV2SizeText(draft.bytesOf(current)),
+        }),
+        yes: _t('m2_home_yes'),
+        no: _t('m2_home_no'),
+        keyPrefix: 'm2-home',
+      );
+      if (!mounted) return;
+      _manual.answerHome(use: use == true);
+      if (use == true) _sel = current.id;
+      _homeShown = false;
+      setState(() => _note = use == true ? _t('m2_home_done') : null);
+    });
+  }
+
+  Future<bool?> _confirm({
+    required String title,
+    required String body,
+    required String yes,
+    required String no,
+    required String keyPrefix,
+    bool danger = false,
+  }) => showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      key: ValueKey('$keyPrefix-dialog'),
+      title: Text(title),
+      content: SingleChildScrollView(child: Text(body)),
+      actions: [
+        TextButton(
+          key: ValueKey('$keyPrefix-no'),
+          autofocus: true,
+          onPressed: () => Navigator.of(context).pop(false),
+          child: Text(no),
+        ),
+        FilledButton(
+          key: ValueKey('$keyPrefix-yes'),
+          style: danger
+              ? FilledButton.styleFrom(backgroundColor: RoColors.danger)
+              : null,
+          onPressed: () => Navigator.of(context).pop(true),
+          child: Text(yes),
+        ),
+      ],
+    ),
+  );
+
+  Future<void> _rescan() async {
+    setState(() => _note = null);
+    await _manual.scan();
+  }
+
+  // ---- actions ----
+
+  Future<void> _openPanel({FreeGap? gap, DraftPart? part}) async {
+    final draft = _manual.draft;
+    if (draft == null || !_enabled) return;
+    final adding = gap != null;
+    final scratch = adding ? draft.scratchNew(gap) : draft.scratchOf(part!);
+    final disk = _s.selectedDisk;
+    final saved = await showManualV2Panel(
+      context,
+      state: _s,
+      draft: draft,
+      scratch: scratch,
+      adding: adding,
+      title: _t(adding ? 'm2_panel_add' : 'm2_panel_edit'),
+      subtitle: adding
+          ? _t('m2_panel_in_free', {
+              'size': manualV2SizeText(gap.sizeBytes(draft.sector)),
+            })
+          : '${part!.isNew ? _t('m2_row_new') : manualV2PartName(disk, part.number!)} · ${manualV2SizeText(draft.bytesOf(part))}',
+    );
+    if (!mounted || saved == null || _manual.draft != draft) return;
+    final made = draft.commit(saved);
+    _manual.edited();
+    setState(() {
+      _note = null;
+      if (made != null) _sel = made.id;
+    });
+  }
+
+  void _delete(DraftPart p) {
+    final draft = _manual.draft;
+    if (draft == null || !_enabled) return;
+    final wasNew = p.isNew;
+    final index = draft.rows.indexWhere((r) => r.part == p);
+    if (!draft.delete(p)) return;
+    _manual.edited();
+    final rows = draft.rows;
+    setState(() {
+      // The space it frees becomes the selection.
+      final freed = rows.where((r) => r.isFree).toList();
+      _sel = freed.isEmpty
+          ? null
+          : _keyOf(
+              freed.firstWhere(
+                (r) => wasNew
+                    ? r.gap!.startSector <= p.startSector &&
+                          r.gap!.endSector >= p.endSector
+                    : r.gap!.deleted.contains(p),
+                orElse: () => rows[index.clamp(0, rows.length - 1)],
+              ),
+            );
+      _note = _t(wasNew ? 'm2_note_removed' : 'm2_note_marked');
+    });
+  }
+
+  void _undo(DraftPart p) {
+    final draft = _manual.draft;
+    if (draft == null || !_enabled) return;
+    draft.undoDelete(p);
+    _manual.edited();
+    setState(() {
+      _sel = p.id;
+      _note = null;
+    });
+  }
+
+  Future<void> _reset() async {
+    if (!_enabled || _manual.draft == null) return;
+    final yes = await _confirm(
+      title: _t('m2_reset_title'),
+      body: _t('m2_reset_body'),
+      yes: _t('m2_reset_yes'),
+      no: _t('m2_cancel'),
+      keyPrefix: 'm2-reset',
+    );
+    if (!mounted || yes != true) return;
+    _manual.resetDraft();
+    setState(() {
+      _sel = null;
+      _note = _t('m2_note_reset');
+    });
+  }
+
+  Future<void> _wipe() async {
+    final draft = _manual.draft;
+    if (!_enabled || draft == null) return;
+    final yes = await _confirm(
+      title: _t('m2_wipe_title'),
+      body: _t('m2_wipe_body', {'disk': _s.selectedDisk}),
+      yes: _t('m2_wipe_yes'),
+      no: _t('m2_cancel'),
+      keyPrefix: 'm2-wipe',
+      danger: true,
+    );
+    if (!mounted || yes != true) return;
+    _manual.wipe();
+    setState(() {
+      _sel = null;
+      _note = _t('m2_note_wiped');
+    });
+  }
+
+  void _fill() {
+    if (!_enabled || _manual.draft == null) return;
+    final result = _manual.fill();
+    setState(() {
+      _sel = null;
+      _note = result == FillResult.filled
+          ? _t(_manual.espTooFull ? 'm2_note_filled_new_esp' : 'm2_note_filled')
+          : _t('m2_note_nospace');
+    });
+  }
+
+  // ---- drawing ----
+
+  String _sizeOf(ManualV2Draft d, DraftPart p) =>
+      manualV2SizeText(d.bytesOf(p));
+
+  String _nameOf(ManualV2Draft d, DraftPart p) =>
+      p.isNew ? _t('m2_row_new') : manualV2PartName(_s.selectedDisk, p.number!);
+
+  /// The state badge of a partition and whether it is a risky one.
+  (String, Color)? _badge(ManualV2Draft d, DraftPart p) {
+    if (p.isNew) return (_t('m2_badge_new'), RoColors.accent2);
+    if (p.format) return (_t('m2_badge_format'), RoColors.danger);
+    if (d.isShrunk(p)) {
+      return (
+        _t('m2_badge_shrink', {
+          'from': manualV2SizeText(
+            (p.endSector - p.startSector + 1) * d.sector,
+          ),
+          'to': manualV2SizeText(d.bytesOf(p)),
+        }),
+        RoColors.danger,
+      );
+    }
+    if (d.isGrown(p)) {
+      return (
+        _t('m2_badge_grow', {
+          'from': manualV2SizeText(
+            (p.endSector - p.startSector + 1) * d.sector,
+          ),
+          'to': manualV2SizeText(d.bytesOf(p)),
+        }),
+        RoColors.warn,
+      );
+    }
+    if (p.mount != null) return (_t('m2_badge_keep'), RoColors.ok);
+    if (p.protected) return (_t('m2_badge_locked'), RoColors.muted);
+    return (_t('m2_badge_asis'), RoColors.muted);
+  }
+
+  Widget _chip(String text, {Color color = RoColors.muted, Key? key}) =>
+      Container(
+        key: key,
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: .14),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            color: color,
+          ),
+        ),
+      );
+
+  Widget _row(ManualV2Draft d, DraftRow row, bool selected) {
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    String ltr(String text) => isolateLtr(text, rtl: rtl);
+    final Color swatch;
+    final List<Widget> top;
+    final List<Widget> bottom;
+    final Key key;
+    final VoidCallback onEdit;
+    if (row.isFree) {
+      final gap = row.gap!;
+      key = ValueKey('m2-free-${gap.startSector}');
+      swatch = const Color(0xFF2B2A37);
+      onEdit = () => _openPanel(gap: gap);
+      top = [
+        Expanded(
+          child: Text(
+            _t('m2_row_free'),
+            style: const TextStyle(
+              fontSize: 14,
+              fontStyle: FontStyle.italic,
+              color: RoColors.muted,
+            ),
+          ),
+        ),
+        Text(
+          manualV2SizeText(gap.sizeBytes(d.sector)),
+          style: const TextStyle(fontSize: 13.5, color: RoColors.muted),
+        ),
+      ];
+      bottom = [
+        for (final p in gap.deleted)
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _t('m2_row_will_delete', {
+                    'part': _nameOf(d, p),
+                    'name': sanitizeDiskText(p.name),
+                    'size': manualV2SizeText(
+                      (p.endSector - p.startSector + 1) * d.sector,
+                    ),
+                  }),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: RoColors.danger,
+                  ),
+                ),
+              ),
+              TextButton(
+                key: ValueKey('m2-undo-${p.id}'),
+                onPressed: _enabled ? () => _undo(p) : null,
+                child: Text(_t('m2_undo')),
+              ),
+            ],
+          ),
+        if (gap.deleted.isEmpty)
+          Text(
+            _t('m2_row_unused'),
+            style: const TextStyle(fontSize: 12.5, color: RoColors.faint),
+          ),
+      ];
+    } else {
+      final p = row.part!;
+      key = ValueKey('m2-row-${p.id}');
+      swatch = manualV2Color(p);
+      onEdit = () => _openPanel(part: p);
+      final label = sanitizeDiskText(p.name);
+      final badge = _badge(d, p);
+      top = [
+        Expanded(
+          child: Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: _nameOf(d, p),
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: RoColors.text,
+                  ),
+                ),
+                if (label.isNotEmpty)
+                  TextSpan(
+                    text: '  “\u2068$label\u2069”',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: RoColors.faint,
+                    ),
+                  ),
+              ],
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (badge != null) _chip(badge.$1, color: badge.$2),
+      ];
+      final fs = p.finalFs;
+      final parts = [
+        p.mount == null ? '—' : (p.mount == 'swap' ? 'swap' : p.mount!),
+        fs == null || fs == 'none' ? '—' : manualV2FsText(fs),
+        if (p.format && !p.isNew && p.existingFs != null)
+          '← ${manualV2FsText(p.existingFs!)}',
+        _sizeOf(d, p),
+        if (p.flags.isNotEmpty && p.formatted) p.flags.join(' '),
+      ];
+      bottom = [
+        Text(
+          ltr(parts.join(' · ')),
+          style: const TextStyle(fontSize: 12.5, color: RoColors.muted),
+        ),
+      ];
+    }
+    return Semantics(
+      container: true,
+      selected: selected,
+      button: true,
+      child: GestureDetector(
+        key: key,
+        behavior: HitTestBehavior.opaque,
+        onTap: () => setState(() => _sel = _keyOf(row)),
+        onDoubleTap: _enabled ? onEdit : null,
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 6),
+          padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+          decoration: BoxDecoration(
+            color: selected ? RoColors.raised : RoColors.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? RoColors.accent : Colors.transparent,
+              width: 1.5,
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                margin: const EdgeInsets.only(top: 3),
+                width: 14,
+                height: 14,
+                decoration: BoxDecoration(
+                  color: row.isFree && row.gap!.deleted.isNotEmpty
+                      ? RoColors.danger.withValues(alpha: .5)
+                      : swatch,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        ...top.map(
+                          (w) => w is Expanded
+                              ? w
+                              : Padding(
+                                  padding: const EdgeInsetsDirectional.only(
+                                    start: 8,
+                                  ),
+                                  child: w,
+                                ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    ...bottom,
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _toolbar(ManualV2Draft d, DraftRow? sel) {
+    final part = sel?.part;
+    final canAdd =
+        _enabled && sel != null && sel.isFree && d.gapMiB(sel.gap!).$2 >= 1;
+    final canEdit = _enabled && part != null;
+    final canDelete =
+        _enabled && part != null && (part.isNew || !part.protected);
+    Widget button(String k, IconData icon, String label, VoidCallback? on) =>
+        OutlinedButton.icon(
+          key: ValueKey(k),
+          onPressed: on,
+          icon: Icon(icon, size: 17),
+          label: Text(label),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: RoColors.text,
+            side: BorderSide.none,
+            backgroundColor: RoColors.surface,
+            visualDensity: VisualDensity.compact,
+          ),
+        );
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        button(
+          'm2-add',
+          Icons.add_box_outlined,
+          _t('m2_add'),
+          canAdd ? () => _openPanel(gap: sel.gap) : null,
+        ),
+        button(
+          'm2-edit',
+          Icons.edit_outlined,
+          _t('m2_edit'),
+          canEdit ? () => _openPanel(part: part) : null,
+        ),
+        button(
+          'm2-delete',
+          Icons.delete_outline_rounded,
+          _t('m2_delete'),
+          canDelete ? () => _delete(part) : null,
+        ),
+        button(
+          'm2-reset',
+          Icons.undo_rounded,
+          _t('m2_reset'),
+          _enabled && d.dirty ? _reset : null,
+        ),
+        button(
+          'm2-fill',
+          Icons.auto_fix_high_rounded,
+          _t('m2_fill'),
+          _enabled ? _fill : null,
+        ),
+      ],
+    );
+  }
+
+  Widget _diskHeader(ManualV2Draft d) {
+    final snap = d.snapshot;
+    final table = snap is GptDiskSnapshot ? 'GPT' : _t('m2_no_table');
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: RoColors.surface,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.storage_rounded, color: RoColors.accentSoft),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '${_s.selectedDisk} · ${formatGb(d.diskBytes)} · $table',
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
+          ),
+          if (!d.tableForced)
+            OutlinedButton(
+              key: const ValueKey('m2-wipe'),
+              onPressed: _enabled ? _wipe : null,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: RoColors.text,
+                side: BorderSide.none,
+                backgroundColor: RoColors.raised,
+                visualDensity: VisualDensity.compact,
+              ),
+              child: Text(_t('m2_wipe')),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _banner(String text, {required Color color, required Key key}) =>
+      Container(
+        key: key,
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: .1),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(
+          text,
+          style: TextStyle(fontSize: 13.5, height: 1.4, color: color),
+        ),
+      );
+
+  String _reqText(Req r, {bool detail = false}) {
+    final params = <String, String>{...r.params};
+    final bytes = int.tryParse(r.params['bytes'] ?? '');
+    if (bytes != null) params['size'] = manualV2SizeText(bytes);
+    if (params['fs'] != null) params['fs'] = manualV2FsText(params['fs']!);
+    if (r.key == 'm2_req_build_err') {
+      final group = switch (params['code']) {
+        'mount_point' || 'mount_fs' => 'mount',
+        'label' || 'gpt_name' => 'label',
+        'mount_options' => 'options',
+        _ => 'generic',
+      };
+      return detail ? _t('m2_build_$group') : _t(r.key);
+    }
+    return _t(detail ? '${r.key}_d' : r.key, params);
+  }
+
+  Widget _requirements(List<Req> items) {
+    final errs = items.where((r) => r.level == ReqLevel.err).length;
+    final warns = items.where((r) => r.level == ReqLevel.warn).length;
+    const marks = {
+      ReqLevel.ok: ('✓', RoColors.ok),
+      ReqLevel.warn: ('⚠', RoColors.warn),
+      ReqLevel.err: ('✕', RoColors.danger),
+      ReqLevel.idle: ('·', RoColors.faint),
+    };
+    return Container(
+      key: const ValueKey('m2-requirements'),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+      decoration: BoxDecoration(
+        color: RoColors.surface,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                _t('m2_req_title'),
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              if (errs > 0)
+                _chip(
+                  _t('m2_req_errs', {'n': '$errs'}),
+                  color: RoColors.danger,
+                  key: const ValueKey('m2-req-errs'),
+                ),
+              if (warns > 0)
+                _chip(
+                  _t('m2_req_warns', {'n': '$warns'}),
+                  color: RoColors.warn,
+                  key: const ValueKey('m2-req-warns'),
+                ),
+              if (errs == 0 && warns == 0)
+                _chip(_t('m2_req_allok'), color: RoColors.ok),
+            ],
+          ),
+          const SizedBox(height: 6),
+          for (final r in items)
+            Padding(
+              key: ValueKey('m2-req-${r.key}'),
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 22,
+                    height: 22,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: marks[r.level]!.$2.withValues(alpha: .16),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Text(
+                      marks[r.level]!.$1,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: marks[r.level]!.$2,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _reqText(r),
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: r.level == ReqLevel.idle
+                                ? FontWeight.w500
+                                : FontWeight.w600,
+                            height: 1.35,
+                            color: r.level == ReqLevel.idle
+                                ? RoColors.faint
+                                : RoColors.text,
+                          ),
+                        ),
+                        if (r.level == ReqLevel.err || r.level == ReqLevel.warn)
+                          Text(
+                            _reqText(r, detail: true),
+                            style: TextStyle(
+                              fontSize: 13,
+                              height: 1.4,
+                              color: r.level == ReqLevel.err
+                                  ? const Color(0xFFFFB2A8)
+                                  : const Color(0xFFF0CFAE),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _status() {
+    final error = widget.error;
+    if (_manual.loading) {
+      return Row(
+        children: [
+          const SizedBox.square(
+            dimension: 18,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Text(
+              _t('disk_free_space_loading'),
+              style: const TextStyle(fontSize: 14, color: RoColors.muted),
+            ),
+          ),
+        ],
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_manual.validating)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(
+              _t('m2_validating'),
+              key: const ValueKey('m2-validating'),
+              style: const TextStyle(fontSize: 14, color: RoColors.accentSoft),
+            ),
+          ),
+        if (error != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(
+              manualV2ErrorText(_s, error),
+              key: const ValueKey('m2-error'),
+              style: const TextStyle(
+                fontSize: 14,
+                height: 1.4,
+                color: RoColors.danger,
+              ),
+            ),
+          ),
+        if (_manual.draft == null)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              key: const ValueKey('m2-rescan'),
+              onPressed: _enabled ? _rescan : null,
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: Text(_t('disk_free_space_probe')),
+              style: TextButton.styleFrom(
+                foregroundColor: RoColors.accentSoft,
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _body(ManualV2Draft? d, DraftRow? sel, List<DraftRow> rows) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (d != null) ...[
+          _diskHeader(d),
+          if (d.wiped)
+            _banner(
+              _t('m2_wiped_banner'),
+              color: RoColors.danger,
+              key: const ValueKey('m2-wiped-banner'),
+            ),
+          if (d.tableForced)
+            _banner(
+              _t(
+                (d.snapshot is OtherDiskSnapshot &&
+                        (d.snapshot as OtherDiskSnapshot).blank)
+                    ? 'm2_forced_blank'
+                    : 'm2_forced_other',
+              ),
+              color: RoColors.warn,
+              key: const ValueKey('m2-forced-banner'),
+            ),
+          const SizedBox(height: 12),
+          _toolbar(d, sel),
+          if (_note != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _note!,
+                key: const ValueKey('m2-note'),
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: RoColors.accentSoft,
+                ),
+              ),
+            ),
+          const SizedBox(height: 10),
+          for (final row in rows) _row(d, row, identical(row, sel)),
+          const SizedBox(height: 6),
+          _requirements(_manual.requirements),
+          const SizedBox(height: 10),
+        ],
+        _status(),
+      ],
+    );
+  }
+
+  Widget _ring(ManualV2Draft? d, List<DraftRow> rows, DraftRow? sel) {
+    if (d == null || rows.isEmpty) {
+      return const RoRing(
+        diameter: 420,
+        segments: [RingSegment(1, RoColors.surface)],
+      );
+    }
+    final segments = <RingSegment>[];
+    for (final row in rows) {
+      final selected = identical(row, sel);
+      final color = row.isFree
+          ? (row.gap!.deleted.isNotEmpty
+                ? RoColors.danger.withValues(alpha: .5)
+                : const Color(0xFF2B2A37))
+          : manualV2Color(row.part!);
+      segments.add(
+        RingSegment(
+          row.isFree
+              ? (row.gap!.sizeBytes(d.sector)).toDouble()
+              : d.bytesOf(row.part!).toDouble(),
+          color,
+          emphasized: selected,
+          hatched: row.isFree && row.gap!.deleted.isNotEmpty,
+        ),
+      );
+    }
+    String name = '', caption = '';
+    int bytes = 0;
+    if (sel != null) {
+      if (sel.isFree) {
+        name = _t('m2_row_free');
+        bytes = sel.gap!.sizeBytes(d.sector);
+        caption = sel.gap!.deleted.isNotEmpty
+            ? _t('m2_ring_deleted')
+            : _t('m2_row_unused');
+      } else {
+        final p = sel.part!;
+        name = p.mount == '/'
+            ? _t('m2_mount_root')
+            : (p.mount ?? _nameOf(d, p));
+        bytes = d.bytesOf(p);
+        caption = _badge(d, p)?.$1 ?? '';
+      }
+    }
+    return RoRing(
+      diameter: 420,
+      segments: segments,
+      onSegmentTap: (i) {
+        if (i >= 0 && i < rows.length) setState(() => _sel = _keyOf(rows[i]));
+      },
+      center: ringCenter(manualV2SizeText(bytes), '$name\n$caption'),
+    );
+  }
+
+  Widget _under(ManualV2Draft? d) {
+    final risks = <String>[];
+    if (d != null) {
+      final dels = d.parts.where((p) => !p.isNew && p.deleted).length;
+      final fmts = d.parts
+          .where((p) => !p.isNew && !p.deleted && p.format)
+          .length;
+      final shr = d.parts.where(d.isShrunk).length;
+      final grw = d.parts.where(d.isGrown).length;
+      if (d.wiped) risks.add(_t('m2_risk_wipe'));
+      if (dels > 0) risks.add(_t('m2_risk_delete', {'n': '$dels'}));
+      if (fmts > 0) risks.add(_t('m2_risk_format', {'n': '$fmts'}));
+      if (shr > 0) risks.add(_t('m2_risk_shrink', {'n': '$shr'}));
+      if (grw > 0) risks.add(_t('m2_risk_grow', {'n': '$grw'}));
+    }
+    return underRingBlock(
+      width: 440,
+      children: [
+        if (risks.isNotEmpty)
+          Container(
+            key: const ValueKey('m2-risk'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFF9A5C).withValues(alpha: .1),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              '${_t('m2_risk_title')} ${risks.join(', ')}. ${_t('m2_risk_tail')}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13,
+                height: 1.4,
+                color: Color(0xFFFFB98A),
+              ),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(
+            _t('ring_hint_tap'),
+            key: const ValueKey('ring-hint'),
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.35,
+              color: RoColors.muted,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final d = _manual.draft;
+    final rows = d?.rows ?? const <DraftRow>[];
+    final sel = _selected(rows);
+    return RehberScaffold(
+      answers: widget.answers,
+      title: _t('manual_q_title'),
+      body: _body(d, sel, rows),
+      ring: _ring(d, rows, sel),
+      underRing: _under(d),
+      underRingHeight: 200,
+      underRingWidth: 440,
+      compactBelow: 700,
+      backLabel: _t('rehber_back'),
+      onBack: widget.onBack,
+      primaryLabel: _t('rehber_continue'),
+      onPrimary: widget.flow.canContinue && !_manual.validating
+          ? widget.onContinue
+          : null,
+      primaryBusy: widget.busy || _manual.validating,
+    );
+  }
+}

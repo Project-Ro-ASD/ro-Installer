@@ -94,4 +94,3 @@ List<String> shrinkNoteLines(InstallerState state, ShrinkSelection s) => [
   // read): the user confirms no Linux system is hibernated.
   if (!s.candidate.isNtfs) state.t('shrink_linux_hibernation_check'),
 ];
-
