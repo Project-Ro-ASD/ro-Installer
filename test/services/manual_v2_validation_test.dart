@@ -476,6 +476,7 @@ void main() {
             (_, _) {},
             systemsFingerprint: fingerprint,
             confirmedErasedSystems: shown,
+            confirmedReusesEspFedora: false,
             uiLanguage: 'tr',
           );
       expect(jsonDecode(process.sent), {
@@ -492,6 +493,7 @@ void main() {
           {'number': 2, 'kind': 'encrypted'},
           {'number': 3, 'kind': 'windows'},
         ],
+        'confirmedReusesEspFedora': false,
         'uiLanguage': 'tr',
       });
       final empty = f.FakeHelperProcess(
@@ -506,8 +508,45 @@ void main() {
             (_, _) {},
             systemsFingerprint: fingerprint,
             confirmedErasedSystems: const [],
+            confirmedReusesEspFedora: false,
           );
       expect(jsonDecode(empty.sent)['confirmedErasedSystems'], isEmpty);
+      // D2 review: the EFI/fedora verdict the Summary showed travels too.
+      final reused = f.FakeHelperProcess(
+        f.messages([
+          h.response('install-manual', {'installed': true}),
+        ]),
+      );
+      await h
+          .client(reused)
+          .installManualV2(
+            plan(),
+            (_, _) {},
+            systemsFingerprint: fingerprint,
+            confirmedErasedSystems: const [ManualV2ErasedSystem(3, 'linux')],
+            confirmedReusesEspFedora: true,
+          );
+      expect(jsonDecode(reused.sent)['confirmedReusesEspFedora'], isTrue);
+      // Never sent: the verdict without an erased system, or on a new table.
+      for (final (p, erased) in [
+        (plan(), const <ManualV2ErasedSystem>[]),
+        (p, shown),
+      ]) {
+        final idle = f.FakeHelperProcess(f.messages([]));
+        await expectLater(
+          h
+              .client(idle)
+              .installManualV2(
+                p,
+                (_, _) {},
+                systemsFingerprint: fingerprint,
+                confirmedErasedSystems: erased,
+                confirmedReusesEspFedora: true,
+              ),
+          throwsA(f.helperError('INVALID_REQUEST')),
+        );
+        expect(idle.sent, isEmpty);
+      }
       // Never sent: a bad fingerprint, or a list the helper could not have
       // answered (unsorted, repeated, unknown kind, out of range, too long).
       for (final (systems, erased) in [
@@ -531,6 +570,7 @@ void main() {
                 (_, _) {},
                 systemsFingerprint: systems,
                 confirmedErasedSystems: erased,
+                confirmedReusesEspFedora: false,
               ),
           throwsA(f.helperError('INVALID_REQUEST')),
           reason: '$systems ${[for (final e in erased) e.json]}',

@@ -1209,8 +1209,26 @@ def leftover_bytes(root, directory, cluster):
             os.close(fd)
 
 
-def read_esp_evidence(snapshot, part, directories, deadline):
-    """Mount the ESP read-only, measure the Ro-ASD budget, read each folder's stub and size."""
+def esp_folder_present(root, directory):
+    """Whether EFI/<directory> exists on the ESP open at fd `root` in any form (any spelling, a directory, a file,
+    empty or not). A lookup that fails (ambiguous names, EFI not a directory, too many entries) counts as present."""
+    systems = systems_module()
+    try:
+        efi = systems._child_at(root, 'efi')
+        if efi is None:
+            return False
+        fd = os.open(efi, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+        try:
+            return systems._child_at(fd, directory.lower()) is not None
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return True
+
+
+def read_esp_evidence(snapshot, part, directories, deadline, presence=False):
+    """Mount the ESP read-only, measure the Ro-ASD budget, read each folder's stub and size (and, with presence,
+    whether the folder exists at all: esp_folder_present)."""
     if deadline - time.monotonic() < MOUNT_TIMEOUT + READ_BUDGET + UMOUNT_TIMEOUT:
         raise ValueError('No time left to read the ESP')
     path, number = partition_descriptor(snapshot, part)
@@ -1231,6 +1249,8 @@ def read_esp_evidence(snapshot, part, directories, deadline):
                 found = systems.stub_target(target, directory)
                 rows.append({'directory': directory, 'stub': None if found is None else {'kind': found[0], 'uuid': found[1]},
                              'bytes': leftover_bytes(fd, directory, budget['clusterBytes'])})
+                if presence:
+                    rows[-1]['present'] = esp_folder_present(fd, directory)
         finally:
             os.close(fd)
         return {'availableBytes': budget['availableBytes'], 'requiredBytes': budget['requiredBytes'], 'directories': rows}
@@ -1437,10 +1457,12 @@ def kept_esp_v2(snapshot, part, deadline):
     except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
         pass
     try:
-        evidence = read_esp_evidence(snapshot, part, [systems_module().RO_ASD_DIR], deadline)
+        evidence = read_esp_evidence(snapshot, part, [systems_module().RO_ASD_DIR], deadline, presence=True)
         folder = evidence['directories'][0]
+        # Any EFI/fedora at all (empty, zero-byte files, unmeasurable) is occupied: the mount session refuses an
+        # existing one unless D2 proved it, so admission must see it before any write (review of Görev B).
         result.update(availableBytes=evidence['availableBytes'], requiredBytes=evidence['requiredBytes'],
-                      fedora=folder['stub'] is not None or folder['bytes'] > 0)
+                      fedora=folder['stub'] is not None or folder['bytes'] > 0 or folder.get('present', True) is not False)
     except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError, IndexError):
         pass
     return result

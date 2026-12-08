@@ -309,6 +309,7 @@ class InstallRunController extends ChangeNotifier {
           progressChanged,
           systemsFingerprint: systemsFingerprint!,
           confirmedErasedSystems: manualV2.erasedSystems,
+          confirmedReusesEspFedora: manualV2.reusesEspFedora,
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,

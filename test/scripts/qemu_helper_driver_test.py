@@ -362,6 +362,8 @@ class ManualV2Tests(unittest.TestCase):
         install = parse(driver.install_manual_v2_request(
             snap, manual, FINGERPRINT, [{'number': 2, 'kind': 'linux'}, {'number': 0, 'kind': 'unknown'}]))
         self.assertEqual(install.operation, 'install-manual')
+        self.assertIs(install.confirmed_reuses, False)
+        self.assertIs(parse(driver.install_manual_v2_request(snap, manual, FINGERPRINT, [], reuses=True)).confirmed_reuses, True)
 
     def test_refusal_parsing(self):
         parse_refusal = lambda text, code='INVALID_REQUEST': driver.parse_refusal(driver.DriverError(code, text))
@@ -388,7 +390,10 @@ class ManualV2Tests(unittest.TestCase):
         self.addCleanup(os.unlink, handle.name)
         queue = {key: list(value) for key, value in answers.items()}
 
+        self.sent = []
+
         def helper(request, out):
+            self.sent.append(request)
             key = request['operation']
             if key == 'validate-manual-plan' and request['eraseSystems']:
                 key += ':erase'
@@ -452,6 +457,7 @@ class ManualV2Tests(unittest.TestCase):
                                            expect_reuses_esp_fedora=True)
         self.assertIsNone(error)
         self.assertIn('V2_REUSES_ESP_FEDORA true', sink.lines)
+        self.assertIs(self.sent[-1]['confirmedReusesEspFedora'], True)  # the install repeats the verdict
         calls, sink, error = self.run_flow(self.SPEC, answer(False), confirm_erase=True, expect_erased='2:linux',
                                            expect_reuses_esp_fedora=True)
         self.assertEqual(error.code, 'UNEXPECTED_ESP_REUSE')

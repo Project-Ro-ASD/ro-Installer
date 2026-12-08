@@ -553,11 +553,14 @@ class HelperClient {
   /// [ManualV2Validation.erasedSystems] list the user confirmed (empty when
   /// nothing is erased); the helper refuses the install, and again at its
   /// ready gate, unless what the plan erases is still exactly that list.
+  /// [confirmedReusesEspFedora] is the [ManualV2Validation.reusesEspFedora]
+  /// verdict the Summary showed (D2); the helper requires it unchanged.
   Future<void> installManualV2(
     ManualPlanV2 plan,
     void Function(double, String) onProgress, {
     required String systemsFingerprint,
     required List<ManualV2ErasedSystem> confirmedErasedSystems,
+    required bool confirmedReusesEspFedora,
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
@@ -575,6 +578,7 @@ class HelperClient {
       'confirmedErasedSystems': [
         for (final row in confirmedErasedSystems) row.json,
       ],
+      'confirmedReusesEspFedora': confirmedReusesEspFedora,
       'uiLanguage': ?uiLanguage,
       if (onCopyProgress != null) 'includeCopyProgress': true,
       if (onFailureDetail != null) 'includeFailureTail': true,
@@ -582,6 +586,8 @@ class HelperClient {
     if (protocolVersion != 2 ||
         !DetectedSystems.validFingerprint(systemsFingerprint) ||
         !ManualV2ErasedSystem.canonicalList(confirmedErasedSystems) ||
+        confirmedReusesEspFedora &&
+            (plan.newTable || confirmedErasedSystems.isEmpty) ||
         uiLanguage != null && !installerUiLanguages.contains(uiLanguage) ||
         utf8.encode(jsonEncode(request)).length >
             ManualPlanV2Rules.maxRequestJson) {

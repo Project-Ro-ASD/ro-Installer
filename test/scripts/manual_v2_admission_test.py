@@ -164,12 +164,14 @@ def validate_request(disk, ops, new_table=False, erase=False, scan=None, kernel=
             'manual': manual_request(ops, new_table), 'eraseSystems': erase}
 
 
-def install_request(disk, ops, new_table=False, erased=(), scan=None, kernel=None):
-    """Task 4b F2: an install carries the exact erasedSystems list the user confirmed (no eraseSystems flag)."""
+def install_request(disk, ops, new_table=False, erased=(), scan=None, kernel=None, reuses=False):
+    """Task 4b F2: an install carries the exact erasedSystems list the user confirmed (no eraseSystems flag) and
+    (D2 review) whether the Summary said the kept ESP's EFI/fedora is replaced."""
     data = validate_request(disk, ops, new_table, False, scan, kernel)
     data['operation'] = 'install-manual'; data['confirmDestructive'] = True
     data['confirmedSystemsFingerprint'] = data.pop('systemsFingerprint')
     del data['eraseSystems']; data['confirmedErasedSystems'] = [dict(row) for row in erased]
+    data['confirmedReusesEspFedora'] = reuses
     return data
 
 
@@ -437,10 +439,49 @@ class EvidenceWorker(unittest.TestCase):
                 mock.patch.object(worker, 'read_esp_evidence', side_effect=ValueError()):
             self.assertEqual(worker.kept_esp_v2({}, part, 0),
                              {'number': 1, 'usable': False, 'availableBytes': None, 'requiredBytes': None, 'fedora': True})
-        evidence = {'availableBytes': 5, 'requiredBytes': 3, 'directories': [{'directory': 'fedora', 'stub': None, 'bytes': 0}]}
+        evidence = {'availableBytes': 5, 'requiredBytes': 3, 'directories': [{'directory': 'fedora', 'stub': None, 'bytes': 0, 'present': False}]}
         with mock.patch.object(worker, 'probe_filesystem', return_value='vfat'), mock.patch.object(worker, 'read_esp_evidence', return_value=evidence):
             self.assertEqual(worker.kept_esp_v2({}, part, 0),
                              {'number': 1, 'usable': True, 'availableBytes': 5, 'requiredBytes': 3, 'fedora': False})
+
+    def test_kept_esp_with_any_fedora_folder_is_occupied(self):
+        # Review item 1: an empty EFI/fedora, zero-byte files only, any spelling, or a lookup that fails means
+        # occupied (fedora True): the plan is refused before writes or goes through the D2 proof, never reaches
+        # the mount session's refusal after the erase.
+        def tree(build):
+            d = tempfile.TemporaryDirectory(); self.addCleanup(d.cleanup)
+            build(Path(d.name)); return d.name
+        def present(path):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try:return worker.esp_folder_present(fd, 'fedora')
+            finally:os.close(fd)
+        cases = {
+            'no EFI': (lambda r: None, False),
+            'EFI without fedora': (lambda r: (r / 'EFI' / 'ubuntu').mkdir(parents=True), False),
+            'empty EFI/fedora': (lambda r: (r / 'EFI' / 'fedora').mkdir(parents=True), True),
+            'zero-byte files': (lambda r: ((r / 'efi' / 'Fedora').mkdir(parents=True), (r / 'efi' / 'Fedora' / 'grubenv').touch()), True),
+            'EFI/FEDORA is a file': (lambda r: ((r / 'EFI').mkdir(), (r / 'EFI' / 'FEDORA').touch()), True),
+            'EFI is a file': (lambda r: (r / 'EFI').touch(), True),
+            'ambiguous EFI': (lambda r: ((r / 'EFI').mkdir(), (r / 'efi').mkdir()), True),
+            'ambiguous fedora': (lambda r: ((r / 'EFI' / 'fedora').mkdir(parents=True), (r / 'EFI' / 'Fedora').mkdir()), True),
+        }
+        for name, (build, want) in cases.items():
+            with self.subTest(name):
+                self.assertIs(present(tree(build)), want)
+        failing = worker.systems_module(); failing._child_at = mock.Mock(side_effect=OSError('measurement failed'))
+        with mock.patch.object(worker, 'systems_module', return_value=failing):
+            self.assertIs(present(tree(lambda r: None)), True)
+        part = linux_disk().v2()['partitions'][0]
+        for row, want in (({'stub': None, 'bytes': 0, 'present': True}, True), ({'stub': None, 'bytes': 0, 'present': False}, False),
+                          ({'stub': None, 'bytes': 0}, True)):
+            evidence = {'availableBytes': 5, 'requiredBytes': 3, 'directories': [dict(row, directory='fedora')]}
+            seen = {}
+            def read(*args, **kw):
+                seen.update(kw); return evidence
+            with self.subTest(row=row), mock.patch.object(worker, 'probe_filesystem', return_value='vfat'), \
+                    mock.patch.object(worker, 'read_esp_evidence', side_effect=read):
+                self.assertIs(worker.kept_esp_v2({}, part, 0)['fedora'], want)
+                self.assertEqual(seen, {'presence': True})
 
     def test_cli_mode_and_output_cap(self):
         with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, 'probe_manual_v2', return_value={'x': 'y' * 20000}), \
@@ -495,6 +536,15 @@ class Requests(Fixture):
             self.assertEqual(caught.exception.code, 'INVALID_REQUEST')
         with self.assertRaises(helper.HelperError):
             self.parse({k: v for k, v in install.items() if k != 'confirmedErasedSystems'})
+        # D2 review: the install confirms the EFI/fedora verdict the Summary showed (a bool, install only).
+        self.assertIs(self.parse(install).confirmed_reuses, False)
+        self.assertIs(self.parse({**install, 'confirmedReusesEspFedora': True}).confirmed_reuses, True)
+        self.assertIsNone(self.parse(data).confirmed_reuses)
+        for bad in ({k: v for k, v in install.items() if k != 'confirmedReusesEspFedora'}, {**install, 'confirmedReusesEspFedora': 1},
+                    {**install, 'confirmedReusesEspFedora': None}, {**data, 'confirmedReusesEspFedora': False}):
+            with self.subTest(bad=bad), self.assertRaises(helper.HelperError) as caught:
+                self.parse(bad)
+            self.assertEqual(caught.exception.code, 'INVALID_REQUEST')
         confirmed = [{'number': 0, 'kind': 'encrypted'}, {'number': 2, 'kind': 'linux'}, {'number': 2, 'kind': 'windows'}]
         parsed = self.parse({**install, 'confirmedErasedSystems': confirmed})
         self.assertEqual((parsed.erase_systems, parsed.confirmed_erased), (True, confirmed))
@@ -873,6 +923,17 @@ class Admission(Fixture):
                 system = old_fedora(change)
                 erase = name != 'formatted root is no erased system'
                 self.refused('Manual plan refused: shares_boot_dir 1', system, OLD_LINUX_OPS, erase=erase)
+        # Review: the stub names an erased system the helper did not see as Linux (a Windows tree, or Linux and Windows
+        # evidence on the same partition): refused.
+        for change in ({'system': 'windows', 'bootFiles': None}, {'system': 'linux', 'bootFiles': 'windows'}):
+            with self.subTest(change=change):
+                system = old_fedora(lambda s: s.rows[2].update(change))
+                self.refused('Manual plan refused: shares_boot_dir 1', system, OLD_LINUX_OPS, erase=True)
+        # Review: the scan could not read that ESP (its loaders are unknown): refused.
+        self.refused('Manual plan refused: shares_boot_dir 1', old_fedora(), OLD_LINUX_OPS, erase=True,
+                     scan=scan_with([], [{'disk': '/dev/vda', 'partitionNumber': 1}]))
+        self.assertTrue(self.validate(old_fedora(), OLD_LINUX_OPS, erase=True,
+                                      scan=scan_with([], [{'disk': '/dev/sdz', 'partitionNumber': 1}]))['reusesEspFedora'])
         # A Windows loader in EFI/fedora (the folder is not only the old Fedora's): refused.
         odd = dict(esp_system(kind='windows', directory='fedora'))
         self.refused('Manual plan refused: shares_boot_dir 1', old_fedora(), OLD_LINUX_OPS, erase=True, scan=scan_with([fedora, odd]))
@@ -1018,8 +1079,9 @@ class Install(Fixture):
         self.assertEqual(caught.exception.message, 'Manual plan refused: nothing_to_erase')
 
     def approved(self, system, ops, new_table=False, erase=False, scan=None):
-        erased = self.validate(system, ops, new_table, True, scan)['erasedSystems'] if erase else ()
-        request = self.parse(install_request(system.disk, ops, new_table, erased, scan))
+        validated = self.validate(system, ops, new_table, True, scan) if erase else {'erasedSystems': (), 'reusesEspFedora': False}
+        request = self.parse(install_request(system.disk, ops, new_table, validated['erasedSystems'], scan,
+                                             reuses=validated['reusesEspFedora']))
         device = system.device()
         with mock.patch.object(helper, 'systems_scan', return_value=scan or scan_with()):
             snapshot, plan, _, reuses = helper.manual_v2_admission(request, system, device, scan or scan_with())
@@ -1079,10 +1141,18 @@ class Install(Fixture):
         system.identities[2] = {'fsUuid': root_uuid, 'fsUnique': True, 'partUnique': True}
         system.stubs[(1, 'fedora')] = {'kind': 'fs', 'uuid': root_uuid}
         backend = mock.Mock(return_value={'installed': True})
-        self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=[{'number': 2, 'kind': 'linux'}], scan=fedora),
+        self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=[{'number': 2, 'kind': 'linux'}], scan=fedora, reuses=True),
                         system, fedora, backend)
         effective = backend.call_args.args[0]
         self.assertIs(effective.confirmed_plan['reusesEspFedora'], True)
+        # Review: the install repeats the verdict the Summary showed; any mismatch refuses before the backend.
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=[{'number': 2, 'kind': 'linux'}], scan=fedora),
+                            system, fedora)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: shares_boot_dir 1')
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(V2System(linux_disk()).disk, OLD_LINUX_OPS, reuses=True), V2System(linux_disk()))
+        self.assertEqual(caught.exception.message, 'Manual plan refused: shares_boot_dir 1')
         self.assertEqual(effective.retained_systems, [])  # D1: the old Fedora leaves the menu by the same proof
         request, device = self.approved(system, OLD_LINUX_OPS, erase=True, scan=fedora)
         self.assertIs(request.confirmed_plan['reusesEspFedora'], True)

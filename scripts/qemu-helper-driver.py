@@ -329,8 +329,9 @@ def validate_manual_v2_request(snapshot, manual, systems_fingerprint, erase_syst
             'manual': manual, 'eraseSystems': bool(erase_systems)}
 
 
-def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_language='en', copy_progress=True):
-    """HelperClient.installManualV2: erased is exactly the list the (simulated) user confirmed."""
+def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_language='en', copy_progress=True, reuses=False):
+    """HelperClient.installManualV2: erased is exactly the list the (simulated) user confirmed, reuses the EFI/fedora
+    verdict the validation answered (the Summary line)."""
     if ui_language not in UI_LANGUAGES:
         raise DriverError('INVALID_REQUEST', 'ui language')
     request = {'protocolVersion': PROTOCOL_VERSION, 'operation': 'install-manual',
@@ -342,6 +343,7 @@ def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_
                'manual': manual,
                'confirmedErasedSystems': sorted(({'number': row['number'], 'kind': row['kind']} for row in erased),
                                                 key=lambda row: (row['number'], row['kind'])),
+               'confirmedReusesEspFedora': reuses is True,
                'uiLanguage': ui_language}
     if copy_progress:
         request['includeCopyProgress'] = True
@@ -751,8 +753,8 @@ def run_manual_v2(args, out, helper, fingerprint):
     def validate(erase):
         return helper(validate_manual_v2_request(snapshot, manual, fingerprint, erase), out)
 
-    def install(erased):
-        return helper(install_manual_v2_request(snapshot, manual, fingerprint, erased, args.ui_language), out)
+    def install(erased, reuses=False):
+        return helper(install_manual_v2_request(snapshot, manual, fingerprint, erased, args.ui_language, reuses=reuses), out)
 
     expected = parse_expected_refusal(args.expect_refusal) if args.expect_refusal else None
     try:
@@ -803,7 +805,7 @@ def run_manual_v2(args, out, helper, fingerprint):
         raise DriverError('UNEXPECTED_ESP_REUSE', 'the helper did not prove the kept EFI/fedora (D2)')
     out.line('INSTALL_START operation=install-manual disk=%s' % args.disk)
     try:
-        result = install(erased)
+        result = install(erased, reuses)
     except DriverError as error:
         if not args.expect_install_failure:
             raise

@@ -286,6 +286,7 @@ class Request:
     manual_v2: dict | None = None
     erase_systems: bool = False
     confirmed_erased: list | None = None  # install-manual v2: the erasedSystems list the user confirmed
+    confirmed_reuses: bool | None = None  # install-manual v2: the reusesEspFedora verdict the Summary showed (D2)
 
 
 def full_disk_plan(device):
@@ -439,7 +440,7 @@ def parse_request(raw, version=1):
                     or data["uiLanguage"] not in INSTALLER_UI_LANGUAGES):
                 fail("INVALID_REQUEST", "Unsupported installer UI language hint.")
         if manual_v2:  # the v2 manual request (and the table it was made on) instead of a plan
-            allowed.discard('confirmedPlan');allowed.update({'tableFingerprint','manual','confirmedErasedSystems'})
+            allowed.discard('confirmedPlan');allowed.update({'tableFingerprint','manual','confirmedErasedSystems','confirmedReusesEspFedora'})
     if set(data) != allowed:
         fail("INVALID_REQUEST", "Missing or unknown request fields.")
     if operation in ("audit-live", "probe-systems"):
@@ -516,7 +517,7 @@ def parse_request(raw, version=1):
                 or type(extent['startSector']) is not int or type(extent['endSector']) is not int
                 or not 0<=extent['startSector']<=extent['endSector']<=9007199254740991):
             fail('INVALID_REQUEST','Invalid free-space intent.')
-    manual = None; confirmed_erased = None
+    manual = None; confirmed_erased = None; confirmed_reuses = None
     if manual_v2:
         fingerprint = data['tableFingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
@@ -528,6 +529,8 @@ def parse_request(raw, version=1):
         if operation == 'install-manual':
             try:confirmed_erased = confirmed_erased_systems(data['confirmedErasedSystems'])
             except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid erase confirmation.')
+            confirmed_reuses = data['confirmedReusesEspFedora']
+            if type(confirmed_reuses) is not bool:fail('INVALID_REQUEST', 'Invalid EFI/fedora confirmation.')
         elif type(data['eraseSystems']) is not bool:fail('INVALID_REQUEST', 'Invalid erase confirmation.')
         try:manual = gpt_module().manual_request_v2(data['manual'])
         except ValueError as error:
@@ -555,7 +558,7 @@ def parse_request(raw, version=1):
         except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid shrunk partition.')
     return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices, shrink_choices=shrink_choices, include_failure_tail=data.get("includeFailureTail", False), manual_v2=manual,
                    erase_systems=bool(confirmed_erased if confirmed_erased is not None else manual_v2 and data['eraseSystems']),
-                   confirmed_erased=confirmed_erased)
+                   confirmed_erased=confirmed_erased, confirmed_reuses=confirmed_reuses)
 
 
 def confirmed_erased_systems(value):
@@ -1447,6 +1450,9 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
         refuse_manual('erase_systems' if erased else 'nothing_to_erase')
     if erased and not request.erase_systems:refuse_manual('erase_systems')
     if request.erase_systems and not erased:refuse_manual('nothing_to_erase')
+    if request.confirmed_reuses is not None and reuses is not request.confirmed_reuses:
+        # Install and the ready gate: the EFI/fedora verdict the Summary showed, exactly.
+        refuse_manual('shares_boot_dir', None if kept is None else kept['number'])
     return snapshot, plan, erased, reuses
 
 
@@ -1480,9 +1486,14 @@ def manual_v2_fedora_reusable(system, device, snapshot, plan, esp, erased, scan,
     must be a Linux one. Anything else (no or unreadable stub, a stub naming a kept partition or another disk,
     an identity found twice, failing evidence, a new table) is False: shares_boot_dir as before."""
     if plan['newTable'] or snapshot.get('partitionTable') != 'gpt':return False
-    candidates = sorted({row['number'] for row in erased} & set(manual_v2_erased_numbers(plan)))
+    # Only partitions whose every erasedSystems item is Linux (an old Fedora / Ro-ASD), never Windows or unknown content.
+    kinds = {}
+    for row in erased:kinds.setdefault(row['number'], set()).add(row['kind'])
+    candidates = sorted(n for n, found in kinds.items() if found == {'linux'} and n in manual_v2_erased_numbers(plan))
     if not candidates:return False
     systems = systems_module(); folder = systems.RO_ASD_DIR
+    # The scan could not read this ESP: which loaders it holds is unknown.
+    if any(row['disk'] == disk and row['partitionNumber'] == esp for row in scan['unreadable']):return False
     try:
         if any(row['disk'] == disk and row['partitionNumber'] == esp and systems.system_directory(row).lower() == folder
                and row['kind'] != 'linux' for row in scan['systems']):

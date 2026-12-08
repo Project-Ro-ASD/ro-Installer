@@ -400,10 +400,7 @@ void main() {
     expect(probe.erasedFlags, [false, true]);
     // One red line for the partition: it deletes /dev/vda2 and says a Linux
     // system is on it (UI fixes V10; it used to be a second line).
-    expect(
-      find.textContaining(state.t('m2_sum_os_linux')),
-      findsOneWidget,
-    );
+    expect(find.textContaining(state.t('m2_sum_os_linux')), findsOneWidget);
     expect(find.textContaining('/dev/vda2'), findsWidgets);
     expect(find.byKey(const ValueKey('summary-erase-check')), findsOneWidget);
     // The consent is a tick; without it nothing is confirmed.
@@ -867,6 +864,7 @@ void main() {
         expect(request['tableFingerprint'], windowsDisk().tableFingerprint);
         // The confirmed list travels with the install (empty here).
         expect(request['confirmedErasedSystems'], isEmpty);
+        expect(request['confirmedReusesEspFedora'], isFalse);
         expect(request.containsKey('eraseSystems'), false);
         expect(request['confirmedSystemsFingerprint'], 'ab' * 32);
         expect(request.containsKey('confirmedPlan'), false);
