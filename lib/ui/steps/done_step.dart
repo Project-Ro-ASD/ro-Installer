@@ -278,14 +278,14 @@ class _DoneViewState extends State<DoneView> with TickerProviderStateMixin {
             alignment: WrapAlignment.center,
             spacing: 8,
             children: [
-              if (widget.onExport != null)
+              if (widget.exportLabel != null)
                 TextButton.icon(
                   key: const ValueKey('install-export'),
                   onPressed: widget.onExport,
                   icon: const Icon(Icons.save_alt_rounded, size: 16),
                   label: Text(widget.exportLabel ?? ''),
                 ),
-              if (widget.onLogs != null)
+              if (widget.logsLabel != null)
                 TextButton.icon(
                   key: const ValueKey('install-inspect'),
                   onPressed: widget.onLogs,

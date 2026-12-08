@@ -19,6 +19,7 @@ import 'package:ro_installer/theme/app_theme.dart';
 import 'package:ro_installer/ui/motion_policy.dart';
 import 'package:ro_installer/ui/shell/stage_progress.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
+import 'package:ro_installer/ui/steps/done_step.dart';
 import 'package:ro_installer/ui/steps/install_step.dart';
 import 'package:ro_installer/widgets/installer_layout.dart';
 
@@ -233,4 +234,28 @@ void main() {
       expect(SchedulerBinding.instance.transientCallbackCount, 0);
     });
   }
+
+  testWidgets('with normal motion only the finish screen ticks, and it ends', (
+    t,
+  ) async {
+    final client = _Client()..probeAnswer = Completer();
+    await _host(t, client);
+    await _toSummary(t);
+    await t.tap(summaryAction);
+    await t.pump();
+    client.probeAnswer!.complete(client.identity);
+    await t.pump();
+    await t.pump(const Duration(seconds: 2));
+    client.done.complete();
+    await t.pump(const Duration(seconds: 1));
+    await t.pump(const Duration(seconds: 4));
+    // The ambient lights are the finish screen's own ticker.
+    expect(find.byType(DoneView), findsOneWidget);
+    expect(t.hasRunningAnimations, isTrue);
+    // Without it nothing else runs.
+    await t.pumpWidget(const SizedBox());
+    await t.pump(const Duration(seconds: 1));
+    expect(t.binding.hasScheduledFrame, isFalse);
+    expect(SchedulerBinding.instance.transientCallbackCount, 0);
+  });
 }

@@ -272,42 +272,44 @@ void main() {
   });
 
   for (final untouched in [true, false]) {
-    testWidgets('the error screen says what to do next (untouched: $untouched)', (
-      t,
-    ) async {
-      await _pump(
-        t,
-        _fail(
-          FailureDetail(
-            untouched: untouched,
-            tool: 'sfdisk',
-            stage: 3,
-            lines: ['boom'],
+    testWidgets(
+      'the error screen says what to do next (untouched: $untouched)',
+      (t) async {
+        await _pump(
+          t,
+          _fail(
+            FailureDetail(
+              untouched: untouched,
+              tool: 'sfdisk',
+              stage: 3,
+              lines: ['boom'],
+            ),
           ),
-        ),
-      );
-      final next = find.byKey(const ValueKey('install-failed-next'));
-      expect(next, findsOneWidget);
-      final text = (t.widget<Text>(next).data)!;
-      final state = Provider.of<InstallerState>(
-        t.element(find.byType(InstallStep)),
-        listen: false,
-      );
-      expect(
-        text,
-        state.t(
-          untouched
-              ? 'install_failed_next_untouched'
-              : 'install_failed_next_touched',
-        ),
-      );
-      expect(find.byKey(const ValueKey('install-export')), findsOneWidget);
-      expect(find.byKey(const ValueKey('install-copy-all')), findsOneWidget);
-    });
+        );
+        final next = find.byKey(const ValueKey('install-failed-next'));
+        expect(next, findsOneWidget);
+        final text = (t.widget<Text>(next).data)!;
+        final state = Provider.of<InstallerState>(
+          t.element(find.byType(InstallStep)),
+          listen: false,
+        );
+        expect(
+          text,
+          state.t(
+            untouched
+                ? 'install_failed_next_untouched'
+                : 'install_failed_next_touched',
+          ),
+        );
+        expect(find.byKey(const ValueKey('install-export')), findsOneWidget);
+        expect(find.byKey(const ValueKey('install-copy-all')), findsOneWidget);
+      },
+    );
   }
 
   testWidgets('export logs writes the record again and shows where', (t) async {
     final calls = <bool>[];
+    final finished = <DateTime>[];
     Future<InstallLogExportResult> exporter({
       required DateTime startedAt,
       required DateTime finishedAt,
@@ -318,6 +320,7 @@ void main() {
       required Map<String, dynamic> installContext,
     }) async {
       calls.add(success);
+      finished.add(finishedAt);
       return calls.length < 3
           ? const InstallLogExportResult(success: false)
           : const InstallLogExportResult(success: true, logPath: '/tmp/x.log');
@@ -342,6 +345,8 @@ void main() {
     await t.pump();
     expect(calls, [false, false, false], reason: "the outcome stays failed");
     expect(find.textContaining('/tmp/x.log'), findsOneWidget);
+    // Every record carries the moment the run ended, not the click.
+    expect(finished.toSet(), hasLength(1));
   });
 
   testWidgets('success shows the reboot button that reboots', (t) async {
@@ -364,6 +369,19 @@ void main() {
       runner.commandLog.map((c) => '${c.command} ${c.args.join(' ')}'),
       contains('systemctl reboot'),
     );
+  });
+
+  testWidgets('export is off while the computer restarts', (t) async {
+    await _pump(t, (progress, copy, failure) async {
+      progress(.9, 'install_stage_cleanup');
+    });
+    await _finish(t);
+    TextButton export() =>
+        t.widget<TextButton>(find.byKey(const ValueKey('install-export')));
+    expect(export().onPressed, isNotNull);
+    await t.tap(find.byKey(const ValueKey('install-action')));
+    await t.pump(const Duration(milliseconds: 500));
+    expect(export().onPressed, isNull);
   });
 
   for (final untouched in [true, false]) {

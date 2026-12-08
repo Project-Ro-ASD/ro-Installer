@@ -35,6 +35,7 @@ class FakeClient extends HelperClient {
     diskSequence: 11,
   );
   Completer<DeviceIdentity>? probeAnswer;
+  int probes = 0;
 
   @override
   Future<DetectedSystems> probeSystems() => Future.value(
@@ -46,8 +47,10 @@ class FakeClient extends HelperClient {
   );
 
   @override
-  Future<DeviceIdentity> probe(String disk) =>
-      probeAnswer?.future ?? Future.value(identity);
+  Future<DeviceIdentity> probe(String disk) {
+    probes++;
+    return probeAnswer?.future ?? Future.value(identity);
+  }
 
   @override
   Future<GptDiskSnapshot> probeFreeSpace(String disk) => Future.value(
@@ -202,8 +205,12 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('summary-erase-check')));
       await tester.pumpAndSettle();
       h.client.probeAnswer = Completer();
+      final before = h.client.probes;
       await tester.tap(summaryAction);
       await tester.pump();
+      // The precondition: the fresh probe really is out, the action busy.
+      expect(h.client.probes, before + 1);
+      expect(find.byKey(const ValueKey('morph-spinner')), findsOneWidget);
       // The page goes away while the fresh probe is still out.
       await tester.pumpWidget(const SizedBox());
       await tester.pump();

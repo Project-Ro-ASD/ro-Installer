@@ -261,6 +261,20 @@ void main() {
         await tester.pump(const Duration(seconds: 1));
         expect(exported, isTrue);
         expect(find.text(state.t('install_failed_title')), findsOneWidget);
+        // A shrink failure is explained by its own note: no "your disk may
+        // be changed" line next to "Windows unchanged". With no failure
+        // detail from the helper the line is the neutral one, not that
+        // warning either.
+        final next = find.byKey(const ValueKey('install-failed-next'));
+        if (primary.startsWith('SHRINK_')) {
+          expect(next, findsNothing);
+        } else {
+          expect(
+            tester.widget<Text>(next).data,
+            state.t('install_failed_next_unknown'),
+          );
+        }
+        expect(find.text(state.t('install_failed_next_touched')), findsNothing);
         // Exactly the text of this failure, never another shrink text.
         for (final entry in shrinkTexts.entries) {
           expect(

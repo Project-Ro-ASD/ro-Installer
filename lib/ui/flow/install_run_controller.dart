@@ -47,6 +47,7 @@ class InstallRunController extends ChangeNotifier {
   bool get _isFinished => _terminal != InstallationTerminalState.running;
   bool _isExporting = false;
   DateTime? _startedAt;
+  DateTime? _finishedAt;
   SessionReport? _sessionReport;
   FailureDetail? _failure;
   CopyProgress? _copyProgress;
@@ -353,6 +354,7 @@ class InstallRunController extends ChangeNotifier {
     _isExporting = true;
     _copyExpiry?.cancel();
     _copyProgress = null;
+    _finishedAt = DateTime.now();
     _terminal = success
         ? InstallationTerminalState.succeeded
         : InstallationTerminalState.failed;
@@ -374,7 +376,7 @@ class InstallRunController extends ChangeNotifier {
       );
     }
     try {
-      final exportResult = await _exportSession(DateTime.now(), success);
+      final exportResult = await _exportSession(_finishedAt!, success);
       if (exportResult.success) {
         pushLog('[LOG] Oturum kaydı yazıldı: ${exportResult.logPath}');
         pushLog('[LOG] Oturum özeti yazıldı: ${exportResult.summaryPath}');
@@ -431,7 +433,7 @@ class InstallRunController extends ChangeNotifier {
     notifyListeners();
     try {
       final result = await _exportSession(
-        DateTime.now(),
+        _finishedAt ?? DateTime.now(),
         _terminal == InstallationTerminalState.succeeded,
       );
       pushLog(

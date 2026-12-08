@@ -409,13 +409,17 @@ class _InstallStepState extends State<InstallStep> {
               ),
             ),
           ),
-        // "Disks changed" already says what to do (rescan).
-        if (!_run.systemsChanged)
+        // "Disks changed" says what to do (rescan) and so does the shrink
+        // note (what happened to the volume); neither gets a second, maybe
+        // contradicting, line.
+        if (!_run.systemsChanged && !_shrinkFailure)
           Padding(
             padding: EdgeInsets.only(top: compact ? 6 : 10),
             child: Text(
               _state.t(
-                failure?.untouched == true
+                failure == null
+                    ? 'install_failed_next_unknown'
+                    : failure.untouched
                     ? 'install_failed_next_untouched'
                     : 'install_failed_next_touched',
               ),
@@ -424,7 +428,11 @@ class _InstallStepState extends State<InstallStep> {
                 fontSize: 14,
                 height: 1.4,
                 fontWeight: FontWeight.w600,
-                color: failure?.untouched == true ? RoColors.ok : RoColors.warn,
+                color: failure == null
+                    ? RoColors.muted
+                    : failure.untouched
+                    ? RoColors.ok
+                    : RoColors.warn,
               ),
             ),
           ),
@@ -479,7 +487,7 @@ class _InstallStepState extends State<InstallStep> {
   String _job() {
     if (_finished) {
       // A failure is explained once, on the left (stage, program, lines).
-      return _success ? _run.statusText : '';
+      return '';
     }
     final copy = _run.copy;
     if (copy != null) {
@@ -502,6 +510,11 @@ class _InstallStepState extends State<InstallStep> {
     if (eta == null) return '—';
     return '~${eta ~/ 60}:${(eta % 60).toString().padLeft(2, '0')}';
   }
+
+  /// The helper named a shrink failure: [_terminalNote] says what happened to
+  /// the volume.
+  bool get _shrinkFailure =>
+      '${_run.report?.json['primaryError']}'.startsWith('SHRINK_');
 
   /// What a finished or failed install must still tell the user.
   String? _terminalNote() {
@@ -622,7 +635,7 @@ class _InstallStepState extends State<InstallStep> {
       restarting: _rebooting,
       status: status == null || status.isEmpty ? null : _ltr(status),
       exportLabel: _state.t('install_export_logs'),
-      onExport: _run.exporting ? null : _exportLogs,
+      onExport: _run.exporting || _rebooting ? null : _exportLogs,
       exportResult: _exportMessage,
       logsLabel: _state.t('install_inspect_logs'),
       onLogs: _showLogs,
@@ -656,39 +669,27 @@ class _InstallStepState extends State<InstallStep> {
   Widget _scaffold(BuildContext context) {
     final progress = _run.progress.clamp(0.0, 1.0);
     final percent = (progress * 100).floor();
-    final color = !_finished
-        ? RoColors.accent
-        : _success
-        ? RoColors.ok
-        : RoColors.danger;
-    final failed = _finished && !_success;
+    // A successful run is the finish screen (see build); this is the running
+    // and the failed installation.
+    final color = !_finished ? RoColors.accent : RoColors.danger;
+    final failed = _finished;
     final caption = !_finished
         ? _stageName(_run.stage)
-        : _success
-        ? _state.t('stage_done')
         : _state.t('install_ring_failed');
     final inspect = _showLogs;
     final rescan = _run.systemsChanged && failed;
     final VoidCallback? onPrimary = !_finished
         ? null
-        : _success
-        ? (_run.exporting ? null : _reboot)
         : rescan
         ? _state.returnToDiskSelection
         : inspect;
     final primaryLabel = !_finished
         ? _state.t('installing')
-        : _success
-        ? _state.t(_rebooting ? 'install_rebooting' : 'install_restart')
         : _state.t(rescan ? 'systems_rescan' : 'install_inspect_logs');
     return RehberScaffold(
       answers: const [],
       title: _state.t(
-        !_finished
-            ? 'install_step_title'
-            : _success
-            ? 'install_success_title'
-            : 'install_failed_title',
+        !_finished ? 'install_step_title' : 'install_failed_title',
       ),
       body: Builder(
         builder: (context) =>
@@ -709,15 +710,12 @@ class _InstallStepState extends State<InstallStep> {
       onBack: null,
       primaryLabel: primaryLabel,
       primaryKey: const ValueKey('install-action'),
-      primaryIcon: _success
-          ? Icons.restart_alt_rounded
-          : Icons.arrow_forward_rounded,
+      primaryIcon: Icons.arrow_forward_rounded,
       primaryDanger: false,
       onPrimary: onPrimary,
       // The spinner never stops turning: with reduced motion the running
       // button is just disabled.
-      primaryBusy:
-          (!_finished && !MotionScope.reducedOf(context)) || _rebooting,
+      primaryBusy: !_finished && !MotionScope.reducedOf(context),
     );
   }
 }
