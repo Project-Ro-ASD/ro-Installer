@@ -97,11 +97,12 @@ final class ManualV2Mount {
 /// Order: `/` first, then by depth (fewer path components first), ties by
 /// the path's code units; unmounting is the reverse (the session's cleanup
 /// unmounts deepest first; mounts of one depth are never nested).
-/// Root: Btrfs only for now (Task 7): the root partition carries
-/// [StandardStorageLayout.subvolumes], except those whose path equals or lies
-/// under another planned mount point (a separate /home drops `home`, a
-/// separate /var drops `var_log`, `var_cache`, `var_tmp`, a custom /var/log
-/// drops `var_log`); `root` always stays. Swap rows are never mounted.
+/// A Btrfs root carries [StandardStorageLayout.subvolumes], except those
+/// whose path equals or lies under another planned mount point (a separate
+/// /home drops `home`, a separate /var drops `var_log`, `var_cache`,
+/// `var_tmp`, a custom /var/log drops `var_log`); `root` always stays. An
+/// ext4 or XFS root (Task 7) has no subvolumes: it is mounted whole at /mnt
+/// like any other row. Swap rows are never mounted.
 final class ManualV2MountLayout {
   ManualV2MountLayout._(
     List<ManualV2Mount> mounts,
@@ -128,8 +129,8 @@ final class ManualV2MountLayout {
   bool get reusesEsp => mounts.any((m) => m.protectedEsp);
   Set<int> get numbers => {for (final m in mounts) m.number};
 
-  /// Throws [FormatException] for anything this task cannot mount yet (a
-  /// non-Btrfs root) or would mount unsafely; never a partial layout.
+  /// Throws [FormatException] for anything that would mount unsafely (a
+  /// mount point below a read-only mount); never a partial layout.
   factory ManualV2MountLayout.fromPlan(ManualPlanV2 plan) {
     final rows = [
       for (final p in plan.partitions)
@@ -153,17 +154,20 @@ final class ManualV2MountLayout {
     final roots = rows.where((r) => r.mountPoint == '/').toList();
     if (roots.length != 1) throw const FormatException('No root mount');
     final root = roots.single;
-    if (root.fileSystem != 'btrfs') {
-      throw const FormatException('Only a Btrfs root can be mounted yet');
+    if (!const {'btrfs', 'ext4', 'xfs'}.contains(root.fileSystem)) {
+      throw const FormatException('Unsupported root file system');
     }
     bool covered(String path) => points.any(
       (p) => p != '/' && (path == p || path.startsWith('$p/')),
     );
-    final subvolumes = {
-      for (final MapEntry(key: name, value: path)
-          in StandardStorageLayout.subvolumes.entries)
-        if (path == '/' || !covered(path)) name: path,
-    };
+    // Subvolumes only on a Btrfs root; an ext4 or XFS root is one plain mount.
+    final subvolumes = root.fileSystem != 'btrfs'
+        ? const <String, String>{}
+        : {
+            for (final MapEntry(key: name, value: path)
+                in StandardStorageLayout.subvolumes.entries)
+              if (path == '/' || !covered(path)) name: path,
+          };
     final rootOptions = _runtime(root.source.mountOptions);
     final mounts = [
       for (final MapEntry(key: name, value: path) in subvolumes.entries)
@@ -177,7 +181,7 @@ final class ManualV2MountLayout {
           protectedEsp: false,
         ),
       for (final row in rows)
-        if (row != root)
+        if (row != root || subvolumes.isEmpty)
           ManualV2Mount._(
             mountPoint: row.mountPoint!,
             number: row.number,

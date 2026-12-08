@@ -110,7 +110,17 @@ class FileCopyStage {
       'Bu işlem disk hızına bağlı olarak 5-15 dakika sürebilir. (Rsync Çalışıyor...)',
     );
 
-    final rsyncArgs = mainCopyArguments(dynamicExcludes);
+    // Manual v2: kept data mounts (/home, custom paths, a read-only kept
+    // NTFS) are never written by the copy; their content stays as it was.
+    final rsyncArgs = mainCopyArguments([
+      ...dynamicExcludes,
+      for (final path
+          in ctx.manualV2Target?.copyExcludedMountPoints ??
+              const <String>[]) ...[
+        '--exclude=${_escapePattern(path)}/*',
+        '--exclude=${_escapePattern(path)}',
+      ],
+    ]);
 
     // rsync exit 24 = "some source files vanished" (the live session deletes
     // temp files while copying). Re-run the same rsync; only a final exit 0

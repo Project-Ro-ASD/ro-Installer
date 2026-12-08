@@ -10,8 +10,8 @@ import 'stage_result.dart';
 /// start/size/diskseq, O_EXCL, the planned file system signature).
 ///
 /// Btrfs root: its top level (subvolid=5) is mounted once to create the
-/// layout's subvolumes, then unmounted. Then each mount in order (`/` first,
-/// shallower before deeper): the mount point is found or created by the
+/// layout's subvolumes, then unmounted (an ext4 or XFS root has none). Then
+/// each mount in order (`/` first, shallower before deeper): the mount point is found or created by the
 /// writer's `--mount-point` walker (never through a symlink; an existing one
 /// must be empty), the session mounts only the exact allowlisted argv and
 /// checks the kernel's record, and a fresh Linux file system's root gets its
@@ -66,17 +66,23 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
     ['-I', manualV2PartitionWriter, '--mount-point', target, mode],
   );
 
-  if (!await run('mkdir', ['-p', '/mnt']) ||
-      !await session.mount(bound.topLevelArgv)) {
+  if (!await run('mkdir', ['-p', '/mnt'])) {
     return StageResult.fail('Kök bölümün üst düzeyi bağlanamadı.');
   }
-  for (final name in layout.subvolumes.keys) {
-    if (!await run('btrfs', ['subvolume', 'create', '/mnt/$name'])) {
-      return StageResult.fail('Btrfs alt birimi oluşturulamadı: $name');
+  // A Btrfs root gets its subvolumes first; an ext4 or XFS root is mounted
+  // whole, as the first allowlist entry below.
+  if (layout.subvolumes.isNotEmpty) {
+    if (!await session.mount(bound.topLevelArgv)) {
+      return StageResult.fail('Kök bölümün üst düzeyi bağlanamadı.');
     }
-  }
-  if (!await session.unmount('/mnt')) {
-    return StageResult.fail('Kök bölümün üst düzeyi ayrılamadı.');
+    for (final name in layout.subvolumes.keys) {
+      if (!await run('btrfs', ['subvolume', 'create', '/mnt/$name'])) {
+        return StageResult.fail('Btrfs alt birimi oluşturulamadı: $name');
+      }
+    }
+    if (!await session.unmount('/mnt')) {
+      return StageResult.fail('Kök bölümün üst düzeyi ayrılamadı.');
+    }
   }
   for (final m in layout.mounts) {
     if (m.protectedEsp) {

@@ -157,6 +157,17 @@ $candidates
 CANDIDATES
 ''';
 
+/// Manual v2 with an XFS root: XFS is a module in Fedora's kernel, so every
+/// initramfs (this install's and every later kernel's) must carry it to mount
+/// the root. ext4 and Btrfs are built into the kernel.
+const manualV2XfsDracutConf =
+    '/etc/dracut.conf.d/90-ro-installer-root-xfs.conf';
+const manualV2XfsDracutLine = 'add_drivers+=" xfs "';
+
+/// Writes [manualV2XfsDracutConf] into the target (path and line as argv).
+const manualV2XfsDracutScript =
+    r'mkdir -p "/mnt$(dirname "$1")" && printf "%s\n" "$2" > "/mnt$1"';
+
 /// AŞAMA 7: Bootloader (Önyükleyici Kurulumu)
 ///
 /// Fedora UEFI boot zincirini kurar ve yapılandırır:
@@ -190,11 +201,26 @@ class BootloaderStage {
     } on ArgumentError {
       return StageResult.fail('Retained system entries are invalid.');
     }
-    if (!ctx.usesStandardStorage) {
+    final v2 = ctx.approvedManualV2Plan != null;
+    if (v2 ? !ctx.usesManualV2Layout : !ctx.usesStandardStorage) {
       return StageResult.fail(
         'Bootloader requires the standard full/Btrfs layout.',
       );
     }
+    final target = ctx.manualV2Target;
+    final identities = ctx.manualV2Identities;
+    // Stage 6 read every identity; GRUB finds /boot by its own UUID.
+    if (v2 &&
+        (identities == null ||
+            identities[target!.root.number] == null ||
+            identities[target.boot.number] == null ||
+            identities[target.boot.number]!.byPartition)) {
+      return StageResult.fail('Elle bölümleme v2 kimlikleri okunamadı.');
+    }
+    // The root as mounted: v1 always the Btrfs `root` subvolume; v2 the
+    // plan's root file system (its `root` subvolume when Btrfs).
+    final rootType = v2 ? target!.layout.mounts.first.type : 'btrfs';
+    final rootFsRoot = v2 && target!.rootFlags == null ? '/' : '/root';
     if (!ctx.isMock) {
       final rootMount = await ctx.commandRunner.run('findmnt', [
         '-rn',
@@ -208,8 +234,8 @@ class BootloaderStage {
       if (!rootMount.started ||
           rootMount.exitCode != 0 ||
           (rootFields.length != 2 ||
-              rootFields[0] != 'btrfs' ||
-              rootFields[1] != '/root') ||
+              rootFields[0] != rootType ||
+              rootFields[1] != rootFsRoot) ||
           !isApprovedBootMount(bootMount, ctx.bootPartition)) {
         return StageResult.fail(
           'Bootloader requires root subvolume root and the approved ext4 /boot.',
@@ -280,9 +306,18 @@ class BootloaderStage {
       return StageResult.fail('/boot bölümü UUID tespiti başarısız.');
     }
     final cmdlineUuid = ctx.isMock ? '1234-abcd' : rootUuid;
+    if (v2 &&
+        !ctx.isMock &&
+        (rootUuid != identities![target!.root.number]!.uuid ||
+            bootUuid != identities[target.boot.number]!.uuid)) {
+      return StageResult.fail('Kök veya /boot kimliği değişti.');
+    }
+    final cmdline = v2
+        ? target!.kernelCmdline(identities![target.root.number]!)
+        : 'root=UUID=$cmdlineUuid ro rootflags=subvol=root rhgb quiet';
     final cmdlineWrite = await _requireCommand(ctx, 'sh', [
       '-c',
-      'echo "root=UUID=$cmdlineUuid ro rootflags=subvol=root rhgb quiet" > /mnt/etc/kernel/cmdline',
+      'echo "$cmdline" > /mnt/etc/kernel/cmdline',
     ], '/etc/kernel/cmdline yazılamadı.');
     if (cmdlineWrite != null) return cmdlineWrite;
 
@@ -332,6 +367,17 @@ EOF
       'stage_progress_boot_update_initramfs',
       'Initramfs imajları güncelleniyor (Dracut)...',
     );
+
+    if (v2 && target!.rootFileSystem == 'xfs') {
+      final conf = await _requireCommand(ctx, 'sh', [
+        '-c',
+        manualV2XfsDracutScript,
+        'ro-installer-write',
+        manualV2XfsDracutConf,
+        manualV2XfsDracutLine,
+      ], 'XFS kök için dracut ayarı yazılamadı.');
+      if (conf != null) return conf;
+    }
 
     final dracutResult = await _requireCommand(ctx, 'chroot', [
       '/mnt',
@@ -469,14 +515,18 @@ EOF
 
     final isFree = ctx.state['partitionMethod'] == 'free_space';
     final manual = ctx.approvedManualPlan;
-    final efiDisk = manual != null
+    final efiDisk = v2
+        ? ctx.approvedManualV2Plan!.device.path
+        : manual != null
         ? manual.plan.snapshot.device.path
         : isFree
         ? ctx.approvedFreeSpacePlan!.plan.snapshot.device.path
         : ctx.isMock
         ? '/dev/vda'
         : efiDevice!.disk;
-    final efiPartNum = manual != null
+    final efiPartNum = v2
+        ? '${target!.esp.number}'
+        : manual != null
         ? '${manual.plan.esp.number}'
         : isFree
         ? '${ctx.approvedFreeSpacePlan!.plan.espNumber}'

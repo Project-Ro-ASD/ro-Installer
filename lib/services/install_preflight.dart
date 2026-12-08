@@ -2,6 +2,7 @@ import '../models/prepared_boot_capacity.dart';
 import '../models/prepared_root_capacity.dart';
 import 'dart:convert';
 import 'command_runner.dart';
+import '../models/manual_v2_target.dart';
 import '../models/standard_storage_layout.dart';
 import 'install_stages/file_copy_stage.dart';
 import 'install_stages/prepared_kernel_artifacts.dart';
@@ -144,6 +145,16 @@ class InstallPreflight {
         'grep -qw btrfs /proc/filesystems || modprobe -n -q btrfs',
       ]);
       if (!btrfs.started || btrfs.exitCode != 0) return false;
+      // Manual v2: the kernel must also mount every other planned type.
+      for (final type in _manualV2KernelTypes(ctx)) {
+        final support = await _read(ctx, 'preflight.filesystem', 'sh', [
+          '-c',
+          r'grep -qw "$1" /proc/filesystems || modprobe -n -q "$1"',
+          'ro-installer-filesystem',
+          type,
+        ]);
+        if (!support.started || support.exitCode != 0) return false;
+      }
       final kernels = await _read(ctx, 'preflight.kernels', 'sh', [
         '-c',
         '$preparedKernelDiscoveryScript\ndiscover_prepared_kernels',
@@ -192,7 +203,30 @@ class InstallPreflight {
     }
   }
 
+  /// Bytes of a manual v2 plan's [mountPoint] row; the plan (not the
+  /// legacy `fileSystem` state key) decides the root file system.
+  int? _manualV2Bytes(StageContext ctx, String mountPoint, int diskBytes) {
+    final approved = ctx.approvedManualV2Plan!;
+    if (manualV2TargetProblem(approved.plan) != null) return null;
+    final rows = approved.plan.partitions.where(
+      (p) => p.mountPoint == mountPoint,
+    );
+    if (rows.length != 1) return null;
+    final row = rows.single;
+    final bytes =
+        (row.endSector - row.startSector + 1) * approved.logicalSectorBytes;
+    return bytes <= diskBytes ? bytes : null;
+  }
+
+  /// Manual v2: the root row must hold the whole measured payload with the
+  /// same temporary 40 GiB floor as every other mode
+  /// ([PreparedRootCapacity.requiredRootBytes]); a separate /home, /var or
+  /// custom mount does not lower it (conservative). The plan's own 10 GiB
+  /// root floor only blocks plans that can never work.
   int? _rootCapacity(StageContext ctx, int diskBytes) {
+    if (ctx.approvedStateMatches && ctx.approvedManualV2Plan != null) {
+      return _manualV2Bytes(ctx, '/', diskBytes);
+    }
     if (!ctx.approvedStateMatches ||
         (ctx.state['fileSystem'] ?? 'btrfs') != 'btrfs') {
       return null;
@@ -226,6 +260,9 @@ class InstallPreflight {
 
   int? _bootCapacity(StageContext ctx, int diskBytes) {
     if (!ctx.approvedStateMatches) return null;
+    if (ctx.approvedManualV2Plan != null) {
+      return _manualV2Bytes(ctx, '/boot', diskBytes);
+    }
     switch (ctx.state['partitionMethod']) {
       case 'full':
         return StandardStorageLayout.bootBytes;
@@ -246,6 +283,18 @@ class InstallPreflight {
       default:
         return null;
     }
+  }
+
+  /// Kernel file-system types a v2 layout mounts at install or boot, apart
+  /// from Btrfs (checked for every mode above), sorted.
+  static List<String> _manualV2KernelTypes(StageContext ctx) {
+    final plan = ctx.approvedManualV2Plan?.plan;
+    if (plan == null) return const [];
+    return {
+      for (final p in plan.partitions)
+        if (p.mountPoint != null && p.mountPoint != 'swap')
+          p.fileSystem == 'ntfs' ? 'ntfs3' : p.fileSystem,
+    }.where((t) => t != 'btrfs').toList()..sort();
   }
 
   Future<CommandResult> _read(

@@ -228,14 +228,13 @@ Future<StageResult> partitionApprovedManualV2(StageContext ctx) async {
       code: 'UNSUPPORTED_MODE',
     );
   }
-  // A layout stage 4 cannot mount (a non-Btrfs root, a mount point below a
-  // read-only mount) is refused here, before the first write.
+  // A layout stage 4 cannot mount (a mount point below a read-only mount) is
+  // refused here, before the first write.
   try {
     ManualV2MountLayout.fromPlan(approved.plan);
   } on FormatException {
     return StageResult.fail(
-      'Bu elle bölümleme düzeni henüz bağlanamıyor (yalnızca Btrfs kök); '
-      'disk değiştirilmedi.',
+      'Bu elle bölümleme düzeni bağlanamıyor; disk değiştirilmedi.',
       code: 'UNSUPPORTED_MODE',
     );
   }

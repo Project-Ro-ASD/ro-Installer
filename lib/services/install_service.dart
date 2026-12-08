@@ -1,5 +1,6 @@
 import '../models/approved_manual_plan.dart';
 import '../models/approved_manual_v2_plan.dart';
+import '../models/manual_v2_target.dart';
 import 'install_stages/manual_v2_execution.dart';
 import 'install_observation.dart';
 import 'copy_progress.dart';
@@ -308,7 +309,11 @@ class InstallService {
     }
     // A v2 manual layout cannot be mounted or finished yet (Tasks 5-7): it is
     // refused here, before disk preparation and long before any write.
-    if (approvedManualV2Plan != null && !_manualV2Supported) {
+    // A layout phase 1 cannot finish (manualV2TargetProblem: no separate
+    // /boot, a kept /var) is refused the same way, before any write.
+    if (approvedManualV2Plan != null &&
+        (!_manualV2Supported ||
+            manualV2TargetProblem(approvedManualV2Plan.plan) != null)) {
       log(
         'Elle bölümleme v2 kurulumu henüz desteklenmiyor (bağlama, fstab ve '
         'doğrulama hazır değil); disk işlemleri başlatılmadı.',
