@@ -3,6 +3,7 @@
 
 import dataclasses
 import fcntl
+import hashlib
 import json
 import importlib.machinery
 import importlib.util
@@ -1293,7 +1294,7 @@ def resize_facts(system, snapshot, part, fs):
     return facts
 
 
-def manual_v2_admission(request, system, device, scan):
+def manual_v2_admission(request, system, device, scan, shrinks=None):
     """Admission of a v2 manual request under the lease: a fresh v2 probe, the plan rebuilt from it, then
     every rule below. Returns (snapshot, plan, erasedSystems); erasedSystems ([{number, kind}], number 0 =
     the whole disk) is what the plan erases (a new table; on an existing table a deleted or formatted
@@ -1311,7 +1312,8 @@ def manual_v2_admission(request, system, device, scan):
     probed file system equals the claim. Linux file systems (any role): no hibernation image anywhere.
     A kept ESP: v1 reuse checks, the Ro-ASD budget, and no EFI/fedora already there. Resized: Faz 3
     shrink rules (clean facts, keep floor, file-system minimum) or grow rules (into free space only,
-    clean, tool present)."""
+    clean, tool present). `shrinks`, when a dict, receives {number: {targetBytes, inspectionFingerprint}} of every
+    shrinking resize (the executor program's shrink steps)."""
     gpt = gpt_module(); worker = manual_module(); disk = request.disk
     snapshot = system.gpt_snapshot(device, v2=True)
     if snapshot['tableFingerprint'] != request.table_fingerprint:fail('DEVICE_CHANGED', 'Partition table changed since selection.')
@@ -1391,6 +1393,7 @@ def manual_v2_admission(request, system, device, scan):
         produced = gpt.fs_volume_bytes(fs, target, sector, facts['clusterBytes'])
         if target < floor or not facts['minimumBytes'] <= produced <= target:refuse_manual('below_keep_floor', n)
         if produced >= facts['volumeBytes']:refuse_manual('cannot_shrink', n)
+        if shrinks is not None:shrinks[n] = {'targetBytes': target, 'inspectionFingerprint': facts['inspectionFingerprint']}
     if not same_plan_value(system.gpt_snapshot(device, v2=True), snapshot):fail('DEVICE_CHANGED', 'Partition table changed during manual admission.')
     erased = sorted({(row['number'], row['kind']) for row in erased})
     erased = [{'number': number, 'kind': kind} for number, kind in erased]
@@ -1399,30 +1402,38 @@ def manual_v2_admission(request, system, device, scan):
     return snapshot, plan, erased
 
 
-def manual_v2_approval(system, device, snapshot, plan):
-    """Helper-allocated identities, the proof spec of the rebuilt plan and the first proof (every owned
-    slot, or the whole table, still 'before'): what Task 4's executor and the ready gate are bound to."""
+def manual_v2_approval(system, device, snapshot, plan, shrinks=None):
+    """Helper-allocated identities, the proof spec of the rebuilt plan, the executor program (gpt
+    executor_steps_v2, with the admission's shrink facts) and the first proof (every owned slot, or the
+    whole table, still 'before'): what the executor and the ready gate are bound to."""
     gpt = gpt_module()
     allocation = allocation_guids_v2(snapshot, plan)
-    try:spec = gpt.proof_spec_v2(snapshot, plan, allocation)
+    try:
+        spec = gpt.proof_spec_v2(snapshot, plan, allocation)
+        steps = gpt.executor_steps_v2(snapshot, plan, allocation, {} if shrinks is None else shrinks)
     except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Manual proof could not be built.')
     proof = system.gpt_snapshot(device, owned=spec)
     if not same_plan_value(proof['snapshot'], snapshot) or not gpt.proof_states(proof, spec, 'before'):
         fail('DEVICE_CHANGED', 'GPT changed during manual admission.')
-    return {'intent': plan, 'allocationGuids': allocation, 'proofSpec': spec, 'preservationFingerprint': proof.get('preservationFingerprint')}
+    return {'intent': plan, 'allocationGuids': allocation, 'proofSpec': spec, 'preservationFingerprint': proof.get('preservationFingerprint'),
+            'steps': steps}
 
 
 def manual_v2_readmission(request, system, confirmed):
     """The ready gate of a v2 manual install: the whole admission again on a fresh probe; the rebuilt
-    plan, the proof spec rebuilt with the approved identities and a fresh proof must be the approved ones."""
+    plan, the proof spec rebuilt with the approved identities, the executor program rebuilt with fresh
+    shrink facts (inspection fingerprints included) and a fresh proof must be the approved ones."""
     approval = request.confirmed_plan; gpt = gpt_module()
     refuse_live_target(system, request.disk)
     scan = admitted_systems(request, system)
-    snapshot, plan, _ = manual_v2_admission(request, system, confirmed, scan)
-    try:spec = gpt.proof_spec_v2(snapshot, plan, approval['allocationGuids'])
+    shrinks = {}
+    snapshot, plan, _ = manual_v2_admission(request, system, confirmed, scan, shrinks)
+    try:
+        spec = gpt.proof_spec_v2(snapshot, plan, approval['allocationGuids'])
+        steps = gpt.executor_steps_v2(snapshot, plan, approval['allocationGuids'], shrinks)
     except (ValueError, TypeError, KeyError):fail('DEVICE_CHANGED', 'Manual plan changed before mutation.')
     if (not same_plan_value(snapshot, request.source_snapshot) or not same_plan_value(plan, approval['intent'])
-            or not same_plan_value(spec, approval['proofSpec'])):
+            or not same_plan_value(spec, approval['proofSpec']) or not same_plan_value(steps, approval['steps'])):
         fail('DEVICE_CHANGED', 'Manual plan changed before mutation.')
     proof = system.gpt_snapshot(confirmed, owned=spec)
     if (not same_plan_value(proof['snapshot'], snapshot) or proof.get('preservationFingerprint') != approval['preservationFingerprint']
@@ -2189,7 +2200,9 @@ def safe_session_report(value):
         return None
 
 
-def backend_message(raw, *, allow_report=False, allow_copy=False, confirmed_plan=None, allow_tail=False):
+def backend_message(raw, *, allow_report=False, allow_copy=False, confirmed_plan=None, allow_tail=False, payload_digest=None):
+    """One backend frame. `ready` echoes the confirmed plan, or for a manual v2 install (payload_digest set)
+    the SHA-256 of the exact payload line it received instead (the plan alone exceeds a frame)."""
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
                            parse_constant=lambda _: fail("BACKEND_ERROR", "Invalid backend number."))
@@ -2223,7 +2236,10 @@ def backend_message(raw, *, allow_report=False, allow_copy=False, confirmed_plan
                     or value["messageKey"] != STAGE_KEYS[value["stage"]]):
                 raise ValueError()
         elif kind == "ready":
-            if (set(value) != ({'protocolVersion','type'} if confirmed_plan is None else {'protocolVersion','type','confirmedPlan'})
+            if payload_digest is not None:
+                if set(value) != {'protocolVersion','type','payloadDigest'} or value['payloadDigest'] != payload_digest:
+                    raise ValueError()
+            elif (set(value) != ({'protocolVersion','type'} if confirmed_plan is None else {'protocolVersion','type','confirmedPlan'})
                     or confirmed_plan is not None and not same_plan_value(value['confirmedPlan'],confirmed_plan)):
                 raise ValueError()
         elif kind == "result":
@@ -2272,7 +2288,13 @@ def stop_authorized_backend(process):
         process.wait()
 
 
+def manual_v2_install(request):
+    return request.operation == 'install-manual' and request.manual_v2 is not None
+
+
 def backend_payload(request, confirmed):
+    """The backend's one input line. A manual v2 install carries its approval (plan, proof spec, program)
+    and v2 snapshot: its own cap (gpt V2_MAX_BACKEND_BYTES); every other install keeps MAX_MESSAGE_BYTES."""
     payload={"protocolVersion":1,"operation":request.operation,"disk":confirmed.path,"expectedDevice":request.expected_device}
     if request.ui_language is not None:payload['uiLanguage']=request.ui_language
     if request.include_copy_progress:payload['includeCopyProgress']=True
@@ -2280,7 +2302,8 @@ def backend_payload(request, confirmed):
     if request.source_snapshot is not None:payload['sourceSnapshot']=request.source_snapshot
     if request.boot_menu is not None:payload['retainedSystems']=request.retained_systems;payload['bootMenu']=request.boot_menu
     encoded=json.dumps(payload,separators=(',',':')).encode()+b'\n'
-    if len(encoded)>MAX_MESSAGE_BYTES:fail('INVALID_REQUEST','Too many partitions and detected systems for one installation.')
+    if len(encoded)>(gpt_module().V2_MAX_BACKEND_BYTES if manual_v2_install(request) else MAX_MESSAGE_BYTES):
+        fail('INVALID_REQUEST','Too many partitions and detected systems for one installation.')
     return encoded
 
 
@@ -2313,6 +2336,8 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     if request.include_failure_tail:
         child_env = dict(child_env, RO_INSTALLER_FAILURE_TAIL='1')
     encoded=backend_payload(request,confirmed)
+    # A manual v2 ready/continue pair carries the digest of this exact line, not the approval itself.
+    digest=hashlib.sha256(encoded[:-1]).hexdigest() if manual_v2_install(request) else None
     try:
         process = subprocess.Popen(BACKEND_ARGV, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2383,8 +2408,9 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                         messages += 1
                         if len(raw) > MAX_MESSAGE_BYTES or messages > 16384 or report_seen:
                             fail("BACKEND_ERROR", "Invalid backend stream framing.")
-                        message = backend_message(raw, allow_report=reports, allow_copy=request.include_copy_progress,confirmed_plan=request.confirmed_plan,
-                                                  allow_tail=request.include_failure_tail)
+                        message = backend_message(raw, allow_report=reports, allow_copy=request.include_copy_progress,
+                                                  confirmed_plan=None if digest is not None else request.confirmed_plan,
+                                                  allow_tail=request.include_failure_tail, payload_digest=digest)
                         if message['type'] == 'session-report':
                             report_seen = True
                             report = safe_session_report(message['report'])
@@ -2442,7 +2468,9 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                                         or not same_plan_value(gpt_module().compact_plan(fresh['snapshot'],intent['selectedExtent']),intent)):
                                     fail('DEVICE_CHANGED','Free-space plan changed before mutation.')
                             gate = {"protocolVersion": 1, "type": "continue", "device": confirmed.public()}
-                            if request.confirmed_plan is not None:
+                            if digest is not None:
+                                gate['payloadDigest']=digest
+                            elif request.confirmed_plan is not None:
                                 gate['confirmedPlan']=request.confirmed_plan
                             gate_sent = True
                             process.stdin.write(json.dumps(gate).encode() + b"\n")
@@ -2594,14 +2622,14 @@ def handle(request, system, emit=lambda _: None):
                 scan=admitted_systems(request,system)
                 before=validate_device(system,request.disk)
                 if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
-                initial,intent,_=manual_v2_admission(request,system,before,scan)
-                approval=manual_v2_approval(system,before,initial,intent)
+                shrinks={}
+                initial,intent,_=manual_v2_admission(request,system,before,scan,shrinks)
+                approval=manual_v2_approval(system,before,initial,intent,shrinks)
+                effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
-                # Task 4 hook: the executor takes effective=dataclasses.replace(request,confirmed_plan=approval,
-                # source_snapshot=initial) through run_backend(bind_retained(effective,scan,'manual'),...); its ready
-                # gate runs manual_v2_readmission. Until then a v2 manual plan is admitted but never written.
-                del approval
-                fail('INVALID_REQUEST','Manual v2 installation is not yet supported.')
+                # The backend runs the approved program (ro_installer_partition.py for its table steps); its ready
+                # gate runs manual_v2_readmission and is bound to the payload by digest (see run_backend).
+                return run_backend(bind_retained(effective,scan,'manual'),before,system,emit,lock_fd=lock.fd)
             finally:del system.lease_fd
     if request.operation=='install-manual':
         if request.protocol_version!=2:fail('INVALID_REQUEST','Manual installation requires helper v2.')

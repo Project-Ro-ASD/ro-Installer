@@ -1254,10 +1254,43 @@ def new_table_layout(plan, allocation):
             'diskGuid':allocation['diskGuid'],'partitions':sorted(rows,key=lambda r:r['startSector'])}
 
 
+def request_from_plan_v2(plan):
+    """The canonical v2 request a resolved plan was made from: every row carries its operation's
+    fields, sizes are whole MiB by construction (TypeError/KeyError/ValueError otherwise)."""
+    spm=MIB//plan['logicalSectorBytes'];ops=[]
+    if not plan['newTable']:ops=[{'kind':'delete','number':r['number']} for r in plan['removed']]
+    for r in plan['partitions']:
+        kind=r['operation'];op={'kind':kind};length=r['endSector']-r['startSector']+1
+        if kind=='create':
+            if r['startSector']%spm or length%spm:raise ValueError('Plan row is not MiB aligned')
+            op.update(startMiB=r['startSector']//spm,sizeMiB=length//spm)
+        else:op['number']=r['number']
+        if kind=='resize':
+            if length%spm:raise ValueError('Plan row is not MiB aligned')
+            op['sizeMiB']=length//spm
+        if kind not in V2_KEYS or kind=='delete':raise ValueError('Unknown plan operation')
+        op.update({key:r[key] for key in V2_KEYS[kind]-set(op)})
+        ops.append(op)
+    return {'schemaVersion':2,'mode':'manual','newTable':plan['newTable'],'operations':ops}
+
+
 def proof_spec_v2(snapshot, plan, allocation):
-    """The proof spec of `plan` (manual_plan_v2 of exactly this v2 snapshot; the caller rebuilt it)
-    with the helper's allocation. keep entries are not owned; a format that changes no entry byte
-    is not owned either (its mkfs is the executor's)."""
+    """The proof spec of `plan` with the helper's allocation. The plan must be exactly what
+    manual_plan_v2 resolves on this v2 snapshot (its request is rebuilt from the plan); anything
+    else, malformed input included, is ValueError('Plan does not belong to this snapshot').
+    keep entries are not owned; a format that changes no entry byte is not owned either (its
+    mkfs is the executor's)."""
+    try:
+        s=normalize_snapshot(snapshot)
+        if s['schemaVersion']!=2 or manual_plan_v2(s,request_from_plan_v2(plan))!=plan:raise ValueError('Plan is not the resolved one')
+        return _proof_spec_v2(s,plan,allocation)
+    except (ValueError,TypeError,KeyError,AttributeError,IndexError,RecursionError,OverflowError):
+        raise ValueError('Plan does not belong to this snapshot') from None
+
+
+def _proof_spec_v2(snapshot, plan, allocation):
+    """proof_spec_v2 without the resolution check: every row is still compared with the snapshot
+    (defence in depth; tested directly)."""
     s=normalize_snapshot(snapshot)
     if (s['schemaVersion']!=2 or not isinstance(plan,dict) or plan.get('schemaVersion')!=2 or plan.get('device')!=s['device']
             or plan.get('tableFingerprint')!=s['tableFingerprint'] or plan.get('logicalSectorBytes')!=s['logicalSectorBytes']
@@ -1312,6 +1345,174 @@ def proof_states(result, spec, state):
     slots=result.get('slots')
     return (isinstance(slots,list) and [s['number'] for s in slots]==[s['number'] for s in spec['slots']]
             and all(s['state']==state for s in slots))
+
+
+# ---- Manual v2 executor program (Task 4) ----
+# An approved plan becomes one fixed list of steps (the approval's `steps`, rebuilt and compared at the
+# ready gate and by every writer): the deletes (one table write), then each shrink (its file system, then
+# its entry), then the table change (format type/attribute/name rewrites and grown entries, one write each),
+# then the file-system grows, then the creates (one write), then one mkfs per created or formatted slot. A
+# new table is one `table` step and its mkfs steps. Table steps are written by ro_installer_partition.py (a
+# sparse-image dry run of the exact sfdisk script, the real write, the proof); the backend runs the file-system
+# steps on the node that worker resolved. Every table between two steps is non-overlapping, leaves every
+# non-owned entry byte-identical and has each owned slot in a provable state (executor_states_v2).
+V2_STEP_KEYS = {'delete': {'kind', 'numbers'}, 'shrink': {'kind', 'number', 'fileSystem', 'targetBytes', 'inspectionFingerprint'},
+                'entry': {'kind', 'number'}, 'grow': {'kind', 'number', 'fileSystem', 'oldBytes'}, 'create': {'kind', 'numbers'},
+                'table': {'kind'}, 'format': {'kind', 'number', 'fileSystem'}}
+V2_TABLE_STEPS = ('delete', 'entry', 'create', 'table')
+V2_ATTRIBUTE_NAMES = {0: 'RequiredPartition', 1: 'NoBlockIOProtocol', 2: 'LegacyBIOSBootable'}  # bits 48..63: GUID:<bit>
+V2_SFDISK_OPTIONS = ('--no-reread', '--no-tell-kernel', '--wipe', 'never', '--wipe-partitions', 'never')
+V2_SFDISK_NAME = r'(?:[A-Za-z0-9_.-]+(?: [A-Za-z0-9_.-]+)*)?'
+
+
+def executor_steps_v2(snapshot, plan, allocation, shrinks):
+    """The executor's program for an approved plan (see above). `shrinks`: {number: {'targetBytes',
+    'inspectionFingerprint'}} for exactly the shrinking resize rows, from the admission's facts
+    (targetBytes is the new partition size). ValueError when anything does not fit."""
+    spec=proof_spec_v2(snapshot,plan,allocation)  # also proves that the plan is the resolved one
+    sector=plan['logicalSectorBytes'];rows=plan['partitions']
+    resized=sorted((r for r in rows if r['operation']=='resize'),key=lambda r:r['number'])
+    shrinking=[r for r in resized if r['endSector']<r['oldEndSector']];growing=[r for r in resized if r['endSector']>r['oldEndSector']]
+    if not isinstance(shrinks,dict) or sorted(shrinks)!=[r['number'] for r in shrinking]:raise ValueError('Shrink facts do not match the plan')
+    steps=[{'kind':'table'}] if plan['newTable'] else []
+    if not plan['newTable']:
+        if plan['removed']:steps.append({'kind':'delete','numbers':[r['number'] for r in plan['removed']]})
+        for r in shrinking:
+            facts=shrinks[r['number']];target=(r['endSector']-r['startSector']+1)*sector
+            if (not isinstance(facts,dict) or set(facts)!={'targetBytes','inspectionFingerprint'} or facts['targetBytes']!=target
+                    or not _hex64(facts['inspectionFingerprint'])):raise ValueError('Invalid shrink facts')
+            steps+=[{'kind':'shrink','number':r['number'],'fileSystem':r['fileSystem'],'targetBytes':target,
+                     'inspectionFingerprint':facts['inspectionFingerprint']},{'kind':'entry','number':r['number']}]
+        owned={slot['number'] for slot in spec['slots']}
+        changed={r['number'] for r in rows if r['operation']=='format' and r['number'] in owned}|{r['number'] for r in growing}
+        steps+=[{'kind':'entry','number':n} for n in sorted(changed)]
+        steps+=[{'kind':'grow','number':r['number'],'fileSystem':r['fileSystem'],'oldBytes':(r['oldEndSector']-r['startSector']+1)*sector}
+                for r in growing]
+        created=sorted(r['number'] for r in rows if r['operation']=='create')
+        if created:steps.append({'kind':'create','numbers':created})
+    steps+=[{'kind':'format','number':r['number'],'fileSystem':r['fileSystem']} for r in rows if r['operation'] in ('create','format')]
+    executor_states_v2(snapshot,plan,allocation,steps)
+    return steps
+
+
+def shrinks_of_steps_v2(steps):
+    """The `shrinks` argument a program was built with (to rebuild and compare it)."""
+    if not isinstance(steps,list):raise ValueError('Invalid executor program')
+    return {step['number']:{'targetBytes':step['targetBytes'],'inspectionFingerprint':step['inspectionFingerprint']}
+            for step in steps if isinstance(step,dict) and step.get('kind')=='shrink'}
+
+
+def _planned_entry(snapshot, plan, allocation, number):
+    """The v2 row slot `number` holds once its table step is written (proof_spec_v2's 'after' row)."""
+    r=next(r for r in plan['partitions'] if r['number']==number)
+    if r['operation']=='create':
+        return {'number':number,'startSector':r['startSector'],'endSector':r['endSector'],'typeGuid':r['typeGuid'],
+                'partitionGuid':allocation['partitions'][str(number)],'attributesHex':r['attributesHex'],'name':r['gptName'] or ''}
+    if r['operation'] not in ('resize','format'):raise ValueError('Slot has no planned entry')
+    row=dict(next(p for p in snapshot['partitions'] if p['number']==number),endSector=r['endSector'],typeGuid=r['typeGuid'],
+             attributesHex=r['attributesHex'])
+    if r['operation']=='format' and r['gptName'] is not None:row['name']=r['gptName']
+    return row
+
+
+def executor_tables_v2(snapshot, plan, allocation, steps):
+    """The GPT entries ({number: v2 row}) before the first step and after each step: what every table
+    step must leave. Raises when a step does not fit the table it is applied to or leaves overlaps."""
+    s=normalize_snapshot(snapshot);allocation=normalize_allocation(allocation,plan,s)
+    if not isinstance(steps,list) or len(steps)>4*V2_MAX_PARTITIONS:raise ValueError('Invalid executor program')
+    table={p['number']:dict(p) for p in s['partitions']};tables=[table]
+    for step in steps:
+        if not isinstance(step,dict) or step.get('kind') not in V2_STEP_KEYS or set(step)!=V2_STEP_KEYS[step['kind']]:
+            raise ValueError('Invalid executor step')
+        kind=step['kind'];table=dict(table)
+        if kind=='delete':
+            if not step['numbers'] or any(table.pop(n,None) is None for n in step['numbers']):raise ValueError('Deleted slot is empty')
+        elif kind=='entry':
+            if step['number'] not in table:raise ValueError('Rewritten slot is empty')
+            table[step['number']]=_planned_entry(s,plan,allocation,step['number'])
+        elif kind=='create':
+            if not step['numbers'] or any(n in table for n in step['numbers']):raise ValueError('Created slot is in use')
+            table.update({n:_planned_entry(s,plan,allocation,n) for n in step['numbers']})
+        elif kind=='table':
+            if not plan['newTable']:raise ValueError('Table step on an existing table')
+            table={r['number']:r for r in new_table_layout(plan,allocation)['partitions']}
+        extents=sorted((r['startSector'],r['endSector']) for r in table.values())
+        if any(b[0]<=a[1] for a,b in zip(extents,extents[1:])):raise ValueError('Intermediate table overlaps')
+        tables.append(table)
+    return tables
+
+
+def executor_states_v2(snapshot, plan, allocation, steps):
+    """The proof state the disk is in before each step and after the last one: for owned slots
+    {number: 'before'|'after'|'empty'}, for a new table 'before'|'after'. Every intermediate table must
+    keep every non-owned entry of the snapshot, put each owned slot in a state the proof can name, and
+    the last one must be all 'after'; otherwise ValueError."""
+    spec=proof_spec_v2(snapshot,plan,allocation);s=normalize_snapshot(snapshot)
+    tables=executor_tables_v2(s,plan,allocation,steps);states=[]
+    if spec['newTable']:
+        if [k for k,step in enumerate(steps) if step['kind'] in V2_TABLE_STEPS]!=[0] or steps[0]['kind']!='table':
+            raise ValueError('A new table is written by one first table step')
+        states=['before']+['after']*len(steps)
+    else:
+        if any(step['kind']=='table' for step in steps):raise ValueError('Table step on an existing table')
+        owned={slot['number'] for slot in spec['slots']}
+        kept={n:row for n,row in tables[0].items() if n not in owned}
+        for table in tables:
+            if {n:row for n,row in table.items() if n not in owned}!=kept:raise ValueError('A step touches an entry it does not own')
+            state={}
+            for slot in spec['slots']:
+                row=table.get(slot['number']);now=None if row is None else entry_digest(row)
+                state[slot['number']]=('after' if now==slot['after'] else 'before' if now==slot['before']
+                                       else 'empty' if now is None and slot['mask']=='entry' else None)
+                if state[slot['number']] is None:raise ValueError('Unprovable intermediate table')
+            states.append(state)
+    if states[-1]!='after' and (not isinstance(states[-1],dict) or set(states[-1].values())-{'after'}):
+        raise ValueError('The program does not finish the plan')
+    return states
+
+
+def _sfdisk_attrs(value):
+    attrs=int(value,16);names=[]
+    for bit in range(64):
+        if attrs>>bit&1:
+            if bit in V2_ATTRIBUTE_NAMES:names.append(V2_ATTRIBUTE_NAMES[bit])
+            elif bit>=48:names.append(f'GUID:{bit}')
+            else:raise ValueError('Attribute bit sfdisk cannot write')
+    return ' '.join(names)
+
+
+def _sfdisk_name(value):
+    if not isinstance(value,str) or not re.fullmatch(V2_SFDISK_NAME,value) or len(value)>V2_NAME_UNITS:
+        raise ValueError('GPT name sfdisk cannot write exactly')
+    return value
+
+
+def _sfdisk_entry(row):
+    return (f"start={row['startSector']}, size={row['endSector']-row['startSector']+1}, type={guid(row['typeGuid'])}, "
+            f"uuid={guid(row['partitionGuid'])}, name=\"{_sfdisk_name(row['name'])}\", attrs=\"{_sfdisk_attrs(row['attributesHex'])}\"")
+
+
+def sfdisk_step_v2(snapshot, plan, allocation, steps, k, target):
+    """(argv, stdin) of table step k on `target` (the disk or its dry-run image): the same argv on both
+    but the target. Fields a step does not set stay as they are (sfdisk -N keeps unspecified values)."""
+    tables=executor_tables_v2(snapshot,plan,allocation,steps);step=steps[k];after=tables[k+1]
+    sector=plan['logicalSectorBytes'];argv=['sfdisk','--sector-size',str(sector),*V2_SFDISK_OPTIONS]
+    if step['kind']=='delete':return argv+['--delete',target,*map(str,step['numbers'])],None
+    if step['kind']=='entry':
+        n=step['number'];row=after[n];r=next(r for r in plan['partitions'] if r['number']==n)
+        fields=[f"start={row['startSector']}",f"size={row['endSector']-row['startSector']+1}"]
+        if r['operation']=='format':
+            fields+=[f"type={row['typeGuid']}",f"attrs=\"{_sfdisk_attrs(row['attributesHex'])}\""]
+            if r['gptName'] is not None:fields.append(f"name=\"{_sfdisk_name(row['name'])}\"")
+        return argv+['-N',str(n),target],', '.join(fields)+'\n'
+    if step['kind']=='create':
+        return argv+['--append',target],''.join(f"{n} : {_sfdisk_entry(after[n])}\n" for n in step['numbers'])
+    if step['kind']=='table':
+        layout=new_table_layout(plan,allocation)
+        head=['label: gpt',f"label-id: {guid(layout['diskGuid'])}",f"first-lba: {layout['firstUsableSector']}",
+              f"last-lba: {layout['lastUsableSector']}",f"table-length: {layout['entryCount']}",f'sector-size: {sector}','unit: sectors','']
+        return argv+[target],'\n'.join(head)+''.join(f"{n} : {_sfdisk_entry(after[n])}\n" for n in sorted(after))
+    raise ValueError('Not a table step')
 
 
 def fd_geometry(fd, expected):

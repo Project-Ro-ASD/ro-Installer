@@ -509,14 +509,23 @@ NTFS_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_ntfs.py', '--
 # the CLI's own private namespace, so the write is still just these processes.
 LINUXFS_WRITE = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_linuxfs.py', '--shrink')
 LINUXFS_WRITE_FILESYSTEMS = frozenset({'ext4', 'btrfs'})
+# Manual v2 grows are the same kind of write. NTFS: <node> <oldBytes>; ext4/Btrfs/XFS: <fs> <node> <oldBytes>.
+NTFS_GROW = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_ntfs.py', '--grow')
+LINUXFS_GROW = ('/usr/bin/python3', '-I', '/usr/libexec/ro_installer_linuxfs.py', '--grow')
+LINUXFS_GROW_FILESYSTEMS = frozenset({'ext4', 'btrfs', 'xfs'})
 
 
 def shrink_write(command, args):
+    """True for a file system write: a --shrink or (manual v2) --grow CLI with its exact arity."""
     call = (command, *args)
     if call[:len(NTFS_WRITE)] == NTFS_WRITE:
         return len(call) == len(NTFS_WRITE) + 3
     if call[:len(LINUXFS_WRITE)] == LINUXFS_WRITE:
         return len(call) == len(LINUXFS_WRITE) + 4 and call[len(LINUXFS_WRITE)] in LINUXFS_WRITE_FILESYSTEMS
+    if call[:len(NTFS_GROW)] == NTFS_GROW:
+        return len(call) == len(NTFS_GROW) + 2
+    if call[:len(LINUXFS_GROW)] == LINUXFS_GROW:
+        return len(call) == len(LINUXFS_GROW) + 3 and call[len(LINUXFS_GROW)] in LINUXFS_GROW_FILESYSTEMS
     return False
 
 

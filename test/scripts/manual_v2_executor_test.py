@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""Manual v2 executor (Task 4): the executor program (step order, intermediate tables and proof states),
+the exact sfdisk scripts (run for real on sparse image files: never a device), the table writer
+ro_installer_partition.py (dry run, write, proof, crash points), R3 (proof_spec_v2 rebuilds the plan),
+the helper's approval/program binding, payload caps and digest gate, the grow engines and the session's
+write guard for them. Synthetic disks, image files and fakes only."""
+import copy
+import dataclasses
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import installer_helper_test as legacy
+import gpt_proof_v2_test as proof_test
+from gpt_proof_v2_test import (FIXTURE, MIB, Disk, RawDisk, fixture_disk, create, request, allocation, guid_of,
+                               REUSE_OPS, DELETE_OPS, MIXED_OPS)
+import manual_v2_admission_test as admission
+from manual_v2_admission_test import V2System, install_request, linux_disk, OLD_LINUX_OPS, ESP_KEEP, resize, ext4_facts, ntfs_facts
+
+helper = legacy.helper
+gpt = proof_test.gpt
+writer = legacy.load_module('ro_partition_writer', legacy.ROOT / 'linux/ro_installer_partition.py')
+linuxfs = legacy.load_module('ro_linuxfs_grow', legacy.ROOT / 'linux/ro_installer_linuxfs.py')
+ntfs = legacy.load_module('ro_ntfs_grow', legacy.ROOT / 'linux/ro_installer_ntfs.py')
+session = legacy.load_module('ro_session_grow', legacy.ROOT / 'linux/ro-installer-session')
+GIB = 1024 * MIB
+LINUX = gpt.LINUX_TYPE
+NEW_TABLE_OPS = proof_test.NewTable.OPS
+SFDISK = shutil.which('sfdisk')
+WIPEFS = shutil.which('wipefs')
+
+
+def multi_disk():
+    """ESP 1, ext4 2 (40 GiB), NTFS 3 (60 GiB), XFS 4 (20 GiB), free tail (256 GiB disk)."""
+    s = copy.deepcopy(FIXTURE['snapshot']); m = 2048
+    rows = [(1, 1, 512, gpt.ESP_TYPE), (2, 513, 40960, LINUX), (3, 41473, 61440, gpt.BASIC_DATA_TYPE), (4, 102913, 20480, LINUX)]
+    s['partitions'] = [{'number': n, 'startSector': start * m, 'endSector': (start + size) * m - 1, 'typeGuid': kind,
+                        'partitionGuid': guid_of(100 + n), 'attributesHex': '0' * 16} for n, start, size, kind in rows]
+    return Disk(s, names={1: 'EFI', 2: 'old root', 3: 'data', 4: 'xfs'})
+
+
+# keep ESP; shrink ext4 2 and NTFS 3; grow XFS 4 into the tail; / and /boot in the freed space.
+MULTI_OPS = [ESP_KEEP, resize(2, 20480, 'ext4', '/srv'), resize(3, 30720, 'ntfs'), resize(4, 40960, 'xfs', '/data'),
+             create(20993, 20480, 'btrfs', '/'), create(72193, 1024, 'ext4', '/boot')]
+# delete NTFS 3 and grow ext4 2 into it.
+GROW_INTO_DELETED_OPS = [ESP_KEEP, resize(2, 81920, 'ext4', '/srv'), {'kind': 'delete', 'number': 3},
+                         create(123393, 20480, 'btrfs', '/')]
+
+
+def shrinks_for(plan, fingerprint='a' * 64):
+    sector = plan['logicalSectorBytes']
+    return {r['number']: {'targetBytes': (r['endSector'] - r['startSector'] + 1) * sector, 'inspectionFingerprint': fingerprint}
+            for r in plan['partitions'] if r['operation'] == 'resize' and r['endSector'] < r['oldEndSector']}
+
+
+class Case:
+    """An approved plan on a synthetic disk and its program."""
+
+    def __init__(self, disk, ops, new_table=False):
+        self.disk = disk
+        self.approved = proof_test.Approved(disk, ops, new_table, guid_of(1000) if new_table else None)
+        self.snapshot, self.plan, self.alloc, self.spec = (self.approved.snapshot, self.approved.plan, self.approved.alloc,
+                                                           self.approved.spec)
+        self.steps = gpt.executor_steps_v2(self.snapshot, self.plan, self.alloc, shrinks_for(self.plan))
+        self.states = gpt.executor_states_v2(self.snapshot, self.plan, self.alloc, self.steps)
+
+    def approval(self):
+        return {'intent': self.plan, 'allocationGuids': self.alloc, 'proofSpec': self.spec,
+                'preservationFingerprint': self.approved.first.get('preservationFingerprint'), 'steps': self.steps}
+
+    def program(self):
+        return writer.Program({'snapshot': self.snapshot, 'approval': self.approval()}, '/dev/vda', self.snapshot['device'])
+
+
+def image_of(disk, path):
+    with open(path, 'wb') as stream:
+        stream.truncate(disk.device['size'])
+        for offset, raw in disk.blocks().items():
+            stream.seek(offset); stream.write(raw)
+
+
+class ImageDevice:
+    """writer.Device on an image file standing for /dev/vda (the kernel check is the real worker's)."""
+
+    def __init__(self, image, device, sector):
+        self.path, self.image, self.device, self.sector = '/dev/vda', image, device, sector
+        self.zeroed = []
+
+    def read(self, offset, length):
+        with open(self.image, 'rb') as stream:
+            stream.seek(offset); return stream.read(length)
+
+    def proof(self, spec):
+        return gpt.verified_disk(self.read, self.device, self.sector, spec)
+
+    def read_ranges(self, ranges):
+        return [(offset, self.read(offset, length)) for offset, length in ranges]
+
+    def zero_ends(self, span):
+        self.zeroed.append(span)
+        with open(self.image, 'r+b') as stream:
+            for offset in (0, self.device['size'] - span):
+                stream.seek(offset); stream.write(bytes(span))
+
+    def digest(self):
+        """Every allocated extent of the sparse image (holes read as zero anyway)."""
+        digest = hashlib.sha256(); fd = os.open(self.image, os.O_RDONLY)
+        try:
+            size = os.fstat(fd).st_size; offset = 0
+            while offset < size:
+                try:
+                    start = os.lseek(fd, offset, os.SEEK_DATA)
+                except OSError:
+                    break
+                end = os.lseek(fd, start, os.SEEK_HOLE)
+                digest.update(struct.pack('<QQ', start, end))
+                for chunk in range(start, end, 4 * MIB):
+                    raw = os.pread(fd, min(4 * MIB, end - chunk), chunk)
+                    digest.update(raw)
+                offset = end
+            return digest.hexdigest()
+        finally:
+            os.close(fd)
+
+
+class Runner:
+    """Real sfdisk/wipefs on image files (the device path is mapped to its image); partprobe and
+    udevadm succeed. `fail` maps a tool to an exit status; every call is recorded."""
+
+    def __init__(self, device, fail=None):
+        self.device, self.fail, self.calls = device, fail or {}, []
+
+    def __call__(self, argv, stdin, timeout):
+        tool = argv[0]
+        on_device = self.device.path in argv
+        self.calls.append((tool, 'device' if on_device else 'image', stdin))
+        if (tool, 'device' if on_device else 'image') in self.fail:
+            return self.fail[(tool, 'device' if on_device else 'image')]
+        if tool in ('partprobe', 'udevadm'):
+            return 0
+        argv = [self.device.image if item == self.device.path else item for item in argv]
+        return subprocess.run([shutil.which(tool), *argv[1:]], input=stdin, text=True, capture_output=True, timeout=timeout).returncode
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.base = os.path.join(self.tmp.name, 'run'); os.mkdir(self.base, 0o700)
+
+    def device_for(self, case):
+        image = os.path.join(self.tmp.name, 'disk.img')
+        if isinstance(case.disk, RawDisk):
+            with open(image, 'wb') as stream:
+                stream.truncate(case.disk.device['size'])
+                for offset, raw in case.disk.blocks().items():
+                    stream.seek(offset); stream.write(raw)
+        else:
+            image_of(case.disk, image)
+        return ImageDevice(image, case.snapshot['device'], case.snapshot['logicalSectorBytes'])
+
+    def run_program(self, case, device, runner, upto=None):
+        """Every table step in order (file-system steps change no table); returns the answers."""
+        program = case.program(); answers = []
+        for k, step in enumerate(case.steps[:upto]):
+            if step['kind'] in gpt.V2_TABLE_STEPS:
+                answers.append(writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1))
+        return answers
+
+
+# ------------------------------------------------------------------ R3
+
+class ProofSpecRebuildsThePlan(unittest.TestCase):
+    def test_only_the_resolved_plan_has_a_spec(self):
+        case = proof_test.Approved(fixture_disk(), MIXED_OPS)
+        self.assertEqual(gpt.request_from_plan_v2(case.plan)['operations'], gpt.manual_request_v2(request(MIXED_OPS))['operations'])
+        # Rebuilding proves the plan is a resolution of some request on this snapshot (which request is the
+        # helper's binding): a row no request resolves to is refused.
+        tampered = {
+            'type': lambda p: next(r for r in p['partitions'] if r['operation'] == 'create').update(typeGuid=gpt.ESP_TYPE),
+            'attributes': lambda p: next(r for r in p['partitions'] if r['operation'] == 'create').update(attributesHex='0' * 15 + '4'),
+            'create number': lambda p: p['partitions'][-1].update(number=9),
+            'old end': lambda p: next(r for r in p['partitions'] if r['operation'] == 'resize').update(oldEndSector=335544318),
+            'keep guid': lambda p: p['partitions'][0].update(partitionGuid=guid_of(77)),
+            'removed': lambda p: p['removed'].append(dict(case.snapshot['partitions'][3], name='x')),
+            'fingerprint': lambda p: p.update(tableFingerprint='0' * 64),
+            'unaligned create': lambda p: next(r for r in p['partitions'] if r['operation'] == 'create').update(startSector=210763777),
+            'unknown op': lambda p: p['partitions'][0].update(operation='move')}
+        for name, change in tampered.items():
+            plan = copy.deepcopy(case.plan); change(plan)
+            with self.subTest(name), self.assertRaisesRegex(ValueError, 'Plan does not belong to this snapshot'):
+                gpt.proof_spec_v2(case.snapshot, plan, case.alloc)
+        for junk in (None, [], 'plan', {'schemaVersion': 2}, dict(case.plan, partitions=None), dict(case.plan, newTable='no')):
+            with self.subTest(junk=str(junk)[:20]), self.assertRaisesRegex(ValueError, 'Plan does not belong to this snapshot'):
+                gpt.proof_spec_v2(case.snapshot, junk, case.alloc)
+        with self.assertRaisesRegex(ValueError, 'Plan does not belong to this snapshot'):
+            gpt.proof_spec_v2(case.snapshot, case.plan, {'diskGuid': None, 'partitions': {}})
+        with self.assertRaisesRegex(ValueError, 'Plan does not belong to this snapshot'):
+            gpt.proof_spec_v2(dict(case.snapshot, schemaVersion=1), case.plan, case.alloc)
+
+    def test_defensive_checks_behind_the_rebuild(self):
+        # These rows can only reach the unchecked core; each check must still refuse them.
+        case = proof_test.Approved(fixture_disk(), DELETE_OPS); s = case.snapshot
+        plan = copy.deepcopy(case.plan); plan['removed'][0]['name'] = 'not the snapshot'
+        with self.assertRaisesRegex(ValueError, "Removed entry is not the snapshot's"):
+            gpt._proof_spec_v2(s, plan, case.alloc)
+        plan = copy.deepcopy(case.plan); plan['removed'].append(plan['removed'][0])
+        with self.assertRaisesRegex(ValueError, "Removed entry is not the snapshot's"):
+            gpt._proof_spec_v2(s, plan, case.alloc)
+        mixed = proof_test.Approved(fixture_disk(), MIXED_OPS)
+        for change in ({'startSector': 1083393}, {'partitionGuid': guid_of(77)}, {'oldEndSector': 1}):
+            plan = copy.deepcopy(mixed.plan); next(r for r in plan['partitions'] if r['operation'] == 'resize').update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Plan row is not the snapshot's"):
+                gpt._proof_spec_v2(mixed.snapshot, plan, mixed.alloc)
+        plan = copy.deepcopy(mixed.plan); plan['partitions'].append(next(dict(r) for r in plan['partitions'] if r['operation'] == 'resize'))
+        with self.assertRaisesRegex(ValueError, 'Slot owned twice'):
+            gpt._proof_spec_v2(mixed.snapshot, plan, mixed.alloc)
+        plan = copy.deepcopy(mixed.plan); next(r for r in plan['partitions'] if r['operation'] == 'create')['number'] = 1
+        with self.assertRaises(ValueError):
+            gpt._proof_spec_v2(mixed.snapshot, plan, mixed.alloc)
+        # New table: the layout it would write is validated (overlapping creates are not a table).
+        table = proof_test.Approved(fixture_disk(), NEW_TABLE_OPS, True, guid_of(1000))
+        plan = copy.deepcopy(table.plan); plan['partitions'][1]['startSector'] = plan['partitions'][0]['endSector']
+        with self.assertRaisesRegex(ValueError, 'Overlapping GPT entries'):
+            gpt._proof_spec_v2(table.snapshot, plan, table.alloc)
+        plan = copy.deepcopy(table.plan); plan['partitions'][0]['startSector'] = 1
+        with self.assertRaises(ValueError):
+            gpt._proof_spec_v2(table.snapshot, plan, table.alloc)
+
+    def test_owned_slot_beyond_the_entry_array_is_refused(self):
+        disk = fixture_disk(); spec = {'schemaVersion': 2, 'newTable': False,
+                                       'slots': [{'number': 129, 'mask': 'entry', 'before': None, 'after': 'a' * 64}]}
+        with self.assertRaisesRegex(ValueError, 'Owned slot outside the GPT entry array'):
+            disk.v2(spec)
+
+
+# ------------------------------------------------------------------ the program
+
+class Program(unittest.TestCase):
+    def kinds(self, steps):
+        return [(s['kind'], s.get('number', s.get('numbers'))) for s in steps]
+
+    def test_step_order(self):
+        self.assertEqual(self.kinds(Case(fixture_disk(), MIXED_OPS).steps),
+                         [('shrink', 3), ('entry', 3), ('entry', 2), ('create', [5, 6, 7, 8]),
+                          ('format', 2), ('format', 5), ('format', 6), ('format', 7), ('format', 8)])
+        self.assertEqual(self.kinds(Case(fixture_disk(), REUSE_OPS).steps),
+                         [('delete', [2, 3]), ('create', [2, 3, 5]), ('format', 2), ('format', 3), ('format', 5)])
+        # Several shrinks, each its own file-system step and entry; then the table change; then the grows; then creates.
+        case = Case(multi_disk(), MULTI_OPS)
+        self.assertEqual(self.kinds(case.steps),
+                         [('shrink', 2), ('entry', 2), ('shrink', 3), ('entry', 3), ('entry', 4), ('grow', 4),
+                          ('create', [5, 6]), ('format', 5), ('format', 6)])
+        shrink = case.steps[0]
+        self.assertEqual(shrink, {'kind': 'shrink', 'number': 2, 'fileSystem': 'ext4', 'targetBytes': 20 * GIB,
+                                  'inspectionFingerprint': 'a' * 64})
+        self.assertEqual(case.steps[5], {'kind': 'grow', 'number': 4, 'fileSystem': 'xfs', 'oldBytes': 20 * GIB})
+        # Deletes come first, so a grow may take the space a delete frees.
+        self.assertEqual(self.kinds(Case(multi_disk(), GROW_INTO_DELETED_OPS).steps),
+                         [('delete', [3]), ('entry', 2), ('grow', 2), ('create', [3]), ('format', 3)])
+        self.assertEqual(self.kinds(Case(fixture_disk(), NEW_TABLE_OPS, True).steps),
+                         [('table', None), ('format', 1), ('format', 2), ('format', 3)])
+        self.assertEqual(self.kinds(Case(RawDisk(), NEW_TABLE_OPS, True).steps),
+                         [('table', None), ('format', 1), ('format', 2), ('format', 3)])
+
+    def test_states_between_steps(self):
+        case = Case(fixture_disk(), REUSE_OPS)
+        self.assertEqual(case.states, [{2: 'before', 3: 'before', 5: 'before'}, {2: 'empty', 3: 'empty', 5: 'before'}]
+                         + [{2: 'after', 3: 'after', 5: 'after'}] * 4)
+        case = Case(fixture_disk(), DELETE_OPS)
+        self.assertEqual(case.states[1], {2: 'empty', 3: 'after'})  # 3 is deleted for good
+        case = Case(multi_disk(), MULTI_OPS)
+        self.assertEqual([case.states[k][2] for k in range(3)], ['before', 'before', 'after'])
+        self.assertEqual(case.states[-1], {n: 'after' for n in case.states[-1]})
+        self.assertEqual(Case(RawDisk(), NEW_TABLE_OPS, True).states, ['before', 'after', 'after', 'after', 'after'])
+
+    def test_every_intermediate_table_is_free_of_overlaps_and_keeps_the_rest(self):
+        case = Case(multi_disk(), GROW_INTO_DELETED_OPS)
+        steps = copy.deepcopy(case.steps)
+        # The grow written before the delete would overlap 3.
+        with self.assertRaisesRegex(ValueError, 'Intermediate table overlaps'):
+            gpt.executor_states_v2(case.snapshot, case.plan, case.alloc, [steps[1], steps[0], *steps[2:]])
+        mixed = Case(fixture_disk(), MIXED_OPS)
+        # A create before the shrink's entry lands on the old extent.
+        order = [mixed.steps[3], *mixed.steps[:3], *mixed.steps[4:]]
+        with self.assertRaisesRegex(ValueError, 'Intermediate table overlaps'):
+            gpt.executor_states_v2(mixed.snapshot, mixed.plan, mixed.alloc, order)
+        for name, steps in {
+                'touches an untouched slot': [{'kind': 'delete', 'numbers': [4]}, *mixed.steps],
+                'skips an entry': [s for s in mixed.steps if s != {'kind': 'entry', 'number': 2}],
+                'never creates': [s for s in mixed.steps if s['kind'] != 'create'],
+                'deletes twice': [{'kind': 'delete', 'numbers': [2]}] * 2,
+                'unknown kind': [{'kind': 'move', 'number': 2}],
+                'extra key': [dict(mixed.steps[0], extra=1)],
+                'table step on an existing table': [{'kind': 'table'}, *mixed.steps]}.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                gpt.executor_states_v2(mixed.snapshot, mixed.plan, mixed.alloc, steps)
+        table = Case(fixture_disk(), NEW_TABLE_OPS, True)
+        with self.assertRaises(ValueError):
+            gpt.executor_states_v2(table.snapshot, table.plan, table.alloc, table.steps[1:] + table.steps[:1])
+
+    def test_shrink_facts_must_match_the_plan(self):
+        case = Case(fixture_disk(), MIXED_OPS); good = shrinks_for(case.plan)
+        for bad in ({}, {3: dict(good[3], targetBytes=good[3]['targetBytes'] + MIB)}, {3: dict(good[3], inspectionFingerprint='x')},
+                    {**good, 2: good[3]}, {3: {**good[3], 'extra': 1}}, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gpt.executor_steps_v2(case.snapshot, case.plan, case.alloc, bad)
+        self.assertEqual(gpt.shrinks_of_steps_v2(case.steps), good)
+
+    def test_sfdisk_scripts(self):
+        case = Case(fixture_disk(), MIXED_OPS)
+        common = ['sfdisk', '--sector-size', '512', '--no-reread', '--no-tell-kernel', '--wipe', 'never', '--wipe-partitions', 'never']
+        self.assertEqual(gpt.sfdisk_step_v2(case.snapshot, case.plan, case.alloc, case.steps, 1, 'T'),
+                         (common + ['-N', '3', 'T'], 'start=1083392, size=209715200\n'))
+        # A format rewrites type and attributes (hidden = GUID:62) and, when set, the name.
+        self.assertEqual(gpt.sfdisk_step_v2(case.snapshot, case.plan, case.alloc, case.steps, 2, 'T'),
+                         (common + ['-N', '2', 'T'],
+                          'start=1050624, size=32768, type=0fc63daf-8483-4772-8e79-3d69d8477de4, attrs="GUID:62", name="spare"\n'))
+        argv, script = gpt.sfdisk_step_v2(case.snapshot, case.plan, case.alloc, case.steps, 3, 'T')
+        self.assertEqual(argv, common + ['--append', 'T'])
+        self.assertEqual(script.splitlines()[1], '6 : start=212895744, size=83886080, type=0fc63daf-8483-4772-8e79-3d69d8477de4, '
+                         f'uuid={guid_of(6)}, name="Ro ASD root", attrs=""')
+        reuse = Case(fixture_disk(), REUSE_OPS)
+        self.assertEqual(gpt.sfdisk_step_v2(reuse.snapshot, reuse.plan, reuse.alloc, reuse.steps, 0, 'T'),
+                         (common + ['--delete', 'T', '2', '3'], None))
+        table = Case(fixture_disk(4096), NEW_TABLE_OPS, True)
+        argv, script = gpt.sfdisk_step_v2(table.snapshot, table.plan, table.alloc, table.steps, 0, 'T')
+        self.assertEqual(argv, ['sfdisk', '--sector-size', '4096', *common[3:], 'T'])
+        self.assertEqual(script.splitlines()[:7], ['label: gpt', f'label-id: {guid_of(1000)}', 'first-lba: 6',
+                                                   f"last-lba: {table.plan['lastUsableSector']}", 'table-length: 128',
+                                                   'sector-size: 4096', 'unit: sectors'])
+        self.assertTrue(script.splitlines()[7].startswith('1 : start=256, size=153600, type=c12a7328'))
+        with self.assertRaisesRegex(ValueError, 'Not a table step'):
+            gpt.sfdisk_step_v2(case.snapshot, case.plan, case.alloc, case.steps, 0, 'T')
+        self.assertEqual(gpt._sfdisk_attrs('8000000000000004'), 'LegacyBIOSBootable GUID:63')
+        for bad in ('0000000000000008', ):
+            with self.assertRaises(ValueError):
+                gpt._sfdisk_attrs(bad)
+        for bad in ('a"b', 'x\ny', 'é', ' lead'):
+            with self.assertRaises(ValueError):
+                gpt._sfdisk_name(bad)
+
+
+@unittest.skipUnless(SFDISK, 'sfdisk is not installed')
+class RealSfdiskOnImages(Base):
+    """The exact scripts, run by the real sfdisk on sparse image files, leave the proven tables."""
+
+    def check(self, case):
+        device = self.device_for(case); runner = Runner(device)
+        program = case.program()
+        for k, step in enumerate(case.steps):
+            if step['kind'] in gpt.V2_TABLE_STEPS:
+                self.assertEqual(writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1),
+                                 {'step': k, 'state': 'after'})
+            self.assertTrue(program.matches(device.proof(case.spec), k + 1), (k, step))
+        self.assertEqual(os.listdir(self.base), [])  # every dry-run image is gone
+        return device, runner
+
+    def test_programs(self):
+        for name, case in {'mixed': lambda: Case(fixture_disk(), MIXED_OPS), 'reuse': lambda: Case(fixture_disk(), REUSE_OPS),
+                           'delete': lambda: Case(fixture_disk(), DELETE_OPS), 'multi': lambda: Case(multi_disk(), MULTI_OPS),
+                           'grow into deleted': lambda: Case(multi_disk(), GROW_INTO_DELETED_OPS),
+                           'mixed 4k': lambda: Case(fixture_disk(4096), proof_test.MIXED_OPS)}.items():
+            with self.subTest(name):
+                case = case(); _, runner = self.check(case)
+                writes = [call for call in runner.calls if call[0] == 'sfdisk']
+                # Each table step: the dry run on the image, then the same script on the device.
+                self.assertEqual([where for _, where, _ in writes], ['image', 'device'] * (len(writes) // 2))
+                self.assertEqual([s for _, _, s in writes][::2], [s for _, _, s in writes][1::2])
+
+    @unittest.skipUnless(WIPEFS, 'wipefs is not installed')
+    def test_new_tables(self):
+        for case in (Case(fixture_disk(), NEW_TABLE_OPS, True), Case(RawDisk(), NEW_TABLE_OPS, True),
+                     Case(fixture_disk(4096), NEW_TABLE_OPS, True)):
+            with self.subTest(sector=case.snapshot['logicalSectorBytes'], table=case.snapshot['partitionTable']):
+                device, runner = self.check(case)
+                self.assertEqual(device.zeroed, [MIB])
+                order = [(tool, where) for tool, where, _ in runner.calls if tool in ('sfdisk', 'wipefs')]
+                self.assertEqual(order, [('sfdisk', 'image'), ('wipefs', 'device'), ('sfdisk', 'device')])
+                self.assertEqual(gpt.layout_digest(device.proof(None)), case.spec['after'])
+
+
+# ------------------------------------------------------------------ the table writer
+
+@unittest.skipUnless(SFDISK and WIPEFS, 'sfdisk/wipefs are not installed')
+class TableWriter(Base):
+    def test_each_proof_failure_stops_before_the_next_write(self):
+        case = Case(fixture_disk(), MIXED_OPS)
+        # Not in the state before the step (step 2 asked first, or the table drifted): nothing runs.
+        for k, change in ((2, None), (1, lambda d: d.put(dict(d.row(4), name='moved')))):
+            device = self.device_for(case); runner = Runner(device)
+            if change:
+                disk = copy.deepcopy(case.disk); change(disk); image_of(disk, device.image)
+            before = device.digest()
+            with self.subTest(k=k), self.assertRaises(writer.Unchanged):
+                writer.table_step(case.program(), k, device, runner=runner, base=self.base, attempts=1)
+            self.assertEqual((runner.calls, device.digest()), ([], before))
+        # The dry run fails or leaves another table: the device is never written.
+        for fail in ({('sfdisk', 'image'): 1}, ):
+            device = self.device_for(case); runner = Runner(device, fail); before = device.digest()
+            with self.assertRaises(writer.Unchanged):
+                writer.table_step(case.program(), 1, device, runner=runner, base=self.base, attempts=1)
+            self.assertEqual(([w for _, w, _ in runner.calls], device.digest()), (['image'], before))
+        # A script that leaves another provable table (an unexpected end, a no-op, a name of an untouched slot).
+        for script in ('-N 3', 'start=1083392, size=209713152\n'), ('-N 3', 'start=1083392, size=334460928\n'), ('-N 4', 'name="x"\n'):
+            device = self.device_for(case); runner = Runner(device); before = device.digest()
+            wrong = lambda *a, script=script: ('sfdisk --sector-size 512 --no-reread --no-tell-kernel --wipe never --wipe-partitions never'
+                                               .split() + script[0].split() + [a[-1]], script[1])
+            with self.subTest(script=script), mock.patch.object(writer.gpt, 'sfdisk_step_v2', side_effect=wrong), \
+                    self.assertRaises(writer.Unchanged):
+                writer.table_step(case.program(), 1, device, runner=runner, base=self.base, attempts=1)
+            self.assertEqual(([w for _, w, _ in runner.calls], device.digest()), (['image'], before))
+        self.assertEqual(os.listdir(self.base), [])
+        # The write fails, or the kernel/proof does not show the planned table afterwards: an error, never Unchanged.
+        for fail in ({('sfdisk', 'device'): 1}, {('partprobe', 'device'): 1}, {('udevadm', 'image'): 1}):
+            device = self.device_for(case); runner = Runner(device, fail)
+            with self.subTest(fail=fail), self.assertRaises(ValueError) as raised:
+                writer.table_step(case.program(), 1, device, runner=runner, base=self.base, attempts=1)
+            self.assertNotIsInstance(raised.exception, writer.Unchanged)
+        device = self.device_for(case); runner = Runner(device)
+        with mock.patch.object(device, 'proof', side_effect=[device.proof(case.spec)] * 3 + [ValueError('kernel')] * 2), \
+                self.assertRaisesRegex(ValueError, 'Disk does not show the planned table'):
+            writer.table_step(case.program(), 1, device, runner=runner, base=self.base, attempts=2)
+
+    def test_crash_points_never_reapply_a_step(self):
+        """A run stopped after any table step leaves a table only the next step accepts; the old request no
+        longer admits (its tableFingerprint is gone)."""
+        case = Case(multi_disk(), MULTI_OPS); table_steps = [k for k, s in enumerate(case.steps) if s['kind'] in gpt.V2_TABLE_STEPS]
+        for done in range(len(table_steps) + 1):
+            device = self.device_for(case); runner = Runner(device); program = case.program()
+            for k in table_steps[:done]:
+                writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+            for k in table_steps:
+                if k in table_steps[done:done + 1]:
+                    continue
+                before = device.digest()
+                with self.subTest(done=done, k=k), self.assertRaises(writer.Unchanged):
+                    writer.table_step(program, k, device, runner=Runner(device), base=self.base, attempts=1)
+                self.assertEqual(device.digest(), before)
+            now = gpt.verified_disk(device.read, device.device, 512)
+            self.assertEqual(now['tableFingerprint'] == case.snapshot['tableFingerprint'], done == 0)
+
+    def test_new_table_writes_only_after_its_dry_run(self):
+        case = Case(fixture_disk(), NEW_TABLE_OPS, True)
+        device = self.device_for(case); runner = Runner(device, {('sfdisk', 'image'): 1}); before = device.digest()
+        with self.assertRaises(writer.Unchanged):
+            writer.table_step(case.program(), 0, device, runner=runner, base=self.base, attempts=1)
+        self.assertEqual((device.zeroed, device.digest()), ([], before))
+        device = self.device_for(case); runner = Runner(device, {('wipefs', 'device'): 1})
+        with self.assertRaisesRegex(ValueError, 'Disk signatures could not be wiped'):
+            writer.table_step(case.program(), 0, device, runner=runner, base=self.base, attempts=1)
+        self.assertNotIn(('sfdisk', 'device'), [(t, w) for t, w, _ in runner.calls])
+
+    def test_dry_run_directory(self):
+        case = Case(fixture_disk(), MIXED_OPS)
+        os.chmod(self.base, 0o755)
+        with self.assertRaisesRegex(ValueError, 'Unsafe run directory'):
+            writer.scratch_directory(self.base)
+        os.chmod(self.base, 0o700)
+        link = os.path.join(self.tmp.name, 'link'); os.symlink(self.base, link)
+        with self.assertRaisesRegex(ValueError, 'Unsafe run directory'):
+            writer.scratch_directory(link)
+        self.assertEqual(writer.metadata_ranges(case.snapshot), [(0, 2048 * 512), (536870879 * 512, 33 * 512)])
+        self.assertEqual(writer.metadata_ranges(RawDisk().v2(kernel={})), [])
+
+
+class Approval(unittest.TestCase):
+    def test_program_must_be_the_approved_one(self):
+        case = Case(fixture_disk(), MIXED_OPS)
+        program = case.program()
+        self.assertEqual((program.steps, program.states), (case.steps, case.states))
+        good = {'snapshot': case.snapshot, 'approval': case.approval()}
+        tampered = {
+            'steps order': lambda a: a.update(steps=a['steps'][1:] + a['steps'][:1]),
+            'fingerprint in a step': lambda a: a['steps'][0].update(inspectionFingerprint='b' * 64 + 'x'),
+            'extra format': lambda a: a['steps'].append({'kind': 'format', 'number': 4, 'fileSystem': 'ext4'}),
+            'spec': lambda a: a.update(proofSpec=dict(a['proofSpec'], slots=a['proofSpec']['slots'][1:])),
+            'no fingerprint': lambda a: a.update(preservationFingerprint=None),
+            'allocation': lambda a: a.update(allocationGuids={'diskGuid': None, 'partitions': {}}),
+            'plan': lambda a: a['intent']['partitions'][-1].update(gptName='other name'),
+            'extra key': lambda a: a.update(extra=1)}
+        for name, change in tampered.items():
+            value = copy.deepcopy(good); change(value['approval'])
+            with self.subTest(name), self.assertRaises(ValueError):
+                writer.Program(value, '/dev/vda', case.snapshot['device'])
+        with self.assertRaises(ValueError):
+            writer.Program(good, '/dev/vdb', case.snapshot['device'])
+        with self.assertRaises(ValueError):
+            writer.Program(dict(good, snapshot=dict(case.snapshot, tableFingerprint='0' * 64)), '/dev/vda', case.snapshot['device'])
+        # A different fingerprint in a shrink step is a different (still consistent) program: the shrink CLI checks it.
+        value = copy.deepcopy(good); value['approval']['steps'][0]['inspectionFingerprint'] = 'b' * 64
+        self.assertEqual(writer.Program(value, '/dev/vda', case.snapshot['device']).steps[0]['inspectionFingerprint'], 'b' * 64)
+
+    def test_node_step(self):
+        case = Case(multi_disk(), MULTI_OPS); program = case.program()
+        disk = mock.Mock(path='/dev/vda'); proof = case.disk.v2(case.spec); disk.proof.return_value = proof
+        calls = []
+        def descriptor(layout, binding, fd=None):
+            calls.append((binding['number'], binding['startSector'], binding['endSector'], fd))
+            return '/dev/vda%d' % binding['number'], '252:%d' % binding['number']
+        with mock.patch.object(writer.os, 'close'):
+            self.assertEqual(writer.node_step(program, 0, disk, descriptor=descriptor, opener=lambda *a: 41),
+                             {'step': 0, 'node': '/dev/vda2'})
+        # The shrink works on the old extent; node 41 was opened O_EXCL and bound to the same partition.
+        p2 = case.disk.row(2)
+        self.assertEqual(calls, [(2, p2['startSector'], p2['endSector'], None), (2, p2['startSector'], p2['endSector'], 41)])
+        for k in (1, 4):  # an entry step; a grow whose entry is not written yet
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                writer.node_step(program, k, disk, descriptor=descriptor, opener=lambda *a: 41)
+        with mock.patch.object(writer.os, 'close'), self.assertRaisesRegex(ValueError, 'Unexpected partition node'):
+            writer.node_step(program, 0, disk, descriptor=lambda *a: ('/dev/vdb2', '1:1'), opener=lambda *a: 41)
+        disk.proof.side_effect = [proof, dict(proof, preservationFingerprint='0' * 64)]
+        with mock.patch.object(writer.os, 'close'), self.assertRaisesRegex(ValueError, 'Disk changed while the node was resolved'):
+            writer.node_step(program, 0, disk, descriptor=descriptor, opener=lambda *a: 41)
+
+    def test_cli_answers(self):
+        case = Case(fixture_disk(), MIXED_OPS)
+        payload = json.dumps({'snapshot': case.snapshot, 'approval': case.approval()}).encode()
+        device = json.dumps(case.snapshot['device'])
+        def main(args, data=payload, uid=0):
+            out = io.StringIO()
+            with mock.patch.object(writer.os, 'geteuid', return_value=uid):
+                code = writer.main(args, io.BytesIO(data), out)
+            return code, out.getvalue()
+        for args in (['--table', '1', '/dev/vda'], ['--write', '1', '/dev/vda', device], ['--table', '-1', '/dev/vda', device],
+                     ['--table', '01', '/dev/vda', device], ['--table', '1', 'vda', device]):
+            self.assertEqual(main(args), (2, ''))
+        refused = (3, '{"step":1,"refusal":"unchanged"}\n')
+        self.assertEqual(main(['--table', '1', '/dev/vda', device], uid=1000), refused)
+        self.assertEqual(main(['--table', '1', '/dev/vda', device], b'{' * (writer.INPUT_LIMIT + 1)), refused)
+        self.assertEqual(main(['--table', '1', '/dev/vda', device], payload.replace(b'"steps"', b'"Steps"')), refused)
+        with mock.patch.object(writer, 'table_step', side_effect=writer.Unchanged('x')):
+            self.assertEqual(main(['--table', '1', '/dev/vda', device]), refused)
+        with mock.patch.object(writer, 'table_step', side_effect=ValueError('written')):
+            self.assertEqual(main(['--table', '1', '/dev/vda', device]), (2, ''))
+        with mock.patch.object(writer, 'table_step', return_value={'step': 1, 'state': 'after'}):
+            self.assertEqual(main(['--table', '1', '/dev/vda', device]), (0, '{"step":1,"state":"after"}\n'))
+        with mock.patch.object(writer, 'node_step', side_effect=ValueError('x')):
+            self.assertEqual(main(['--node', '0', '/dev/vda', device]), (3, '{"step":0,"refusal":"unchanged"}\n'))
+        with mock.patch.object(writer, 'node_step', return_value={'step': 0, 'node': '/dev/vda3'}):
+            self.assertEqual(main(['--node', '0', '/dev/vda', device]), (0, '{"step":0,"node":"/dev/vda3"}\n'))
+        self.assertEqual(writer.INPUT_LIMIT, gpt.V2_MAX_BACKEND_BYTES)
+
+
+# ------------------------------------------------------------------ helper
+
+class Helper(admission.Fixture):
+    def multi_system(self):
+        system = V2System(multi_disk()); snapshot = system.disk.v2()
+        system.fs.update({2: 'ext4', 3: 'ntfs'})
+        system.facts.update({2: ext4_facts(admission.part_bytes(snapshot, 2)), 3: ntfs_facts(admission.part_bytes(snapshot, 3), 10 * GIB)})
+        system.rows.update({4: {'state': 'ok', 'fileSystem': 'xfs'}, 2: {'state': 'ok', 'fileSystem': 'ext4'},
+                            3: {'state': 'ok', 'fileSystem': 'ntfs'}})
+        return system
+
+    def test_approval_carries_the_program_with_the_shrink_facts(self):
+        system = self.multi_system(); backend = mock.Mock(return_value={'installed': True})
+        self.run_handle(install_request(system.disk, MULTI_OPS), system, backend=backend)
+        approval = backend.call_args.args[0].confirmed_plan
+        self.assertEqual([s['kind'] for s in approval['steps']],
+                         ['shrink', 'entry', 'shrink', 'entry', 'entry', 'grow', 'create', 'format', 'format'])
+        self.assertEqual(approval['steps'][0], {'kind': 'shrink', 'number': 2, 'fileSystem': 'ext4', 'targetBytes': 20 * GIB,
+                                                'inspectionFingerprint': 'e' * 64})
+        self.assertEqual(approval['steps'][2]['inspectionFingerprint'], 'f' * 64)
+
+    def test_ready_gate_rebuilds_the_program(self):
+        system = self.multi_system(); request = self.parse(install_request(system.disk, MULTI_OPS)); device = system.device()
+        shrinks = {}
+        snapshot, plan, _ = helper.manual_v2_admission(request, system, device, admission.scan_with(), shrinks)
+        approval = helper.manual_v2_approval(system, device, snapshot, plan, shrinks)
+        effective = dataclasses.replace(request, confirmed_plan=approval, source_snapshot=snapshot)
+        with mock.patch.object(helper, 'systems_scan', return_value=admission.scan_with()), mock.patch.object(helper, 'refuse_live_target'):
+            helper.manual_v2_readmission(effective, system, device)
+            # The volume changed since admission (another inspection fingerprint): another program.
+            system.facts[2] = dict(system.facts[2], inspectionFingerprint='d' * 64)
+            with self.assertRaises(helper.HelperError) as caught:
+                helper.manual_v2_readmission(effective, system, device)
+            self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+            system.facts[2] = dict(system.facts[2], inspectionFingerprint='e' * 64)
+            tampered = dataclasses.replace(effective, confirmed_plan=dict(approval, steps=approval['steps'][:-1]))
+            with self.assertRaises(helper.HelperError) as caught:
+                helper.manual_v2_readmission(tampered, system, device)
+            self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+
+    def test_backend_payload_caps(self):
+        v2 = dataclasses.replace(self.parse(install_request(linux_disk(), OLD_LINUX_OPS)), confirmed_plan={'x': 'y' * 100000},
+                                 source_snapshot={}, retained_systems=[], boot_menu='hidden')
+        confirmed = helper.Device('/dev/vda', '252:0', 1, 11, '/sys')
+        self.assertLess(len(helper.backend_payload(v2, confirmed)), gpt.V2_MAX_BACKEND_BYTES)
+        with self.assertRaises(helper.HelperError):
+            helper.backend_payload(dataclasses.replace(v2, confirmed_plan={'x': 'y' * gpt.V2_MAX_BACKEND_BYTES}), confirmed)
+        other = dataclasses.replace(v2, operation='install-replace', manual_v2=None)
+        with self.assertRaises(helper.HelperError):
+            helper.backend_payload(other, confirmed)  # every other install keeps 8192
+
+    def test_ready_frames(self):
+        digest = 'a' * 64
+        ready = lambda **extra: json.dumps({'protocolVersion': 1, 'type': 'ready', **extra}).encode()
+        self.assertEqual(helper.backend_message(ready(payloadDigest=digest), payload_digest=digest)['payloadDigest'], digest)
+        for raw in (ready(payloadDigest='b' * 64), ready(), ready(confirmedPlan={'a': 1}), ready(payloadDigest=digest, confirmedPlan={})):
+            with self.assertRaises(helper.HelperError):
+                helper.backend_message(raw, payload_digest=digest, confirmed_plan={'a': 1})
+        # Without a digest the full echo stays exactly as before.
+        self.assertEqual(helper.backend_message(ready(confirmedPlan={'a': 1}), confirmed_plan={'a': 1})['type'], 'ready')
+        with self.assertRaises(helper.HelperError):
+            helper.backend_message(ready(payloadDigest=digest), confirmed_plan={'a': 1})
+
+
+# ------------------------------------------------------------------ grow engines and the session
+
+class Grow(unittest.TestCase):
+    def test_session_guards_the_grow_writes_like_shrinks(self):
+        ntfs_grow = ['-I', '/usr/libexec/ro_installer_ntfs.py', '--grow', '/dev/vda3', str(30 * GIB)]
+        self.assertTrue(session.shrink_write('/usr/bin/python3', ntfs_grow))
+        self.assertFalse(session.shrink_write('/usr/bin/python3', ntfs_grow[:-1]))
+        for fs in ('ext4', 'btrfs', 'xfs'):
+            args = ['-I', '/usr/libexec/ro_installer_linuxfs.py', '--grow', fs, '/dev/vda4', str(20 * GIB)]
+            self.assertTrue(session.shrink_write('/usr/bin/python3', args), fs)
+            self.assertFalse(session.shrink_write('/usr/bin/python3', args + ['x']))
+            self.assertFalse(session.shrink_write('python3', args))
+        self.assertFalse(session.shrink_write('/usr/bin/python3', ['-I', '/usr/libexec/ro_installer_linuxfs.py', '--grow', 'ntfs', '/dev/vda4', '1']))
+        self.assertFalse(session.shrink_write('/usr/bin/python3', ['-I', '/usr/libexec/ro_installer_linuxfs.py', '--shrink', 'xfs', '/dev/vda4', '1', 'a' * 64]))
+
+    @unittest.skipUnless(shutil.which('mkfs.ext4') and shutil.which('resize2fs'), 'e2fsprogs missing')
+    def test_ext4_grow_on_an_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'ext4.img'
+            with path.open('xb') as stream:
+                stream.truncate(256 * MIB)
+            subprocess.run(['mkfs.ext4', '-q', '-F', '-b', '4096', str(path)], check=True, capture_output=True, timeout=60)
+            os.truncate(path, 512 * MIB)  # the table grew the partition
+            log = os.open(Path(td) / 'log', os.O_CREAT | os.O_WRONLY, 0o600)
+            try:
+                result = linuxfs.grow('ext4', str(path), 256 * MIB, log_fd=log)
+                self.assertEqual(result, {'resized': True, 'volumeBytes': 512 * MIB})
+                # Grown already: the volume no longer fills the old extent's facts, a second run refuses.
+                with self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                    linuxfs.grow('ext4', str(path), 256 * MIB, log_fd=log)
+                self.assertEqual(refused.exception.reason, 'unreadable')
+                # A volume that does not fill the old extent is not the admitted one.
+                os.truncate(path, 1024 * MIB)
+                with self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                    linuxfs.grow('ext4', str(path), 768 * MIB, log_fd=log)
+                self.assertEqual(refused.exception.reason, 'changed')
+                for old in (1024 * MIB, 0, 768 * MIB + 1):
+                    with self.assertRaises(ValueError):
+                        linuxfs.grow('ext4', str(path), old, log_fd=log)
+            finally:
+                os.close(log)
+            checked = subprocess.run(['e2fsck', '-fn', str(path)], capture_output=True, timeout=60)
+            self.assertEqual(checked.returncode, 0)
+
+    @unittest.skipUnless(shutil.which('mkfs.xfs'), 'xfsprogs missing')
+    def test_xfs_super_block_and_refusals(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'xfs.img'
+            with path.open('xb') as stream:
+                stream.truncate(512 * MIB)
+            subprocess.run(['mkfs.xfs', '-q', '-f', str(path)], check=True, capture_output=True, timeout=60)
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                raw, volume = linuxfs.xfs_superblock(fd)
+                self.assertEqual((raw[:4], volume), (b'XFSB', 512 * MIB))
+            finally:
+                os.close(fd)
+            os.truncate(path, 1024 * MIB)
+            # Fits a smaller old extent? No: the admitted volume must fit it.
+            with self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                linuxfs.grow('xfs', str(path), 256 * MIB)
+            self.assertEqual(refused.exception.reason, 'changed')
+            with mock.patch.object(linuxfs, 'xfs_clean', return_value=('unclean', 'log needs replay')), \
+                    mock.patch.object(linuxfs, '_mounted_grow', side_effect=AssertionError('never mounted')):
+                with self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                    linuxfs.grow('xfs', str(path), 512 * MIB, log_fd=2)
+            self.assertEqual(refused.exception.reason, 'dirty')
+            # The mounted grow runs xfs_growfs on the private mount; the post-check needs the volume to grow.
+            with mock.patch.object(linuxfs, 'xfs_clean', return_value=('clean', '')), \
+                    mock.patch.object(linuxfs, '_mounted_grow') as grown:
+                with self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                    linuxfs.grow('xfs', str(path), 512 * MIB, log_fd=2)
+            self.assertEqual(refused.exception.reason, 'resize_failed')
+            self.assertEqual(grown.call_args.args[0], 'xfs')
+            self.assertEqual(grown.call_args.args[3:5], (linuxfs.XFS_RW_MOUNT, (linuxfs.XFS_GROWFS,)))
+
+    def test_mounted_grow_failure_semantics(self):
+        class Mount:
+            def __init__(self, fail_enter=False, fail_exit=False):
+                self.fail_enter, self.fail_exit = fail_enter, fail_exit
+            def __call__(self, *a, **k):
+                return self
+            def __enter__(self):
+                if self.fail_enter:
+                    raise ValueError('Mount failed')
+                return '/run/x'
+            def __exit__(self, *a):
+                if self.fail_exit:
+                    raise ValueError('Unmount failed')
+        for mount, status, reason in ((Mount(fail_enter=True), 0, 'trial_failed'), (Mount(fail_exit=True), 0, 'resize_failed'),
+                                      (Mount(), 1, 'resize_failed')):
+            with mock.patch.object(linuxfs, 'mounted', mount), mock.patch.object(linuxfs, 'require_only_ours'), \
+                    mock.patch.object(linuxfs, 'run_write', return_value=status), mock.patch.object(linuxfs, 'btrfs_busy'):
+                with self.subTest(reason=reason), self.assertRaises(linuxfs.LinuxFsRefusal) as refused:
+                    linuxfs._mounted_grow('btrfs', 3, '/dev/vda2', linuxfs.RW_MOUNT, (linuxfs.BTRFS, 'filesystem', 'resize', '1:max'), 2)
+                self.assertEqual(refused.exception.reason, reason)
+        with mock.patch.object(linuxfs, 'mounted', Mount()), mock.patch.object(linuxfs, 'require_only_ours'), \
+                mock.patch.object(linuxfs, 'btrfs_busy'), mock.patch.object(linuxfs, 'run_write', return_value=0) as write:
+            linuxfs._mounted_grow('btrfs', 3, '/dev/vda2', linuxfs.RW_MOUNT, (linuxfs.BTRFS, 'filesystem', 'resize', '1:max'), 2)
+        self.assertEqual([c.args[0] for c in write.call_args_list],
+                         [(linuxfs.BTRFS, 'filesystem', 'resize', '1:max', '/run/x'), (linuxfs.BTRFS, 'filesystem', 'sync', '/run/x')])
+
+    def test_ntfs_grow(self):
+        sector, cluster, old, size = 512, 4096, 30 * GIB, 40 * GIB
+        boot = bytearray(sector); boot[3:11] = b'NTFS    '; boot[510:512] = b'\x55\xaa'
+        struct.pack_into('<H', boot, 11, sector); boot[13] = cluster // sector
+        struct.pack_into('<QQQ', boot, 40, old // sector - 1, 4, 8)
+        test = '\n'.join([f'Current device size: {size} bytes ({size // MIB} MB)', f'Current volume size: {old} bytes ({old // MIB} MB)',
+                          f'Cluster size       : {cluster} bytes',
+                          f'New volume size    : {((size - sector) // cluster) * cluster + sector} bytes (1 MB)',
+                          'The read-only test run ended successfully.']).encode()
+        ntfs.validate_grow_test(test, old, size, cluster, sector)
+        for bad in (test.replace(b'successfully', b'badly'), test.replace(str(old).encode(), b'1')):
+            with self.assertRaises(ValueError):
+                ntfs.validate_grow_test(bad, old, size, cluster, sector)
+        grown = bytearray(boot); struct.pack_into('<Q', grown, 40, (size - sector) // cluster * (cluster // sector))
+        image = {0: bytes(grown), size - sector: bytes(grown)}
+        with mock.patch.object(ntfs.os, 'pread', side_effect=lambda fd, n, off: image.get(off, bytes(n))):
+            self.assertEqual(ntfs.grown_boot_sector(3, old, size, sector, bytes(boot)), bytes(grown))
+            moved = bytearray(grown); struct.pack_into('<Q', moved, 48, 5); image[0] = bytes(moved)
+            with self.assertRaises(ValueError):
+                ntfs.grown_boot_sector(3, old, size, sector, bytes(boot))
+        native = mock.Mock(); native.return_value.metadata.return_value = b'm'
+        patches = lambda **kw: [mock.patch.object(ntfs, name, value) for name, value in {
+            'boot_sector': mock.Mock(return_value=(bytes(boot), cluster)), '_signature': mock.Mock(), 'NativeNtfs': native,
+            'run_tool': mock.Mock(return_value=test), 'run_resize': mock.Mock(return_value=0),
+            'grown_boot_sector': mock.Mock(return_value=bytes(grown)), **kw}.items()]
+        def grow(**kw):
+            with contextlib_stack(patches(**kw)):
+                return ntfs.grow_fd(3, size, sector, old)
+        self.assertEqual(grow(), {'resized': True, 'volumeBytes': ((size - sector) // cluster) * cluster + sector})
+        for kw, reason in (({'run_resize': mock.Mock(return_value=1)}, 'resize_failed'),
+                           ({'grown_boot_sector': mock.Mock(side_effect=ValueError)}, 'resize_failed'),
+                           ({'run_tool': mock.Mock(return_value=b'nonsense')}, 'trial_failed'),
+                           ({'boot_sector': mock.Mock(side_effect=ValueError)}, 'unreadable'),
+                           ({'NativeNtfs': mock.Mock(side_effect=ntfs.NtfsRefusal('hibernated'))}, 'hibernated')):
+            with self.subTest(reason=reason), self.assertRaises(ntfs.NtfsRefusal) as refused:
+                grow(**kw)
+            self.assertEqual(refused.exception.reason, reason)
+        with self.assertRaises(ValueError):
+            ntfs.grow_fd(3, old, sector, size)
+
+
+def contextlib_stack(managers):
+    import contextlib
+    stack = contextlib.ExitStack()
+    for manager in managers:
+        stack.enter_context(manager)
+    return stack
+
+
+if __name__ == '__main__':
+    unittest.main()

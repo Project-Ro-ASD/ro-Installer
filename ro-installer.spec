@@ -118,6 +118,8 @@ install -Dm644 linux/ro_installer_ntfs.py \
     %{buildroot}%{_libexecdir}/ro_installer_ntfs.py
 install -Dm644 linux/ro_installer_linuxfs.py \
     %{buildroot}%{_libexecdir}/ro_installer_linuxfs.py
+install -Dm644 linux/ro_installer_partition.py \
+    %{buildroot}%{_libexecdir}/ro_installer_partition.py
 install -Dm644 linux/ro-installer-observability.json \
     %{buildroot}%{_libexecdir}/ro-installer-observability.json
 install -Dm755 linux/ro-installer-export \
@@ -140,6 +142,7 @@ install -Dm755 linux/ro-installer-export \
 %attr(0644,root,root) %{_libexecdir}/ro_installer_systems.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_ntfs.py
 %attr(0644,root,root) %{_libexecdir}/ro_installer_linuxfs.py
+%attr(0644,root,root) %{_libexecdir}/ro_installer_partition.py
 %attr(0644,root,root) %{_libexecdir}/ro-installer-observability.json
 %attr(0755,root,root) %{_libexecdir}/ro-installer-helper
 %attr(0644,root,root) %{_datadir}/polkit-1/actions/org.roasd.installer.helper.policy

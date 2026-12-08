@@ -1,6 +1,8 @@
 #!/usr/bin/python3 -I
 """Private ext4 / single-device Btrfs shrink engine: read-only facts, the
 bounded read-only trial, the one never-killed write and its post-check.
+Also the manual v2 grow (ext4, Btrfs, XFS) of a partition the table already
+grew: `--grow <fs> <dev> <oldBytes>` (see grow()).
 
 Same contract as ro_installer_ntfs.py. The CLI is never installation
 admission; the helper owns plans, identity and the partition table.
@@ -36,6 +38,8 @@ DUMPE2FS = '/usr/sbin/dumpe2fs'
 E2FSCK = '/usr/sbin/e2fsck'
 RESIZE2FS = '/usr/sbin/resize2fs'
 BTRFS = '/usr/sbin/btrfs'
+XFS_REPAIR = '/usr/sbin/xfs_repair'
+XFS_GROWFS = '/usr/sbin/xfs_growfs'
 MOUNT = '/usr/bin/mount'
 UMOUNT = '/usr/bin/umount'
 MOUNT_BASE = '/run/ro-installer-linuxfs'
@@ -44,6 +48,7 @@ MIB = 1024**2
 GIB = 1024**3
 BLKGETSIZE64 = 0x80081272
 FILE_SYSTEMS = ('ext4', 'btrfs')
+GROW_FILE_SYSTEMS = ('ext4', 'btrfs', 'xfs')
 REFUSALS = frozenset({'dirty', 'unreadable', 'multi_device', 'busy_fs', 'changed', 'trial_failed', 'resize_failed'})
 TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
 # Read-only tools are bounded; a killed read-only tool changes nothing.
@@ -69,6 +74,7 @@ EXT4_UNSUPPORTED_FEATURES = frozenset({'bigalloc', 'journal_dev'})
 BTRFS_UNSUPPORTED_INCOMPAT = (1 << 12) | (1 << 13) | (1 << 14)
 RO_MOUNT = 'ro,nosuid,nodev,noexec,noatime,rescue=nologreplay'
 RW_MOUNT = 'rw,nosuid,nodev,noexec,noatime,skip_balance'
+XFS_RW_MOUNT = 'rw,nosuid,nodev,noexec,noatime'
 SUSPEND_SIGNATURES = (b'S1SUSPEND', b'S2SUSPEND', b'ULSUSPEND', b'LINHIB0001')
 
 
@@ -516,7 +522,7 @@ def require_block(device, fd):
 
 
 @contextlib.contextmanager
-def mounted(device, fd, options, *, log_fd=None):
+def mounted(device, fd, options, *, log_fd=None, fs='btrfs'):
     """Mount the inspected block device in this private namespace.
 
     The read-only mount is bounded; the writable one (log_fd given) is not,
@@ -525,8 +531,10 @@ def mounted(device, fd, options, *, log_fd=None):
     """
     require_private_namespace()
     require_block(device, fd)
-    target = tempfile.mkdtemp(prefix='btrfs-', dir=mount_base())
-    argv = (MOUNT, '-t', 'btrfs', '-o', options, '--', device, target)
+    if fs not in ('btrfs', 'xfs'):
+        raise ValueError('Unsupported mount')
+    target = tempfile.mkdtemp(prefix=fs + '-', dir=mount_base())
+    argv = (MOUNT, '-t', fs, '-o', options, '--', device, target)
     try:
         require_unclaimed(device, fd)
         try:
@@ -534,7 +542,7 @@ def mounted(device, fd, options, *, log_fd=None):
         except ValueError:
             code = None
         if code != 0:
-            raise ValueError('Btrfs mount failed')
+            raise ValueError('Mount failed')
         if not mount_source_is(target, fd):
             raise ValueError('Mounted source is not the inspected device')
         require_only_ours(fd)
@@ -546,7 +554,7 @@ def mounted(device, fd, options, *, log_fd=None):
             if status != 0 or mount_rows(target):
                 if log_fd is not None:
                     log(log_fd, 'unmount failed; the private namespace drops it on exit')
-                raise ValueError('Btrfs unmount failed')
+                raise ValueError('Unmount failed')
         try:
             os.rmdir(target)
         except OSError:
@@ -742,6 +750,161 @@ def shrink(fs, device, target_bytes, expected_fingerprint, *, log_fd=2):
         os.close(fd)
 
 
+# ---------------------------------------------------------------- grow (manual v2)
+
+def xfs_superblock(fd):
+    """(raw primary super block, volume bytes): magic, block size and data blocks, read only."""
+    raw = os.pread(fd, 512, 0)
+    if len(raw) != 512 or raw[:4] != b'XFSB':
+        raise ValueError('XFS super block required')
+    block, blocks = struct.unpack_from('>I', raw, 4)[0], struct.unpack_from('>Q', raw, 8)[0]
+    if not _power_of_two(block, 512, 65536) or not 0 < blocks <= MAX_BYTES // block:
+        raise ValueError('Unsupported XFS geometry')
+    return raw, block * blocks
+
+
+def xfs_clean(fd, timeout):
+    """`xfs_repair -n`: no modify mode; a log that needs replay or any damage is not clean."""
+    return read_only_check('xfs_repair -n', (XFS_REPAIR, '-n', node(fd)), fd, timeout)
+
+
+def _grown(fs, before, after, size, log_fd):
+    if not before < after <= size:
+        log(log_fd, f'post-check: {fs} volumeBytes {after} did not grow from {before} within {size}')
+        raise LinuxFsRefusal('resize_failed')
+
+
+def _ext4_grow(fd, facts, evidence, size, log_fd):
+    verdict, detail = ext4_clean(fd, check_timeout(TRIAL_TIMEOUT, facts['volumeBytes']))
+    if verdict != 'clean':
+        log(log_fd, f'trial: {detail}; nothing written')
+        raise LinuxFsRefusal('trial_failed', 'Read-only ext4 check was not clean')
+    if ext4_superblock(fd) != evidence:
+        raise LinuxFsRefusal('changed')
+    try:
+        preen = run_write((E2FSCK, '-f', '-p', node(fd)), fd, log_fd=log_fd)
+    except OSError:
+        raise LinuxFsRefusal('trial_failed') from None
+    if preen not in (0, 1):
+        log(log_fd, f'e2fsck -f -p exit {preen}; resize2fs not run')
+        raise LinuxFsRefusal('trial_failed')
+    try:
+        status = run_write((RESIZE2FS, node(fd)), fd, log_fd=log_fd)  # no size: the whole (grown) partition
+    except OSError:
+        raise LinuxFsRefusal('resize_failed') from None
+    if status != 0:
+        log(log_fd, f'resize2fs exit {status}')
+        raise LinuxFsRefusal('resize_failed')
+    try:
+        header = ext4_header(fd)
+    except (ValueError, OSError, UnicodeError) as error:
+        log(log_fd, f'post-check: ext4 header after resize unreadable or dirty ({error})')
+        raise LinuxFsRefusal('resize_failed') from None
+    _grown('ext4', facts['volumeBytes'], header['volumeBytes'], size, log_fd)
+    verdict, detail = ext4_clean(fd, check_timeout(CHECK_TIMEOUT, header['volumeBytes']))
+    if verdict != 'clean':
+        log(log_fd, f'post-check: grown ext4 not verified clean: {detail}')
+        raise LinuxFsRefusal('resize_failed')
+    return header['volumeBytes']
+
+
+def _mounted_grow(fs, fd, device, options, argv, log_fd):
+    """The never-killed grow of a mounted file system in this private namespace: the exit status, or
+    trial_failed when the tool never ran, resize_failed when sync or the unmount failed after it."""
+    status = None
+    try:
+        with mounted(device, fd, options, log_fd=log_fd, fs=fs) as target:
+            if fs == 'btrfs':
+                btrfs_busy(target, fd)
+            require_only_ours(fd)
+            status = run_write((*argv, target), fd, log_fd=log_fd)
+            if status == 0 and fs == 'btrfs' and run_write((BTRFS, 'filesystem', 'sync', target), fd, log_fd=log_fd) != 0:
+                status = -1
+    except LinuxFsRefusal:
+        raise  # busy_fs, found before the grow ran
+    except (ValueError, OSError) as error:
+        if status is None:
+            log(log_fd, f'no grow: {error}')
+            raise LinuxFsRefusal('trial_failed') from None
+        log(log_fd, f'{fs} grow exit {status}; sync or unmount failed')
+        raise LinuxFsRefusal('resize_failed') from None
+    if status != 0:
+        log(log_fd, f'{fs} grow exit {status}')
+        raise LinuxFsRefusal('resize_failed')
+
+
+def _btrfs_grow(fd, device, facts, evidence, size, log_fd):
+    if btrfs_superblock(fd) != evidence:
+        raise LinuxFsRefusal('changed')
+    _mounted_grow('btrfs', fd, device, RW_MOUNT, (BTRFS, 'filesystem', 'resize', '1:max'), log_fd)
+    try:
+        after = btrfs_super(fd)['volumeBytes']
+    except (ValueError, OSError, UnicodeError) as error:
+        log(log_fd, f'post-check: Btrfs super block after grow unreadable or dirty ({error})')
+        raise LinuxFsRefusal('resize_failed') from None
+    _grown('btrfs', facts['volumeBytes'], after, size, log_fd)
+    verdict, detail = btrfs_clean(fd, check_timeout(CHECK_TIMEOUT, after))
+    if verdict != 'clean':
+        log(log_fd, f'post-check: grown Btrfs not verified clean: {detail}')
+        raise LinuxFsRefusal('resize_failed')
+    return after
+
+
+def _xfs_grow(fd, device, old_bytes, size, log_fd):
+    """XFS has no facts engine: the volume must fit the old extent, carry one unambiguous XFS
+    signature and pass `xfs_repair -n` (a dirty log refuses: nothing replays it here)."""
+    try:
+        evidence, volume = xfs_superblock(fd)
+        _signature(fd, 'xfs')
+    except (ValueError, OSError, UnicodeError):
+        raise LinuxFsRefusal('unreadable') from None
+    if volume > old_bytes:
+        raise LinuxFsRefusal('changed')
+    verdict, detail = xfs_clean(fd, check_timeout(TRIAL_TIMEOUT, volume))
+    if verdict != 'clean':
+        log(log_fd, f'trial: {detail}; nothing written')
+        raise LinuxFsRefusal('dirty' if verdict == 'unclean' else 'trial_failed')
+    if xfs_superblock(fd)[0] != evidence:
+        raise LinuxFsRefusal('changed')
+    _mounted_grow('xfs', fd, device, XFS_RW_MOUNT, (XFS_GROWFS,), log_fd)
+    try:
+        after = xfs_superblock(fd)[1]
+    except (ValueError, OSError) as error:
+        log(log_fd, f'post-check: XFS super block after grow unreadable ({error})')
+        raise LinuxFsRefusal('resize_failed') from None
+    _grown('xfs', volume, after, size, log_fd)
+    verdict, detail = xfs_clean(fd, check_timeout(CHECK_TIMEOUT, after))
+    if verdict != 'clean':
+        log(log_fd, f'post-check: grown XFS not verified clean: {detail}')
+        raise LinuxFsRefusal('resize_failed')
+    return after
+
+
+def grow(fs, device, old_bytes, *, log_fd=2):
+    """Grow the file system on `device`, whose partition the table already grew from `old_bytes`, to
+    fill the partition. ext4/Btrfs: the facts read as if the partition still had its old size must be
+    'clean' (the volume fills the old extent; dirty, multi-device, busy refuse); XFS: see _xfs_grow.
+    Then a bounded read-only check, the never-killed write and its post-check (the volume grew, fits the
+    partition and checks clean). Returns {'resized': True, 'volumeBytes'}. Refusals before the write:
+    dirty, unreadable, multi_device, busy_fs, changed, trial_failed; after it: resize_failed."""
+    if fs not in GROW_FILE_SYSTEMS:
+        raise ValueError('Unsupported file system')
+    fd, size = open_device(device)
+    try:
+        if type(old_bytes) is not int or not MIB <= old_bytes < size <= MAX_BYTES or old_bytes % MIB or size % MIB:
+            raise ValueError('Invalid grow extent')
+        if fs == 'xfs':
+            return {'resized': True, 'volumeBytes': _xfs_grow(fd, device, old_bytes, size, log_fd)}
+        facts, evidence = _facts(fs, fd, device, old_bytes)
+        if facts['state'] != 'clean':
+            raise LinuxFsRefusal('changed')
+        grown = (_ext4_grow(fd, facts, evidence, size, log_fd) if fs == 'ext4'
+                 else _btrfs_grow(fd, device, facts, evidence, size, log_fd))
+        return {'resized': True, 'volumeBytes': grown}
+    finally:
+        os.close(fd)
+
+
 def restrict_limit(kind, maximum):
     soft, hard = resource.getrlimit(kind)
     hard = maximum if hard == resource.RLIM_INFINITY else min(hard, maximum)
@@ -757,10 +920,12 @@ def main():
     try:
         if os.geteuid() != 0: return 2
         args = sys.argv[1:]
-        if not args or args[0] not in ('--check-dev', '--shrink'): return 2
-        if (len(args) != {'--check-dev': 3, '--shrink': 5}[args[0]] or args[1] not in FILE_SYSTEMS
+        if not args or args[0] not in ('--check-dev', '--shrink', '--grow'): return 2
+        if (len(args) != {'--check-dev': 3, '--shrink': 5, '--grow': 4}[args[0]]
+                or args[1] not in (GROW_FILE_SYSTEMS if args[0] == '--grow' else FILE_SYSTEMS)
                 or not DEVICE_PATTERN.fullmatch(args[2]) or '..' in args[2]):
             return 2
+        if args[0] == '--grow' and not re.fullmatch('[1-9][0-9]{0,15}', args[3]): return 2
         fs, device = args[1], args[2]
         if args[0] == '--shrink' and (not re.fullmatch('[1-9][0-9]{0,15}', args[3])
                                       or not re.fullmatch('[0-9a-f]{64}', args[4])):
@@ -776,6 +941,11 @@ def main():
                 fd, size = open_device(device)
                 os.close(fd)
                 return shrink_facts(fs, device, size)
+        elif args[0] == '--grow':
+            # Like --shrink: no alarm and no caps for the never-killed write.
+            old_bytes = int(args[3])
+            def action():
+                return grow(fs, device, old_bytes)
         else:
             # No alarm and no CPU/memory caps: limits are inherited by the
             # write, which must never be stopped half way.

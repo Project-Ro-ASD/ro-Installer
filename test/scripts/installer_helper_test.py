@@ -944,10 +944,12 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                 ("0755", "0644", "0644", "0644", "root", "bad-shebang", "linuxfs"),
                 ("0755", "0644", "0644", "0644", "root", "symlink", "linuxfs"),
             ]
+            # So does the manual v2 table writer.
+            cases += [(*case[:6], "partition") for case in cases if case[6] == "linuxfs"]
             for release_number, (mode, gpt_mode, manual_mode, worker_mode, worker_user, worker_kind, worker) in enumerate(cases, 1):
                 release = str(release_number)
                 installs, listings = {}, {}
-                for name, path in (('ntfs', package.NTFS), ('linuxfs', package.LINUXFS)):
+                for name, path in (('ntfs', package.NTFS), ('linuxfs', package.LINUXFS), ('partition', package.PARTITION)):
                     kind, file_mode, user = (worker_kind, worker_mode, worker_user) if name == worker else ('normal', '0644', 'root')
                     installs[name] = f'install -Dm644 %{{_sourcedir}}/{name} %{{buildroot}}{path}'
                     listings[name] = f'%attr({file_mode},{user},root) {path}'
@@ -961,6 +963,7 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
                         shutil.copy2(ROOT / f'linux/ro_installer_{name}.py', top / f'SOURCES/{name}')
                 ntfs_install, ntfs_listing = installs['ntfs'], listings['ntfs']
                 linuxfs_install, linuxfs_listing = installs['linuxfs'], listings['linuxfs']
+                partition_install, partition_listing = installs['partition'], listings['partition']
                 spec = top / "SPECS/fixture.spec"
                 spec.write_text(f'''Name: helper-payload-fixture
 Version: 1
@@ -978,6 +981,7 @@ install -Dm644 %{{_sourcedir}}/manual %{{buildroot}}{package.MANUAL}
 install -Dm644 %{{_sourcedir}}/systems %{{buildroot}}{package.SYSTEMS}
 {ntfs_install}
 {linuxfs_install}
+{partition_install}
 install -Dm644 %{{_sourcedir}}/schema %{{buildroot}}{package.SCHEMA}
 install -Dm755 %{{_sourcedir}}/session %{{buildroot}}{package.SESSION}
 install -Dm755 %{{_sourcedir}}/helper %{{buildroot}}{package.HELPER}
@@ -991,6 +995,7 @@ install -Dm644 %{{_sourcedir}}/policy %{{buildroot}}{package.POLICY}
 %attr(0644,root,root) {package.SYSTEMS}
 {ntfs_listing}
 {linuxfs_listing}
+{partition_listing}
 %attr(0644,root,root) {package.SCHEMA}
 %attr(0755,root,root) {package.SESSION}
 %attr({mode},root,root) {package.HELPER}

@@ -161,12 +161,12 @@ class Fixture(unittest.TestCase):
     def parse(self, data):
         return helper.parse_request(json.dumps(data).encode(), 2)
 
-    def run_handle(self, data, system, scan=None):
+    def run_handle(self, data, system, scan=None, backend=None):
         scan = scan or scan_with()
         with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock') as lock, \
                 mock.patch.object(helper, 'systems_scan', return_value=scan), mock.patch.object(helper, 'refuse_live_target'), \
                 mock.patch.object(helper, 'validate_device', return_value=system.device()), \
-                mock.patch.object(helper, 'run_backend', side_effect=AssertionError('no v2 backend yet')):
+                mock.patch.object(helper, 'run_backend', backend or mock.Mock(side_effect=AssertionError('no backend for a validation'))):
             lock.return_value.__enter__.return_value.fd = 9
             try:
                 return helper.handle(self.parse(data), system)
@@ -704,19 +704,25 @@ class Admission(Fixture):
 
 
 class Install(Fixture):
-    def test_install_admits_then_refuses_before_any_backend(self):
-        system = V2System(linux_disk())
-        with self.assertRaises(helper.HelperError) as caught:
-            self.run_handle(install_request(system.disk, OLD_LINUX_OPS), system)
-        self.assertEqual((caught.exception.code, caught.exception.message), ('INVALID_REQUEST', 'Manual v2 installation is not yet supported.'))
+    def test_install_admits_then_runs_the_backend_with_the_approval(self):
+        # Task 4: the Task 3 hook ('Manual v2 installation is not yet supported.') became the backend run.
+        system = V2System(linux_disk()); backend = mock.Mock(return_value={'installed': True})
+        self.assertEqual(self.run_handle(install_request(system.disk, OLD_LINUX_OPS), system, backend=backend), {'installed': True})
         self.assertEqual(system.calls, ['probe', 'evidence', 'probe', 'proof'])
+        effective, confirmed = backend.call_args.args[:2]
+        self.assertEqual(confirmed, system.device())
+        self.assertEqual(effective.source_snapshot, system.disk.v2())
+        self.assertEqual(set(effective.confirmed_plan), {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps'})
+        # The old root keeps its Linux type, attributes and name: no table write, only its mkfs.
+        self.assertEqual(effective.confirmed_plan['steps'], [{'kind': 'format', 'number': 2, 'fileSystem': 'btrfs'}])
+        self.assertEqual((effective.retained_systems, effective.boot_menu), ([], 'hidden'))
         system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
         with self.assertRaises(helper.HelperError) as caught:
             self.run_handle(install_request(system.disk, OLD_LINUX_OPS), system)
         self.assertEqual(caught.exception.message, 'Manual plan refused: erase_systems')
-        with self.assertRaises(helper.HelperError) as caught:
-            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erase=True), system)
-        self.assertEqual(caught.exception.message, 'Manual v2 installation is not yet supported.')
+        backend = mock.Mock(return_value={'installed': True})
+        self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erase=True), system, backend=backend)
+        backend.assert_called_once()
         system = V2System(fixture_disk()); scan = scan_with([esp_system()])
         with self.assertRaises(helper.HelperError) as caught:
             self.run_handle(install_request(system.disk, NewTable.OPS, True, False, scan), system, scan)
@@ -796,9 +802,12 @@ class Install(Fixture):
                                       source_snapshot={'small': True})
         system = legacy.FakeSystem(); confirmed = helper.validate_device(system, '/dev/vda')
         request = dataclasses.replace(request, expected_device={k: v for k, v in confirmed.public().items() if k != 'path'})
-        body = legacy.BackendBridgeTests.prefix + '''
-print(json.dumps({'protocolVersion':1,'type':'ready','confirmedPlan':request['confirmedPlan']}),flush=True)
+        # Task 4: a v2 ready/continue pair carries the SHA-256 of the payload line, not the approval.
+        body = '''import hashlib,json,sys
+line=sys.stdin.buffer.readline();request=json.loads(line);digest=hashlib.sha256(line.rstrip(b'\\n')).hexdigest()
+print(json.dumps({'protocolVersion':1,'type':'ready','payloadDigest':digest}),flush=True)
 gate=json.loads(sys.stdin.readline())
+assert gate=={'protocolVersion':1,'type':'continue','device':gate['device'],'payloadDigest':digest} and 'confirmedPlan' in request
 print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),flush=True)
 '''
         with tempfile.TemporaryDirectory() as td:
