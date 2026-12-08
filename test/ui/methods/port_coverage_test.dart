@@ -2,16 +2,10 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
-/// Every `testWidgets` of the old disk page's tests (test/screens) has a twin
-/// with the same name under test/ui/methods, driven through the new
-/// questions, until the old page is deleted.
-///
-/// Old test files whose twins are not written yet. Empty now: every old test has its twin.
-const pending = <String>{};
-
-/// Old tests that are only about the old page's own layout, with the reason.
-const exempt = <String, String>{};
-
+/// The old disk page (lib/screens, test/screens) is gone. Every one of its
+/// `testWidgets` has a twin with the same name under test/ui/methods, driven
+/// through the new questions; `old_screen_tests.txt` is the frozen list of
+/// the old names (`file<TAB>name`), so a twin can never be dropped quietly.
 final _name = RegExp(r"testWidgets\(\s*'([^']*)'");
 
 Set<String> _names(File file) => {
@@ -19,7 +13,7 @@ Set<String> _names(File file) => {
 };
 
 void main() {
-  test('every old disk page test has a twin in test/ui/methods', () {
+  test('every old disk page test still has a twin in test/ui/methods', () {
     final ported = <String>{
       for (final f in Directory('test/ui/methods').listSync())
         if (f is File &&
@@ -27,17 +21,15 @@ void main() {
             !f.path.endsWith('port_coverage_test.dart'))
           ..._names(f),
     };
-    final missing = <String>[];
-    for (final f in Directory('test/screens').listSync()) {
-      if (f is! File || !f.path.endsWith('.dart')) continue;
-      final base = f.path.split('/').last;
-      if (pending.contains(base)) continue;
-      for (final name in _names(f)) {
-        if (!ported.contains(name) && !exempt.containsKey(name)) {
-          missing.add('$base: $name');
-        }
-      }
-    }
+    final old = File('test/ui/methods/old_screen_tests.txt')
+        .readAsLinesSync()
+        .where((l) => l.trim().isNotEmpty)
+        .toList();
+    expect(old.length, 82, reason: 'the frozen list is not edited');
+    final missing = <String>[
+      for (final line in old)
+        if (!ported.contains(line.split('\t')[1])) line,
+    ];
     expect(missing, isEmpty, reason: 'no twin for:\n${missing.join('\n')}');
   });
 }
