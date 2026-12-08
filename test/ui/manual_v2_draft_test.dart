@@ -242,7 +242,7 @@ void main() {
   });
 
   test('disk names are cleaned before they are shown', () {
-    expect(sanitizeDiskText('a‮b\u0000c​d'), 'abcd');
+    expect(sanitizeDiskText('a\u202Eb\u0000c​d'), 'abcd');
     expect(sanitizeDiskText('x\uD800y'), 'xy');
     expect(sanitizeDiskText('😀 ok'), '😀 ok');
     expect(sanitizeDiskText('a' * 80).length, 36);

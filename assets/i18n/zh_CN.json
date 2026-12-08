@@ -550,5 +550,8 @@
   "m2_wipe_body": "{disk} 上的所有分区会从列表中移除，磁盘将以空的 GPT 表重写。其中的所有内容（包括 Windows）会在安装开始时被擦除。现在还没有擦除任何内容；点“重新开始”可全部恢复。",
   "m2_wipe_title": "删除所有分区？",
   "m2_wipe_yes": "是，全部删除",
-  "m2_wiped_banner": "磁盘将被重写：所有旧分区都会被删除。"
+  "m2_wiped_banner": "磁盘将被重写：所有旧分区都会被删除。",
+  "m2_refuse_lvm_raid": "{part} 属于 LVM、RAID 或加密卷，Ro-Installer 目前还不能修改这类磁盘。",
+  "m2_storage_warn": "该磁盘有 LVM、RAID 或加密卷，Ro-Installer 目前还不能安装到这里，请选择其他磁盘。",
+  "m2_sum_erased_encrypted": "加密分区 {part} 将被擦除，其数据无法恢复。"
 }

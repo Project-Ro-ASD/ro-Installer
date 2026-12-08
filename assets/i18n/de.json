@@ -550,5 +550,8 @@
   "m2_wipe_body": "Alle Partitionen auf {disk} verschwinden aus der Liste und die Disk wird mit einer leeren GPT-Tabelle neu beschrieben. Alles darauf (auch Windows) wird beim Start der Installation gelöscht. Noch wird nichts gelöscht; mit „Zurücksetzen“ kommt alles zurück.",
   "m2_wipe_title": "Alle Partitionen löschen?",
   "m2_wipe_yes": "Ja, alle löschen",
-  "m2_wiped_banner": "Die Disk wird neu beschrieben: alle alten Partitionen werden gelöscht."
+  "m2_wiped_banner": "Die Disk wird neu beschrieben: alle alten Partitionen werden gelöscht.",
+  "m2_refuse_lvm_raid": "{part} gehört zu LVM, RAID oder einem verschlüsselten Volume. Ro-Installer kann solche Disks noch nicht ändern.",
+  "m2_storage_warn": "Diese Disk hat LVM-, RAID- oder verschlüsselte Volumes. Ro-Installer kann hier noch nicht installieren; wähle eine andere Disk.",
+  "m2_sum_erased_encrypted": "Die verschlüsselte Partition {part} wird gelöscht; ihre Daten sind nicht wiederherstellbar."
 }

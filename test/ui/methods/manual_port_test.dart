@@ -2,12 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
-import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
 import 'package:ro_installer/models/manual_v2_selection.dart';
@@ -163,6 +161,7 @@ void main() {
     'Manual plan refused: hibernated 3': 'm2_refuse_hibernated',
     'Manual plan refused: shares_boot_dir 1': 'm2_refuse_shares_boot_dir',
     'Manual plan refused: dirty 3': 'm2_refuse_dirty',
+    'Manual plan refused: lvm_raid 2': 'm2_refuse_lvm_raid',
     'Manual plan refused: inuse_unknown 2': 'm2_refuse_other',
   }.entries) {
     testWidgets('manual ESP refusal "${entry.value}" is explained', (
@@ -489,7 +488,7 @@ void main() {
 
   testWidgets('the description never enters the plan', (tester) async {
     final plans = <String>[];
-    for (final label in ['alpha', 'beta‮<script>']) {
+    for (final label in ['alpha', 'beta\u202E<script>']) {
       final probe = V2Probe()
         ..content = {
           1: {'label': label.length > 24 ? null : label},
@@ -862,9 +861,9 @@ void main() {
         expect(request['operation'], 'install-manual');
         expect(request['manual'], selection.plan.request.json);
         expect(request['tableFingerprint'], windowsDisk().tableFingerprint);
-        expect(request['eraseSystems'], false);
-        // The confirmed list travels with the install (it is empty here).
-        expect(request['erasedSystems'], isEmpty);
+        // The confirmed list travels with the install (empty here).
+        expect(request['confirmedErasedSystems'], isEmpty);
+        expect(request.containsKey('eraseSystems'), false);
         expect(request['confirmedSystemsFingerprint'], 'ab' * 32);
         expect(request.containsKey('confirmedPlan'), false);
         expect(request.containsKey('manualPartitions'), false);

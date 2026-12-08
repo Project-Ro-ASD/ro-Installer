@@ -30,6 +30,7 @@ String manualV2ErrorText(InstallerState s, HelperException error) {
     'resize_tool' => 'm2_refuse_resize_tool',
     'shares_boot_dir' => 'm2_refuse_shares_boot_dir',
     'unreadable' => 'm2_refuse_unreadable',
+    'lvm_raid' => 'm2_refuse_lvm_raid',
     _ => 'm2_refuse_other',
   };
   return s.t(key, {'part': part});

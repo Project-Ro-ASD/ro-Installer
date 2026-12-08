@@ -13,7 +13,7 @@ import 'package:ro_installer/ui/steps/disk_step.dart';
 
 import '../real_fonts.dart';
 import 'harness.dart';
-import 'manual_port_test.dart' as mp;
+import 'manual_v2_harness.dart' as v2;
 import 'replace_port_test.dart' as rp;
 import 'shrink_port_test.dart' as sp;
 
@@ -270,17 +270,16 @@ void main() {
         t,
       ) async {
         await loadRealFonts();
-        final probe = mp.Probe()..value = mp.existingSnapshot();
-        await pumpDiskStep(
+        final probe = v2.V2Probe();
+        await v2.showManual(
           t,
-          helper: probe,
-          size: _view,
-          locale: locale,
+          probe,
+          viewport: _view,
+          locale: locale.languageCode,
           chrome: chrome,
         );
-        await chooseMethod(t, 'manual');
-        await t.tap(find.byType(CheckboxListTile));
-        await t.pumpAndSettle();
+        await v2.fill(t);
+        await v2.formatEsp(t);
         await t.tap(primary);
         await t.pumpAndSettle();
         await _tick(t, 'summary-erase-check');

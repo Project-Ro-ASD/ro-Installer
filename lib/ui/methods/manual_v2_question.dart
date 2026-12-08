@@ -864,6 +864,12 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_s.unsupportedStorageBlockers.isNotEmpty)
+          _banner(
+            _t('m2_storage_warn'),
+            color: RoColors.warn,
+            key: const ValueKey('m2-storage-warn'),
+          ),
         if (d != null) ...[
           _diskHeader(d),
           if (d.wiped)

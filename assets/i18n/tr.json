@@ -550,5 +550,8 @@
   "m2_wipe_body": "{disk} üzerindeki bütün bölümler listeden kalkar ve disk boş bir GPT tablosuyla baştan yazılır. İçindeki her şey (Windows dahil) kurulum başlayınca silinir. Şu an henüz hiçbir şey silinmiyor; \"Başa al\" ile geri dönebilirsin.",
   "m2_wipe_title": "Tüm bölümler silinsin mi?",
   "m2_wipe_yes": "Evet, hepsini sil",
-  "m2_wiped_banner": "Disk baştan yazılacak: eski bölümlerin hepsi silinecek."
+  "m2_wiped_banner": "Disk baştan yazılacak: eski bölümlerin hepsi silinecek.",
+  "m2_refuse_lvm_raid": "{part}, LVM, RAID ya da şifreli bir birime ait. Ro-Installer bu tür diskleri henüz değiştiremez.",
+  "m2_storage_warn": "Bu diskte LVM, RAID ya da şifreli birimler var. Ro-Installer şimdilik buraya kuramaz; başka bir disk seç.",
+  "m2_sum_erased_encrypted": "{part} üzerindeki şifreli bölüm silinecek; verisi geri getirilemez."
 }

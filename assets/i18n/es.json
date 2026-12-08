@@ -550,5 +550,8 @@
   "m2_wipe_body": "Todas las particiones de {disk} salen de la lista y el disco se reescribe con una tabla GPT vacía. Todo lo que contiene (también Windows) se borra al empezar la instalación. Aún no se borra nada; «Empezar de nuevo» lo recupera todo.",
   "m2_wipe_title": "¿Eliminar todas las particiones?",
   "m2_wipe_yes": "Sí, eliminar todo",
-  "m2_wiped_banner": "Se reescribirá el disco: se eliminarán todas las particiones antiguas."
+  "m2_wiped_banner": "Se reescribirá el disco: se eliminarán todas las particiones antiguas.",
+  "m2_refuse_lvm_raid": "{part} pertenece a LVM, RAID o un volumen cifrado. Ro-Installer aún no puede cambiar estos discos.",
+  "m2_storage_warn": "Este disco tiene volúmenes LVM, RAID o cifrados. Ro-Installer aún no puede instalar aquí; elige otro disco.",
+  "m2_sum_erased_encrypted": "Se borrará la partición cifrada {part}; sus datos no se podrán recuperar."
 }

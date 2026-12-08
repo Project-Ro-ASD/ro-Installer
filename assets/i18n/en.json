@@ -550,5 +550,8 @@
   "m2_wipe_body": "All partitions on {disk} leave the list and the disk is written again with an empty GPT table. Everything on it (Windows included) is erased when the installation starts. Nothing is erased yet; \"Start over\" brings it all back.",
   "m2_wipe_title": "Delete all partitions?",
   "m2_wipe_yes": "Yes, delete all",
-  "m2_wiped_banner": "The disk will be written again: all old partitions will be deleted."
+  "m2_wiped_banner": "The disk will be written again: all old partitions will be deleted.",
+  "m2_refuse_lvm_raid": "{part} belongs to LVM, RAID or an encrypted volume. Ro-Installer cannot change such disks yet.",
+  "m2_storage_warn": "This disk has LVM, RAID or encrypted volumes. Ro-Installer cannot install onto it yet; pick another disk.",
+  "m2_sum_erased_encrypted": "An encrypted partition ({part}) will be erased; its data cannot be recovered."
 }

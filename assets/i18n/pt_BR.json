@@ -550,5 +550,8 @@
   "m2_wipe_body": "Todas as partições de {disk} saem da lista e o disco é reescrito com uma tabela GPT vazia. Tudo nele (inclusive o Windows) é apagado quando a instalação começar. Nada é apagado ainda; «Recomeçar» traz tudo de volta.",
   "m2_wipe_title": "Excluir todas as partições?",
   "m2_wipe_yes": "Sim, excluir tudo",
-  "m2_wiped_banner": "O disco será reescrito: todas as partições antigas serão excluídas."
+  "m2_wiped_banner": "O disco será reescrito: todas as partições antigas serão excluídas.",
+  "m2_refuse_lvm_raid": "{part} faz parte de LVM, RAID ou de um volume criptografado. O Ro-Installer ainda não consegue alterar esses discos.",
+  "m2_storage_warn": "Este disco tem volumes LVM, RAID ou criptografados. O Ro-Installer ainda não consegue instalar aqui; escolha outro disco.",
+  "m2_sum_erased_encrypted": "A partição criptografada {part} será apagada; os dados dela não poderão ser recuperados."
 }

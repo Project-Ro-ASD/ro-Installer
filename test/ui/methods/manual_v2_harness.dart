@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
@@ -187,4 +185,12 @@ String reqText(WidgetTester tester, String k) {
       .map((t) => t.data ?? '')
       .toList();
   return texts.join(' | ');
+}
+
+/// Formats the existing EFI partition (row 1) from its edit sheet.
+Future<void> formatEsp(WidgetTester tester) async {
+  await selectRow(tester, 1);
+  await openEdit(tester);
+  await tapKey(tester, 'm2-format');
+  await saveSheet(tester);
 }
