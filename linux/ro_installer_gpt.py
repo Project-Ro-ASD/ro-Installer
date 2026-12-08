@@ -672,6 +672,328 @@ def shrink_intent_choices(value, expected):
             'inspectionFingerprint': fingerprint}
 
 
+# ---- Manual plan v2 (schemaVersion 2): a user-defined layout. Pure; no probes. ----
+# Mirrors lib/models/manual_plan_v2.dart check for check, so both reject with the
+# same code (test/scripts/manual_plan_v2_parity.py). The schema is documented in
+# outputs/ui-review/manual-v2/progress.md (Task 1).
+MIB = 1048576
+V2_MAX_MIB = MAX_BYTES // MIB
+V2_MAX_OPERATIONS = 64
+V2_KEYS = {'delete': {'kind', 'number'},
+           'keep': {'kind', 'number', 'fileSystem', 'mountPoint', 'mountOptions'},
+           'resize': {'kind', 'number', 'sizeMiB', 'fileSystem', 'mountPoint', 'mountOptions'},
+           'format': {'kind', 'number', 'fileSystem', 'mountPoint', 'label', 'mountOptions', 'gptName', 'flags', 'reservedPercent'},
+           'create': {'kind', 'startMiB', 'sizeMiB', 'fileSystem', 'mountPoint', 'label', 'mountOptions', 'gptName', 'flags', 'reservedPercent'}}
+V2_FILESYSTEMS = {'create': ('btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'none'), 'format': ('btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'none'),
+                  'keep': ('btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'ntfs'), 'resize': ('btrfs', 'ext4', 'xfs', 'ntfs')}
+V2_MOUNT_FILESYSTEMS = {'/': ('btrfs', 'ext4', 'xfs'), '/home': ('btrfs', 'ext4', 'xfs'), '/var': ('btrfs', 'ext4', 'xfs'),
+                        '/tmp': ('btrfs', 'ext4', 'xfs'), '/boot': ('ext4',), '/boot/efi': ('vfat',), 'swap': ('swap',)}
+V2_CUSTOM_FILESYSTEMS = ('btrfs', 'ext4', 'xfs', 'vfat', 'ntfs')
+# A custom path may not be, or lie under, one of these (/boot and /boot/efi themselves are standard).
+V2_RESERVED_PATHS = ('/proc', '/sys', '/dev', '/run', '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib64', '/boot')
+V2_PATH_COMPONENT = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
+V2_LABEL_MAX = {'btrfs': 64, 'ext4': 16, 'xfs': 12, 'vfat': 11, 'swap': 15}
+V2_FLAGS = ('bios_grub', 'boot', 'esp', 'hidden', 'msftdata')  # canonical order
+V2_TYPE_FLAGS = ('bios_grub', 'esp', 'msftdata')  # at most one: each sets the type GUID
+SWAP_TYPE = '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f'
+BIOS_BOOT_TYPE = '21686148-6449-6e6f-744e-656564454649'
+V2_FS_MIN_MIB = {'btrfs': 256, 'ext4': 32, 'xfs': 300, 'vfat': 64, 'swap': 32, 'none': 1, 'ntfs': 1}
+V2_VFAT_4K_MIN_MIB = 288  # FAT32 needs 65525 clusters; a cluster is at least one 4 KiB sector
+V2_ROLE_MIN_MIB = {'/': 10240, '/boot': 512, '/boot/efi': 256}
+V2_RESIZE_TYPES = {'ntfs': (BASIC_DATA_TYPE,), 'ext4': (LINUX_TYPE, BASIC_DATA_TYPE), 'btrfs': (LINUX_TYPE, BASIC_DATA_TYPE),
+                   'xfs': (LINUX_TYPE, BASIC_DATA_TYPE)}
+V2_SHRINKABLE = ('ntfs', 'ext4', 'btrfs')
+V2_OPTION_FLAGS = {'*': ('lazytime', 'noatime', 'noauto', 'nodev', 'nodiratime', 'noexec', 'nofail', 'nosuid', 'relatime', 'ro',
+                         'strictatime', 'x-gvfs-show', 'x-systemd.automount'),
+                   'btrfs': ('autodefrag', 'discard', 'noautodefrag', 'nodiscard', 'nossd', 'ssd'),
+                   'ext4': ('discard', 'nodiscard'), 'xfs': ('discard', 'nodiscard'), 'vfat': ('flush', 'utf8'),
+                   'ntfs': ('discard', 'windows_names')}
+_V2_COMPRESS = 'zstd(?::(?:[1-9]|1[0-5]))?|lzo|zlib(?::[1-9])?|no'
+_V2_MODE = '[0-7]{3,4}'
+_V2_ID = '0|[1-9][0-9]{0,4}'
+_V2_SECONDS = '[1-9][0-9]{0,2}'
+V2_OPTION_VALUES = {'*': {'x-systemd.device-timeout': '(?:0|[1-9][0-9]{0,3})s'},
+                    'btrfs': {'commit': _V2_SECONDS, 'compress': _V2_COMPRESS, 'compress-force': _V2_COMPRESS, 'space_cache': 'v2'},
+                    'ext4': {'commit': _V2_SECONDS, 'data': 'ordered|writeback|journal', 'errors': 'continue|remount-ro|panic'},
+                    'vfat': {'dmask': _V2_MODE, 'fmask': _V2_MODE, 'gid': _V2_ID, 'shortname': 'lower|win95|winnt|mixed',
+                             'uid': _V2_ID, 'umask': _V2_MODE},
+                    'ntfs': {'dmask': _V2_MODE, 'fmask': _V2_MODE, 'gid': _V2_ID, 'uid': _V2_ID, 'umask': _V2_MODE}}
+V2_OPTION_LIMITS = {'commit': 300, 'gid': 65535, 'uid': 65535}
+V2_OPTION_CONFLICTS = (('noatime', 'relatime', 'strictatime'), ('discard', 'nodiscard'), ('nossd', 'ssd'),
+                       ('autodefrag', 'noautodefrag'), ('compress', 'compress-force'))
+V2_OPTION_FORBIDDEN = {'/': ('noauto', 'nodev', 'noexec', 'nofail', 'nosuid', 'ro', 'x-systemd.automount'),
+                       '/boot': ('noauto', 'ro', 'x-systemd.automount'), '/boot/efi': ('noauto', 'ro', 'x-systemd.automount'),
+                       '/var': ('noauto', 'ro', 'x-systemd.automount')}
+
+
+class ManualPlanError(ValueError):
+    """A v2 rejection; `code` is the same string the Dart model throws."""
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _v2_int(value, low, high, code):
+    if type(value) is not int or not low <= value <= high:
+        raise ManualPlanError(code)
+    return value
+
+
+def _v2_mount(value):
+    if value is None or value == '':
+        return None
+    if value == 'swap':
+        return value
+    if not isinstance(value, str) or not value.startswith('/') or len(value) > 256:
+        raise ManualPlanError('mount_point')
+    path = re.sub('/+', '/', value)
+    if len(path) > 1 and path.endswith('/'):
+        path = path[:-1]
+    if path != '/':
+        parts = path[1:].split('/')
+        if (len(path) > 128 or len(parts) > 8 or any(not re.fullmatch(V2_PATH_COMPONENT, p) for p in parts)
+                or path not in V2_MOUNT_FILESYSTEMS and any(path == r or path.startswith(r + '/') for r in V2_RESERVED_PATHS)):
+            raise ManualPlanError('mount_point')
+    return path
+
+
+def _v2_label(value, fs):
+    if value is None or value == '':
+        return None
+    if not isinstance(value, str) or fs not in V2_LABEL_MAX:
+        raise ManualPlanError('label')
+    if fs == 'vfat':  # FAT labels are upper case; '.' and most punctuation are not allowed
+        if not re.fullmatch('[A-Za-z0-9_][A-Za-z0-9_-]{0,10}', value):
+            raise ManualPlanError('label')
+        return value.upper()
+    if len(value) > V2_LABEL_MAX[fs] or not re.fullmatch('[A-Za-z0-9_.][A-Za-z0-9_.-]*', value):
+        raise ManualPlanError('label')
+    return value
+
+
+def _v2_gpt_name(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 256:
+        raise ManualPlanError('gpt_name')
+    name = re.sub(' +', ' ', value.strip(' '))
+    if name == '':
+        return None
+    if len(name) > 36 or not re.fullmatch('[A-Za-z0-9_.-]+(?: [A-Za-z0-9_.-]+)*', name):
+        raise ManualPlanError('gpt_name')
+    return name
+
+
+def _v2_flags(value, fs, mount):
+    if not isinstance(value, list) or len(value) > 8 or any(not isinstance(f, str) or f not in V2_FLAGS for f in value):
+        raise ManualPlanError('flags')
+    flags = sorted(set(value))
+    if (sum(f in V2_TYPE_FLAGS for f in flags) > 1
+            or 'esp' in flags and (fs != 'vfat' or mount not in (None, '/boot/efi'))
+            or 'bios_grub' in flags and (fs != 'none' or mount is not None)
+            or 'msftdata' in flags and (fs == 'swap' or mount in ('/', '/boot', '/boot/efi'))):
+        raise ManualPlanError('flags')
+    if mount == '/boot/efi' and 'esp' not in flags:
+        raise ManualPlanError('esp_type')
+    return flags
+
+
+def _v2_options(value, fs, mount):
+    if not isinstance(value, list) or len(value) > 16 or any(not isinstance(t, str) for t in value):
+        raise ManualPlanError('mount_options')
+    tokens = sorted(set(value))
+    if tokens and mount in (None, 'swap'):
+        raise ManualPlanError('mount_options')
+    flags = V2_OPTION_FLAGS['*'] + V2_OPTION_FLAGS.get(fs, ())
+    values = dict(V2_OPTION_VALUES['*'], **V2_OPTION_VALUES.get(fs, {}))
+    keys = []
+    for token in tokens:
+        key, eq, val = token.partition('=')
+        if eq:
+            if (key not in values or not re.fullmatch(values[key], val)
+                    or key in V2_OPTION_LIMITS and int(val) > V2_OPTION_LIMITS[key]):
+                raise ManualPlanError('mount_options')
+        elif token not in flags:
+            raise ManualPlanError('mount_options')
+        if key in keys or key in V2_OPTION_FORBIDDEN.get(mount, ()):
+            raise ManualPlanError('mount_options')
+        keys.append(key)
+    if any(sum(k in group for k in keys) > 1 for group in V2_OPTION_CONFLICTS):
+        raise ManualPlanError('mount_options')
+    return tokens
+
+
+def _v2_operation(op):
+    if not isinstance(op, dict):
+        raise ManualPlanError('shape')
+    kind = op.get('kind')
+    if not isinstance(kind, str) or kind not in V2_KEYS:
+        raise ManualPlanError('kind')
+    if set(op) != V2_KEYS[kind]:
+        raise ManualPlanError('shape')
+    out = {'kind': kind}
+    if kind == 'create':
+        out['startMiB'] = _v2_int(op['startMiB'], 0, V2_MAX_MIB, 'size')
+    else:
+        out['number'] = _v2_int(op['number'], 1, 4096, 'number')
+    if kind in ('create', 'resize'):
+        out['sizeMiB'] = _v2_int(op['sizeMiB'], 1, V2_MAX_MIB, 'size')
+    if kind == 'delete':
+        return out
+    fs = op['fileSystem']
+    if not isinstance(fs, str) or fs not in V2_FILESYSTEMS[kind]:
+        raise ManualPlanError('file_system')
+    mount = _v2_mount(op['mountPoint'])
+    if mount is not None and fs not in V2_MOUNT_FILESYSTEMS.get(mount, V2_CUSTOM_FILESYSTEMS):
+        raise ManualPlanError('mount_fs')
+    out.update(fileSystem=fs, mountPoint=mount)
+    if kind in ('create', 'format'):
+        out['label'] = _v2_label(op['label'], fs)
+        out['gptName'] = _v2_gpt_name(op['gptName'])
+        out['flags'] = _v2_flags(op['flags'], fs, mount)
+        reserved = op['reservedPercent']
+        if fs == 'ext4' and (type(reserved) is not int or not 0 <= reserved <= 50) or fs != 'ext4' and reserved is not None:
+            raise ManualPlanError('reserved_percent')
+        out['reservedPercent'] = reserved
+    out['mountOptions'] = _v2_options(op['mountOptions'], fs, mount)
+    if kind == 'keep' and mount is None:
+        raise ManualPlanError('noop')  # an unmounted, unchanged partition is simply not listed
+    return out
+
+
+def manual_request_v2(value):
+    """Canonical form of a v2 manual request (without its snapshot), or ManualPlanError."""
+    if (not isinstance(value, dict) or set(value) != {'schemaVersion', 'mode', 'newTable', 'operations'}
+            or type(value['schemaVersion']) is not int or value['schemaVersion'] != 2 or value['mode'] != 'manual'
+            or type(value['newTable']) is not bool or not isinstance(value['operations'], list)):
+        raise ManualPlanError('shape')
+    if len(value['operations']) > V2_MAX_OPERATIONS:
+        raise ManualPlanError('too_many_operations')
+    ops = [_v2_operation(op) for op in value['operations']]
+    ops.sort(key=lambda o: (1, o['startMiB']) if o['kind'] == 'create' else (0, o['number']))
+    numbers = [o['number'] for o in ops if o['kind'] != 'create']
+    starts = [o['startMiB'] for o in ops if o['kind'] == 'create']
+    if value['newTable'] and numbers:
+        raise ManualPlanError('new_table_ops')
+    if len(set(numbers)) != len(numbers):
+        raise ManualPlanError('duplicate_slot')
+    if len(set(starts)) != len(starts):
+        raise ManualPlanError('overlap')
+    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': value['newTable'], 'operations': ops}
+
+
+def _v2_type(flags, fs):
+    type_guid = (ESP_TYPE if 'esp' in flags else BIOS_BOOT_TYPE if 'bios_grub' in flags else BASIC_DATA_TYPE if 'msftdata' in flags
+                 else SWAP_TYPE if fs == 'swap' else LINUX_TYPE)
+    return type_guid, f"{(1 << 62 if 'hidden' in flags else 0) | (4 if 'boot' in flags else 0):016x}"
+
+
+def manual_plan_v2(snapshot, request):
+    """Resolve a v2 manual request against a snapshot: sector placement, slot
+    numbers, type GUIDs and attributes of every affected slot, or ManualPlanError.
+
+    Shape and layout only. Device probes, admission (other systems, occupied
+    ESPs, file-system facts) and the preservation proof are the helper's."""
+    req = manual_request_v2(request)
+    try:
+        s = normalize_snapshot(snapshot)
+    except (ValueError, TypeError, KeyError):
+        raise ManualPlanError('snapshot') from None
+    sector = s['logicalSectorBytes']; spm = MIB // sector
+    if req['newTable']:  # the fresh table sfdisk/sgdisk write: 128 entries of 128 bytes
+        reserved = 16384 // sector
+        first, last, entries = 2 + reserved, s['device']['size'] // sector - reserved - 2, 128
+    else:
+        first, last, entries = s['firstUsableSector'], s['lastUsableSector'], s['entryCount']
+    by_number = {p['number']: p for p in s['partitions']}
+
+    def minimum(kind, fs, mount, length):
+        need = 0 if kind == 'keep' else V2_VFAT_4K_MIN_MIB if fs == 'vfat' and sector == 4096 else V2_FS_MIN_MIB[fs]
+        if mount in V2_ROLE_MIN_MIB and not (kind == 'keep' and mount == '/boot/efi'):  # a kept ESP's budget is measured
+            need = max(need, V2_ROLE_MIN_MIB[mount])
+        if length * sector < need * MIB:
+            raise ManualPlanError('below_minimum')
+
+    rows = []; removed = []; touched = set()
+    for op in req['operations']:
+        if op['kind'] == 'create':
+            continue
+        p = by_number.get(op['number'])
+        if p is None:
+            raise ManualPlanError('unknown_slot')
+        touched.add(p['number'])
+        if op['kind'] != 'keep' and int(p['attributesHex'], 16) & 1:  # platform required
+            raise ManualPlanError('protected_slot')
+        if op['kind'] == 'delete':
+            removed.append(dict(p))
+            continue
+        if op['kind'] == 'keep' and op['mountPoint'] == '/boot/efi' and p['typeGuid'] != ESP_TYPE:
+            raise ManualPlanError('esp_type')
+        start, end = p['startSector'], p['endSector']
+        if op['kind'] == 'resize':
+            if p['typeGuid'] not in V2_RESIZE_TYPES[op['fileSystem']]:
+                raise ManualPlanError('resize_type')
+            length = op['sizeMiB'] * spm
+            if length == end - start + 1:
+                raise ManualPlanError('noop')
+            if length < end - start + 1 and op['fileSystem'] not in V2_SHRINKABLE:
+                raise ManualPlanError('resize_type')
+            end = start + length - 1
+            if end > last:
+                raise ManualPlanError('outside_disk')
+        minimum(op['kind'], op['fileSystem'], op['mountPoint'], end - start + 1)
+        row = {'operation': op['kind'], 'number': p['number'], 'startSector': start, 'endSector': end}
+        if op['kind'] == 'resize':
+            row['oldEndSector'] = p['endSector']
+        if op['kind'] == 'format':
+            row['typeGuid'], row['attributesHex'] = _v2_type(op['flags'], op['fileSystem'])
+        else:
+            row['typeGuid'], row['attributesHex'] = p['typeGuid'], p['attributesHex']
+        row['partitionGuid'] = p['partitionGuid']
+        row.update({key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions')})
+        if op['kind'] == 'format':
+            row.update({key: op[key] for key in ('label', 'gptName', 'flags', 'reservedPercent')})
+        rows.append(row)
+    if req['newTable']:
+        removed = [dict(p) for p in sorted(s['partitions'], key=lambda p: p['number'])]
+    created = []
+    for op in req['operations']:
+        if op['kind'] != 'create':
+            continue
+        start = op['startMiB'] * spm; end = start + op['sizeMiB'] * spm - 1
+        if start < first or end > last:
+            raise ManualPlanError('outside_disk')
+        minimum('create', op['fileSystem'], op['mountPoint'], end - start + 1)
+        type_guid, attributes = _v2_type(op['flags'], op['fileSystem'])
+        created.append({'operation': 'create', 'number': None, 'startSector': start, 'endSector': end, 'typeGuid': type_guid,
+                        'attributesHex': attributes, **{key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions', 'label',
+                                                                                 'gptName', 'flags', 'reservedPercent')}})
+    untouched = [] if req['newTable'] else [p for p in s['partitions'] if p['number'] not in touched]
+    final = sorted([(r['startSector'], r['endSector']) for r in rows + created]
+                   + [(p['startSector'], p['endSector']) for p in untouched])
+    if any(b[0] <= a[1] for a, b in zip(final, final[1:])):
+        raise ManualPlanError('overlap')
+    if len(final) > MAX_PARTITIONS:
+        raise ManualPlanError('slots')
+    used = {r['number'] for r in rows} | {p['number'] for p in untouched}
+    free = (n for n in range(1, entries + 1) if n not in used)
+    for row in created:  # creates are in start order: new slots follow the disk
+        row['number'] = next(free, None)
+        if row['number'] is None:
+            raise ManualPlanError('slots')
+    mounts = [r['mountPoint'] for r in rows + created if r['mountPoint'] not in (None, 'swap')]
+    if len(set(mounts)) != len(mounts):
+        raise ManualPlanError('duplicate_mount')
+    if '/' not in mounts:
+        raise ManualPlanError('no_root')
+    if '/boot/efi' not in mounts:
+        raise ManualPlanError('no_esp')
+    if next(r['fileSystem'] for r in rows + created if r['mountPoint'] == '/') == 'xfs' and '/boot' not in mounts:
+        raise ManualPlanError('boot_required')
+    return {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
+            'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
+            'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
+
 
 def fd_geometry(fd, expected):
     info=os.fstat(fd)
