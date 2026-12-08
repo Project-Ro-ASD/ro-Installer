@@ -285,6 +285,7 @@ class Request:
     include_failure_tail: bool = False
     manual_v2: dict | None = None
     erase_systems: bool = False
+    confirmed_erased: list | None = None  # install-manual v2: the erasedSystems list the user confirmed
 
 
 def full_disk_plan(device):
@@ -435,7 +436,7 @@ def parse_request(raw, version=1):
                     or data["uiLanguage"] not in INSTALLER_UI_LANGUAGES):
                 fail("INVALID_REQUEST", "Unsupported installer UI language hint.")
         if manual_v2:  # the v2 manual request (and the table it was made on) instead of a plan
-            allowed.discard('confirmedPlan');allowed.update({'tableFingerprint','manual','eraseSystems'})
+            allowed.discard('confirmedPlan');allowed.update({'tableFingerprint','manual','confirmedErasedSystems'})
     if set(data) != allowed:
         fail("INVALID_REQUEST", "Missing or unknown request fields.")
     if operation in ("audit-live", "probe-systems"):
@@ -518,7 +519,7 @@ def parse_request(raw, version=1):
                 or type(extent['startSector']) is not int or type(extent['endSector']) is not int
                 or not 0<=extent['startSector']<=extent['endSector']<=9007199254740991):
             fail('INVALID_REQUEST','Invalid free-space intent.')
-    manual = None
+    manual = None; confirmed_erased = None
     if manual_v2:
         fingerprint = data['tableFingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
@@ -527,15 +528,19 @@ def parse_request(raw, version=1):
             systems_fingerprint = data['systemsFingerprint']
             if not isinstance(systems_fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', systems_fingerprint):
                 fail('INVALID_REQUEST', 'Invalid detected systems confirmation.')
-        if type(data['eraseSystems']) is not bool:fail('INVALID_REQUEST', 'Invalid erase confirmation.')
+        if operation == 'install-manual':
+            try:confirmed_erased = confirmed_erased_systems(data['confirmedErasedSystems'])
+            except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid erase confirmation.')
+        elif type(data['eraseSystems']) is not bool:fail('INVALID_REQUEST', 'Invalid erase confirmation.')
         try:manual = gpt_module().manual_request_v2(data['manual'])
         except ValueError as error:
             code = getattr(error, 'code', None)
             fail('INVALID_REQUEST', 'Manual plan invalid: ' + code if isinstance(code, str) and re.fullmatch('[a-z_]{1,32}', code)
                  else 'Invalid manual request.')
         except (TypeError, KeyError, RecursionError):fail('INVALID_REQUEST', 'Invalid manual request.')
-        # eraseSystems is the full-disk confirmation of what the plan erases (a new table, or an OS partition an
-        # existing-table plan deletes or formats); admission refuses it when nothing would be erased.
+        # eraseSystems (validate) is the full-disk confirmation of what the plan erases (a new table, or an OS
+        # partition an existing-table plan deletes or formats); admission refuses it when nothing would be erased.
+        # An install carries confirmedErasedSystems instead: the exact list validation answered and the user saw.
     elif operation == 'validate-manual-plan':
         fingerprint = data['tableFingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
@@ -561,7 +566,23 @@ def parse_request(raw, version=1):
     if operation == 'validate-shrink-plan':
         try:shrink_choices = shrink_identity(data['shrink'])
         except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid shrunk partition.')
-    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices, shrink_choices=shrink_choices, include_failure_tail=data.get("includeFailureTail", False), manual_v2=manual, erase_systems=bool(manual_v2 and data['eraseSystems']))
+    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices, shrink_choices=shrink_choices, include_failure_tail=data.get("includeFailureTail", False), manual_v2=manual,
+                   erase_systems=bool(confirmed_erased if confirmed_erased is not None else manual_v2 and data['eraseSystems']),
+                   confirmed_erased=confirmed_erased)
+
+
+def confirmed_erased_systems(value):
+    """An install's confirmedErasedSystems (Task 4b F2): the exact erasedSystems list validation answered and
+    the user confirmed, [{number 0..4096, kind}] sorted by (number, kind) without repeats, <= 129 rows."""
+    if not isinstance(value, list) or len(value) > 2 * gpt_module().V2_MAX_PARTITIONS + 1:raise ValueError('Invalid erase list')
+    rows = []
+    for row in value:
+        if (not isinstance(row, dict) or set(row) != {'number','kind'} or type(row['number']) is not int
+                or not 0 <= row['number'] <= 4096 or row['kind'] not in MANUAL_V2_KINDS):
+            raise ValueError('Invalid erased system')
+        rows.append({'number': row['number'], 'kind': row['kind']})
+    if [(r['number'], r['kind']) for r in rows] != sorted({(r['number'], r['kind']) for r in rows}):raise ValueError('Unsorted erase list')
+    return rows
 
 
 def v1_snapshot(value, expected):
@@ -1308,7 +1329,8 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     every rule below. Returns (snapshot, plan, erasedSystems); erasedSystems ([{number, kind}], number 0 =
     the whole disk) is what the plan erases (a new table; on an existing table a deleted or formatted
     partition holding an operating system or its boot files), which needs eraseSystems (the full-disk
-    confirmation); eraseSystems with nothing erased is refused (nothing_to_erase).
+    confirmation); eraseSystems with nothing erased is refused (nothing_to_erase). An install (and so its
+    ready gate) must confirm exactly this list (confirmedErasedSystems), else erase_systems / nothing_to_erase.
 
     Erased (deleted, formatted, or under a new table): never an ESP a detected system loads from or the
     scan could not read, a Windows MSR/Recovery partition, a platform-required entry, a partition holding
@@ -1417,6 +1439,9 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     if not same_plan_value(system.gpt_snapshot(device, v2=True), snapshot):fail('DEVICE_CHANGED', 'Partition table changed during manual admission.')
     erased = sorted({(row['number'], row['kind']) for row in erased})
     erased = [{'number': number, 'kind': kind} for number, kind in erased]
+    if request.confirmed_erased is not None and erased != request.confirmed_erased:
+        # Install and the ready gate (F2): exactly the list the user confirmed, nothing more, nothing less.
+        refuse_manual('erase_systems' if erased else 'nothing_to_erase')
     if erased and not request.erase_systems:refuse_manual('erase_systems')
     if request.erase_systems and not erased:refuse_manual('nothing_to_erase')
     return snapshot, plan, erased

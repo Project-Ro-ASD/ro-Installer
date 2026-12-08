@@ -150,10 +150,12 @@ def validate_request(disk, ops, new_table=False, erase=False, scan=None, kernel=
             'manual': manual_request(ops, new_table), 'eraseSystems': erase}
 
 
-def install_request(disk, ops, new_table=False, erase=False, scan=None, kernel=None):
-    data = validate_request(disk, ops, new_table, erase, scan, kernel)
+def install_request(disk, ops, new_table=False, erased=(), scan=None, kernel=None):
+    """Task 4b F2: an install carries the exact erasedSystems list the user confirmed (no eraseSystems flag)."""
+    data = validate_request(disk, ops, new_table, False, scan, kernel)
     data['operation'] = 'install-manual'; data['confirmDestructive'] = True
     data['confirmedSystemsFingerprint'] = data.pop('systemsFingerprint')
+    del data['eraseSystems']; data['confirmedErasedSystems'] = [dict(row) for row in erased]
     return data
 
 
@@ -463,10 +465,26 @@ class Requests(Fixture):
             self.parse({**data, 'protocolVersion': 1})
         install = install_request(disk, OLD_LINUX_OPS)
         self.assertEqual(self.parse(install).manual_v2, request.manual_v2)
-        for change in ({'confirmDestructive': False}, {'confirmedPlan': {}}, {'systemsFingerprint': 'a' * 64}, {'eraseSystems': 'yes'}):
-            with self.assertRaises(helper.HelperError):
+        self.assertEqual((self.parse(install).erase_systems, self.parse(install).confirmed_erased), (False, []))
+        # Task 4b F2: install confirms the exact list (was: eraseSystems true/false).
+        for change in ({'confirmDestructive': False}, {'confirmedPlan': {}}, {'systemsFingerprint': 'a' * 64}, {'eraseSystems': True},
+                       {'confirmedErasedSystems': None}, {'confirmedErasedSystems': {}}, {'confirmedErasedSystems': [{'number': 2}]},
+                       {'confirmedErasedSystems': [{'number': 2, 'kind': 'mac'}]}, {'confirmedErasedSystems': [{'number': -1, 'kind': 'linux'}]},
+                       {'confirmedErasedSystems': [{'number': 4097, 'kind': 'linux'}]}, {'confirmedErasedSystems': [{'number': True, 'kind': 'linux'}]},
+                       {'confirmedErasedSystems': [{'number': 2, 'kind': 'linux', 'x': 1}]},
+                       {'confirmedErasedSystems': [{'number': 3, 'kind': 'linux'}, {'number': 2, 'kind': 'linux'}]},
+                       {'confirmedErasedSystems': [{'number': 2, 'kind': 'linux'}, {'number': 2, 'kind': 'linux'}]},
+                       {'confirmedErasedSystems': [{'number': 2, 'kind': 'windows'}, {'number': 2, 'kind': 'linux'}]},
+                       {'confirmedErasedSystems': [{'number': n, 'kind': 'linux'} for n in range(130)]}):
+            with self.subTest(change=change), self.assertRaises(helper.HelperError) as caught:
                 self.parse({**install, **change})
-        self.assertTrue(self.parse({**install, 'eraseSystems': True}).erase_systems)
+            self.assertEqual(caught.exception.code, 'INVALID_REQUEST')
+        with self.assertRaises(helper.HelperError):
+            self.parse({k: v for k, v in install.items() if k != 'confirmedErasedSystems'})
+        confirmed = [{'number': 0, 'kind': 'encrypted'}, {'number': 2, 'kind': 'linux'}, {'number': 2, 'kind': 'windows'}]
+        parsed = self.parse({**install, 'confirmedErasedSystems': confirmed})
+        self.assertEqual((parsed.erase_systems, parsed.confirmed_erased), (True, confirmed))
+        self.assertTrue(self.parse({**install, 'confirmedErasedSystems': [{'number': n, 'kind': 'linux'} for n in range(129)]}).erase_systems)
         self.assertEqual(self.parse({**install, 'uiLanguage': 'tr', 'includeFailureTail': True}).ui_language, 'tr')
 
     def test_request_size_caps(self):
@@ -864,15 +882,42 @@ class Install(Fixture):
             self.run_handle(install_request(system.disk, OLD_LINUX_OPS), system)
         self.assertEqual(caught.exception.message, 'Manual plan refused: erase_systems')
         backend = mock.Mock(return_value={'installed': True})
-        self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erase=True), system, backend=backend)
+        self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=[{'number': 2, 'kind': 'linux'}]), system, backend=backend)
         backend.assert_called_once()
         system = V2System(fixture_disk()); scan = scan_with([esp_system()])
         with self.assertRaises(helper.HelperError) as caught:
-            self.run_handle(install_request(system.disk, NewTable.OPS, True, False, scan), system, scan)
+            self.run_handle(install_request(system.disk, NewTable.OPS, True, (), scan), system, scan)
         self.assertEqual(caught.exception.message, 'Manual plan refused: erase_systems')
 
+    def test_install_requires_exactly_the_confirmed_erase_list(self):
+        # Task 4b F2 (= D3): the confirmation is the list the dialog showed, not a blanket flag.
+        system = self.windows_system(); scan = scan_with([esp_system()])
+        shown = self.validate(system, NewTable.OPS, True, True, scan)['erasedSystems']
+        self.assertEqual(len(shown), 5)
+        backend = mock.Mock(return_value={'installed': True})
+        self.run_handle(install_request(system.disk, NewTable.OPS, True, shown, scan), system, scan, backend)
+        backend.assert_called_once()
+        for confirmed, code in ((shown[:-1], 'erase_systems'), (shown + [{'number': 9, 'kind': 'linux'}], 'erase_systems'),
+                                ([dict(row, kind='unknown') if row['number'] == 3 else row for row in shown], 'erase_systems'),
+                                ((), 'erase_systems')):
+            with self.subTest(confirmed=confirmed), self.assertRaises(helper.HelperError) as caught:
+                self.run_handle(install_request(system.disk, NewTable.OPS, True, confirmed, scan), system, scan)
+            self.assertEqual(caught.exception.message, 'Manual plan refused: ' + code)
+        # Content that changed since the dialog: one more system appears (the list differs) or the shown one vanishes.
+        system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
+        confirmed = [{'number': 2, 'kind': 'linux'}]
+        system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux', 'bootFiles': 'windows'}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=confirmed), system)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: erase_systems')
+        system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4'}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=confirmed), system)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: nothing_to_erase')
+
     def approved(self, system, ops, new_table=False, erase=False, scan=None):
-        request = self.parse(install_request(system.disk, ops, new_table, erase, scan))
+        erased = self.validate(system, ops, new_table, True, scan)['erasedSystems'] if erase else ()
+        request = self.parse(install_request(system.disk, ops, new_table, erased, scan))
         device = system.device()
         with mock.patch.object(helper, 'systems_scan', return_value=scan or scan_with()):
             snapshot, plan, _ = helper.manual_v2_admission(request, system, device, scan or scan_with())
@@ -912,6 +957,11 @@ class Install(Fixture):
         with self.assertRaises(helper.HelperError) as caught:
             self.readmit(request, system, device)
         self.assertEqual(caught.exception.message, 'Manual plan refused: nothing_to_erase')
+        # Task 4b F2: a different list at the gate (another system appeared on the erased root) refuses there too.
+        system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux', 'bootFiles': 'windows'}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(request, system, device)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: erase_systems')
         system = V2System(linux_disk()); request, device = self.approved(system, OLD_LINUX_OPS)
         system.disk.put(dict(system.disk.row(3), name='moved'))
         with self.assertRaises(helper.HelperError) as caught:

@@ -73,6 +73,27 @@ final class ManualV2ErasedSystem {
   final int number;
   final String kind;
   Map<String, dynamic> get json => {'number': number, 'kind': kind};
+
+  /// A list the helper can answer (and an install can confirm): known kinds,
+  /// numbers 0..4096, sorted by (number, kind) without repeats, at most one
+  /// row per final and removed entry plus the whole disk.
+  static bool canonicalList(List<ManualV2ErasedSystem> rows) {
+    if (rows.length > 2 * ManualPlanV2Rules.maxPartitions + 1) return false;
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      if (!kinds.contains(row.kind) || row.number < 0 || row.number > 4096) {
+        return false;
+      }
+      if (i > 0) {
+        final last = rows[i - 1];
+        if (last.number > row.number ||
+            last.number == row.number && last.kind.compareTo(row.kind) >= 0) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
 }
 
 /// A v2 manual plan the helper admitted, and the systems it erases.
