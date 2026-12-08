@@ -1341,13 +1341,17 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     for part, _ in slots:
         if part.get('typeGuid') in MANUAL_V2_MEMBER_TYPES:refuse_manual('lvm_raid', part['number'])
     # 1. Detected systems (ESP scan) and partition types: refused before any partition is opened.
+    if other and any(row['disk'] == disk and row['partitionNumber'] not in {p['number'] for p, _ in slots}
+                     for row in scan['systems'] + scan['unreadable']):
+        fail('AMBIGUOUS_TOPOLOGY', 'Detected system outside the disk\'s partitions.')
     for part, role in slots:
-        if role != 'erase' or other:continue
+        if role != 'erase':continue
         n = part['number']
-        for row in scan['systems']:
-            if row['disk'] == disk and row['partitionNumber'] == n or row['partitionGuid'] == part['partitionGuid']:
+        for row in scan['systems']:  # a disk without a GPT (F8): by the kernel's partition number only
+            if row['disk'] == disk and row['partitionNumber'] == n or not other and row['partitionGuid'] == part['partitionGuid']:
                 erase(n, row['kind'], 'occupied_esp')
         if any(row['disk'] == disk and row['partitionNumber'] == n for row in scan['unreadable']):erase(n, 'unknown', 'unreadable_esp')
+        if other:continue
         if part['typeGuid'] in (gpt.MSR_TYPE, gpt.RECOVERY_TYPE):erase(n, 'windows', 'other_os')
         if int(part['attributesHex'], 16) & 1:erase(n, 'unknown', 'other_os')
     # 2. What the touched partitions hold (read-only worker).

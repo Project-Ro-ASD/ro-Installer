@@ -787,6 +787,28 @@ class Admission(Fixture):
         # Task 4b F1: a LUKS container is 'encrypted' (was 'unknown').
         self.assertEqual(self.validate(V2System(luks), NewTable.OPS, True, True)['erasedSystems'], [{'number': 0, 'kind': 'encrypted'}])
 
+    def test_new_table_over_a_disk_without_gpt_lists_its_scanned_systems(self):
+        # Task 4b F8: a system the ESP scan found on the target disk is an erasedSystems item there too.
+        mbr = bytearray(512); mbr[510:512] = b'\x55\xaa'; mbr[450] = 0xef; struct.pack_into('<II', mbr, 454, 2048, 204800)
+        disk = RawDisk(); disk.extra[0] = bytes(mbr)
+        elsewhere = esp_system(number=1, disk='/dev/sdz', guid='99999999-9999-4999-8999-999999999999')
+        scan = scan_with([esp_system(number=1, kind='linux', directory='ubuntu'), elsewhere])
+        system = V2System(disk, kernel={1: (MIB, 100 * MIB)})
+        self.refused('Manual plan refused: erase_systems', system, NewTable.OPS, True, False, scan)
+        self.assertEqual(self.validate(system, NewTable.OPS, True, True, scan)['erasedSystems'],
+                         [{'number': 0, 'kind': 'unknown'}, {'number': 1, 'kind': 'linux'}])
+        unreadable = scan_with([], [{'disk': '/dev/vda', 'partitionNumber': 1}])
+        self.assertEqual(self.validate(system, NewTable.OPS, True, True, unreadable)['erasedSystems'],
+                         [{'number': 0, 'kind': 'unknown'}, {'number': 1, 'kind': 'unknown'}])
+        # Only the other disk's system: nothing more than the disk itself.
+        self.assertEqual(self.validate(system, NewTable.OPS, True, True, scan_with([elsewhere]))['erasedSystems'],
+                         [{'number': 0, 'kind': 'unknown'}])
+        # A scanned system on this disk outside the kernel's partitions: the scan and the probe disagree.
+        stray = scan_with([esp_system(number=3, kind='linux', directory='ubuntu')])
+        with self.assertRaises(helper.HelperError) as caught:
+            self.validate(system, NewTable.OPS, True, True, stray)
+        self.assertEqual(caught.exception.code, 'AMBIGUOUS_TOPOLOGY')
+
     def test_table_drift_is_device_changed(self):
         system = V2System(linux_disk()); data = validate_request(system.disk, OLD_LINUX_OPS)
         system.disk.put(dict(system.disk.row(3), name='moved'))
