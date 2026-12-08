@@ -42,7 +42,16 @@ ROW_KEYS = {'number','startSector','endSector','typeGuid','partitionGuid','attri
 V2_MAX_PARTITIONS = 64        # entries of a v2 snapshot and final entries of a v2 plan
 V2_MAX_SNAPSHOT_JSON = 32768  # one v2 snapshot (worst case ~28.9 KB: 64 rows, 36-unit names all \u-escaped)
 V2_NAME_UNITS = 36            # a GPT name is 72 bytes of UTF-16LE
-V2_OTHER_KEYS = {'schemaVersion','partitionTable','device','logicalSectorBytes','tableFingerprint','partitions'}
+V2_OTHER_KEYS = {'schemaVersion','partitionTable','device','logicalSectorBytes','tableFingerprint','partitions','reason','kernelPartitions',
+                 'signature'}
+# Why a disk has no usable GPT. Only 'blank' (first and last MiB all zero, no kernel partition) is empty.
+V2_OTHER_REASONS = ('blank', 'mbr', 'hybrid', 'gpt_invalid', 'gpt_too_large', 'unknown')
+V2_SIGNATURE = r'[A-Za-z0-9_+.-]{1,20}'
+# Refusal codes of the helper's v2 manual admission ("Manual plan refused: <code>[ <number>]"); the Dart
+# model (lib/models/manual_v2_validation.dart) has the same list, a test compares them.
+V2_ADMISSION_REFUSALS = ('below_keep_floor', 'busy', 'cannot_shrink', 'dirty', 'erase_systems', 'esp_space', 'esp_unusable',
+                         'fs_mismatch', 'grow_not_free', 'hibernated', 'live', 'occupied_esp', 'other_os', 'resize_tool',
+                         'shares_boot_dir', 'swap_active', 'unreadable', 'unreadable_esp')
 V2_RAW_SPAN = 1048576         # 'other' disks: the first and last MiB are fingerprinted
 V2_MAX_OWNED_SLOTS = 128      # owned slots of one proof spec (64 removed + 64 created numbers at most)
 V2_MAX_OWNED_JSON = 32768     # one proof spec (worst case ~23.8 KB), passed to the worker in argv
@@ -95,7 +104,16 @@ def _normalize_other(value, expected):
     if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
     if not isinstance(value['tableFingerprint'],str) or not re.fullmatch('[0-9a-f]{64}',value['tableFingerprint']):raise ValueError('Invalid disk fingerprint')
     if not isinstance(value['partitions'],list) or value['partitions']:raise ValueError('Invalid disk snapshot')
-    return dict(value,device=device,partitions=[])
+    signature=value['signature'];kernel=value['kernelPartitions']
+    if (value['reason'] not in V2_OTHER_REASONS or signature is not None and (not isinstance(signature,str) or not re.fullmatch(V2_SIGNATURE,signature))
+            or not isinstance(kernel,list) or len(kernel)>V2_MAX_PARTITIONS):raise ValueError('Invalid disk snapshot')
+    last=0
+    for row in kernel:
+        if (not isinstance(row,list) or len(row)!=3 or any(type(v) is not int for v in row) or not last<row[0]<=4096
+                or not 0<=row[1]<=MAX_BYTES or not 1<=row[2]<=MAX_BYTES or row[1]+row[2]>device['size']):raise ValueError('Invalid kernel partition')
+        last=row[0]
+    if value['reason']=='blank' and (signature is not None or kernel):raise ValueError('Invalid disk snapshot')
+    return dict(value,device=device,partitions=[],kernelPartitions=[list(row) for row in kernel])
 
 
 def normalize_snapshot(value, expected=None):
@@ -745,7 +763,7 @@ V2_MOUNT_FILESYSTEMS = {'/': ('btrfs', 'ext4', 'xfs'), '/home': ('btrfs', 'ext4'
                         '/tmp': ('btrfs', 'ext4', 'xfs'), '/boot': ('ext4',), '/boot/efi': ('vfat',), 'swap': ('swap',)}
 V2_CUSTOM_FILESYSTEMS = ('btrfs', 'ext4', 'xfs', 'vfat', 'ntfs')
 # A custom path may not be, or lie under, one of these (/boot and /boot/efi themselves are standard).
-V2_RESERVED_PATHS = ('/proc', '/sys', '/dev', '/run', '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib64', '/boot')
+V2_RESERVED_PATHS = ('/proc', '/sys', '/dev', '/run', '/usr', '/etc', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/var/run', '/var/lock')
 V2_PATH_COMPONENT = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
 V2_LABEL_MAX = {'btrfs': 64, 'ext4': 16, 'xfs': 12, 'vfat': 11, 'swap': 15}
 V2_FLAGS = ('bios_grub', 'boot', 'esp', 'hidden', 'msftdata')  # canonical order
@@ -1125,20 +1143,59 @@ def _owned_proof(snapshot, raws, geometry, spec):
     return {'snapshot':snapshot,'preservationFingerprint':proof.hexdigest(),'slots':states}
 
 
-def _other_snapshot(read, device, sector, kernel):
+def disk_signature(head, tail, size):
+    """blkid's name for what a whole disk without a usable GPT holds directly (a file system, a
+    container or a RAID/LVM member), from the magic numbers in its first and last MiB, or None.
+    Containers first: a LUKS, LVM or RAID member may hold any of the others."""
+    def at(raw,offset,magic):return 0<=offset and raw[offset:offset+len(magic)]==magic
+    md=struct.pack('<I',0xa92b4efc);base=size-len(tail)
+    if at(head,0,b'LUKS\xba\xbe') or at(head,0,b'SKUL\xba\xbe'):return 'crypto_LUKS'
+    if at(head,3,b'-FVE-FS-'):return 'BitLocker'
+    if any(at(head,512*k,b'LABELONE') and at(head,512*k+24,b'LVM2 001') for k in range(4)):return 'LVM2_member'
+    if (at(head,0,md) or at(head,4096,md) or at(tail,((size-8192)&~4095)-base,md)
+            or size>=131072 and at(tail,((size&~65535)-65536)-base,md)):return 'linux_raid_member'
+    if size>=1024 and at(tail,len(tail)-1024,b'Intel Raid ISM Cfg Sig. '):return 'isw_raid_member'
+    for offset,magic,name in ((3,b'NTFS    ','ntfs'),(3,b'EXFAT   ','exfat'),(0,b'XFSB','xfs'),(65600,b'_BHRfS_M','btrfs'),
+                              (1080,b'\x53\xef','ext4'),(4086,b'SWAPSPACE2','swap'),(4086,b'SWAP-SPACE','swap'),(32769,b'CD001','iso9660'),
+                              (82,b'FAT32   ','vfat'),(54,b'FAT16   ','vfat'),(54,b'FAT12   ','vfat')):
+        if at(head,offset,magic):return name
+    return None
+
+
+def _other_reason(head, tail, sector, error, signature, kernel):
+    """Why `_gpt_table` refused the disk (one of V2_OTHER_REASONS)."""
+    mbr=head[:512];occupied=[r for r in (mbr[446+n*16:462+n*16] for n in range(4)) if any(r)]
+    signed=mbr[510:512]==b'\x55\xaa';protective=signed and any(r[4]==0xee for r in occupied)
+    if protective and len(occupied)>1:return 'hybrid'
+    if head[sector:sector+8]==b'EFI PART' or tail[len(tail)-sector:len(tail)-sector+8]==b'EFI PART' or protective:
+        return 'gpt_too_large' if str(error) in ('Too many occupied GPT entries','GPT inventory exceeds probe limit','GPT snapshot exceeds output limit') else 'gpt_invalid'
+    if not any(head) and not any(tail) and not kernel:return 'blank'
+    if signed and occupied and signature is None and all(r[4] for r in occupied):return 'mbr'
+    return 'unknown'
+
+
+def _other_snapshot(read, device, sector, kernel, error=None):
     """A disk without a usable GPT (blank, MBR, hybrid, damaged or beyond the probe's limits):
-    identity, sector size and a fingerprint of its first and last MiB and of the kernel's
-    partitions ({number: (start bytes, size bytes)}), so a new-table plan is bound to what was seen."""
+    identity, sector size, why it has no usable GPT, the kernel's partitions, the whole-disk
+    signature and a fingerprint of all of that and of its first and last MiB, so a new-table plan
+    is bound to what was seen. `kernel`: {number: (start bytes, size bytes)}."""
     device=identity(device)
     if sector not in (512,4096) or device['size'] % sector:raise ValueError('Unsupported sector geometry')
+    if len(kernel)>V2_MAX_PARTITIONS:raise ValueError('Too many kernel partitions')
     span=min(device['size'],V2_RAW_SPAN);digest=hashlib.sha256(b'ro-disk-raw-v1\0'+struct.pack('<QQQ',device['size'],sector,span))
+    raws=[]
     for offset in (0,device['size']-span):
         raw=read(offset,span)
         if len(raw)!=span:raise ValueError('Short disk read')
-        digest.update(raw)
-    digest.update(json.dumps(sorted([n,*kernel[n]] for n in kernel),separators=(',',':')).encode())
+        digest.update(raw);raws.append(raw)
+    rows=sorted([n,*kernel[n]] for n in kernel)
+    digest.update(json.dumps(rows,separators=(',',':')).encode())
+    signature=disk_signature(raws[0],raws[1],device['size'])
+    reason=_other_reason(raws[0],raws[1],sector,error,signature,kernel)
+    digest.update(b'\0'+json.dumps([reason,signature]).encode())
     return normalize_snapshot({'schemaVersion':2,'partitionTable':'other','device':device,'logicalSectorBytes':sector,
-                               'tableFingerprint':digest.hexdigest(),'partitions':[]},device)
+                               'tableFingerprint':digest.hexdigest(),'partitions':[],'reason':reason,'kernelPartitions':rows,
+                               'signature':signature},device)
 
 
 def read_disk(read, device, sector, owned=None, *, kernel=None):
@@ -1148,10 +1205,11 @@ def read_disk(read, device, sector, owned=None, *, kernel=None):
     new table {snapshot, state}: 'before' while the table fingerprint is the approved one, 'after'
     once the table is exactly the planned one (layout_digest). Anything else raises."""
     spec=None if owned is None else normalize_owned(owned)
+    error=None
     try:table=_gpt_table(read,device,sector,True)
-    except ValueError:table=None
+    except ValueError as problem:table=None;error=problem
     if table is None:
-        snapshot=_other_snapshot(read,device,sector,{} if kernel is None else kernel)
+        snapshot=_other_snapshot(read,device,sector,{} if kernel is None else kernel,error)
         if spec is None:return snapshot
         if not spec['newTable'] or snapshot['tableFingerprint']!=spec['before']:raise ValueError('Disk changed')
         return {'snapshot':snapshot,'state':'before'}

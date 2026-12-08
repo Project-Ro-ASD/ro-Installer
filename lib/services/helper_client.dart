@@ -1,5 +1,7 @@
 import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
+import '../models/manual_plan_v2.dart';
+import '../models/manual_v2_validation.dart';
 import '../models/replace_candidate.dart';
 import '../models/replace_installation_plan.dart';
 import '../models/shrink_candidate.dart';
@@ -221,7 +223,7 @@ class HelperClient {
       })) {
         throw const FormatException();
       }
-      final snapshot = GptDiskSnapshot.fromJson(result['snapshot']);
+      final snapshot = GptDiskSnapshot.fromV1Json(result['snapshot']);
       if (snapshot.device.path != disk || snapshot.partitions.length > 32) {
         throw const FormatException();
       }
@@ -282,6 +284,76 @@ class HelperClient {
     }
     return proposed;
   }
+
+  /// The helper's whole v2 admission (fresh probe, rebuilt plan, every rule)
+  /// of [plan] under the lease. [eraseSystems] is the full-disk confirmation:
+  /// only for a new table, after the user saw what it erases; without it a
+  /// new table that erases a detected system is refused (`erase_systems`).
+  /// Refusals come back as [HelperException]s whose [ManualV2Refusal.parse]
+  /// tells which rule and partition.
+  Future<ManualV2Validation> validateManualPlanV2(
+    ManualPlanV2 plan, {
+    required String systemsFingerprint,
+    bool eraseSystems = false,
+  }) async {
+    final request = {
+      'protocolVersion': 2,
+      'operation': 'validate-manual-plan',
+      'disk': plan.snapshot.device.path,
+      'expectedDevice': plan.snapshot.device.expected,
+      'tableFingerprint': plan.snapshot.tableFingerprint,
+      'systemsFingerprint': systemsFingerprint,
+      'manual': plan.request.json,
+      'eraseSystems': eraseSystems,
+    };
+    if (protocolVersion != 2 ||
+        !DetectedSystems.validFingerprint(systemsFingerprint) ||
+        (eraseSystems && !plan.newTable) ||
+        utf8.encode(jsonEncode(request)).length >
+            ManualPlanV2Rules.maxRequestJson) {
+      throw const HelperException('INVALID_REQUEST');
+    }
+    final result = await _call(
+      request,
+      readLimit: manualV2ValidationTimeout(plan),
+      lineLimit: helperV2ManualLineLimit,
+    );
+    try {
+      if (!exactFields(result, {
+        'protocolVersion',
+        'type',
+        'operation',
+        'ok',
+        'plan',
+        'erasedSystems',
+      })) {
+        throw const FormatException();
+      }
+      return ManualV2Validation.fromHelper(
+        result['plan'],
+        result['erasedSystems'],
+        plan,
+        eraseSystems: eraseSystems,
+      );
+    } on FormatException {
+      throw const HelperException('PROTOCOL_ERROR');
+    }
+  }
+
+  /// validate-manual-plan (v2) reads the systems (30 s), probes the table
+  /// four times (30 s each), runs the read-only inspection worker (killed
+  /// after 120 s) and, per resized partition other than XFS, the file-system
+  /// facts engine (130 s).
+  static const manualV2ValidationBaseTimeout = Duration(seconds: 300);
+  static Duration manualV2ValidationTimeout(ManualPlanV2 plan) =>
+      manualV2ValidationBaseTimeout +
+      shrinkPerPartitionTimeout *
+          plan.partitions
+              .where(
+                (p) =>
+                    p.operation == ManualV2Kind.resize && p.fileSystem != 'xfs',
+              )
+              .length;
 
   /// Read-only, for display: what is on the partitions a role could use.
   Future<Map<int, ManualCandidate>> describeManualCandidates(

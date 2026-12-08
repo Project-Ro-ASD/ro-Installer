@@ -278,7 +278,8 @@ class OtherDisks(unittest.TestCase):
         blank = RawDisk()
         snapshot = blank.v2(kernel={})
         self.assertEqual(snapshot, {'schemaVersion': 2, 'partitionTable': 'other', 'device': blank.device,
-                                    'logicalSectorBytes': 512, 'tableFingerprint': snapshot['tableFingerprint'], 'partitions': []})
+                                    'logicalSectorBytes': 512, 'tableFingerprint': snapshot['tableFingerprint'], 'partitions': [],
+                                    'reason': 'blank', 'kernelPartitions': [], 'signature': None})
         self.assertEqual(gpt.normalize_snapshot(snapshot, blank.device), snapshot)
         mbr = RawDisk(); raw = bytearray(512); raw[510:512] = b'\x55\xaa'; raw[450] = 0x83
         struct.pack_into('<II', raw, 454, 2048, 204800); mbr.extra[0] = bytes(raw)

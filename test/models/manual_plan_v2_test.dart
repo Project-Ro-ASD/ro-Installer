@@ -616,6 +616,9 @@ Map<String, dynamic> otherDisk(Map<String, dynamic> value) {
     'logicalSectorBytes': s['logicalSectorBytes'],
     'tableFingerprint': 'c' * 64,
     'partitions': <Object>[],
+    'reason': 'blank',
+    'kernelPartitions': <Object>[],
+    'signature': null,
   };
   return v;
 }
@@ -957,4 +960,131 @@ void main() {
       expect(codes.length, greaterThan(25));
     },
   );
+
+  test(
+    'Task 3 (R6): /var/run and /var/lock are reserved on both sides',
+    () async {
+      Map<String, dynamic> withMount(String path) => otherDisk(fixtureV2())
+        ..['newTable'] = true
+        ..['operations'] = [
+          ...standardCreates(),
+          create(43000, 1024, 'ext4', path),
+        ];
+      final cases = [
+        for (final path in [
+          '/var/run',
+          '/var/lock',
+          '/var/run/x',
+          '/var/runner',
+        ])
+          withMount(path),
+      ];
+      expect(
+        [for (final c in cases) codeOf(c)],
+        ['mount_point', 'mount_point', 'mount_point', null],
+      );
+      expect(await pythonResults(cases), [
+        for (final c in cases) dartResult(c),
+      ]);
+    },
+  );
+
+  test(
+    'Task 3 (R1): the other form says why, lists kernel partitions and the signature',
+    () async {
+      final base = snap(otherDisk(fixtureV2()));
+      final size = (base['device'] as Map<String, dynamic>)['size'] as int;
+      final mbr = {
+        ...base,
+        'reason': 'mbr',
+        'kernelPartitions': [
+          [1, 1048576, 104857600],
+          [5, 209715200, 4096],
+        ],
+        'signature': null,
+      };
+      final s = DiskTableSnapshot.fromJson(mbr) as OtherDiskSnapshot;
+      expect(s.json, mbr);
+      expect(s.blank, isFalse);
+      expect(s.kernelPartitions.last, [5, 209715200, 4096]);
+      expect(
+        (DiskTableSnapshot.fromJson(base) as OtherDiskSnapshot).blank,
+        isTrue,
+      );
+      final luks = {...base, 'reason': 'unknown', 'signature': 'crypto_LUKS'};
+      expect(DiskTableSnapshot.fromJson(luks).json, luks);
+      final bad = <Map<String, dynamic>>[
+        {...mbr, 'reason': 'weird'},
+        {...mbr, 'signature': 'bad name'},
+        {
+          ...mbr,
+          'kernelPartitions': [
+            [5, 0, 1],
+            [1, 0, 1],
+          ],
+        },
+        {
+          ...mbr,
+          'kernelPartitions': [
+            [1, 0, 0],
+          ],
+        },
+        {
+          ...mbr,
+          'kernelPartitions': [
+            [1, size, 1],
+          ],
+        },
+        {
+          ...mbr,
+          'kernelPartitions': [
+            [1, 0, true],
+          ],
+        },
+        {...base, 'signature': 'ext4'},
+        {...mbr}..remove('signature'),
+        {
+          ...mbr,
+          'kernelPartitions': [
+            for (var n = 1; n <= 65; n++) [n, 0, 1],
+          ],
+        },
+      ];
+      for (final value in bad) {
+        expect(
+          () => DiskTableSnapshot.fromJson(value),
+          throwsFormatException,
+          reason: jsonEncode(value),
+        );
+      }
+      // The helper's normalize_snapshot agrees: a plan on each form.
+      Map<String, dynamic> planOn(Map<String, dynamic> snapshot) => {
+        ...otherDisk(fixtureV2()),
+        'snapshot': snapshot,
+        'newTable': true,
+        'operations': standardCreates(),
+      };
+      final cases = [
+        planOn(mbr),
+        planOn(luks),
+        for (final value in bad) planOn(value),
+      ];
+      expect(await pythonResults(cases), [
+        for (final c in cases) dartResult(c),
+      ]);
+      expect(dartResult(cases.last)['plan'], {'error': 'snapshot'});
+    },
+  );
+
+  test('Task 3 (R4): v1 paths take only a v1 snapshot', () {
+    expect(GptDiskSnapshot.fromV1Json(snap(fixtureV2())).schemaVersion, 1);
+    expect(
+      () => GptDiskSnapshot.fromV1Json(snap(withNames(fixtureV2()))),
+      throwsFormatException,
+    );
+    expect(
+      () => GptDiskSnapshot.fromV1Json(snap(otherDisk(fixtureV2()))),
+      throwsFormatException,
+    );
+  });
 }

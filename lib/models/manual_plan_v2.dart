@@ -100,6 +100,8 @@ abstract final class ManualPlanV2Rules {
     '/lib',
     '/lib64',
     '/boot',
+    '/var/run',
+    '/var/lock',
   ];
   static const pathComponent = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}';
   static const labelMax = {

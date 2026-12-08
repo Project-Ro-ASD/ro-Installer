@@ -373,10 +373,15 @@ class ProtocolTests(ErrorAssertions, unittest.TestCase):
         finally:
             os.close(read_fd)
             os.close(write_fd)
+        # The reader's cap is the v2 manual request cap; every other request keeps MAX_REQUEST_BYTES in parse_request.
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b" " * (helper.MAX_V2_MANUAL_REQUEST_BYTES + 1))
+            stream.seek(0)
+            self.error("REQUEST_TOO_LARGE", helper.read_request, stream.fileno())
         with tempfile.TemporaryFile() as stream:
             stream.write(b" " * (helper.MAX_REQUEST_BYTES + 1))
             stream.seek(0)
-            self.error("REQUEST_TOO_LARGE", helper.read_request, stream.fileno())
+            self.error("REQUEST_TOO_LARGE", helper.parse_request, helper.read_request(stream.fileno()))
 
 
 class DeviceTests(ErrorAssertions, unittest.TestCase):

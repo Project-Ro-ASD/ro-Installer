@@ -145,20 +145,41 @@ sealed class DiskTableSnapshot {
 }
 
 /// A disk without a usable GPT (blank, MBR, hybrid, damaged or beyond the
-/// probe's limits). Its fingerprint covers the first and last MiB and the
-/// kernel's partitions; a new-table plan is bound to it.
+/// probe's limits). [reason] says which; [kernelPartitions] are the kernel's
+/// partitions (`[number, startBytes, sizeBytes]`) and [signature] what the
+/// whole disk holds directly (blkid's name: a file system, LUKS, an LVM or
+/// RAID member), or null. Its fingerprint covers all of that and the first
+/// and last MiB; a new-table plan is bound to it. Only a 'blank' disk is
+/// empty.
 final class OtherDiskSnapshot implements DiskTableSnapshot {
   OtherDiskSnapshot._(
     this.device,
     this.logicalSectorBytes,
     this.tableFingerprint,
-  );
+    this.reason,
+    List<List<int>> kernelPartitions,
+    this.signature,
+  ) : kernelPartitions = List.unmodifiable(
+        kernelPartitions.map((row) => List<int>.unmodifiable(row)),
+      );
+  static const reasons = [
+    'blank',
+    'mbr',
+    'hybrid',
+    'gpt_invalid',
+    'gpt_too_large',
+    'unknown',
+  ];
   @override
   final DeviceIdentity device;
   @override
   final int logicalSectorBytes;
   @override
   final String tableFingerprint;
+  final String reason;
+  final List<List<int>> kernelPartitions;
+  final String? signature;
+  bool get blank => reason == 'blank';
   @override
   List<GptPartitionSnapshot> get partitions => const [];
   factory OtherDiskSnapshot.fromJson(Object? input) {
@@ -170,6 +191,9 @@ final class OtherDiskSnapshot implements DiskTableSnapshot {
           'logicalSectorBytes',
           'tableFingerprint',
           'partitions',
+          'reason',
+          'kernelPartitions',
+          'signature',
         }) ||
         input['schemaVersion'] is! int ||
         input['schemaVersion'] != 2 ||
@@ -190,7 +214,47 @@ final class OtherDiskSnapshot implements DiskTableSnapshot {
         !RegExp(r'^[0-9a-f]{64}$').hasMatch(fingerprint)) {
       throw const FormatException('Invalid disk fingerprint');
     }
-    return OtherDiskSnapshot._(device, sector, fingerprint);
+    final reason = input['reason'];
+    final signature = input['signature'];
+    final kernel = input['kernelPartitions'];
+    if (reason is! String ||
+        !reasons.contains(reason) ||
+        signature != null &&
+            (signature is! String ||
+                !RegExp(r'^[A-Za-z0-9_+.-]{1,20}$').hasMatch(signature)) ||
+        kernel is! List ||
+        kernel.length > maximumSnapshotEntriesV2) {
+      throw const FormatException('Invalid disk snapshot');
+    }
+    final rows = <List<int>>[];
+    var last = 0;
+    for (final row in kernel) {
+      if (row is! List ||
+          row.length != 3 ||
+          row.any((v) => v is! int) ||
+          row[0] as int <= last ||
+          row[0] as int > 4096 ||
+          row[1] as int < 0 ||
+          row[1] as int > maximumSnapshotBytes ||
+          row[2] as int < 1 ||
+          row[2] as int > maximumSnapshotBytes ||
+          (row[1] as int) + (row[2] as int) > device.size) {
+        throw const FormatException('Invalid kernel partition');
+      }
+      last = row[0] as int;
+      rows.add([row[0] as int, row[1] as int, row[2] as int]);
+    }
+    if (reason == 'blank' && (signature != null || rows.isNotEmpty)) {
+      throw const FormatException('Invalid disk snapshot');
+    }
+    return OtherDiskSnapshot._(
+      device,
+      sector,
+      fingerprint,
+      reason,
+      rows,
+      signature as String?,
+    );
   }
   @override
   Map<String, dynamic> get json => {
@@ -200,6 +264,9 @@ final class OtherDiskSnapshot implements DiskTableSnapshot {
     'logicalSectorBytes': logicalSectorBytes,
     'tableFingerprint': tableFingerprint,
     'partitions': const <Object>[],
+    'reason': reason,
+    'kernelPartitions': [for (final row in kernelPartitions) List<int>.of(row)],
+    'signature': signature,
   };
 }
 
@@ -234,6 +301,16 @@ final class GptDiskSnapshot implements DiskTableSnapshot {
   final String tableFingerprint;
   @override
   final List<GptPartitionSnapshot> partitions;
+
+  /// [GptDiskSnapshot.fromJson] for the v1 paths (free space, v1 manual,
+  /// replace, shrink, full disk): a v2 snapshot is never one of theirs.
+  factory GptDiskSnapshot.fromV1Json(Object? input) {
+    final snapshot = GptDiskSnapshot.fromJson(input);
+    if (snapshot.schemaVersion != 1) {
+      throw const FormatException('A v1 GPT snapshot is required');
+    }
+    return snapshot;
+  }
   factory GptDiskSnapshot.fromJson(Object? input) {
     final version = input is Map<String, dynamic>
         ? input['schemaVersion']

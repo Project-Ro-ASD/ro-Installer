@@ -1,0 +1,321 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:test/test.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_validation.dart';
+import 'package:ro_installer/services/helper_client.dart';
+import 'package:ro_installer/services/helper_protocol.dart';
+import 'helper_client_test.dart' as f;
+import 'manual_v2_helper_client_test.dart' as h;
+
+const fingerprint =
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+List<Object?> fixtureOps() =>
+    (jsonDecode(
+              File(
+                'test/fixtures/manual_installation_plan_v2.json',
+              ).readAsStringSync(),
+            )
+            as Map<String, dynamic>)['operations']
+        as List<Object?>;
+
+Map<String, dynamic> create(int start, int size, String fs, String? mount) => {
+  'kind': 'create',
+  'startMiB': start,
+  'sizeMiB': size,
+  'fileSystem': fs,
+  'mountPoint': mount,
+  'label': null,
+  'mountOptions': <String>[],
+  'gptName': null,
+  'flags': fs == 'vfat' ? ['esp'] : <String>[],
+  'reservedPercent': fs == 'ext4' ? 5 : null,
+};
+
+List<Map<String, dynamic>> newTableOps() => [
+  create(1, 600, 'vfat', '/boot/efi'),
+  create(601, 1024, 'ext4', '/boot'),
+  create(1625, 40960, 'btrfs', '/'),
+];
+
+ManualPlanV2 plan({bool newTable = false, Object? snapshot}) =>
+    ManualPlanV2.build(
+      snapshot: snapshot ?? h.v2Snapshot(),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': newTable,
+        'operations': newTable ? newTableOps() : fixtureOps(),
+      },
+    );
+
+Map<String, dynamic> answer(
+  ManualPlanV2 p, [
+  List<Object?> erased = const [],
+]) => h.response('validate-manual-plan', {
+  'plan': p.intentJson,
+  'erasedSystems': erased,
+});
+
+Future<ManualV2Validation> validate(
+  ManualPlanV2 p,
+  Map<String, dynamic> reply, {
+  bool erase = false,
+  f.FakeHelperProcess? process,
+}) => h
+    .client(process ?? f.FakeHelperProcess(f.messages([reply])))
+    .validateManualPlanV2(
+      p,
+      systemsFingerprint: fingerprint,
+      eraseSystems: erase,
+    );
+
+void main() {
+  test(
+    'validate-manual-plan v2 sends the canonical request and reads the plan',
+    () async {
+      final p = plan();
+      final process = f.FakeHelperProcess(f.messages([answer(p)]));
+      final result = await validate(p, answer(p), process: process);
+      expect(result.plan, same(p));
+      expect(result.erasedSystems, isEmpty);
+      expect(jsonDecode(process.sent), {
+        'protocolVersion': 2,
+        'operation': 'validate-manual-plan',
+        'disk': '/dev/vda',
+        'expectedDevice': p.snapshot.device.expected,
+        'tableFingerprint': p.snapshot.tableFingerprint,
+        'systemsFingerprint': fingerprint,
+        'manual': p.request.json,
+        'eraseSystems': false,
+      });
+    },
+  );
+
+  test('a plan frame above the v1 line limit is read', () async {
+    final big = ManualPlanV2.build(
+      snapshot: h.v2Snapshot(extra: 50),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': true,
+        'operations': [
+          ...newTableOps(),
+          for (var i = 0; i < 40; i++)
+            {
+              ...create(50000 + i * 700, 600, 'ext4', '/data$i'),
+              'gptName': 'n' * 36,
+              'label': 'l' * 16,
+            },
+        ],
+      },
+    );
+    final frame = jsonEncode(
+      answer(big, [
+        for (final p in big.removed) {'number': p.number, 'kind': 'unknown'},
+      ]),
+    );
+    expect(utf8.encode(frame).length, greaterThan(helperLineLimit));
+    final result = await validate(
+      big,
+      answer(big, [
+        for (final p in big.removed) {'number': p.number, 'kind': 'unknown'},
+      ]),
+      erase: true,
+    );
+    expect(result.erasedSystems, hasLength(big.removed.length));
+  });
+
+  test(
+    'erased systems only under a confirmed new table, sorted, known slots',
+    () async {
+      final wipe = plan(newTable: true);
+      final erased = [
+        {'number': 1, 'kind': 'windows'},
+        {'number': 3, 'kind': 'unknown'},
+        {'number': 3, 'kind': 'windows'},
+      ];
+      final result = await validate(wipe, answer(wipe, erased), erase: true);
+      expect([for (final e in result.erasedSystems) e.json], erased);
+      for (final (bad, erase) in [
+        (erased, false),
+        (erased.reversed.toList(), true),
+        ([erased[0], erased[0]], true),
+        (
+          [
+            {'number': 9, 'kind': 'windows'},
+          ],
+          true,
+        ),
+        (
+          [
+            {'number': 0, 'kind': 'unknown'},
+          ],
+          true,
+        ),
+        (
+          [
+            {'number': 1, 'kind': 'mac'},
+          ],
+          true,
+        ),
+        (
+          [
+            {'number': 1, 'kind': 'windows', 'x': 1},
+          ],
+          true,
+        ),
+      ]) {
+        await expectLater(
+          validate(wipe, answer(wipe, bad), erase: erase),
+          throwsA(f.helperError('PROTOCOL_ERROR')),
+          reason: jsonEncode(bad),
+        );
+      }
+      // Without a GPT: the whole disk (0, when not blank) and the kernel's partitions.
+      final other = {
+        'schemaVersion': 2,
+        'partitionTable': 'other',
+        'device': h.v2Snapshot()['device'],
+        'logicalSectorBytes': 512,
+        'tableFingerprint': 'c' * 64,
+        'partitions': <Object>[],
+        'reason': 'mbr',
+        'kernelPartitions': [
+          [1, 1048576, 104857600],
+        ],
+        'signature': null,
+      };
+      final mbr = plan(newTable: true, snapshot: other);
+      expect(mbr.snapshot, isA<OtherDiskSnapshot>());
+      final both = [
+        {'number': 0, 'kind': 'unknown'},
+        {'number': 1, 'kind': 'windows'},
+      ];
+      expect(
+        (await validate(mbr, answer(mbr, both), erase: true)).erasedSystems,
+        hasLength(2),
+      );
+    },
+  );
+
+  test('a plan other than the proposed one is a protocol error', () async {
+    final p = plan();
+    final wrong = Map<String, dynamic>.of(p.intentJson)
+      ..['tableFingerprint'] = 'b' * 64;
+    for (final reply in [
+      h.response('validate-manual-plan', {'plan': wrong, 'erasedSystems': []}),
+      h.response('validate-manual-plan', {'plan': p.intentJson}),
+      h.response('validate-manual-plan', {
+        'plan': p.intentJson,
+        'erasedSystems': [],
+        'extra': 1,
+      }),
+    ]) {
+      await expectLater(
+        validate(p, reply),
+        throwsA(f.helperError('PROTOCOL_ERROR')),
+      );
+    }
+  });
+
+  test('requests that are never sent', () async {
+    final noStart = HelperClient(
+      protocolVersion: 2,
+      start: (_, _) async => throw StateError('must not start'),
+    );
+    await expectLater(
+      noStart.validateManualPlanV2(
+        plan(),
+        systemsFingerprint: fingerprint,
+        eraseSystems: true,
+      ),
+      throwsA(f.helperError('INVALID_REQUEST')),
+    );
+    await expectLater(
+      noStart.validateManualPlanV2(plan(), systemsFingerprint: 'x'),
+      throwsA(f.helperError('INVALID_REQUEST')),
+    );
+    await expectLater(
+      HelperClient(
+        protocolVersion: 1,
+        start: (_, _) async => throw StateError('must not start'),
+      ).validateManualPlanV2(plan(), systemsFingerprint: fingerprint),
+      throwsA(f.helperError('INVALID_REQUEST')),
+    );
+  });
+
+  test('refusals carry their rule and partition', () async {
+    final reply = {
+      ...f.result('validate-manual-plan'),
+      'protocolVersion': 2,
+      'ok': false,
+      'error': {
+        'code': 'INVALID_REQUEST',
+        'message': 'Manual plan refused: other_os 3',
+      },
+    }..remove('type');
+    reply['type'] = 'result';
+    try {
+      await validate(plan(), reply);
+      fail('refusal expected');
+    } on HelperException catch (error) {
+      final refusal = ManualV2Refusal.parse(error.code, error.message)!;
+      expect(
+        (refusal.code, refusal.number, refusal.planError),
+        ('other_os', 3, false),
+      );
+    }
+    final whole = ManualV2Refusal.parse(
+      'INVALID_REQUEST',
+      'Manual plan refused: erase_systems',
+    )!;
+    expect((whole.code, whole.number), ('erase_systems', null));
+    final invalid = ManualV2Refusal.parse(
+      'INVALID_REQUEST',
+      'Manual plan invalid: overlap',
+    )!;
+    expect((invalid.code, invalid.planError), ('overlap', true));
+    for (final (code, message) in [
+      ('DEVICE_CHANGED', 'Manual plan refused: busy 2'),
+      ('INVALID_REQUEST', 'Manual plan refused: unheard_of 2'),
+      ('INVALID_REQUEST', 'Manual plan refused: busy 9999'),
+      ('INVALID_REQUEST', 'Manual plan refused: busy 02'),
+      ('INVALID_REQUEST', 'Manual v2 installation is not yet supported.'),
+      ('INVALID_REQUEST', null),
+    ]) {
+      expect(ManualV2Refusal.parse(code, message), isNull, reason: message);
+    }
+  });
+
+  test(
+    'Python and Dart share the refusal codes and other-disk reasons',
+    () async {
+      final process = await Process.run('python3', [
+        '-I',
+        '-B',
+        'test/scripts/manual_plan_v2_parity.py',
+        '--refusals',
+      ]);
+      expect(process.exitCode, 0, reason: '${process.stderr}');
+      expect(jsonDecode(process.stdout as String), {
+        'refusals': manualV2Refusals,
+        'otherReasons': OtherDiskSnapshot.reasons,
+      });
+    },
+  );
+
+  test('the validation wait grows with every resized partition', () {
+    expect(
+      HelperClient.manualV2ValidationTimeout(plan()),
+      HelperClient.manualV2ValidationBaseTimeout +
+          HelperClient.shrinkPerPartitionTimeout,
+    );
+    expect(
+      HelperClient.manualV2ValidationTimeout(plan(newTable: true)),
+      HelperClient.manualV2ValidationBaseTimeout,
+    );
+  });
+}

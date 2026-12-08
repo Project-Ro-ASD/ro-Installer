@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""Manual v2 admission (Task 3): the enriched 'other' disk form, the read-only --admit-v2 evidence
+worker, every helper admission rule (refusals and accept paths), the v2 validate/install requests, the
+not-yet-supported install hook and the ready re-admission. Synthetic disks and fakes only; no block
+device, mount or tool is ever touched."""
+import copy
+import dataclasses
+import errno
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+import uuid
+from unittest import mock
+
+import installer_helper_test as legacy
+import gpt_proof_v2_test as proof_test
+from gpt_proof_v2_test import (FIXTURE, MIB, Disk, RawDisk, fixture_disk, create, request as manual_request, REUSE_OPS,
+                               NewTable, guid_of)
+
+helper = legacy.helper
+gpt = helper.gpt_module()
+worker = legacy.load_module('manual_v2_worker', legacy.ROOT / 'linux/ro_installer_manual.py')
+DEVICE = FIXTURE['snapshot']['device']
+GIB = 1024 * MIB
+LINUX = '0fc63daf-8483-4772-8e79-3d69d8477de4'
+
+
+def linux_disk():
+    """An old Linux install: ESP 1 (512 MiB), ext4 root 2 (40 GiB), ext4 home 3 (100 GiB), free tail."""
+    s = copy.deepcopy(FIXTURE['snapshot'])
+    s['partitions'] = [
+        dict(s['partitions'][0]),
+        {'number': 2, 'startSector': 1050624, 'endSector': 84936703, 'typeGuid': LINUX,
+         'partitionGuid': '66666666-6666-4666-8666-666666666666', 'attributesHex': '0' * 16},
+        {'number': 3, 'startSector': 84936704, 'endSector': 294651903, 'typeGuid': LINUX,
+         'partitionGuid': '77777777-7777-4777-8777-777777777777', 'attributesHex': '0' * 16}]
+    return Disk(s, names={1: 'EFI', 2: 'root', 3: 'home'})
+
+
+ESP_KEEP = {'kind': 'keep', 'number': 1, 'fileSystem': 'vfat', 'mountPoint': '/boot/efi', 'mountOptions': []}
+HOME_KEEP = {'kind': 'keep', 'number': 3, 'fileSystem': 'ext4', 'mountPoint': '/home', 'mountOptions': []}
+ROOT_FORMAT = {'kind': 'format', 'number': 2, 'fileSystem': 'btrfs', 'mountPoint': '/', 'label': None, 'mountOptions': [],
+               'gptName': None, 'flags': [], 'reservedPercent': None}
+OLD_LINUX_OPS = [ESP_KEEP, ROOT_FORMAT, HOME_KEEP]
+
+
+def resize(number, size_mib, fs, mount=None):
+    return {'kind': 'resize', 'number': number, 'sizeMiB': size_mib, 'fileSystem': fs, 'mountPoint': mount, 'mountOptions': []}
+
+
+def ntfs_facts(size, minimum=30 * GIB, state='clean'):
+    cluster = 4096; volume = ((size - 512) // cluster) * cluster + 512
+    if state == 'resumable':
+        volume -= 8 * cluster
+    return {'deviceBytes': size, 'volumeBytes': volume, 'clusterBytes': cluster, 'minimumBytes': minimum, 'state': state,
+            'inspectionFingerprint': 'f' * 64}
+
+
+def ext4_facts(size, minimum=5 * GIB):
+    group = 128 * MIB
+    return {'fileSystem': 'ext4', 'deviceBytes': size, 'volumeBytes': size // 1024 * 1024, 'clusterBytes': group,
+            'minimumBytes': minimum, 'state': 'clean', 'inspectionFingerprint': 'e' * 64}
+
+
+def part_bytes(snapshot, number):
+    p = next(p for p in snapshot['partitions'] if p['number'] == number)
+    return (p['endSector'] - p['startSector'] + 1) * snapshot['logicalSectorBytes']
+
+
+def scan_with(systems=(), unreadable=()):
+    return legacy.systems_output(systems, unreadable)
+
+
+def esp_system(number=1, kind='windows', directory='Microsoft', guid='22222222-2222-2222-2222-222222222222', disk='/dev/vda'):
+    loader = '/EFI/%s/Boot/bootmgfw.efi' % directory if kind == 'windows' else '/EFI/%s/shimx64.efi' % directory
+    return {'kind': kind, 'label': 'Windows' if kind == 'windows' else 'Linux', 'disk': disk, 'partitionNumber': number,
+            'partitionGuid': guid, 'espUuid': '1234-ABCD', 'loaderPath': loader}
+
+
+class V2System:
+    """The helper's System for v2 admission: a synthetic disk behind the real v2 answer checks."""
+
+    def __init__(self, disk, kernel=None):
+        self.disk = disk; self.kernel = kernel or {}
+        self.rows = {}; self.hibernation = False; self.esp = {}
+        self.fs = {}; self.facts = {}
+        self.tools = set(helper.MANUAL_V2_TOOLS.values())
+        self.calls = []; self.after_evidence = None
+
+    def platform_supported(self):
+        return True
+
+    def device(self):
+        return helper.Device(DEVICE['path'], DEVICE['majorMinor'], self.disk.device['size'], DEVICE['diskSequence'], '/sys/devices/mock/vda')
+
+    def gpt_snapshot(self, device, v2=False, owned=None):
+        assert v2 or owned is not None
+        self.calls.append('proof' if owned is not None else 'probe')
+        spec = helper.System._gpt_v2_spec(owned)
+        return helper.System._gpt_v2_answer(self.disk.v2(spec, kernel=self.kernel), device, spec)
+
+    def manual_v2_evidence(self, device, manual):
+        self.calls.append('evidence')
+        snapshot = self.disk.v2(kernel=self.kernel)
+        plan = gpt.manual_plan_v2(snapshot, manual)
+        ops = {o['number']: o for o in manual['operations'] if o['kind'] != 'create'}
+        rows = []
+        for part, role in worker.admission_slots_v2(snapshot, plan):
+            n = part['number']
+            row = worker.v2_row(n, role)
+            if role == 'keep':
+                row.update(state='ok', fileSystem=ops[n]['fileSystem'])
+            else:
+                row.update(state='none')
+            row.update(self.rows.get(n, {}))
+            rows.append(row)
+        esp = next((r for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi'), None)
+        if esp is not None:
+            esp = dict({'number': esp['number'], 'usable': True, 'availableBytes': 400 * MIB, 'requiredBytes': 100 * MIB,
+                        'fedora': False}, **self.esp)
+        if self.after_evidence:
+            self.after_evidence()
+        return {'tableFingerprint': snapshot['tableFingerprint'], 'rows': rows, 'hibernation': self.hibernation, 'esp': esp}
+
+    def shrink_filesystem(self, snapshot, source):
+        return self.fs[source['number']]
+
+    def inspect_ntfs(self, snapshot, source):
+        self.calls.append(('facts', source['number']))
+        return helper.normalize_ntfs_facts(self.facts[source['number']], snapshot, source)
+
+    def inspect_linuxfs(self, snapshot, source, fs):
+        self.calls.append(('facts', source['number']))
+        return helper.normalize_shrink_facts(self.facts[source['number']], snapshot, source, fs)
+
+    def tool_available(self, path):
+        return path in self.tools
+
+
+def validate_request(disk, ops, new_table=False, erase=False, scan=None, kernel=None):
+    snapshot = disk.v2(kernel=kernel or {})
+    return {'protocolVersion': 2, 'operation': 'validate-manual-plan', 'disk': DEVICE['path'],
+            'expectedDevice': {k: v for k, v in snapshot['device'].items() if k != 'path'},
+            'tableFingerprint': snapshot['tableFingerprint'],
+            'systemsFingerprint': (scan or scan_with())['systemsFingerprint'],
+            'manual': manual_request(ops, new_table), 'eraseSystems': erase}
+
+
+def install_request(disk, ops, new_table=False, erase=False, scan=None, kernel=None):
+    data = validate_request(disk, ops, new_table, erase, scan, kernel)
+    data['operation'] = 'install-manual'; data['confirmDestructive'] = True
+    data['confirmedSystemsFingerprint'] = data.pop('systemsFingerprint')
+    return data
+
+
+class Fixture(unittest.TestCase):
+    def parse(self, data):
+        return helper.parse_request(json.dumps(data).encode(), 2)
+
+    def run_handle(self, data, system, scan=None):
+        scan = scan or scan_with()
+        with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock') as lock, \
+                mock.patch.object(helper, 'systems_scan', return_value=scan), mock.patch.object(helper, 'refuse_live_target'), \
+                mock.patch.object(helper, 'validate_device', return_value=system.device()), \
+                mock.patch.object(helper, 'run_backend', side_effect=AssertionError('no v2 backend yet')):
+            lock.return_value.__enter__.return_value.fd = 9
+            try:
+                return helper.handle(self.parse(data), system)
+            finally:
+                self.assertFalse(hasattr(system, 'lease_fd'))
+
+    def validate(self, system, ops, new_table=False, erase=False, scan=None):
+        return self.run_handle(validate_request(system.disk, ops, new_table, erase, scan, system.kernel), system, scan)
+
+    def refused(self, expected, system, ops, new_table=False, erase=False, scan=None):
+        with self.assertRaises(helper.HelperError) as caught:
+            self.validate(system, ops, new_table, erase, scan)
+        self.assertEqual((caught.exception.code, caught.exception.message), ('INVALID_REQUEST', expected))
+        return caught.exception
+
+
+class OtherDiskForm(unittest.TestCase):
+    """R1: a disk without a usable GPT says why, lists the kernel's partitions and its whole-disk signature."""
+
+    def raw(self, at, data, disk=None):
+        disk = disk or RawDisk(); disk.extra[at] = data
+        return disk
+
+    def mbr(self, types=(0x83,)):
+        raw = bytearray(512); raw[510:512] = b'\x55\xaa'
+        for i, kind in enumerate(types):
+            raw[446 + 16 * i + 4] = kind; struct.pack_into('<II', raw, 446 + 16 * i + 8, 2048 + i * 4096, 2048)
+        return bytes(raw)
+
+    def test_reasons(self):
+        self.assertEqual(RawDisk().v2(kernel={})['reason'], 'blank')
+        self.assertEqual(self.raw(0, self.mbr()).v2(kernel={1: (MIB, MIB)})['reason'], 'mbr')
+        hybrid = fixture_disk(); hybrid.mbr[466] = 7
+        self.assertEqual(hybrid.v2()['reason'], 'hybrid')
+        damaged = fixture_disk(); blocks = damaged.blocks
+        damaged.blocks = lambda: {**blocks(), damaged.sector: bytes(damaged.sector)}  # primary header gone, backup stays
+        self.assertEqual(damaged.v2()['reason'], 'gpt_invalid')
+        with mock.patch.object(proof_test.gpt, 'V2_MAX_PARTITIONS', 2):
+            self.assertEqual(fixture_disk().v2()['reason'], 'gpt_too_large')
+        self.assertEqual(self.raw(1080, b'\x53\xef').v2(kernel={})['reason'], 'unknown')
+        # Bytes without a known signature or table are not blank either.
+        self.assertEqual(self.raw(100, b'\x01').v2(kernel={})['reason'], 'unknown')
+        self.assertEqual(RawDisk().v2(kernel={1: (MIB, MIB)})['reason'], 'unknown')
+
+    def test_whole_disk_signatures(self):
+        size = RawDisk().device['size']
+        cases = {'crypto_LUKS': (0, b'LUKS\xba\xbe'), 'BitLocker': (3, b'-FVE-FS-'),
+                 'LVM2_member': (512, b'LABELONE' + bytes(16) + b'LVM2 001'), 'linux_raid_member': (4096, struct.pack('<I', 0xa92b4efc)),
+                 'ntfs': (3, b'NTFS    '), 'xfs': (0, b'XFSB'), 'btrfs': (65600, b'_BHRfS_M'), 'ext4': (1080, b'\x53\xef'),
+                 'swap': (4086, b'SWAPSPACE2'), 'vfat': (82, b'FAT32   '), 'iso9660': (32769, b'CD001')}
+        for name, (offset, magic) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.raw(offset, magic).v2(kernel={})['signature'], name)
+        md_end = ((size & ~65535) - 65536)
+        self.assertEqual(self.raw(md_end, struct.pack('<I', 0xa92b4efc)).v2(kernel={})['signature'], 'linux_raid_member')
+        luks_ext4 = self.raw(1080, b'\x53\xef', self.raw(0, b'LUKS\xba\xbe'))
+        self.assertEqual(luks_ext4.v2(kernel={})['signature'], 'crypto_LUKS')  # a container wins
+        self.assertIsNone(self.raw(0, self.mbr()).v2(kernel={1: (MIB, MIB)})['signature'])
+
+    def test_kernel_partitions_and_fingerprint(self):
+        disk = self.raw(0, self.mbr((0x07, 0x83)))
+        snapshot = disk.v2(kernel={5: (10 * MIB, MIB), 1: (MIB, MIB)})
+        self.assertEqual(snapshot['kernelPartitions'], [[1, MIB, MIB], [5, 10 * MIB, MIB]])
+        self.assertNotEqual(snapshot['tableFingerprint'], disk.v2(kernel={1: (MIB, MIB)})['tableFingerprint'])
+        self.assertEqual(gpt.normalize_snapshot(snapshot, snapshot['device']), snapshot)
+        for mutate in (lambda s: s.update(reason='weird'), lambda s: s.update(signature='bad name!'),
+                       lambda s: s.update(kernelPartitions=[[5, 0, 1], [1, 0, 1]]), lambda s: s.update(kernelPartitions=[[1, 0, 0]]),
+                       lambda s: s.update(kernelPartitions=[[1, s['device']['size'], 1]]), lambda s: s.update(kernelPartitions=[[1, 0, True]]),
+                       lambda s: s.update(reason='blank'), lambda s: s.pop('signature'),
+                       lambda s: s.update(kernelPartitions=[[n, 0, 1] for n in range(1, 66)])):
+            broken = copy.deepcopy(snapshot); mutate(broken)
+            with self.assertRaises(ValueError):
+                gpt.normalize_snapshot(broken)
+
+    def test_reserved_var_run_and_lock(self):  # R6
+        for path in ('/var/run', '/var/lock', '/var/run/x', '/var/lock/a/b'):
+            ops = [create(1, 600, 'vfat', '/boot/efi', flags=['esp']), create(601, 40960, 'btrfs', '/'), create(41561, 1024, 'ext4', path)]
+            with self.assertRaises(gpt.ManualPlanError) as error:
+                gpt.manual_plan_v2(fixture_disk().v2(), manual_request(ops, True))
+            self.assertEqual(error.exception.code, 'mount_point')
+        ops = [create(1, 600, 'vfat', '/boot/efi', flags=['esp']), create(601, 40960, 'btrfs', '/'), create(41561, 1024, 'ext4', '/var/runner')]
+        gpt.manual_plan_v2(fixture_disk().v2(), manual_request(ops, True))
+
+
+class EvidenceWorker(unittest.TestCase):
+    """The read-only --admit-v2 worker, its probes faked at the module boundary."""
+
+    def test_slots_follow_the_plan(self):
+        snapshot = linux_disk().v2()
+        plan = gpt.manual_plan_v2(snapshot, manual_request(OLD_LINUX_OPS))
+        self.assertEqual([(p['number'], role) for p, role in worker.admission_slots_v2(snapshot, plan)], [(1, 'keep'), (2, 'erase'), (3, 'keep')])
+        plan = gpt.manual_plan_v2(snapshot, manual_request([ESP_KEEP, {'kind': 'delete', 'number': 2}, HOME_KEEP, create(600, 40000, 'btrfs', '/')]))
+        self.assertEqual([(p['number'], role) for p, role in worker.admission_slots_v2(snapshot, plan)], [(1, 'keep'), (2, 'erase'), (3, 'keep')])
+        plan = gpt.manual_plan_v2(snapshot, manual_request(NewTable.OPS, True))
+        self.assertEqual([(p['number'], role) for p, role in worker.admission_slots_v2(snapshot, plan)], [(1, 'erase'), (2, 'erase'), (3, 'erase')])
+        other = RawDisk().v2(kernel={1: (MIB, 100 * MIB), 5: (200 * MIB, 4096)})
+        plan = gpt.manual_plan_v2(other, manual_request(NewTable.OPS, True))
+        self.assertEqual(worker.admission_slots_v2(other, plan),
+                         [({'number': 1, 'startSector': 2048, 'endSector': 206847}, 'erase'),
+                          ({'number': 5, 'startSector': 409600, 'endSector': 409607}, 'erase')])
+
+    def inspect(self, *, signature=b'TYPE=ext4\nUSAGE=filesystem\n', mount=None, tree=None, live=(), swaps=(), opened=None, suspend=False):
+        snapshot = linux_disk().v2(); part = snapshot['partitions'][1]
+
+        class Opened:
+            def __enter__(self):
+                if opened is not None:
+                    raise opened
+                return '/dev/vda2', 5, (5,)
+
+            def __exit__(self, *_):
+                return False
+
+        def probe(kind, fd, inherited, uuid=None):
+            if kind == 'signature':
+                if signature is None:
+                    raise worker.NoSignature()
+                return signature
+            if kind == 'btrfs-super':
+                return b'num_devices 1\n'
+            raise AssertionError(kind)
+
+        def mounted(snapshot, part, path, number, kind, row, deadline, reader=None):
+            self.assertIs(reader, worker.read_admission_tree)
+            if mount is not None:
+                return mount
+            row.update(usedBytes=1, **(tree or {}))
+            return None
+        with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/vda2', '252:2')), \
+                mock.patch.object(worker, 'opened_partition', return_value=Opened()), mock.patch.object(worker, 'run_probe', side_effect=probe), \
+                mock.patch.object(worker, 'mount_and_read', side_effect=mounted), mock.patch.object(worker, 'require_single_btrfs'), \
+                mock.patch.object(worker, 'suspend_signature', return_value=suspend):
+            return worker.inspect_v2_row(snapshot, part, 'erase', worker.time.monotonic() + 30, set(live), set(swaps))
+
+    def test_row_states(self):
+        base = worker.v2_row(2, 'erase')
+        self.assertEqual(self.inspect(signature=None), dict(base, state='none'))
+        self.assertEqual(self.inspect(signature=b'PART_ENTRY_NUMBER=2\n'), dict(base, state='none'))
+        self.assertEqual(self.inspect(live={'252:2'}), dict(base, state='live'))
+        self.assertEqual(self.inspect(swaps={'252:2'}), dict(base, state='swap_active'))
+        self.assertEqual(self.inspect(opened=OSError(errno.EBUSY, 'busy')), dict(base, state='busy'))
+        self.assertEqual(self.inspect(opened=OSError(errno.EIO, 'io')), base)
+        for kind in (b'crypto_LUKS', b'LVM2_member', b'linux_raid_member', b'BitLocker', b'zfs_member'):
+            self.assertEqual(self.inspect(signature=b'TYPE=' + kind + b'\n'), dict(base, fileSystem=kind.decode()))
+        self.assertEqual(self.inspect(signature=b'TYPE=ntfs\n', mount='hibernated'), dict(base, state='hibernated', fileSystem='ntfs'))
+        self.assertEqual(self.inspect(mount='unreadable'), dict(base, fileSystem='ext4'))
+        self.assertEqual(self.inspect(signature=b'TYPE=swap\n', suspend=True), dict(base, state='ok', fileSystem='swap', swapHibernated=True))
+        self.assertEqual(self.inspect(tree={'system': {'kind': 'linux', 'name': 'Fedora'}, 'bootFiles': None, 'espLoaders': []}),
+                         dict(base, state='ok', fileSystem='ext4', system='linux'))
+        self.assertEqual(self.inspect(tree={'bootFiles': 'linux', 'swapUnknown': True}),
+                         dict(base, state='ok', fileSystem='ext4', bootFiles='linux', swapUnknown=True))
+        late = worker.inspect_v2_row(linux_disk().v2(), linux_disk().v2()['partitions'][1], 'erase', 0, set(), set())
+        self.assertEqual(late, base)
+
+    def test_boot_files_and_esp_loaders_on_a_real_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self.assertIsNone(worker.boot_files(fd))
+                (root / 'Documents').mkdir(); (root / 'vmlinuz.txt').mkdir()
+                self.assertIsNone(worker.boot_files(fd))
+                (root / 'vmlinuz-6.1').write_text('')
+                self.assertEqual(worker.boot_files(fd), 'linux')
+                (root / 'vmlinuz-6.1').unlink(); (root / 'GRUB2').mkdir()
+                self.assertEqual(worker.boot_files(fd), 'linux')
+                (root / 'GRUB2').rmdir(); (root / 'BOOTMGR').write_text('')
+                self.assertEqual(worker.boot_files(fd), 'windows')
+            finally:
+                os.close(fd)
+            (root / 'BOOTMGR').unlink()
+            (root / 'EFI/Microsoft/Boot').mkdir(parents=True); (root / 'EFI/Microsoft/Boot/bootmgfw.efi').write_text('x')
+            row = dict(worker.new_detail(), bootFiles=None, espLoaders=[])
+            worker.read_admission_tree(td, 'vfat', row)
+            self.assertEqual((row['espLoaders'], row['bootFiles']), (['windows'], None))
+
+    def test_probe_runs_every_slot_the_esp_and_the_hibernation_scan(self):
+        disk = linux_disk(); snapshot = disk.v2()
+        with mock.patch.object(worker.gpt, 'probe_device_v2', side_effect=[snapshot, snapshot]), \
+                mock.patch.object(worker, 'live_devices', return_value=set()), mock.patch.object(worker, 'swap_devices', return_value=set()), \
+                mock.patch.object(worker, 'inspect_v2_row', side_effect=lambda s, p, role, d, l, w: worker.v2_row(p['number'], role)) as rows, \
+                mock.patch.object(worker, 'kept_esp_v2', return_value={'number': 1}) as esp, \
+                mock.patch.object(worker, 'swap_partitions_hibernated', return_value=None):
+            result = worker.probe_manual_v2('/dev/vda', DEVICE, manual_request(OLD_LINUX_OPS))
+        self.assertEqual([c.args[1]['number'] for c in rows.call_args_list], [1, 2, 3])
+        self.assertEqual(esp.call_args.args[1]['number'], 1)
+        self.assertEqual((result['hibernation'], result['esp'], len(result['rows'])), (None, {'number': 1}, 3))
+        changed = copy.deepcopy(snapshot); changed['tableFingerprint'] = 'b' * 64
+        with mock.patch.object(worker.gpt, 'probe_device_v2', side_effect=[snapshot, changed]), \
+                mock.patch.object(worker, 'live_devices', return_value=set()), mock.patch.object(worker, 'swap_devices', return_value=set()), \
+                mock.patch.object(worker, 'inspect_v2_row'), mock.patch.object(worker, 'kept_esp_v2'), \
+                mock.patch.object(worker, 'swap_partitions_hibernated', return_value=False):
+            with self.assertRaises(ValueError):
+                worker.probe_manual_v2('/dev/vda', DEVICE, manual_request(OLD_LINUX_OPS))
+
+    def test_kept_esp_unknown_stays_refused(self):
+        part = linux_disk().v2()['partitions'][0]
+        with mock.patch.object(worker, 'probe_filesystem', side_effect=ValueError()), \
+                mock.patch.object(worker, 'read_esp_evidence', side_effect=ValueError()):
+            self.assertEqual(worker.kept_esp_v2({}, part, 0),
+                             {'number': 1, 'usable': False, 'availableBytes': None, 'requiredBytes': None, 'fedora': True})
+        evidence = {'availableBytes': 5, 'requiredBytes': 3, 'directories': [{'directory': 'fedora', 'stub': None, 'bytes': 0}]}
+        with mock.patch.object(worker, 'probe_filesystem', return_value='vfat'), mock.patch.object(worker, 'read_esp_evidence', return_value=evidence):
+            self.assertEqual(worker.kept_esp_v2({}, part, 0),
+                             {'number': 1, 'usable': True, 'availableBytes': 5, 'requiredBytes': 3, 'fedora': False})
+
+    def test_cli_mode_and_output_cap(self):
+        with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, 'probe_manual_v2', return_value={'x': 'y' * 20000}), \
+                mock.patch.object(sys, 'argv', ['w', '--admit-v2', '/dev/vda', '{}', '{}']), mock.patch.object(worker.sys, 'stdout') as out:
+            self.assertEqual(worker.main(), 0)
+        self.assertIn('y' * 100, out.write.call_args.args[0])
+        with mock.patch.object(worker.os, 'geteuid', return_value=0), \
+                mock.patch.object(worker, 'probe_manual_v2', return_value={'x': 'y' * worker.MANUAL_V2_OUTPUT_LIMIT}), \
+                mock.patch.object(sys, 'argv', ['w', '--admit-v2', '/dev/vda', '{}', '{}']):
+            self.assertEqual(worker.main(), 2)
+
+
+class Requests(Fixture):
+    def test_v2_validate_and_install_shapes(self):
+        disk = linux_disk()
+        data = validate_request(disk, OLD_LINUX_OPS)
+        request = self.parse(data)
+        self.assertEqual(request.manual_v2, gpt.manual_request_v2(data['manual']))
+        self.assertEqual((request.erase_systems, request.manual_choices, request.systems_fingerprint), (False, None, data['systemsFingerprint']))
+        for change in ({'eraseSystems': 1}, {'eraseSystems': True}, {'systemsFingerprint': 'x'}, {'tableFingerprint': None},
+                       {'esp': {}}, {'confirmedPlan': {}}, {'confirmDestructive': True}):
+            with self.subTest(change=change), self.assertRaises(helper.HelperError) as caught:
+                self.parse({**data, **change})
+            self.assertEqual(caught.exception.code, 'INVALID_REQUEST')
+        for drop in ('eraseSystems', 'systemsFingerprint', 'tableFingerprint', 'expectedDevice'):
+            with self.assertRaises(helper.HelperError):
+                self.parse({k: v for k, v in data.items() if k != drop})
+        bad = copy.deepcopy(data); bad['manual']['operations'][0]['mountPoint'] = '/proc'
+        with self.assertRaises(helper.HelperError) as caught:
+            self.parse(bad)
+        self.assertEqual(caught.exception.message, 'Manual plan invalid: mount_point')
+        self.assertTrue(self.parse(validate_request(disk, NewTable.OPS, True, True)).erase_systems)
+        with self.assertRaises(helper.HelperError):
+            self.parse({**data, 'protocolVersion': 1})
+        install = install_request(disk, OLD_LINUX_OPS)
+        self.assertEqual(self.parse(install).manual_v2, request.manual_v2)
+        for change in ({'confirmDestructive': False}, {'confirmedPlan': {}}, {'systemsFingerprint': 'a' * 64}, {'eraseSystems': True}):
+            with self.assertRaises(helper.HelperError):
+                self.parse({**install, **change})
+        self.assertEqual(self.parse({**install, 'uiLanguage': 'tr', 'includeFailureTail': True}).ui_language, 'tr')
+
+    def test_request_size_caps(self):
+        self.assertEqual(helper.MAX_V2_MANUAL_REQUEST_BYTES, gpt.V2_MAX_REQUEST_JSON)
+        disk = fixture_disk()
+        options = ['commit=300', 'data=ordered', 'discard', 'errors=remount-ro', 'lazytime', 'noatime', 'nodev', 'noexec', 'nofail',
+                   'nosuid', 'x-gvfs-show', 'x-systemd.device-timeout=9999s']
+        ops = [create(1 + 700 * i, 600, 'ext4', '/d%02d/%s/%s' % (i, 'a' * 50, 'b' * 50), gptName='n' * 30, label='l' * 16,
+                      mountOptions=options) for i in range(64)]
+        data = validate_request(disk, ops, True)
+        raw = json.dumps(data).encode()
+        self.assertGreater(len(raw), helper.MAX_REQUEST_BYTES)
+        self.assertEqual(helper.parse_request(raw, 2).operation, 'validate-manual-plan')
+        padded = json.dumps({**legacy.install_request(), 'protocolVersion': 2, 'confirmedSystemsFingerprint': 'a' * 64}).encode()
+        padded = padded[:-1] + b' ' * (helper.MAX_REQUEST_BYTES) + b'}'
+        with self.assertRaises(helper.HelperError) as caught:
+            helper.parse_request(padded, 2)
+        self.assertEqual(caught.exception.code, 'REQUEST_TOO_LARGE')
+        with self.assertRaises(helper.HelperError) as caught:
+            helper.parse_request(raw[:-1] + b' ' * helper.MAX_V2_MANUAL_REQUEST_BYTES + b'}', 2)
+        self.assertEqual(caught.exception.code, 'REQUEST_TOO_LARGE')
+
+
+class Admission(Fixture):
+    def windows(self):
+        system = V2System(fixture_disk()); size = part_bytes(system.disk.v2(), 3)
+        system.fs[3] = 'ntfs'; system.facts[3] = ntfs_facts(size)
+        system.rows[3] = {'state': 'ok', 'fileSystem': 'ntfs', 'system': 'windows'}
+        return system
+
+    # ---- accept paths ----
+    def test_windows_fixture_plan_is_admitted(self):
+        system = self.windows()
+        result = self.validate(system, FIXTURE['operations'])
+        self.assertEqual(result, {'plan': gpt.manual_plan_v2(system.disk.v2(), manual_request(FIXTURE['operations'])), 'erasedSystems': []})
+        self.assertEqual(system.calls, ['probe', 'evidence', ('facts', 3), 'probe'])
+
+    def test_old_linux_reuse_with_kept_home_and_grows(self):
+        system = V2System(linux_disk())
+        self.assertIn('plan', self.validate(system, OLD_LINUX_OPS[:1] + [{'kind': 'delete', 'number': 2}, HOME_KEEP,
+                                                                         create(600, 40000, 'btrfs', '/')]))
+        size = part_bytes(system.disk.v2(), 3)
+        system.fs[3] = 'ext4'; system.facts[3] = ext4_facts(size)
+        grow = [ESP_KEEP, {'kind': 'delete', 'number': 2}, resize(3, 122880, 'ext4', '/home'), create(600, 40000, 'btrfs', '/')]
+        self.assertIn('plan', self.validate(system, grow))
+        self.assertIn(('facts', 3), system.calls)
+        system.calls.clear(); system.fs[3] = 'xfs'; system.rows[3] = {'fileSystem': 'xfs'}
+        self.assertIn('plan', self.validate(system, [dict(op, fileSystem='xfs') if op.get('number') == 3 else op for op in grow]))
+        self.assertNotIn(('facts', 3), system.calls)  # XFS has no facts engine: it only grows
+
+    def test_new_table_on_blank_disks_needs_no_confirmation(self):
+        self.assertEqual(self.validate(V2System(RawDisk()), NewTable.OPS, True)['erasedSystems'], [])
+        empty = copy.deepcopy(FIXTURE['snapshot']); empty['partitions'] = []
+        self.assertEqual(self.validate(V2System(Disk(empty)), NewTable.OPS, True)['erasedSystems'], [])
+
+    def test_format_of_an_unoccupied_esp_and_a_plain_data_partition(self):
+        system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4'}
+        ops = [dict(ROOT_FORMAT, number=1, fileSystem='vfat', mountPoint='/boot/efi', flags=['esp']), dict(ROOT_FORMAT), HOME_KEEP]
+        self.assertIn('plan', self.validate(system, ops))
+
+    # ---- refusals ----
+    def test_other_os_partition_is_never_deleted_or_formatted(self):
+        for change in ({'system': 'linux'}, {'system': 'windows'}, {'bootFiles': 'linux'}, {'bootFiles': 'windows'}):
+            system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', **change}
+            self.refused('Manual plan refused: other_os 2', system, OLD_LINUX_OPS)
+            self.refused('Manual plan refused: other_os 2', system, [ESP_KEEP, {'kind': 'delete', 'number': 2}, HOME_KEEP, create(600, 40000, 'btrfs', '/')])
+        # Windows' MSR and recovery partitions by type, before any partition is opened.
+        system = self.windows()
+        self.refused('Manual plan refused: other_os 2', system, [{'kind': 'delete', 'number': 2}, *FIXTURE['operations']])
+        self.assertEqual(system.calls, ['probe'])
+
+    def test_occupied_or_unreadable_esp_is_never_formatted_or_deleted(self):
+        ops = [dict(ROOT_FORMAT, number=1, fileSystem='vfat', mountPoint='/boot/efi', flags=['esp']), dict(ROOT_FORMAT), HOME_KEEP]
+        for scan in (scan_with([esp_system()]), scan_with([esp_system(number=9, disk='/dev/sdz', guid='22222222-2222-2222-2222-222222222222')]),
+                     scan_with([esp_system(kind='linux', directory='ubuntu')])):
+            system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4'}
+            self.refused('Manual plan refused: occupied_esp 1', system, ops, scan=scan)
+            self.assertEqual(system.calls, ['probe'])
+        system = V2System(linux_disk())
+        self.refused('Manual plan refused: unreadable_esp 1', system, ops, scan=scan_with([], [{'disk': '/dev/vda', 'partitionNumber': 1}]))
+        system = V2System(linux_disk()); system.rows[1] = {'state': 'ok', 'fileSystem': 'vfat', 'espLoaders': ['linux']}
+        self.refused('Manual plan refused: occupied_esp 1', system, ops)
+        # Another disk's systems never block; a kept occupied ESP is reused (v1 semantics).
+        self.assertIn('plan', self.validate(V2System(linux_disk()), OLD_LINUX_OPS,
+                                            scan=scan_with([esp_system(number=1, disk='/dev/sdz', guid='99999999-9999-4999-8999-999999999999')])))
+        self.assertIn('plan', self.validate(V2System(linux_disk()), OLD_LINUX_OPS, scan=scan_with([esp_system()])))
+
+    def test_mounted_live_or_swapping_partitions_are_refused_in_every_role(self):
+        for state in ('busy', 'live', 'swap_active'):
+            for number in (1, 2, 3):
+                system = V2System(linux_disk()); system.rows[number] = {'state': state, 'fileSystem': None}
+                self.refused('Manual plan refused: %s %d' % (state, number), system, OLD_LINUX_OPS)
+            system = V2System(linux_disk()); system.rows[2] = {'state': state, 'fileSystem': None}
+            self.refused('Manual plan refused: %s 2' % state, system, NewTable.OPS, True, True)
+
+    def test_file_system_claim_must_match_the_probe(self):
+        for row in ({'fileSystem': 'xfs'}, {'state': 'none', 'fileSystem': None}, {'state': 'unreadable', 'fileSystem': 'crypto_LUKS'}):
+            system = V2System(linux_disk()); system.rows[3] = row
+            self.refused('Manual plan refused: fs_mismatch 3', system, OLD_LINUX_OPS)
+        system = V2System(linux_disk()); system.rows[3] = {'state': 'unreadable', 'fileSystem': 'ext4'}
+        self.refused('Manual plan refused: unreadable 3', system, OLD_LINUX_OPS)
+        system = V2System(fixture_disk()); system.fs[3] = 'ext4'; system.facts[3] = ext4_facts(part_bytes(system.disk.v2(), 3))
+        self.refused('Manual plan refused: fs_mismatch 3', system, FIXTURE['operations'])  # engine magic says ext4
+
+    def test_grow_only_into_adjacent_free_space(self):
+        system = V2System(linux_disk())
+        # Partition 2 cannot grow over partition 3: the plan's overlap rule.
+        self.refused('Manual plan invalid: overlap', system, [ESP_KEEP, resize(2, 81920, 'ext4', '/'), HOME_KEEP])
+        # Defence in depth: a plan claiming such a grow is refused by the helper's own range check.
+        snapshot = system.disk.v2(); plan = gpt.manual_plan_v2(snapshot, manual_request([ESP_KEEP, resize(2, 30720, 'ext4', '/'), HOME_KEEP]))
+        row = next(r for r in plan['partitions'] if r['number'] == 2)
+        row.update(oldEndSector=row['endSector'] - 2048, endSector=84936703 + 4096)
+        system.rows[2] = {'fileSystem': 'ext4'}
+        with mock.patch.object(helper, 'manual_v2_plan', return_value=plan):
+            self.refused('Manual plan refused: grow_not_free 2', system, [ESP_KEEP, resize(2, 30720, 'ext4', '/'), HOME_KEEP])
+
+    def test_xfs_never_shrinks(self):
+        system = V2System(linux_disk())
+        self.refused('Manual plan invalid: resize_type', system, [ESP_KEEP, ROOT_FORMAT, resize(3, 51200, 'xfs', '/home')])
+        snapshot = system.disk.v2(); plan = gpt.manual_plan_v2(snapshot, manual_request([ESP_KEEP, ROOT_FORMAT, resize(3, 51200, 'ext4', '/home')]))
+        next(r for r in plan['partitions'] if r['number'] == 3)['fileSystem'] = 'xfs'
+        with mock.patch.object(helper, 'manual_v2_plan', return_value=plan):
+            self.refused('Manual plan refused: cannot_shrink 3', system, [ESP_KEEP, ROOT_FORMAT, resize(3, 51200, 'ext4', '/home')])
+
+    def test_ntfs_shrink_follows_the_faz3_rules(self):
+        for refusal, code in (('hibernated', 'hibernated'), ('dirty', 'dirty'), ('unreadable', 'unreadable')):
+            system = self.windows(); system.facts[3] = {'refusal': refusal}
+            self.refused('Manual plan refused: %s 3' % code, system, FIXTURE['operations'])
+        system = self.windows(); system.rows[3] = {'state': 'hibernated', 'fileSystem': 'ntfs'}
+        self.refused('Manual plan refused: hibernated 3', system, FIXTURE['operations'])
+        system = self.windows(); system.facts[3] = ntfs_facts(part_bytes(system.disk.v2(), 3), state='resumable')
+        self.refused('Manual plan refused: dirty 3', system, FIXTURE['operations'])
+        # Windows keeps its minimum + 20 GiB; plain data + 1 GiB.
+        system = self.windows(); system.facts[3] = ntfs_facts(part_bytes(system.disk.v2(), 3), minimum=81 * GIB)
+        self.refused('Manual plan refused: below_keep_floor 3', system, FIXTURE['operations'])
+        system.rows[3] = {'system': None}
+        self.assertIn('plan', self.validate(system, FIXTURE['operations']))
+        system = self.windows(); system.tools.discard('/usr/bin/ntfsresize')
+        self.refused('Manual plan refused: resize_tool 3', system, FIXTURE['operations'])
+        system = self.windows(); system.fs[3] = None
+        self.refused('Manual plan refused: unreadable 3', system, FIXTURE['operations'])
+
+    def test_a_cut_the_rounding_unit_swallows_is_refused(self):
+        disk = linux_disk(); disk.put(dict(disk.row(3), endSector=294651903 + 64 * 2048))  # 100 GiB + 64 MiB
+        system = V2System(disk); size = part_bytes(disk.v2(), 3)
+        system.fs[3] = 'ext4'; facts = ext4_facts(size); facts['volumeBytes'] = 100 * GIB  # 800 whole groups
+        system.facts[3] = facts
+        self.refused('Manual plan refused: cannot_shrink 3', system, [ESP_KEEP, ROOT_FORMAT, resize(3, 102400 + 63, 'ext4', '/home')])
+        self.assertIn('plan', self.validate(system, [ESP_KEEP, ROOT_FORMAT, resize(3, 102400 - 200, 'ext4', '/home')]))
+
+    def test_hibernation_anywhere_refuses_linux_file_systems(self):
+        for setup, code in ((lambda s: setattr(s, 'hibernation', True), 'hibernated'), (lambda s: setattr(s, 'hibernation', None), 'unreadable'),
+                            (lambda s: s.rows.update({3: {'swapHibernated': True}}), 'hibernated'),
+                            (lambda s: s.rows.update({3: {'swapUnknown': True}}), 'unreadable')):
+            system = V2System(linux_disk()); setup(system)
+            self.refused('Manual plan refused: %s 3' % code, system, OLD_LINUX_OPS)
+        # Nothing Linux touched: the scan does not matter.
+        system = V2System(fixture_disk()); system.hibernation = None
+        self.assertIn('plan', self.validate(system, REUSE_OPS[:1] + [create(164864, 40960, 'btrfs', '/')]))
+        swap = V2System(linux_disk()); swap.rows[2] = {'state': 'ok', 'fileSystem': 'swap', 'swapHibernated': True}
+        self.refused('Manual plan refused: hibernated 2', swap, OLD_LINUX_OPS)
+
+    def test_content_that_cannot_be_inspected_is_never_erased(self):
+        for row in ({'state': 'unreadable', 'fileSystem': 'crypto_LUKS'}, {'state': 'unreadable', 'fileSystem': 'LVM2_member'},
+                    {'state': 'unreadable', 'fileSystem': 'linux_raid_member'}, {'state': 'unreadable', 'fileSystem': 'BitLocker'},
+                    {'state': 'unreadable', 'fileSystem': None}):
+            system = V2System(linux_disk()); system.rows[2] = row
+            self.refused('Manual plan refused: unreadable 2', system, OLD_LINUX_OPS)
+
+    def test_kept_esp_checks(self):
+        for change, code in (({'usable': False}, 'esp_unusable'), ({'availableBytes': 10 * MIB}, 'esp_space'),
+                             ({'availableBytes': None, 'requiredBytes': None}, 'esp_space'), ({'fedora': True}, 'shares_boot_dir')):
+            system = V2System(linux_disk()); system.esp = change
+            self.refused('Manual plan refused: %s 1' % code, system, OLD_LINUX_OPS)
+        self.refused('Manual plan refused: shares_boot_dir 1', V2System(linux_disk()), OLD_LINUX_OPS,
+                     scan=scan_with([esp_system(kind='linux', directory='Fedora')]))
+
+    def test_new_table_over_a_disk_with_windows(self):
+        system = self.windows(); scan = scan_with([esp_system()])
+        error = self.refused('Manual plan refused: erase_systems', system, NewTable.OPS, True, False, scan)
+        result = self.validate(system, NewTable.OPS, True, True, scan)
+        self.assertEqual(result['erasedSystems'], [{'number': 1, 'kind': 'windows'}, {'number': 2, 'kind': 'windows'},
+                                                   {'number': 3, 'kind': 'windows'}, {'number': 4, 'kind': 'unknown'},
+                                                   {'number': 4, 'kind': 'windows'}])
+        self.assertTrue(error)
+
+    def test_new_table_over_an_mbr_windows_disk(self):
+        mbr = bytearray(512); mbr[510:512] = b'\x55\xaa'; mbr[450] = 0x07; struct.pack_into('<II', mbr, 454, 2048, 204800)
+        disk = RawDisk(); disk.extra[0] = bytes(mbr)
+        system = V2System(disk, kernel={1: (MIB, 100 * MIB)}); system.rows[1] = {'state': 'ok', 'fileSystem': 'ntfs', 'system': 'windows'}
+        self.refused('Manual plan refused: erase_systems', system, NewTable.OPS, True)
+        self.assertEqual(self.validate(system, NewTable.OPS, True, True)['erasedSystems'],
+                         [{'number': 0, 'kind': 'unknown'}, {'number': 1, 'kind': 'windows'}])
+        # Not blank by itself: a whole-disk LUKS container or file system needs the same confirmation.
+        luks = RawDisk(); luks.extra[0] = b'LUKS\xba\xbe'
+        self.refused('Manual plan refused: erase_systems', V2System(luks), NewTable.OPS, True)
+        self.assertEqual(self.validate(V2System(luks), NewTable.OPS, True, True)['erasedSystems'], [{'number': 0, 'kind': 'unknown'}])
+
+    def test_table_drift_is_device_changed(self):
+        system = V2System(linux_disk()); data = validate_request(system.disk, OLD_LINUX_OPS)
+        system.disk.put(dict(system.disk.row(3), name='moved'))
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(data, system)
+        self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+        system = V2System(linux_disk()); system.after_evidence = lambda: system.disk.put(dict(system.disk.row(3), name='moved'))
+        with self.assertRaises(helper.HelperError) as caught:
+            self.validate(system, OLD_LINUX_OPS)
+        self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+
+    def test_worker_answers_are_strict(self):
+        system = V2System(linux_disk())
+        snapshot = system.disk.v2(); plan = gpt.manual_plan_v2(snapshot, manual_request(OLD_LINUX_OPS))
+        slots = worker.admission_slots_v2(snapshot, plan)
+        good = system.manual_v2_evidence(None, manual_request(OLD_LINUX_OPS))
+        self.assertEqual(helper.normalize_manual_v2_evidence(good, snapshot, slots), good)
+        for mutate in (lambda v: v['rows'].pop(), lambda v: v['rows'][0].update(number=2), lambda v: v['rows'][1].update(role='keep'),
+                       lambda v: v['rows'][0].update(state='mounted'), lambda v: v['rows'][0].update(system='mac'),
+                       lambda v: v['rows'][0].update(espLoaders=['windows', 'linux']), lambda v: v['rows'][1].update(system='linux'),
+                       lambda v: v['rows'][0].update(fileSystem=None), lambda v: v['rows'][0].update(extra=1),
+                       lambda v: v.update(hibernation=0), lambda v: v['esp'].update(usable=1), lambda v: v['esp'].update(requiredBytes=None),
+                       lambda v: v.update(esp=[])):
+            broken = copy.deepcopy(good); mutate(broken)
+            with self.assertRaises(ValueError):
+                helper.normalize_manual_v2_evidence(broken, snapshot, slots)
+        system.manual_v2_evidence = lambda device, manual: dict(good, esp=None)
+        with self.assertRaises(helper.HelperError) as caught:
+            self.validate(system, OLD_LINUX_OPS)
+        self.assertEqual(caught.exception.code, 'AMBIGUOUS_TOPOLOGY')
+
+    def test_refusal_codes_are_closed(self):
+        with self.assertRaises(ValueError):
+            helper.refuse_manual('anything')
+        self.assertEqual(sorted(gpt.V2_ADMISSION_REFUSALS), list(gpt.V2_ADMISSION_REFUSALS))
+
+
+class Install(Fixture):
+    def test_install_admits_then_refuses_before_any_backend(self):
+        system = V2System(linux_disk())
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS), system)
+        self.assertEqual((caught.exception.code, caught.exception.message), ('INVALID_REQUEST', 'Manual v2 installation is not yet supported.'))
+        self.assertEqual(system.calls, ['probe', 'evidence', 'probe', 'proof'])
+        system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS), system)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: other_os 2')
+        system = V2System(fixture_disk()); scan = scan_with([esp_system()])
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(system.disk, NewTable.OPS, True, False, scan), system, scan)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: erase_systems')
+
+    def approved(self, system, ops, new_table=False, erase=False, scan=None):
+        request = self.parse(install_request(system.disk, ops, new_table, erase, scan))
+        device = system.device()
+        with mock.patch.object(helper, 'systems_scan', return_value=scan or scan_with()):
+            snapshot, plan, _ = helper.manual_v2_admission(request, system, device, scan or scan_with())
+            approval = helper.manual_v2_approval(system, device, snapshot, plan)
+        return dataclasses.replace(request, confirmed_plan=approval, source_snapshot=snapshot), device
+
+    def readmit(self, request, system, device, scan=None):
+        with mock.patch.object(helper, 'systems_scan', return_value=scan or scan_with()), mock.patch.object(helper, 'refuse_live_target'):
+            helper.manual_v2_readmission(request, system, device)
+
+    def test_ready_readmission(self):
+        for ops, new_table in ((OLD_LINUX_OPS, False), (NewTable.OPS, True)):
+            system = V2System(linux_disk() if not new_table else RawDisk())
+            request, device = self.approved(system, ops, new_table)
+            approval = request.confirmed_plan
+            self.assertEqual(approval['proofSpec']['newTable'], new_table)
+            self.readmit(request, system, device)
+            for key, value in (('proofSpec', dict(approval['proofSpec'], schemaVersion=3)), ('preservationFingerprint', 'c' * 64),
+                               ('intent', dict(approval['intent'], partitions=[]))):
+                tampered = dataclasses.replace(request, confirmed_plan=dict(approval, **{key: value}))
+                if new_table and key == 'preservationFingerprint':
+                    tampered = dataclasses.replace(request, confirmed_plan=dict(approval, preservationFingerprint='c' * 64))
+                with self.subTest(key=key, new_table=new_table), self.assertRaises(helper.HelperError) as caught:
+                    self.readmit(tampered, system, device)
+                self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+        # A rule that now refuses (the partition got mounted) refuses at the gate too.
+        system = V2System(linux_disk()); request, device = self.approved(system, OLD_LINUX_OPS)
+        system.rows[3] = {'state': 'busy', 'fileSystem': None}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(request, system, device)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: busy 3')
+        system = V2System(linux_disk()); request, device = self.approved(system, OLD_LINUX_OPS)
+        system.disk.put(dict(system.disk.row(3), name='moved'))
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(request, system, device)
+        self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+
+    def test_ready_gate_dispatches_v2_to_the_readmission(self):
+        request = dataclasses.replace(self.parse(install_request(linux_disk(), OLD_LINUX_OPS)), confirmed_plan={'v2': True},
+                                      source_snapshot={'small': True})
+        system = legacy.FakeSystem(); confirmed = helper.validate_device(system, '/dev/vda')
+        request = dataclasses.replace(request, expected_device={k: v for k, v in confirmed.public().items() if k != 'path'})
+        body = legacy.BackendBridgeTests.prefix + '''
+print(json.dumps({'protocolVersion':1,'type':'ready','confirmedPlan':request['confirmedPlan']}),flush=True)
+gate=json.loads(sys.stdin.readline())
+print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),flush=True)
+'''
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'backend.py'; path.write_text(body)
+            with mock.patch.object(helper, 'BACKEND_ARGV', (sys.executable, '-I', str(path))), \
+                    mock.patch.object(helper, 'manual_v2_readmission') as readmit, \
+                    mock.patch.object(helper.System, 'gpt_snapshot', side_effect=AssertionError('no v1 manual gate')):
+                self.assertEqual(helper.run_backend(request, confirmed, system, lambda _: None), {'installed': True})
+            readmit.assert_called_once_with(request, system, confirmed)
+            with mock.patch.object(helper, 'BACKEND_ARGV', (sys.executable, '-I', str(path))), \
+                    mock.patch.object(helper, 'manual_v2_readmission', side_effect=helper.HelperError('DEVICE_CHANGED', 'x')):
+                with self.assertRaises(helper.HelperError) as caught:
+                    helper.run_backend(request, confirmed, system, lambda _: None)
+            self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+
+
+class ReviewChecks(unittest.TestCase):
+    def device(self, disk):
+        return helper.Device('/dev/vda', '252:0', disk.device['size'], 11, '/sys/devices/mock/vda')
+
+    def test_r7_helper_rederives_the_worker_verdict(self):
+        disk = linux_disk(); snapshot = disk.v2(); device = self.device(disk)
+        plan = gpt.manual_plan_v2(snapshot, manual_request(OLD_LINUX_OPS[:1] + [{'kind': 'delete', 'number': 2}, HOME_KEEP,
+                                                                                 create(600, 40000, 'btrfs', '/')]))
+        alloc = {'diskGuid': None, 'partitions': {'2': guid_of(2)}}
+        spec = gpt.proof_spec_v2(snapshot, plan, alloc)
+        answer = disk.v2(spec)
+        self.assertEqual(helper.System._gpt_v2_answer(answer, device, spec)['slots'], answer['slots'])
+        lying = dict(answer, slots=[dict(s, state='after') for s in answer['slots']])
+        with self.assertRaises(ValueError):
+            helper.System._gpt_v2_answer(lying, device, spec)
+        table = {'schemaVersion': 2, 'newTable': True, 'before': 'd' * 64, 'after': 'e' * 64}
+        with self.assertRaises(ValueError):
+            helper.System._gpt_v2_answer({'snapshot': snapshot, 'state': 'before'}, device, table)
+        with self.assertRaises(ValueError):
+            helper.System._gpt_v2_answer({'snapshot': snapshot, 'state': 'after'}, device, dict(table, before=snapshot['tableFingerprint']))
+
+    def test_r4_v1_paths_never_take_a_v2_snapshot(self):
+        v1 = fixture_disk().v1()
+        self.assertEqual(helper.v1_snapshot(v1, v1['device']), v1)
+        for value in (fixture_disk().v2(), RawDisk().v2(kernel={})):
+            with self.assertRaises(ValueError):
+                helper.v1_snapshot(value, value['device'])
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / 'w.py'; stub.write_text('print(%r)\n' % json.dumps(fixture_disk().v2()))
+            with mock.patch.object(helper, 'GPT_ARGV', (sys.executable, '-I', str(stub))):
+                with self.assertRaises(helper.HelperError) as caught:
+                    helper.System().gpt_snapshot(self.device(fixture_disk()))
+            self.assertEqual(caught.exception.code, 'AMBIGUOUS_TOPOLOGY')
+
+    def test_helper_tool_check_requires_a_root_owned_executable(self):
+        system = helper.System()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'tool'; path.write_text(''); os.chmod(path, 0o755)
+            self.assertEqual(system.tool_available(str(path)), os.geteuid() == 0)
+            self.assertFalse(system.tool_available(str(Path(td) / 'missing')))
+
+
+if __name__ == '__main__':
+    unittest.main()

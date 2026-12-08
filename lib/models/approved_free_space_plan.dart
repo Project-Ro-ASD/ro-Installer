@@ -29,7 +29,7 @@ final class ApprovedFreeSpacePlan {
         approval['allocationGuids'] is! Map<String, dynamic>) {
       throw const FormatException('Invalid allocation ownership');
     }
-    final snapshot = GptDiskSnapshot.fromJson(input['snapshot']);
+    final snapshot = GptDiskSnapshot.fromV1Json(input['snapshot']);
     final extent = approval['intent']['selectedExtent'];
     if (extent is! Map<String, dynamic> ||
         !exactFields(extent, {'startSector', 'endSector'}) ||

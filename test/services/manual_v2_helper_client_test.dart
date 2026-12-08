@@ -79,6 +79,11 @@ void main() {
       'logicalSectorBytes': 512,
       'tableFingerprint': 'c' * 64,
       'partitions': <Object>[],
+      'reason': 'mbr',
+      'kernelPartitions': [
+        [1, 1048576, 104857600],
+      ],
+      'signature': null,
     };
     final snapshot = await client(
       f.FakeHelperProcess(
