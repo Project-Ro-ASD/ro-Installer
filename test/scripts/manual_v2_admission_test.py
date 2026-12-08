@@ -391,7 +391,7 @@ class Requests(Fixture):
         request = self.parse(data)
         self.assertEqual(request.manual_v2, gpt.manual_request_v2(data['manual']))
         self.assertEqual((request.erase_systems, request.manual_choices, request.systems_fingerprint), (False, None, data['systemsFingerprint']))
-        for change in ({'eraseSystems': 1}, {'eraseSystems': True}, {'systemsFingerprint': 'x'}, {'tableFingerprint': None},
+        for change in ({'eraseSystems': 1}, {'systemsFingerprint': 'x'}, {'tableFingerprint': None},
                        {'esp': {}}, {'confirmedPlan': {}}, {'confirmDestructive': True}):
             with self.subTest(change=change), self.assertRaises(helper.HelperError) as caught:
                 self.parse({**data, **change})
@@ -404,13 +404,16 @@ class Requests(Fixture):
             self.parse(bad)
         self.assertEqual(caught.exception.message, 'Manual plan invalid: mount_point')
         self.assertTrue(self.parse(validate_request(disk, NewTable.OPS, True, True)).erase_systems)
+        # Task 3b: an existing table may erase systems too (admission decides whether anything is erased).
+        self.assertTrue(self.parse({**data, 'eraseSystems': True}).erase_systems)
         with self.assertRaises(helper.HelperError):
             self.parse({**data, 'protocolVersion': 1})
         install = install_request(disk, OLD_LINUX_OPS)
         self.assertEqual(self.parse(install).manual_v2, request.manual_v2)
-        for change in ({'confirmDestructive': False}, {'confirmedPlan': {}}, {'systemsFingerprint': 'a' * 64}, {'eraseSystems': True}):
+        for change in ({'confirmDestructive': False}, {'confirmedPlan': {}}, {'systemsFingerprint': 'a' * 64}, {'eraseSystems': 'yes'}):
             with self.assertRaises(helper.HelperError):
                 self.parse({**install, **change})
+        self.assertTrue(self.parse({**install, 'eraseSystems': True}).erase_systems)
         self.assertEqual(self.parse({**install, 'uiLanguage': 'tr', 'includeFailureTail': True}).ui_language, 'tr')
 
     def test_request_size_caps(self):
@@ -472,15 +475,69 @@ class Admission(Fixture):
         self.assertIn('plan', self.validate(system, ops))
 
     # ---- refusals ----
-    def test_other_os_partition_is_never_deleted_or_formatted(self):
+    def test_other_os_partition_is_erased_only_with_the_confirmation(self):
+        # Task 3b (prototype "Eski Linux'lu disk"): an OS tree or boot files on a deleted or formatted
+        # partition is an erased system that needs eraseSystems, like a new table (was: other_os).
         for change in ({'system': 'linux'}, {'system': 'windows'}, {'bootFiles': 'linux'}, {'bootFiles': 'windows'}):
-            system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', **change}
-            self.refused('Manual plan refused: other_os 2', system, OLD_LINUX_OPS)
-            self.refused('Manual plan refused: other_os 2', system, [ESP_KEEP, {'kind': 'delete', 'number': 2}, HOME_KEEP, create(600, 40000, 'btrfs', '/')])
-        # Windows' MSR and recovery partitions by type, before any partition is opened.
+            kind = change.get('system') or change['bootFiles']
+            for ops in (OLD_LINUX_OPS, [ESP_KEEP, {'kind': 'delete', 'number': 2}, HOME_KEEP, create(600, 40000, 'btrfs', '/')]):
+                system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', **change}
+                self.refused('Manual plan refused: erase_systems', system, ops)
+                self.assertEqual(self.validate(system, ops, erase=True)['erasedSystems'], [{'number': 2, 'kind': kind}])
+        # Windows' MSR and recovery partitions by type, before any partition is opened: never, confirmed or not.
         system = self.windows()
-        self.refused('Manual plan refused: other_os 2', system, [{'kind': 'delete', 'number': 2}, *FIXTURE['operations']])
+        self.refused('Manual plan refused: other_os 2', system, [{'kind': 'delete', 'number': 2}, *FIXTURE['operations']], erase=True)
         self.assertEqual(system.calls, ['probe'])
+        # The fixture's Recovery entry is platform-required (attribute bit 0): the plan itself refuses it.
+        self.refused('Manual plan invalid: protected_slot', self.windows(), [{'kind': 'delete', 'number': 4}, *FIXTURE['operations']],
+                     erase=True)
+
+    def test_old_linux_root_is_replaced_and_home_kept_after_confirmation(self):
+        system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux', 'bootFiles': 'linux'}
+        self.refused('Manual plan refused: erase_systems', system, OLD_LINUX_OPS)
+        result = self.validate(system, OLD_LINUX_OPS, erase=True, scan=scan_with([esp_system(kind='linux', directory='ubuntu')]))
+        self.assertEqual(result, {'plan': gpt.manual_plan_v2(system.disk.v2(), manual_request(OLD_LINUX_OPS)),
+                                  'erasedSystems': [{'number': 2, 'kind': 'linux'}]})
+        home = next(r for r in result['plan']['partitions'] if r['number'] == 3)
+        self.assertEqual((home['operation'], home['mountPoint']), ('keep', '/home'))
+
+    def test_windows_data_partition_is_deleted_after_confirmation(self):
+        ops = [ESP_KEEP, {'kind': 'delete', 'number': 3}, *FIXTURE['operations'][2:]]
+        scan = scan_with([esp_system()])
+        system = self.windows()
+        self.refused('Manual plan refused: erase_systems', system, ops, scan=scan)
+        self.assertEqual(self.validate(system, ops, erase=True, scan=scan)['erasedSystems'], [{'number': 3, 'kind': 'windows'}])
+        # A hibernated (Fast Startup) Windows is never erased, confirmed or not.
+        system = self.windows(); system.rows[3] = {'state': 'hibernated', 'fileSystem': 'ntfs'}
+        self.refused('Manual plan refused: hibernated 3', system, ops, erase=True, scan=scan)
+
+    def test_confirmation_never_unlocks_the_hard_refusals(self):
+        esp_format = [dict(ROOT_FORMAT, number=1, fileSystem='vfat', mountPoint='/boot/efi', flags=['esp']), dict(ROOT_FORMAT), HOME_KEEP]
+        linux_root = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
+        # Windows' ESP: by the scan, by its loaders, by boot files on an ESP-type partition; unreadable ESP.
+        for scan, row, code in ((scan_with([esp_system()]), {}, 'occupied_esp'),
+                                (scan_with(), {'state': 'ok', 'fileSystem': 'vfat', 'espLoaders': ['windows']}, 'occupied_esp'),
+                                (scan_with(), {'state': 'ok', 'fileSystem': 'vfat', 'bootFiles': 'windows'}, 'other_os'),
+                                (scan_with([], [{'disk': '/dev/vda', 'partitionNumber': 1}]), {}, 'unreadable_esp')):
+            system = V2System(linux_disk()); system.rows[2] = linux_root
+            if row:system.rows[1] = row
+            self.refused('Manual plan refused: %s 1' % code, system, esp_format, erase=True, scan=scan)
+        # Uninspectable, hibernated or in-use content of an erased partition.
+        for row, code in (({'state': 'unreadable', 'fileSystem': 'crypto_LUKS'}, 'unreadable'),
+                          ({'state': 'unreadable', 'fileSystem': 'BitLocker'}, 'unreadable'),
+                          ({'state': 'unreadable', 'fileSystem': None}, 'unreadable'),
+                          ({'state': 'ok', 'fileSystem': 'swap', 'swapHibernated': True}, 'hibernated'),
+                          ({'state': 'busy', 'fileSystem': None}, 'busy'), ({'state': 'live', 'fileSystem': None}, 'live'),
+                          ({'state': 'swap_active', 'fileSystem': None}, 'swap_active')):
+            system = V2System(linux_disk()); system.rows[2] = row
+            self.refused('Manual plan refused: %s 2' % code, system, OLD_LINUX_OPS, erase=True)
+        system = V2System(linux_disk()); system.rows[2] = linux_root; system.hibernation = True
+        self.refused('Manual plan refused: hibernated 2', system, OLD_LINUX_OPS, erase=True)
+
+    def test_a_confirmation_with_nothing_to_erase_is_refused(self):
+        # Canonical requests: eraseSystems is true exactly when something is erased (existing or new table).
+        self.refused('Manual plan refused: nothing_to_erase', V2System(linux_disk()), OLD_LINUX_OPS, erase=True)
+        self.refused('Manual plan refused: nothing_to_erase', V2System(RawDisk()), NewTable.OPS, True, True)
 
     def test_occupied_or_unreadable_esp_is_never_formatted_or_deleted(self):
         ops = [dict(ROOT_FORMAT, number=1, fileSystem='vfat', mountPoint='/boot/efi', flags=['esp']), dict(ROOT_FORMAT), HOME_KEEP]
@@ -656,7 +713,10 @@ class Install(Fixture):
         system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
         with self.assertRaises(helper.HelperError) as caught:
             self.run_handle(install_request(system.disk, OLD_LINUX_OPS), system)
-        self.assertEqual(caught.exception.message, 'Manual plan refused: other_os 2')
+        self.assertEqual(caught.exception.message, 'Manual plan refused: erase_systems')
+        with self.assertRaises(helper.HelperError) as caught:
+            self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erase=True), system)
+        self.assertEqual(caught.exception.message, 'Manual v2 installation is not yet supported.')
         system = V2System(fixture_disk()); scan = scan_with([esp_system()])
         with self.assertRaises(helper.HelperError) as caught:
             self.run_handle(install_request(system.disk, NewTable.OPS, True, False, scan), system, scan)
@@ -695,11 +755,41 @@ class Install(Fixture):
         with self.assertRaises(helper.HelperError) as caught:
             self.readmit(request, system, device)
         self.assertEqual(caught.exception.message, 'Manual plan refused: busy 3')
+        # An existing-table erase confirmed at install passes the gate; the erased root vanishing refuses there.
+        system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
+        request, device = self.approved(system, OLD_LINUX_OPS, erase=True)
+        self.readmit(request, system, device)
+        system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4'}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(request, system, device)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: nothing_to_erase')
         system = V2System(linux_disk()); request, device = self.approved(system, OLD_LINUX_OPS)
         system.disk.put(dict(system.disk.row(3), name='moved'))
         with self.assertRaises(helper.HelperError) as caught:
             self.readmit(request, system, device)
         self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+
+    def test_retained_systems_drop_what_a_new_table_erases(self):
+        elsewhere = esp_system(number=1, disk='/dev/sdz', guid='99999999-9999-4999-8999-999999999999')
+        scan = scan_with([esp_system(), elsewhere], [{'disk': '/dev/vda', 'partitionNumber': 5}])
+        system = self.windows_system()
+        request, _ = self.approved(system, NewTable.OPS, True, True, scan)
+        bound = helper.bind_retained(request, scan, 'manual')
+        self.assertEqual((bound.retained_systems, bound.boot_menu), ([elsewhere], 'visible'))
+        only_target = scan_with([esp_system()], [{'disk': '/dev/vda', 'partitionNumber': 5}])
+        request, _ = self.approved(self.windows_system(), NewTable.OPS, True, True, only_target)
+        bound = helper.bind_retained(request, only_target, 'manual')
+        self.assertEqual((bound.retained_systems, bound.boot_menu), ([], 'hidden'))
+        # An existing table keeps every scanned system (its ESP stays; see progress.md, Task 3b).
+        system = V2System(linux_disk()); system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
+        ubuntu = scan_with([esp_system(kind='linux', directory='ubuntu')])
+        request, _ = self.approved(system, OLD_LINUX_OPS, erase=True, scan=ubuntu)
+        bound = helper.bind_retained(request, ubuntu, 'manual')
+        self.assertEqual((bound.retained_systems, bound.boot_menu), (ubuntu['systems'], 'visible'))
+
+    def windows_system(self):
+        system = V2System(fixture_disk()); system.rows[3] = {'state': 'ok', 'fileSystem': 'ntfs', 'system': 'windows'}
+        return system
 
     def test_ready_gate_dispatches_v2_to_the_readmission(self):
         request = dataclasses.replace(self.parse(install_request(linux_disk(), OLD_LINUX_OPS)), confirmed_plan={'v2': True},

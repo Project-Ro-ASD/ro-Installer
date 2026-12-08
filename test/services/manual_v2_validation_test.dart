@@ -201,6 +201,77 @@ void main() {
     },
   );
 
+  test(
+    'an existing table erases the OS partitions it deletes or formats, once confirmed',
+    () async {
+      // Task 3b: the old-Linux root / Windows C: rows the confirmation dialog lists.
+      ManualPlanV2 existing(List<Object?> ops) => ManualPlanV2.build(
+        snapshot: h.v2Snapshot(),
+        request: {
+          'schemaVersion': 2,
+          'mode': 'manual',
+          'newTable': false,
+          'operations': ops,
+        },
+      );
+      final ops = fixtureOps();
+      final deleted = existing([
+        ops[0],
+        {'kind': 'delete', 'number': 3},
+        ...ops.skip(2),
+      ]);
+      final formatted = existing([
+        ops[0],
+        {...create(0, 1, 'btrfs', '/'), 'kind': 'format', 'number': 3}
+          ..remove('startMiB')
+          ..remove('sizeMiB'),
+      ]);
+      for (final p in [deleted, formatted]) {
+        final erased = [
+          {'number': 3, 'kind': 'windows'},
+        ];
+        final process = f.FakeHelperProcess(f.messages([answer(p, erased)]));
+        final result = await validate(
+          p,
+          answer(p, erased),
+          erase: true,
+          process: process,
+        );
+        expect([for (final e in result.erasedSystems) e.number], [3]);
+        expect(result.erasedSystems.single.kind, 'windows');
+        expect(jsonDecode(process.sent)['eraseSystems'], isTrue);
+        for (final (bad, erase) in [
+          (erased, false),
+          (<Object?>[], true),
+          (
+            [
+              {'number': 1, 'kind': 'windows'},
+            ],
+            true,
+          ),
+          (
+            [
+              {'number': 2, 'kind': 'windows'},
+            ],
+            true,
+          ),
+        ]) {
+          await expectLater(
+            validate(p, answer(p, bad), erase: erase),
+            throwsA(f.helperError('PROTOCOL_ERROR')),
+            reason: jsonEncode(bad),
+          );
+        }
+      }
+      // A confirmation with nothing erased is never answered (nothing_to_erase).
+      final wipe = plan(newTable: true);
+      await expectLater(
+        validate(wipe, answer(wipe), erase: true),
+        throwsA(f.helperError('PROTOCOL_ERROR')),
+      );
+    },
+  );
+
   test('a plan other than the proposed one is a protocol error', () async {
     final p = plan();
     final wrong = Map<String, dynamic>.of(p.intentJson)
@@ -225,14 +296,6 @@ void main() {
     final noStart = HelperClient(
       protocolVersion: 2,
       start: (_, _) async => throw StateError('must not start'),
-    );
-    await expectLater(
-      noStart.validateManualPlanV2(
-        plan(),
-        systemsFingerprint: fingerprint,
-        eraseSystems: true,
-      ),
-      throwsA(f.helperError('INVALID_REQUEST')),
     );
     await expectLater(
       noStart.validateManualPlanV2(plan(), systemsFingerprint: 'x'),

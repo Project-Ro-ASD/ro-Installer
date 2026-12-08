@@ -50,8 +50,8 @@ V2_SIGNATURE = r'[A-Za-z0-9_+.-]{1,20}'
 # Refusal codes of the helper's v2 manual admission ("Manual plan refused: <code>[ <number>]"); the Dart
 # model (lib/models/manual_v2_validation.dart) has the same list, a test compares them.
 V2_ADMISSION_REFUSALS = ('below_keep_floor', 'busy', 'cannot_shrink', 'dirty', 'erase_systems', 'esp_space', 'esp_unusable',
-                         'fs_mismatch', 'grow_not_free', 'hibernated', 'live', 'occupied_esp', 'other_os', 'resize_tool',
-                         'shares_boot_dir', 'swap_active', 'unreadable', 'unreadable_esp')
+                         'fs_mismatch', 'grow_not_free', 'hibernated', 'live', 'nothing_to_erase', 'occupied_esp', 'other_os',
+                         'resize_tool', 'shares_boot_dir', 'swap_active', 'unreadable', 'unreadable_esp')
 V2_RAW_SPAN = 1048576         # 'other' disks: the first and last MiB are fingerprinted
 V2_MAX_OWNED_SLOTS = 128      # owned slots of one proof spec (64 removed + 64 created numbers at most)
 V2_MAX_OWNED_JSON = 32768     # one proof spec (worst case ~23.8 KB), passed to the worker in argv

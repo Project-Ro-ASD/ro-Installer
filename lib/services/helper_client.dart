@@ -286,9 +286,10 @@ class HelperClient {
   }
 
   /// The helper's whole v2 admission (fresh probe, rebuilt plan, every rule)
-  /// of [plan] under the lease. [eraseSystems] is the full-disk confirmation:
-  /// only for a new table, after the user saw what it erases; without it a
-  /// new table that erases a detected system is refused (`erase_systems`).
+  /// of [plan] under the lease. [eraseSystems] is the full-disk confirmation,
+  /// after the user saw what the plan erases (a new table, or OS partitions an
+  /// existing table deletes or formats); without it such a plan is refused
+  /// (`erase_systems`), with it a plan that erases nothing (`nothing_to_erase`).
   /// Refusals come back as [HelperException]s whose [ManualV2Refusal.parse]
   /// tells which rule and partition.
   Future<ManualV2Validation> validateManualPlanV2(
@@ -308,7 +309,6 @@ class HelperClient {
     };
     if (protocolVersion != 2 ||
         !DetectedSystems.validFingerprint(systemsFingerprint) ||
-        (eraseSystems && !plan.newTable) ||
         utf8.encode(jsonEncode(request)).length >
             ManualPlanV2Rules.maxRequestJson) {
       throw const HelperException('INVALID_REQUEST');

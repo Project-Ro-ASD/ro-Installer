@@ -17,6 +17,7 @@ const manualV2Refusals = [
   'grow_not_free',
   'hibernated',
   'live',
+  'nothing_to_erase',
   'occupied_esp',
   'other_os',
   'resize_tool',
@@ -59,9 +60,11 @@ final class ManualV2Refusal {
   }
 }
 
-/// Something a new table erases that needs the explicit erase confirmation:
+/// Something the plan erases that needs the explicit erase confirmation:
 /// partition [number] (0: the whole disk without a usable GPT) and what is on
-/// it as far as the helper could tell.
+/// it as far as the helper could tell. A new table erases every partition; an
+/// existing table only the ones it deletes or formats (an old Linux root, a
+/// Windows C:). The UI names them by [number] in the confirmation dialog.
 final class ManualV2ErasedSystem {
   const ManualV2ErasedSystem(this.number, this.kind);
   static const kinds = ['linux', 'unknown', 'windows'];
@@ -70,7 +73,7 @@ final class ManualV2ErasedSystem {
   Map<String, dynamic> get json => {'number': number, 'kind': kind};
 }
 
-/// A v2 manual plan the helper admitted, and what its new table erases.
+/// A v2 manual plan the helper admitted, and the systems it erases.
 final class ManualV2Validation {
   ManualV2Validation._(this.plan, List<ManualV2ErasedSystem> erased)
     : erasedSystems = List.unmodifiable(erased);
@@ -78,9 +81,10 @@ final class ManualV2Validation {
   final List<ManualV2ErasedSystem> erasedSystems;
 
   /// The helper's answer for [plan]: its plan must be exactly
-  /// [ManualPlanV2.intentJson]; erased systems only under a new table the
-  /// request confirmed ([eraseSystems]), sorted and unique, each a removed
-  /// slot of the GPT (or, without one, a kernel partition or 0).
+  /// [ManualPlanV2.intentJson]; erased systems sorted and unique, each a
+  /// removed (deleted) or formatted slot of the GPT (or, without one, a kernel
+  /// partition or 0); non-empty exactly when the request confirmed
+  /// [eraseSystems] (the helper refuses either mismatch).
   factory ManualV2Validation.fromHelper(
     Object? answerPlan,
     Object? answerErased,
@@ -98,7 +102,11 @@ final class ManualV2Validation {
             if (!snapshot.blank) 0,
             for (final row in snapshot.kernelPartitions) row[0],
           }
-        : {for (final p in plan.removed) p.number};
+        : {
+            for (final p in plan.removed) p.number,
+            for (final p in plan.partitions)
+              if (p.operation == ManualV2Kind.format) p.number,
+          };
     final rows = <ManualV2ErasedSystem>[];
     for (final item in answerErased) {
       if (item is! Map<String, dynamic> ||
@@ -119,7 +127,7 @@ final class ManualV2Validation {
       }
       rows.add(row);
     }
-    if (rows.isNotEmpty && (!plan.newTable || !eraseSystems)) {
+    if (rows.isNotEmpty != eraseSystems) {
       throw const FormatException('Unconfirmed erase');
     }
     return ManualV2Validation._(plan, rows);

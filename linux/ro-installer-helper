@@ -533,8 +533,8 @@ def parse_request(raw, version=1):
             fail('INVALID_REQUEST', 'Manual plan invalid: ' + code if isinstance(code, str) and re.fullmatch('[a-z_]{1,32}', code)
                  else 'Invalid manual request.')
         except (TypeError, KeyError, RecursionError):fail('INVALID_REQUEST', 'Invalid manual request.')
-        # Erasing detected systems is the full-disk confirmation: only a new table erases a whole disk.
-        if data['eraseSystems'] and not manual['newTable']:fail('INVALID_REQUEST', 'Erasing detected systems requires a new table.')
+        # eraseSystems is the full-disk confirmation of what the plan erases (a new table, or an OS partition an
+        # existing-table plan deletes or formats); admission refuses it when nothing would be erased.
     elif operation == 'validate-manual-plan':
         fingerprint = data['tableFingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
@@ -690,7 +690,11 @@ def systems_scan(system):
 
 
 def retained_systems(scan, mode, target_disk, plan=None):
-    if mode == 'full':return [dict(row) for row in scan['systems'] if row['disk'] != target_disk]
+    # A v2 manual new table (plan = its resolved plan) erases the target like full-disk does. An existing-table
+    # v2 plan never erases an ESP a scanned system loads from, so every scanned row stays (its loader may then
+    # point at a root the plan erased: Task 4/6 leftovers).
+    if mode == 'full' or mode == 'manual' and plan is not None and plan['newTable']:
+        return [dict(row) for row in scan['systems'] if row['disk'] != target_disk]
     # A shrink only adds Ro-ASD's own folder to the ESP: every scanned system stays (Windows included).
     if mode in ('free_space', 'manual', 'shrink'):return [dict(row) for row in scan['systems']]
     if mode == 'replace':
@@ -713,9 +717,11 @@ def admitted_systems(request, system):
 
 
 def bind_retained(request, scan, mode):
-    retained = retained_systems(scan, mode, request.disk, request.confirmed_plan['intent'] if mode == 'replace' else None)
-    # A full-disk install wipes the target, so its unreadable ESPs cannot hold a kept system.
-    unknown = [row for row in scan['unreadable'] if mode != 'full' or row['disk'] != request.disk]
+    v2 = mode == 'manual' and request.manual_v2 is not None
+    retained = retained_systems(scan, mode, request.disk, request.confirmed_plan['intent'] if mode == 'replace' or v2 else None)
+    # A full-disk install (or a v2 manual new table) wipes the target, so its unreadable ESPs cannot hold a kept system.
+    wiped = mode == 'full' or v2 and request.confirmed_plan['intent']['newTable']
+    unknown = [row for row in scan['unreadable'] if not wiped or row['disk'] != request.disk]
     return dataclasses.replace(request, retained_systems=retained,
                                boot_menu='hidden' if not retained and not unknown else 'visible')
 
@@ -1290,13 +1296,17 @@ def resize_facts(system, snapshot, part, fs):
 def manual_v2_admission(request, system, device, scan):
     """Admission of a v2 manual request under the lease: a fresh v2 probe, the plan rebuilt from it, then
     every rule below. Returns (snapshot, plan, erasedSystems); erasedSystems ([{number, kind}], number 0 =
-    the whole disk) is what a new table erases, which needs eraseSystems (the full-disk confirmation).
+    the whole disk) is what the plan erases (a new table; on an existing table a deleted or formatted
+    partition holding an operating system or its boot files), which needs eraseSystems (the full-disk
+    confirmation); eraseSystems with nothing erased is refused (nothing_to_erase).
 
     Erased (deleted, formatted, or under a new table): never an ESP a detected system loads from or the
     scan could not read, a Windows MSR/Recovery partition, a platform-required entry, a partition holding
     an operating system, another system's boot files or EFI loaders, content that cannot be inspected
     (encrypted, LVM/RAID member, unknown, unmountable), a hibernated volume or swap area. A new table
-    turns these into erasedSystems instead of refusals; a non-blank 'other' disk always lists itself.
+    turns these into erasedSystems instead of refusals; a non-blank 'other' disk always lists itself. On
+    an existing table only an OS tree or boot files on a non-ESP partition becomes an erasedSystems item
+    (the prototype's old-Linux root, Windows C:); everything else listed here stays a refusal.
     Every touched partition: not mounted / held open, not live, not active swap. Kept or resized: the
     probed file system equals the claim. Linux file systems (any role): no hibernation image anywhere.
     A kept ESP: v1 reuse checks, the Ro-ASD budget, and no EFI/fedora already there. Resized: Faz 3
@@ -1311,8 +1321,8 @@ def manual_v2_admission(request, system, device, scan):
     ops = {o['number']: o for o in request.manual_v2['operations'] if o['kind'] != 'create'}
     slots = worker.admission_slots_v2(snapshot, plan)
     erased = []
-    def erase(number, kind, code):
-        if plan['newTable']:erased.append({'number':number,'kind':kind})
+    def erase(number, kind, code, confirmable=False):
+        if plan['newTable'] or confirmable:erased.append({'number':number,'kind':kind})
         else:refuse_manual(code, number)
     if other and snapshot['reason'] != 'blank':erase(0, 'unknown', 'other_os')
     # 1. Detected systems (ESP scan) and partition types: refused before any partition is opened.
@@ -1341,7 +1351,8 @@ def manual_v2_admission(request, system, device, scan):
         if state == 'hibernated':erase(n, 'windows' if row['fileSystem'] == 'ntfs' else 'unknown', 'hibernated')
         if state == 'unreadable':erase(n, 'unknown', 'unreadable')
         if row['fileSystem'] == 'swap' and row['swapHibernated']:erase(n, 'linux', 'hibernated')
-        for kind in sorted({row['system'], row['bootFiles']} - {None}):erase(n, kind, 'other_os')
+        # An OS or its boot files on a data partition: erasable with the confirmation; on an ESP never (another system's boot).
+        for kind in sorted({row['system'], row['bootFiles']} - {None}):erase(n, kind, 'other_os', part.get('typeGuid') != gpt.ESP_TYPE)
         for kind in row['espLoaders']:erase(n, kind, 'occupied_esp')
     # Faz 3, fail closed: a hibernated Linux may hold any Linux file system mounted (or its swap files are unknown).
     if linux and (evidence['hibernation'] is None or unknown_swap):refuse_manual('unreadable', linux[0])
@@ -1384,6 +1395,7 @@ def manual_v2_admission(request, system, device, scan):
     erased = sorted({(row['number'], row['kind']) for row in erased})
     erased = [{'number': number, 'kind': kind} for number, kind in erased]
     if erased and not request.erase_systems:refuse_manual('erase_systems')
+    if request.erase_systems and not erased:refuse_manual('nothing_to_erase')
     return snapshot, plan, erased
 
 
