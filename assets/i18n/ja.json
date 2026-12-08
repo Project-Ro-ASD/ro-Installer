@@ -363,7 +363,7 @@
   "install_reboot_start_failed": "再起動を開始できませんでした。手動で再起動してください。",
   "install_reboot_failed": "再起動に失敗しました。手動で再起動してください。",
   "install_ready_reboot_status": "Ro-ASD の準備ができました。今すぐ再起動できます。",
-  "install_failed_log_hint": "インストールエラー (詳細についてはログを確認してください)。",
+  "install_failed_log_hint": "インストールエラー。詳しくはログを見てね。",
   "auto_profile_validation_failed": "プロファイルの検証に失敗しました。",
   "auto_profile_loaded": "ロードされた自動インストール プロファイル: {path}",
   "auto_profile_summary": "ディスク={disk} メソッド={method} ファイルシステム={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "インストールが完了しませんでした",
   "install_failed_at": "ここで止まりました：{stage}",
   "install_failed_hint": "詳細はログにあるよ。見てみてね。",
-  "install_untouched": "ディスクには何も変更されていません。",
+  "install_untouched": "今回の試行は、ディスクに何も書き込まずに止まりました。",
   "install_copy_all": "すべてコピー",
-  "install_failed_tool": "プログラム：{tool}",
+  "install_failed_tool": "最後にエラーを出したプログラム：{tool}",
   "install_restart": "再起動",
   "install_ring_failed": "停止"
 }

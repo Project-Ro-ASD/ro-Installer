@@ -362,8 +362,8 @@
   "install_rebooting_status": "Reiniciando el sistema...",
   "install_reboot_start_failed": "No se pudo iniciar el reinicio. Reinicie manualmente.",
   "install_reboot_failed": "El reinicio falló. Reinicie manualmente.",
-  "install_ready_reboot_status": "Ro-ASD está listo. Puede reiniciar ahora.",
-  "install_failed_log_hint": "ERROR DE INSTALACIÓN (revise los registros para más detalles).",
+  "install_ready_reboot_status": "Ro-ASD está listo. Puedes reiniciar ahora.",
+  "install_failed_log_hint": "Error de instalación. Revisa los registros para ver los detalles.",
   "auto_profile_validation_failed": "La validación del perfil falló.",
   "auto_profile_loaded": "Perfil de instalación automática cargado: {path}",
   "auto_profile_summary": "Disco={disk} Método={method} SistemaDeArchivos={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "La instalación no se completó",
   "install_failed_at": "Se detuvo en: {stage}",
   "install_failed_hint": "Los detalles están en los registros. Échales un vistazo.",
-  "install_untouched": "No se cambió nada en tu disco.",
+  "install_untouched": "Este intento se detuvo sin escribir nada en tu disco.",
   "install_copy_all": "Copiar todo",
-  "install_failed_tool": "Programa: {tool}",
+  "install_failed_tool": "Último programa con error: {tool}",
   "install_restart": "Reiniciar",
   "install_ring_failed": "Detenida"
 }

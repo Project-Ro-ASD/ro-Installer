@@ -362,8 +362,8 @@
   "install_rebooting_status": "Перезапуск системы...",
   "install_reboot_start_failed": "Перезапуск не удалось запустить. Пожалуйста, перезагрузите компьютер вручную.",
   "install_reboot_failed": "Перезапуск не удался. Пожалуйста, перезагрузите компьютер вручную.",
-  "install_ready_reboot_status": "Ro-ASD готов. Вы можете перезапустить сейчас.",
-  "install_failed_log_hint": "ОШИБКА УСТАНОВКИ (подробности см. в журналах).",
+  "install_ready_reboot_status": "Ro-ASD готов. Можешь перезапустить компьютер.",
+  "install_failed_log_hint": "Ошибка установки. Подробности смотри в журналах.",
   "auto_profile_validation_failed": "Проверка профиля не удалась.",
   "auto_profile_loaded": "Загружен профиль автоматической установки: {path}",
   "auto_profile_summary": "Диск={disk} Метод={method} Файловая система={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "Установка не завершена",
   "install_failed_at": "Остановилась на этапе: {stage}",
   "install_failed_hint": "Подробности в журналах. Загляни в них.",
-  "install_untouched": "На твоём диске ничего не изменилось.",
+  "install_untouched": "Эта попытка остановилась, ничего не записав на твой диск.",
   "install_copy_all": "Скопировать всё",
-  "install_failed_tool": "Программа: {tool}",
+  "install_failed_tool": "Последняя программа с ошибкой: {tool}",
   "install_restart": "Перезагрузить",
   "install_ring_failed": "Остановлена"
 }

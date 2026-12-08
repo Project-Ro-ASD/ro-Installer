@@ -362,8 +362,8 @@
   "install_rebooting_status": "Redémarrage du système...",
   "install_reboot_start_failed": "Le redémarrage n'a pas pu démarrer. Veuillez redémarrer manuellement.",
   "install_reboot_failed": "Le redémarrage a échoué. Veuillez redémarrer manuellement.",
-  "install_ready_reboot_status": "Ro-ASD est prêt. Vous pouvez redémarrer maintenant.",
-  "install_failed_log_hint": "ERREUR D'INSTALLATION (vérifiez les journaux pour plus de détails).",
+  "install_ready_reboot_status": "Ro-ASD est prêt. Tu peux redémarrer maintenant.",
+  "install_failed_log_hint": "Erreur d'installation. Consulte les journaux pour plus de détails.",
   "auto_profile_validation_failed": "La validation du profil a échoué.",
   "auto_profile_loaded": "Profil d'installation automatique chargé : {path}",
   "auto_profile_summary": "Disque={disk} Méthode={method} FileSystem={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "L'installation n'est pas terminée",
   "install_failed_at": "Elle s'est arrêtée à : {stage}",
   "install_failed_hint": "Les détails sont dans les journaux. Jette-y un œil.",
-  "install_untouched": "Rien n'a changé sur ton disque.",
+  "install_untouched": "Cette tentative s'est arrêtée sans rien écrire sur ton disque.",
   "install_copy_all": "Tout copier",
-  "install_failed_tool": "Programme : {tool}",
+  "install_failed_tool": "Dernier programme en erreur : {tool}",
   "install_restart": "Redémarrer",
   "install_ring_failed": "Arrêtée"
 }

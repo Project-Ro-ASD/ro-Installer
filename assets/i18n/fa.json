@@ -362,8 +362,8 @@
   "install_rebooting_status": "راه اندازی مجدد سیستم...",
   "install_reboot_start_failed": "راه اندازی مجدد نمی تواند شروع شود. لطفا به صورت دستی راه اندازی مجدد کنید.",
   "install_reboot_failed": "راه اندازی مجدد ناموفق بود. لطفا به صورت دستی راه اندازی مجدد کنید.",
-  "install_ready_reboot_status": "Ro-ASD آماده است. اکنون می توانید راه اندازی مجدد کنید.",
-  "install_failed_log_hint": "خطای نصب (برای جزئیات، سیاهههای مربوط را بررسی کنید).",
+  "install_ready_reboot_status": "Ro-ASD آماده است. حالا می‌توانی دوباره راه‌اندازی کنی.",
+  "install_failed_log_hint": "خطای نصب. برای جزئیات، گزارش‌ها را ببین.",
   "auto_profile_validation_failed": "اعتبار سنجی نمایه ناموفق بود.",
   "auto_profile_loaded": "نمایه نصب خودکار بارگذاری شد: {path}",
   "auto_profile_summary": "دیسک=روش {disk}={method} FileSystem={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "نصب کامل نشد",
   "install_failed_at": "اینجا متوقف شد: {stage}",
   "install_failed_hint": "جزئیات در گزارش‌ها هست. نگاهی بینداز.",
-  "install_untouched": "هیچ چیز روی دیسکت تغییر نکرد.",
+  "install_untouched": "این تلاش بدون نوشتن چیزی روی دیسکت متوقف شد.",
   "install_copy_all": "کپی همه",
-  "install_failed_tool": "برنامه: {tool}",
+  "install_failed_tool": "آخرین برنامه‌ای که خطا داد: {tool}",
   "install_restart": "راه‌اندازی مجدد",
   "install_ring_failed": "متوقف شد"
 }

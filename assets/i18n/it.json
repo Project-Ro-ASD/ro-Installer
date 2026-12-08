@@ -363,7 +363,7 @@
   "install_reboot_start_failed": "Impossibile avviare il riavvio. Riavviare manualmente.",
   "install_reboot_failed": "Riavvio non riuscito. Riavviare manualmente.",
   "install_ready_reboot_status": "Ro-ASD è pronto. Puoi riavviare ora.",
-  "install_failed_log_hint": "ERRORE DI INSTALLAZIONE (controlla i registri per i dettagli).",
+  "install_failed_log_hint": "Errore di installazione. Controlla i registri per i dettagli.",
   "auto_profile_validation_failed": "Convalida del profilo non riuscita.",
   "auto_profile_loaded": "Profilo di installazione automatica caricato: {path}",
   "auto_profile_summary": "Disco={disk} Metodo={method} FileSystem={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "Installazione non completata",
   "install_failed_at": "Si è fermata a: {stage}",
   "install_failed_hint": "I dettagli sono nei log. Dai un'occhiata.",
-  "install_untouched": "Sul tuo disco non è cambiato nulla.",
+  "install_untouched": "Questo tentativo si è fermato senza scrivere nulla sul tuo disco.",
   "install_copy_all": "Copia tutto",
-  "install_failed_tool": "Programma: {tool}",
+  "install_failed_tool": "Ultimo programma con errore: {tool}",
   "install_restart": "Riavvia",
   "install_ring_failed": "Interrotta"
 }

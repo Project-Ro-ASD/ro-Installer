@@ -362,8 +362,8 @@
   "install_rebooting_status": "Neustart des Systems...",
   "install_reboot_start_failed": "Neustart konnte nicht gestartet werden. Bitte starten Sie manuell neu.",
   "install_reboot_failed": "Neustart fehlgeschlagen. Bitte starten Sie manuell neu.",
-  "install_ready_reboot_status": "Ro-ASD ist fertig. Sie können jetzt neu starten.",
-  "install_failed_log_hint": "INSTALLATIONSFEHLER (Details finden Sie in den Protokollen).",
+  "install_ready_reboot_status": "Ro-ASD ist fertig. Du kannst jetzt neu starten.",
+  "install_failed_log_hint": "Installationsfehler. Details findest du in den Protokollen.",
   "auto_profile_validation_failed": "Die Profilvalidierung ist fehlgeschlagen.",
   "auto_profile_loaded": "Automatisches Installationsprofil geladen: {path}",
   "auto_profile_summary": "Disk={disk} Methode={method} FileSystem={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "Installation nicht abgeschlossen",
   "install_failed_at": "Hier ist sie stehen geblieben: {stage}",
   "install_failed_hint": "Die Einzelheiten stehen in den Protokollen. Sieh sie dir an.",
-  "install_untouched": "Auf deinem Datenträger wurde nichts verändert.",
+  "install_untouched": "Dieser Versuch hat angehalten, ohne etwas auf deinen Datenträger zu schreiben.",
   "install_copy_all": "Alles kopieren",
-  "install_failed_tool": "Programm: {tool}",
+  "install_failed_tool": "Letztes Programm mit Fehler: {tool}",
   "install_restart": "Neu starten",
   "install_ring_failed": "Angehalten"
 }

@@ -363,7 +363,7 @@
   "install_reboot_start_failed": "Restart could not be started. Please reboot manually.",
   "install_reboot_failed": "Restart failed. Please reboot manually.",
   "install_ready_reboot_status": "Ro-ASD is ready. You can restart now.",
-  "install_failed_log_hint": "INSTALLATION ERROR (check the logs for details).",
+  "install_failed_log_hint": "Installation error. Check the logs for details.",
   "auto_profile_validation_failed": "Profile validation failed.",
   "auto_profile_loaded": "Automatic installation profile loaded: {path}",
   "auto_profile_summary": "Disk={disk} Method={method} FileSystem={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "Installation did not finish",
   "install_failed_at": "It stopped at: {stage}",
   "install_failed_hint": "The details are in the logs. Take a look.",
-  "install_untouched": "Nothing on your disk was changed.",
+  "install_untouched": "This attempt stopped without writing anything to your disk.",
   "install_copy_all": "Copy all",
-  "install_failed_tool": "Program: {tool}",
+  "install_failed_tool": "Last program that reported an error: {tool}",
   "install_restart": "Restart",
   "install_ring_failed": "Stopped"
 }

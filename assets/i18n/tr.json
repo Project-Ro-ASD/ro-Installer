@@ -362,8 +362,8 @@
   "install_rebooting_status": "Sistem yeniden başlatılıyor...",
   "install_reboot_start_failed": "Yeniden başlatma başlatılamadı. Elle reboot atın.",
   "install_reboot_failed": "Yeniden başlatma başarısız oldu. Elle reboot atın.",
-  "install_ready_reboot_status": "Ro-ASD hazır. Yeniden başlatabilirsiniz.",
-  "install_failed_log_hint": "KURULUM HATASI (Detaylar için loglara göz atın).",
+  "install_ready_reboot_status": "Ro-ASD hazır. Yeniden başlatabilirsin.",
+  "install_failed_log_hint": "Kurulum hatası. Ayrıntılar için loglara göz at.",
   "auto_profile_validation_failed": "Profil doğrulaması başarısız.",
   "auto_profile_loaded": "Otomatik kurulum profili yüklendi: {path}",
   "auto_profile_summary": "Disk={disk} Yöntem={method} DosyaSistemi={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "Kurulum tamamlanamadı",
   "install_failed_at": "Burada durdu: {stage}",
   "install_failed_hint": "Ayrıntılar kayıtlarda. Logları incele.",
-  "install_untouched": "Diskinde hiçbir şey değişmedi.",
+  "install_untouched": "Bu deneme diskine hiçbir şey yazmadan durdu.",
   "install_copy_all": "Tümünü kopyala",
-  "install_failed_tool": "Program: {tool}",
+  "install_failed_tool": "Son hata veren program: {tool}",
   "install_restart": "Yeniden başlat",
   "install_ring_failed": "Durdu"
 }

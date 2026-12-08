@@ -22,7 +22,14 @@ import '../tokens.dart';
 /// The run of each [InstallerState]: it outlives the screen, so a rebuilt or
 /// remounted [InstallStep] shows the installation that is already running (or
 /// finished) instead of starting a second one.
+///
+/// A run lives as long as its state: it is disposed when the state is (see
+/// [InstallerState.addDisposeCallback]) or when a finished run is replaced.
 final Expando<InstallRunController> _runs = Expando('install runs');
+
+/// The run [_runs] holds for [state], for tests.
+@visibleForTesting
+InstallRunController? debugInstallRunOf(InstallerState state) => _runs[state];
 
 /// How many of the failing tool's last lines the screen shows; "copy all"
 /// takes every one the helper sent.
@@ -61,11 +68,14 @@ class _InstallStepState extends State<InstallStep> {
             known.terminal == InstallationTerminalState.running)) {
       _run = known;
     } else {
-      _run = _runs[_state] = InstallRunController(
+      // A finished run that is no longer the state's is done with.
+      known?.dispose();
+      final run = _run = _runs[_state] = InstallRunController(
         state: _state,
         helperClient: widget.helperClient,
         exportSession: widget.exportSession,
       );
+      _state.addDisposeCallback(run.dispose);
       if (!_state.installationActive) _run.start();
     }
     _exitGuard = AppLifecycleListener(
@@ -190,7 +200,8 @@ class _InstallStepState extends State<InstallStep> {
   Future<void> _copyAll() async {
     final failure = _run.failure;
     if (failure == null) return;
-    final stage = failure.stage ?? _run.stage;
+    // The same stage as the red row of the list: where the progress stopped.
+    final stage = _run.stage;
     final text = [
       if (failure.tool != null)
         _state.t('install_failed_tool', {'tool': failure.tool!}),
@@ -298,7 +309,8 @@ class _InstallStepState extends State<InstallStep> {
         : failure.lines.length <= _tailShown
         ? failure.lines
         : failure.lines.sublist(failure.lines.length - _tailShown);
-    final stage = failure?.stage ?? _run.stage;
+    // The same stage as the red row of the list: where the progress stopped.
+    final stage = _run.stage;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -393,7 +405,10 @@ class _InstallStepState extends State<InstallStep> {
   /// A short job line under the ring: the copy measurement while files are
   /// copied, else the stage.
   String _job() {
-    if (_finished) return _run.statusText;
+    if (_finished) {
+      // A failure is explained once, on the left (stage, program, lines).
+      return _success ? _run.statusText : '';
+    }
     final copy = _run.copy;
     if (copy != null) {
       return _state.t('install_copy_measurement', {

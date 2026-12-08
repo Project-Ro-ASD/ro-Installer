@@ -58,6 +58,8 @@ void main() {
     'install_failed_at',
     'install_failed_hint',
     'install_untouched',
+    'install_ready_reboot_status',
+    'install_failed_log_hint',
     'install_copy_all',
     'install_restart',
   ];

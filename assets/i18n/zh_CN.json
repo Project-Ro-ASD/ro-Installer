@@ -362,8 +362,8 @@
   "install_rebooting_status": "正在重新启动系统...",
   "install_reboot_start_failed": "无法启动重新启动。请手动重启。",
   "install_reboot_failed": "重启失败。请手动重启。",
-  "install_ready_reboot_status": "Ro-ASD 已准备就绪。您现在可以重新启动。",
-  "install_failed_log_hint": "安装错误（检查日志以了解详细信息）。",
+  "install_ready_reboot_status": "Ro-ASD 已准备就绪。你现在可以重新启动。",
+  "install_failed_log_hint": "安装出错。详情请看日志。",
   "auto_profile_validation_failed": "配置文件验证失败。",
   "auto_profile_loaded": "自动安装配置文件加载：{path}",
   "auto_profile_summary": "磁盘={disk} 方法={method} 文件系统={filesystem}",
@@ -677,9 +677,9 @@
   "install_failed_title": "安装未完成",
   "install_failed_at": "停在了这一步：{stage}",
   "install_failed_hint": "详细信息在日志里，去看看吧。",
-  "install_untouched": "你的磁盘上没有任何改动。",
+  "install_untouched": "这次尝试已停止，没有向你的磁盘写入任何内容。",
   "install_copy_all": "全部复制",
-  "install_failed_tool": "程序：{tool}",
+  "install_failed_tool": "最后报错的程序：{tool}",
   "install_restart": "重新启动",
   "install_ring_failed": "已停止"
 }

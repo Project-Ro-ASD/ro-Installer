@@ -278,9 +278,9 @@ void main() {
         expect(find.textContaining('\u2066${lines[12]}'), findsOneWidget);
         expect(find.textContaining('\u2066${lines[11]}'), findsNothing);
         expect(find.textContaining('\u2066${lines[0]}'), findsNothing);
-        expect(find.text('Program: sfdisk'), findsOneWidget);
+        expect(find.text('Son hata veren program: sfdisk'), findsOneWidget);
         expect(
-          find.text('Diskinde hiçbir şey değişmedi.'),
+          find.text('Bu deneme diskine hiçbir şey yazmadan durdu.'),
           untouched ? findsOneWidget : findsNothing,
         );
         expect(find.byType(SelectionArea), findsOneWidget);
@@ -333,6 +333,117 @@ void main() {
     },
   );
 
+  // Final review I2: "failed at" comes from the stage the progress stopped
+  // in (the stage list's source), whatever stage the tail names.
+  testWidgets('failed at uses the progress stage, not the tail stage', (
+    t,
+  ) async {
+    String? copied;
+    t.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => t.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final p = await _pump(t, (progress, copy, failure) async {
+      progress(.5, 'install_stage_file_copy');
+      failure(
+        const FailureDetail(
+          untouched: false,
+          tool: 'umount',
+          stage: 9,
+          lines: ['umount: target is busy'],
+        ),
+      );
+      throw const HelperException('INSTALL_FAILED');
+    });
+    final copying = p.state.t('install_u_copy');
+    final failedAt = p.state.t('install_failed_at', {'stage': copying});
+    expect(find.text(failedAt), findsOneWidget);
+    // Not the tail's stage (9, cleanup).
+    expect(
+      find.text(
+        p.state.t('install_failed_at', {'stage': p.state.t('install_u_final')}),
+      ),
+      findsNothing,
+    );
+    expect(find.text('Son hata veren program: umount'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('install-copy-all')));
+    await t.pumpAndSettle();
+    expect(copied, contains(failedAt));
+    expect(copied, contains('Son hata veren program: umount'));
+  });
+
+  // Final review M2: a run lives exactly as long as its state.
+  testWidgets('disposing the state disposes a pending run; it never starts', (
+    t,
+  ) async {
+    final gate = Completer<void>();
+    final p = await _pump(
+      t,
+      _hold('install_stage_file_copy', .5, gate),
+      wait: false,
+    );
+    await t.pump(const Duration(milliseconds: 300));
+    final run = debugInstallRunOf(p.state)!;
+    await t.pumpWidget(const SizedBox());
+    p.state.dispose();
+    expect(run.isDisposed, isTrue);
+    await t.pump(const Duration(seconds: 3));
+    expect(p.helper.calls, 0);
+    gate.complete();
+  });
+
+  testWidgets('a finished run that is replaced is disposed', (t) async {
+    final p = await _pump(t, (progress, copy, failure) async {
+      throw const HelperException('DEVICE_CHANGED');
+    });
+    final first = debugInstallRunOf(p.state)!;
+    await t.tap(find.byKey(const ValueKey('install-action')));
+    await t.pumpAndSettle();
+    expect(p.state.installationActive, isFalse);
+    expect(first.isDisposed, isFalse);
+    // The user confirms again and comes back to the install step.
+    p.state
+      ..selectedDisk = '/dev/vda'
+      ..confirmedDevice = f.identity;
+    expect(
+      p.state.confirmPlan(
+        ApprovedFullDiskPlan(f.identity),
+        p.state.diskSelectionRevision,
+      ),
+      isTrue,
+    );
+    p.state.confirmedSystemsFingerprint = 'ab' * 32;
+    await t.pumpWidget(
+      _app(
+        p.state,
+        p.helper,
+        p.within,
+        rtl: false,
+        chrome: 0,
+        key: UniqueKey(),
+      ),
+    );
+    await t.pump(const Duration(seconds: 3));
+    expect(first.isDisposed, isTrue);
+    final second = debugInstallRunOf(p.state)!;
+    expect(second, isNot(same(first)));
+    expect(p.helper.calls, 2);
+    await t.pumpWidget(const SizedBox());
+    p.state.dispose();
+    expect(second.isDisposed, isTrue);
+  });
+
   testWidgets('a failure without detail names the stage and gives the hint', (
     t,
   ) async {
@@ -343,9 +454,17 @@ void main() {
     expect(find.text('Kurulum tamamlanamadı'), findsOneWidget);
     expect(find.textContaining('Dosyalar kopyalanıyor'), findsWidgets);
     expect(find.byKey(const ValueKey('install-failed-hint')), findsOneWidget);
+    // The hint is said once: the line under the ring does not repeat it.
+    expect(
+      find.text('Kurulum hatası. Ayrıntılar için loglara göz at.'),
+      findsNothing,
+    );
     expect(find.byKey(const ValueKey('install-tail')), findsNothing);
     expect(find.byKey(const ValueKey('install-copy-all')), findsNothing);
-    expect(find.text('Diskinde hiçbir şey değişmedi.'), findsNothing);
+    expect(
+      find.text('Bu deneme diskine hiçbir şey yazmadan durdu.'),
+      findsNothing,
+    );
     expect(find.text('Logları İncele'), findsOneWidget);
   });
 
