@@ -4,6 +4,7 @@ import '../models/approved_full_disk_plan.dart';
 import 'dart:io';
 import '../models/approved_free_space_plan.dart';
 import '../models/approved_manual_plan.dart';
+import '../models/manual_v2_mount_layout.dart';
 import 'install_stages/leftover_cleanup.dart';
 import '../models/standard_storage_layout.dart';
 import 'command_runner.dart';
@@ -130,6 +131,10 @@ abstract class MountSession {
   /// layout no target partition can be mounted.
   void useFullDiskLayout();
   void bindCreatedManualLayout(CreatedManualLayout layout);
+
+  /// A manual v2 layout: its allowlist (generated from the approved plan)
+  /// bound to the nodes the table writer proved. Excludes every other layout.
+  void bindManualV2Layout(ManualV2BoundMounts layout);
   Future<bool> mountReadOnlyEspProbe(ApprovedManualPlan plan);
   Future<bool> inspectEspReuse(ApprovedManualPlan plan);
   Future<bool> finishEspProbe();
@@ -180,9 +185,11 @@ class VerifiedMountSession implements MountSession {
   String? _namespace, _disk;
   CreatedFreeSpaceLayout? _freeLayout;
   CreatedManualLayout? _manualLayout;
+  ManualV2BoundMounts? _v2;
   bool _fullDisk = false;
   _EspReuseApproval? _espProbe, _espInspected;
-  bool get _reusesEsp => _manualLayout?.reusesEsp == true;
+  bool get _reusesEsp =>
+      _manualLayout?.reusesEsp == true || _v2?.layout.reusesEsp == true;
   bool _espProtected = false, _preparingEsp = false;
   LeftoverCleanup? _leftoverCleanup;
   bool _espSpaceShort = false;
@@ -258,7 +265,15 @@ class VerifiedMountSession implements MountSession {
   String? get _espPart =>
       _manualLayout?.espPath ??
       _freeLayout?.espPath ??
-      _fullPart(1);
+      _fullPart(1) ??
+      _v2ReusedEsp;
+
+  /// A v2 layout's kept ESP node (only ever mounted the protected way).
+  String? get _v2ReusedEsp {
+    final v2 = _v2;
+    if (v2 == null || !v2.layout.reusesEsp) return null;
+    return v2.node(v2.layout.mounts.firstWhere((m) => m.protectedEsp));
+  }
 
   String? get _bootPart =>
       _manualLayout?.bootPath ?? _freeLayout?.bootPath ?? _fullPart(2);
@@ -274,8 +289,12 @@ class VerifiedMountSession implements MountSession {
   bool get _bootMounted => _owned.values.any(
     (m) => m.target == bootTarget && m.type == 'ext4' && m.root == '/',
   );
-  bool get _espParentMounted =>
-      _rootMounted && _bootMounted;
+  bool get _espParentMounted => _v2 != null
+      ? _v2!.layout.reusesEsp &&
+            _v2MountedBefore(
+              _v2!.layout.mounts.indexWhere((m) => m.protectedEsp),
+            )
+      : _rootMounted && _bootMounted;
 
   @override
   void useFullDiskLayout() {
@@ -287,6 +306,7 @@ class VerifiedMountSession implements MountSession {
         _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
+        _v2 != null ||
         _espProbe != null ||
         _espInspected != null) {
       throw StateError('Cannot select the full-disk layout');
@@ -304,6 +324,7 @@ class VerifiedMountSession implements MountSession {
         _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
+        _v2 != null ||
         _espProbe != null ||
         _espInspected != null) {
       throw StateError('Cannot bind an unverified storage layout');
@@ -321,6 +342,7 @@ class VerifiedMountSession implements MountSession {
         _fullDisk ||
         _freeLayout != null ||
         _manualLayout != null ||
+        _v2 != null ||
         _espProbe != null) {
       throw StateError('Cannot bind an unverified manual layout');
     }
@@ -330,6 +352,48 @@ class VerifiedMountSession implements MountSession {
       throw StateError('Reusable ESP preflight is missing or stale');
     }
     _manualLayout = layout;
+  }
+
+  @override
+  void bindManualV2Layout(ManualV2BoundMounts layout) {
+    if (!_verified ||
+        _attempted ||
+        _unsafe ||
+        _owned.isNotEmpty ||
+        _disk == null ||
+        _disk != layout.disk ||
+        _fullDisk ||
+        _freeLayout != null ||
+        _manualLayout != null ||
+        _v2 != null ||
+        _espProbe != null ||
+        _espInspected != null) {
+      throw StateError('Cannot bind an unverified manual v2 layout');
+    }
+    _v2 = layout;
+  }
+
+  /// Whether every v2 mount before [index] (in mount order) is mounted.
+  bool _v2MountedBefore(int index) => _v2!.layout.mounts
+      .take(index)
+      .every((m) => _owned.values.any((o) => o.target == m.target));
+
+  /// The allowlist entry [args] is exactly, if any (never a protected ESP).
+  ManualV2Mount? _v2Entry(List<String> args) {
+    final v2 = _v2;
+    if (v2 == null) return null;
+    for (final m in v2.layout.mounts) {
+      if (!m.protectedEsp && _sameArgs(args, v2.argv(m))) return m;
+    }
+    return null;
+  }
+
+  static bool _sameArgs(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   Future<bool> _checked(String command, List<String> args) async {
@@ -355,6 +419,7 @@ class VerifiedMountSession implements MountSession {
         _espProbe != null ||
         _manualLayout != null ||
         _freeLayout != null ||
+        _v2 != null ||
         _disk != plan.disk) {
       return false;
     }
@@ -682,7 +747,19 @@ class VerifiedMountSession implements MountSession {
                 const ['/dev', '/proc', '/sys'].contains(args[1])) ||
             (args.first == '--bind' && args[1] == '/run')) &&
         target == '/mnt${args[1]}';
-    final tmp = args.join(' ') == '-t tmpfs tmpfs /mnt/tmp';
+    // A v2 plan with its own /tmp partition: that is the target's /tmp, the
+    // installer's scratch tmpfs never stacks on it.
+    final tmp =
+        args.join(' ') == '-t tmpfs tmpfs /mnt/tmp' &&
+        _v2?.layout.ownsTmp != true;
+    final v2Top =
+        _v2 != null && _owned.isEmpty && _sameArgs(args, _v2!.topLevelArgv);
+    final v2Entry = _v2Entry(args);
+    if (v2Entry != null &&
+        !_v2MountedBefore(_v2!.layout.mounts.indexOf(v2Entry))) {
+      return false;
+    }
+    final v2 = v2Top || v2Entry != null;
     final rootOptions = [
       'subvolid=5',
       ...StandardStorageLayout.subvolumes.keys.map(
@@ -742,6 +819,7 @@ class VerifiedMountSession implements MountSession {
         );
     if (!bind &&
         !tmp &&
+        !v2 &&
         !root &&
         !efi &&
         !boot &&
@@ -766,7 +844,20 @@ class VerifiedMountSession implements MountSession {
       return false;
     }
     String? device;
-    if (root || boot || efi || probe || stage || espBind) {
+    if (v2) {
+      final node = v2Top ? args[4] : _v2!.node(v2Entry!);
+      final expected = v2Top
+          ? _v2!.majorMinor(
+              _v2!.layout.mounts.firstWhere((m) => m.mountPoint == '/'),
+            )
+          : _v2!.majorMinor(v2Entry!);
+      final read = await runner.run('lsblk', ['-dnro', 'MAJ:MIN', node]);
+      device = read.stdout.trim();
+      // The node still names the partition the writer proved.
+      if (!read.started || read.exitCode != 0 || device != expected) {
+        return false;
+      }
+    } else if (root || boot || efi || probe || stage || espBind) {
       final read = await runner.run('lsblk', [
         '-dnro',
         'MAJ:MIN',
@@ -818,6 +909,8 @@ class VerifiedMountSession implements MountSession {
               )
             : tmp
             ? m.type == 'tmpfs' && m.target == target
+            : v2
+            ? _v2Matches(m, target, device!, v2Top ? null : v2Entry, args[4])
             : probe || stage || espBind
             ? m.device == device &&
                   m.target == target &&
@@ -861,6 +954,34 @@ class VerifiedMountSession implements MountSession {
       _unsafe = true;
       return false;
     }
+  }
+
+  /// The kernel's record of a fresh v2 mount is exactly the allowlisted one.
+  /// [entry] null: the root's top level (subvolid=5).
+  bool _v2Matches(
+    MountRecord m,
+    String target,
+    String device,
+    ManualV2Mount? entry,
+    String node,
+  ) {
+    final type = entry?.type ?? 'btrfs';
+    final options = entry?.options ?? const ['rw'];
+    final ro = options.contains('ro');
+    return (type == 'btrfs'
+            // btrfs reports an anonymous 0:NN device; bind to the source.
+            ? RegExp(r'^0:\d+$').hasMatch(m.device) && m.source == node
+            : m.device == device && m.source == node) &&
+        m.target == target &&
+        m.type == type &&
+        m.root == (entry?.subvolume == null ? '/' : '/${entry!.subvolume}') &&
+        m.options.contains(ro ? 'ro' : 'rw') &&
+        !m.options.contains(ro ? 'rw' : 'ro') &&
+        const [
+          'nosuid',
+          'nodev',
+          'noexec',
+        ].every((f) => !options.contains(f) || m.options.contains(f));
   }
 
   @override
@@ -952,6 +1073,8 @@ class SimulatedMountSession implements MountSession {
   void useFullDiskLayout() {}
   @override
   void bindCreatedManualLayout(CreatedManualLayout layout) {}
+  @override
+  void bindManualV2Layout(ManualV2BoundMounts layout) {}
   @override
   Future<bool> mountReadOnlyEspProbe(ApprovedManualPlan plan) async => false;
   @override

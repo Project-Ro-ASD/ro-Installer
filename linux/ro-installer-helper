@@ -1294,6 +1294,10 @@ def resize_facts(system, snapshot, part, fs):
     return facts
 
 
+# Mount points the installer copies the new system into: a kept (or resized) partition there must not hold an OS.
+MANUAL_V2_COPY_TARGETS = ('/', '/boot', '/var')
+
+
 def manual_v2_admission(request, system, device, scan, shrinks=None):
     """Admission of a v2 manual request under the lease: a fresh v2 probe, the plan rebuilt from it, then
     every rule below. Returns (snapshot, plan, erasedSystems); erasedSystems ([{number, kind}], number 0 =
@@ -1309,7 +1313,7 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     an existing table only an OS tree or boot files on a non-ESP partition becomes an erasedSystems item
     (the prototype's old-Linux root, Windows C:); everything else listed here stays a refusal.
     Every touched partition: not mounted / held open, not live, not active swap. Kept or resized: the
-    probed file system equals the claim. Linux file systems (any role): no hibernation image anywhere.
+    probed file system equals the claim; at /, /boot or /var (the copy's targets) no OS tree or boot files. Linux file systems (any role): no hibernation image anywhere.
     A kept ESP: v1 reuse checks, the Ro-ASD budget, and no EFI/fedora already there. Resized: Faz 3
     shrink rules (clean facts, keep floor, file-system minimum) or grow rules (into free space only,
     clean, tool present). `shrinks`, when a dict, receives {number: {targetBytes, inspectionFingerprint}} of every
@@ -1349,6 +1353,8 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
             if state == 'none' or row['fileSystem'] != ops[n]['fileSystem']:refuse_manual('fs_mismatch', n)
             if state != 'ok':refuse_manual(state, n)
             if row['swapHibernated']:refuse_manual('hibernated', n)
+            # The copy writes the new system into what is mounted at these paths: never over another OS (Task 5).
+            if ops[n]['mountPoint'] in MANUAL_V2_COPY_TARGETS and (row['system'] or row['bootFiles']):refuse_manual('other_os', n)
             continue
         if state == 'hibernated':erase(n, 'windows' if row['fileSystem'] == 'ntfs' else 'unknown', 'hibernated')
         if state == 'unreadable':erase(n, 'unknown', 'unreadable')

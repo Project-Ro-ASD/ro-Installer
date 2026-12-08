@@ -1,0 +1,113 @@
+import '../../models/manual_v2_mount_layout.dart';
+import '../mount_session.dart';
+import 'manual_v2_execution.dart';
+import 'stage_context.dart';
+import 'stage_result.dart';
+
+/// Stage 4 of a manual v2 install: every mount of the allowlist generated
+/// from the approved plan ([ManualV2MountLayout]), on the nodes the table
+/// writer proved after the whole program (`--mounts`: final disk state,
+/// start/size/diskseq, O_EXCL, the planned file system signature).
+///
+/// Btrfs root: its top level (subvolid=5) is mounted once to create the
+/// layout's subvolumes, then unmounted. Then each mount in order (`/` first,
+/// shallower before deeper): the mount point is found or created by the
+/// writer's `--mount-point` walker (never through a symlink; an existing one
+/// must be empty), the session mounts only the exact allowlisted argv and
+/// checks the kernel's record, and a fresh Linux file system's root gets its
+/// mode. A kept ESP goes through the protected mount (read-only base,
+/// writable EFI/fedora). Swap is never activated. The first failure stops.
+Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
+  final approved = ctx.approvedManualV2Plan;
+  if (approved == null || !ctx.approvedStateMatches) {
+    return StageResult.fail('Doğrulanmış elle bölümleme v2 planı gerekli.');
+  }
+  if (!ctx.manualV2Supported) {
+    return StageResult.fail(
+      'Elle bölümleme v2 bağlaması henüz desteklenmiyor.',
+      code: 'UNSUPPORTED_MODE',
+    );
+  }
+  final session = ctx.mountSession;
+  final k = approved.steps.length;
+  if (session == null || ctx.manualV2NextStep != k) {
+    return StageResult.fail('Elle bölümleme v2 biçimlendirmesi tamamlanmadı.');
+  }
+  final ManualV2MountLayout layout;
+  try {
+    layout = ManualV2MountLayout.fromPlan(approved.plan);
+  } on FormatException {
+    return StageResult.fail(
+      'Bu elle bölümleme düzeni henüz bağlanamıyor.',
+      code: 'UNSUPPORTED_MODE',
+    );
+  }
+  final (code, answer) = await manualV2Writer(
+    ctx,
+    approved,
+    '--mounts',
+    k,
+    limit: 16384,
+  );
+  final ManualV2BoundMounts bound;
+  try {
+    if (code != 0) throw const FormatException('Mount nodes refused');
+    bound = ManualV2BoundMounts.bind(layout, approved.device.path, k, answer);
+    session.bindManualV2Layout(bound);
+  } on Object {
+    return StageResult.fail('Bağlanacak bölümler doğrulanamadı.');
+  }
+  ctx.manualV2Mounts = bound;
+
+  Future<bool> run(String command, List<String> args) =>
+      ctx.runCmd(command, args, ctx.log, isMock: ctx.isMock);
+  Future<bool> mountPoint(String target, String mode) => run(
+    '/usr/bin/python3',
+    ['-I', manualV2PartitionWriter, '--mount-point', target, mode],
+  );
+
+  if (!await run('mkdir', ['-p', '/mnt']) ||
+      !await session.mount(bound.topLevelArgv)) {
+    return StageResult.fail('Kök bölümün üst düzeyi bağlanamadı.');
+  }
+  for (final name in layout.subvolumes.keys) {
+    if (!await run('btrfs', ['subvolume', 'create', '/mnt/$name'])) {
+      return StageResult.fail('Btrfs alt birimi oluşturulamadı: $name');
+    }
+  }
+  if (!await session.unmount('/mnt')) {
+    return StageResult.fail('Kök bölümün üst düzeyi ayrılamadı.');
+  }
+  for (final m in layout.mounts) {
+    if (m.protectedEsp) {
+      if (!await mountPoint(VerifiedMountSession.espStageTarget, '0700') ||
+          !await mountPoint(m.target, m.directoryMode)) {
+        return StageResult.fail('EFI bağlama noktası hazırlanamadı.');
+      }
+      if (!await session.mountProtectedEsp()) {
+        return StageResult.fail(
+          session.espSpaceShort
+              ? 'EFI bölümünde yer kalmadı.'
+              : 'Korunan EFI güvenli bağlanamadı.',
+        );
+      }
+      continue;
+    }
+    if (m.target != '/mnt' && !await mountPoint(m.target, m.directoryMode)) {
+      return StageResult.fail(
+        'Bağlama noktası güvenle hazırlanamadı: ${m.mountPoint}',
+      );
+    }
+    if (!await session.mount(bound.argv(m))) {
+      return StageResult.fail('Bağlanamadı: ${m.mountPoint}');
+    }
+    final mode = m.rootMode;
+    // The session runs with umask 077 and the copy does not always set the
+    // mode of a mount's root (no live counterpart, or a live tmpfs).
+    if (mode != null && !await run('chmod', [mode, m.target])) {
+      return StageResult.fail('Bağlama kökünün izinleri ayarlanamadı.');
+    }
+  }
+  ctx.log('Elle bölümleme v2: ${layout.mounts.length} bağlama doğrulandı.');
+  return StageResult.ok('Elle bölümleme v2 bağlamaları tamamlandı.');
+}

@@ -501,6 +501,26 @@ class Admission(Fixture):
         home = next(r for r in result['plan']['partitions'] if r['number'] == 3)
         self.assertEqual((home['operation'], home['mountPoint']), ('keep', '/home'))
 
+    def test_kept_system_path_holding_an_os_is_refused(self):
+        # Task 5: the copy writes the new system into whatever is mounted at /, /boot and /var. A kept partition
+        # there that holds an OS tree or boot files would be overwritten in place: refused, confirmed or not
+        # (admission inspects kept rows like erased ones). A kept /home or data path with an OS stays allowed.
+        def keep(mount):
+            return [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mountPoint': mount, 'mountOptions': []},
+                    create(143880, 40000, 'btrfs', '/') if mount != '/' else create(143880, 1024, 'ext4', '/boot')]
+        for mount in ('/', '/boot', '/var'):
+            for evidence in ({'system': 'linux'}, {'bootFiles': 'linux'}, {'system': 'windows', 'bootFiles': 'windows'}):
+                with self.subTest(mount=mount, evidence=evidence):
+                    system = V2System(linux_disk()); system.rows[2] = dict(evidence)
+                    self.refused('Manual plan refused: other_os 2', system, keep(mount))
+                    self.refused('Manual plan refused: other_os 2', system, keep(mount), erase=True)
+            with self.subTest(mount=mount, evidence=None):
+                self.assertIn('plan', self.validate(V2System(linux_disk()), keep(mount)))
+        for mount in ('/home', '/srv/old'):
+            with self.subTest(mount=mount):
+                system = V2System(linux_disk()); system.rows[2] = {'system': 'linux', 'bootFiles': 'linux'}
+                self.assertIn('plan', self.validate(system, keep(mount)))
+
     def test_windows_data_partition_is_deleted_after_confirmation(self):
         ops = [ESP_KEEP, {'kind': 'delete', 'number': 3}, *FIXTURE['operations'][2:]]
         scan = scan_with([esp_system()])
