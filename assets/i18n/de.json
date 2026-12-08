@@ -681,5 +681,12 @@
   "install_copy_all": "Alles kopieren",
   "install_failed_tool": "Letztes Programm mit Fehler: {tool}",
   "install_restart": "Neu starten",
-  "install_ring_failed": "Angehalten"
+  "install_ring_failed": "Angehalten",
+  "done_title": "Du bist startklar.",
+  "done_body": "Ro-ASD ist installiert. Starte neu, um dein neues System zu nutzen. Vergiss nicht, vorher den USB-Stick zu entfernen.",
+  "install_failed_next_untouched": "Auf deinen Datenträger wurde nichts geschrieben. Du kannst die Protokolle kopieren, um das Problem zu melden, und die Installation dann erneut versuchen.",
+  "install_failed_next_touched": "Dein Datenträger wurde möglicherweise teilweise verändert. Starte den Computer nicht neu. Exportiere die Protokolle und halte sie bereit, wenn du um Hilfe bittest.",
+  "install_export_logs": "Protokolle exportieren",
+  "install_export_done": "Protokolle gespeichert: {path}",
+  "install_export_failed": "Die Protokolle konnten nicht exportiert werden."
 }

@@ -681,5 +681,12 @@
   "install_copy_all": "すべてコピー",
   "install_failed_tool": "最後にエラーを出したプログラム：{tool}",
   "install_restart": "再起動",
-  "install_ring_failed": "停止"
+  "install_ring_failed": "停止",
+  "done_title": "準備ができたよ。",
+  "done_body": "Ro-ASD のインストールが完了したよ。再起動して新しいシステムを使ってみてね。始める前に USB メモリを取り外すのを忘れないでね。",
+  "install_failed_next_untouched": "ディスクには何も書き込まれていないよ。ログをコピーして問題を知らせてから、もう一度インストールを試してね。",
+  "install_failed_next_touched": "ディスクが一部変更されているかもしれないよ。パソコンは再起動しないでね。ログを書き出して、助けを求めるときに手元に置いておいてね。",
+  "install_export_logs": "ログを書き出す",
+  "install_export_done": "ログを保存したよ：{path}",
+  "install_export_failed": "ログを書き出せなかったよ。"
 }

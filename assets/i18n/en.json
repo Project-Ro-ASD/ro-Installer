@@ -681,5 +681,12 @@
   "install_copy_all": "Copy all",
   "install_failed_tool": "Last program that reported an error: {tool}",
   "install_restart": "Restart",
-  "install_ring_failed": "Stopped"
+  "install_ring_failed": "Stopped",
+  "done_title": "You're all set.",
+  "done_body": "Ro-ASD is installed. Restart to use your new system. Remember to remove the USB drive before you start.",
+  "install_failed_next_untouched": "Nothing was written to your disk. You can copy the logs to report the problem, then try the installation again.",
+  "install_failed_next_touched": "Your disk may have been partly changed. Do not restart the computer. Export the logs and keep them when you ask for help.",
+  "install_export_logs": "Export logs",
+  "install_export_done": "Logs saved: {path}",
+  "install_export_failed": "Could not export the logs."
 }

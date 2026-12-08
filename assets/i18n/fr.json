@@ -681,5 +681,12 @@
   "install_copy_all": "Tout copier",
   "install_failed_tool": "Dernier programme en erreur : {tool}",
   "install_restart": "Redémarrer",
-  "install_ring_failed": "Arrêtée"
+  "install_ring_failed": "Arrêtée",
+  "done_title": "Tout est prêt.",
+  "done_body": "Ro-ASD est installé. Redémarre pour utiliser ton nouveau système. N'oublie pas de retirer la clé USB avant de commencer.",
+  "install_failed_next_untouched": "Rien n'a été écrit sur ton disque. Tu peux copier les journaux pour signaler le problème, puis relancer l'installation.",
+  "install_failed_next_touched": "Ton disque a peut-être été modifié en partie. Ne redémarre pas l'ordinateur. Exporte les journaux et garde-les sous la main quand tu demandes de l'aide.",
+  "install_export_logs": "Exporter les journaux",
+  "install_export_done": "Journaux enregistrés : {path}",
+  "install_export_failed": "Impossible d'exporter les journaux."
 }

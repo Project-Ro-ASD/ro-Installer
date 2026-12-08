@@ -681,5 +681,12 @@
   "install_copy_all": "Tümünü kopyala",
   "install_failed_tool": "Son hata veren program: {tool}",
   "install_restart": "Yeniden başlat",
-  "install_ring_failed": "Durdu"
+  "install_ring_failed": "Durdu",
+  "done_title": "Hazırsın.",
+  "done_body": "Ro-ASD kuruldu. Yeni sistemini kullanmak için yeniden başlat. Başlamadan önce USB belleği çıkarmayı unutma.",
+  "install_failed_next_untouched": "Diskine hiçbir şey yazılmadı. Kayıtları kopyalayıp sorunu bildirebilir, sonra kurulumu baştan deneyebilirsin.",
+  "install_failed_next_touched": "Diskin kısmen değişmiş olabilir. Bilgisayarı yeniden başlatma. Kayıtları dışa aktar ve yardım isterken yanında tut.",
+  "install_export_logs": "Kayıtları dışa aktar",
+  "install_export_done": "Kayıtlar yazıldı: {path}",
+  "install_export_failed": "Kayıtlar dışa aktarılamadı."
 }

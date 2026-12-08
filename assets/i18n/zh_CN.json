@@ -681,5 +681,12 @@
   "install_copy_all": "全部复制",
   "install_failed_tool": "最后报错的程序：{tool}",
   "install_restart": "重新启动",
-  "install_ring_failed": "已停止"
+  "install_ring_failed": "已停止",
+  "done_title": "准备好了。",
+  "done_body": "Ro-ASD 已安装完成。重启后即可使用你的新系统。开始之前，别忘了拔出 U 盘。",
+  "install_failed_next_untouched": "没有向你的磁盘写入任何内容。你可以复制日志来反馈问题，然后重新尝试安装。",
+  "install_failed_next_touched": "你的磁盘可能已被部分修改。请不要重启电脑。导出日志，并在求助时带上它们。",
+  "install_export_logs": "导出日志",
+  "install_export_done": "日志已保存：{path}",
+  "install_export_failed": "无法导出日志。"
 }

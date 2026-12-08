@@ -681,5 +681,12 @@
   "install_copy_all": "Copia tutto",
   "install_failed_tool": "Ultimo programma con errore: {tool}",
   "install_restart": "Riavvia",
-  "install_ring_failed": "Interrotta"
+  "install_ring_failed": "Interrotta",
+  "done_title": "Tutto pronto.",
+  "done_body": "Ro-ASD è installato. Riavvia per usare il tuo nuovo sistema. Non dimenticare di rimuovere la chiavetta USB prima di iniziare.",
+  "install_failed_next_untouched": "Non è stato scritto nulla sul tuo disco. Puoi copiare i log per segnalare il problema e poi riprovare l'installazione.",
+  "install_failed_next_touched": "Il tuo disco potrebbe essere stato modificato in parte. Non riavviare il computer. Esporta i log e tienili a portata di mano quando chiedi aiuto.",
+  "install_export_logs": "Esporta i log",
+  "install_export_done": "Log salvati: {path}",
+  "install_export_failed": "Impossibile esportare i log."
 }

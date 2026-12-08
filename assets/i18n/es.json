@@ -681,5 +681,12 @@
   "install_copy_all": "Copiar todo",
   "install_failed_tool": "Último programa con error: {tool}",
   "install_restart": "Reiniciar",
-  "install_ring_failed": "Detenida"
+  "install_ring_failed": "Detenida",
+  "done_title": "Todo listo.",
+  "done_body": "Ro-ASD está instalado. Reinicia para usar tu nuevo sistema. Antes de empezar, no olvides sacar la memoria USB.",
+  "install_failed_next_untouched": "No se escribió nada en tu disco. Puedes copiar los registros para informar del problema y volver a intentar la instalación.",
+  "install_failed_next_touched": "Es posible que tu disco haya cambiado en parte. No reinicies el equipo. Exporta los registros y tenlos a mano cuando pidas ayuda.",
+  "install_export_logs": "Exportar registros",
+  "install_export_done": "Registros guardados: {path}",
+  "install_export_failed": "No se pudieron exportar los registros."
 }

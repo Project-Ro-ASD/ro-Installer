@@ -681,5 +681,12 @@
   "install_copy_all": "نسخ الكل",
   "install_failed_tool": "آخر برنامج أبلغ عن خطأ: {tool}",
   "install_restart": "إعادة التشغيل",
-  "install_ring_failed": "توقّف"
+  "install_ring_failed": "توقّف",
+  "done_title": "كل شيء جاهز.",
+  "done_body": "تم تثبيت Ro-ASD. أعد التشغيل لتستخدم نظامك الجديد. ولا تنسَ إخراج وحدة USB قبل أن تبدأ.",
+  "install_failed_next_untouched": "لم يُكتب أي شيء على قرصك. يمكنك نسخ السجلات للإبلاغ عن المشكلة، ثم إعادة محاولة التثبيت.",
+  "install_failed_next_touched": "ربما تغيّر قرصك جزئيًا. لا تعد تشغيل الحاسوب. صدّر السجلات واحتفظ بها عند طلب المساعدة.",
+  "install_export_logs": "تصدير السجلات",
+  "install_export_done": "تم حفظ السجلات: {path}",
+  "install_export_failed": "تعذّر تصدير السجلات."
 }
