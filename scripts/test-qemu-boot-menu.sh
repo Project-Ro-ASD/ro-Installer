@@ -1870,6 +1870,8 @@ v2_inspect() {
   guest_to "${RUN_DIR}/swaps-${label}.txt" 30 "swapon --noheadings --show=NAME,TYPE" || true
   guest_to "${RUN_DIR}/lsblk-${label}.txt" 30 "lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTUUID,UUID,MOUNTPOINTS; blockdev --getss ${LIVE_TARGET}" || true
   guest_to "${RUN_DIR}/system-${label}.txt" 60 "systemctl is-system-running; systemctl --failed --no-legend --plain; ls /etc/grub.d" || true
+  # Measurements for the size floors (root 40 GiB, /boot 2 GiB): what a finished Ro-ASD really takes.
+  guest_to "${RUN_DIR}/sizes-${label}.txt" 240 "df -B1 / /boot /boot/efi 2>&1; btrfs filesystem usage -b / 2>&1 | head -30; du -sxb /usr /var /home 2>/dev/null" || true
   local cmd="${RUN_DIR}/cmdline-${label}.txt"
   if grep -aq 'resume=' "${cmd}"; then record FAIL "${label}: resume= is on the kernel command line or in a BLS entry (see cmdline-${label}.txt)"
   else record PASS "${label}: no resume= on the kernel command line or in a BLS entry"; fi
