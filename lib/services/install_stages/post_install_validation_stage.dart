@@ -3,7 +3,12 @@ import 'dart:convert';
 import '../../models/installer_handoff.dart';
 import '../../models/manual_v2_target.dart';
 import 'bootloader_stage.dart'
-    show grubenvFileCheck, grubenvListProblem, otherSystemsScriptPath;
+    show
+        grubenvFileCheck,
+        grubenvListProblem,
+        manualV2XfsDracutConf,
+        manualV2XfsDracutLine,
+        otherSystemsScriptPath;
 import 'kernel_install_config.dart';
 import 'manual_v2_identities.dart';
 import 'other_systems_menu.dart';
@@ -295,6 +300,21 @@ validate_options() {
   return postInstallBlsValidationScript.replaceFirst(_blsV1Options, v2);
 }();
 
+/// Manual v2 with an XFS root: the dracut drop-in is in place and every
+/// prepared kernel's initramfs carries the xfs module. Runs in the target.
+const postInstallXfsInitramfsValidationScript =
+    'set -e\n$preparedKernelDiscoveryScript'
+    '\ngrep -Fxq \'$manualV2XfsDracutLine\' $manualV2XfsDracutConf\n'
+    r'''
+candidates="$(discover_prepared_kernels)"
+[ -n "$candidates" ]
+while IFS="$(printf '\t')" read -r kver image; do
+  lsinitrd "/boot/initramfs-$kver.img" | grep -Eq '/kernel/fs/xfs/xfs\.ko(\.(xz|zst|gz))?$'
+done <<CANDIDATES
+$candidates
+CANDIDATES
+''';
+
 /// At least one BLS entry must be a regular (non-symlink) file.
 const postInstallBlsEntryPresenceCheck =
     r'for f in /mnt/boot/loader/entries/*.conf; do '
@@ -495,6 +515,15 @@ class PostInstallValidationStage {
       postInstallKernelInstallConfigValidationScript,
     ], 'Sonraki kernel güncellemeleri için kernel-install ayarı geçersiz.');
     if (failure != null) return failure;
+    if (v2 && ctx.manualV2Target!.rootFileSystem == 'xfs') {
+      failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallXfsInitramfsValidationScript,
+      ], 'XFS kök için initramfs xfs modülünü içermiyor.');
+      if (failure != null) return failure;
+    }
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       postInstallNoGpuDebugArgsValidationScript,

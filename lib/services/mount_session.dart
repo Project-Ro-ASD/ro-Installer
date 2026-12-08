@@ -752,8 +752,12 @@ class VerifiedMountSession implements MountSession {
     final tmp =
         args.join(' ') == '-t tmpfs tmpfs /mnt/tmp' &&
         _v2?.layout.ownsTmp != true;
+    // Only a Btrfs root has a top level to mount (to create subvolumes).
     final v2Top =
-        _v2 != null && _owned.isEmpty && _sameArgs(args, _v2!.topLevelArgv);
+        _v2 != null &&
+        _v2!.layout.subvolumes.isNotEmpty &&
+        _owned.isEmpty &&
+        _sameArgs(args, _v2!.topLevelArgv);
     final v2Entry = _v2Entry(args);
     if (v2Entry != null &&
         !_v2MountedBefore(_v2!.layout.mounts.indexOf(v2Entry))) {

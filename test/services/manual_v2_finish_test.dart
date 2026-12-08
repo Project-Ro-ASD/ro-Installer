@@ -7,6 +7,8 @@ import 'package:ro_installer/models/manual_plan_v2.dart';
 import 'package:ro_installer/models/manual_v2_mount_layout.dart';
 import 'package:ro_installer/models/manual_v2_target.dart';
 import 'package:ro_installer/services/command_runner.dart';
+import 'package:ro_installer/services/fake_command_runner.dart';
+import 'package:ro_installer/services/install_preflight.dart';
 import 'package:ro_installer/services/install_service.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
 import 'package:ro_installer/services/install_stages/file_copy_stage.dart';
@@ -17,6 +19,8 @@ import 'package:ro_installer/services/install_stages/stage_context.dart';
 import 'package:ro_installer/services/install_stages/target_finalization_stage.dart';
 import 'package:ro_installer/services/mount_session.dart';
 import 'package:test/test.dart';
+
+import '../support/prepared_source.dart';
 
 /// Approvals exactly as the helper builds them (test/scripts/manual_v2_executor_oracle.py).
 late final Map<String, dynamic> oracle;
@@ -554,6 +558,233 @@ void main() {
         );
       });
     }
+  });
+
+  group('non-Btrfs root (Task 7)', () {
+    for (final (name, fs) in [('xfsRoot', 'xfs'), ('ext4Root', 'ext4')]) {
+      test('$fs root: no rootflags, root mounted whole, validates', () async {
+        final t = Target(approvalOf(name))..rootMount = '$fs /';
+        final ctx = await finished(t);
+        final lines = t.calls.map((c) => '${c.$1} ${c.$2.join(' ')}').toList();
+        expect(
+          lines,
+          contains(
+            'sh -c echo "root=UUID=${uuid(6)} ro systemd.gpt_auto=0 rhgb '
+            'quiet" > /mnt/etc/kernel/cmdline',
+          ),
+        );
+        final dropIn = [
+          'sh',
+          '-c',
+          manualV2XfsDracutScript,
+          'ro-installer-write',
+          manualV2XfsDracutConf,
+          manualV2XfsDracutLine,
+        ].join(' ');
+        expect(lines.contains(dropIn), fs == 'xfs');
+        // Written before the initramfs is generated.
+        if (fs == 'xfs') {
+          expect(
+            lines.indexOf(dropIn),
+            lessThan(
+              lines.indexWhere((l) => l.contains(bootloaderDracutScript)),
+            ),
+          );
+        }
+        final result = await const PostInstallValidationStage().execute(ctx);
+        expect(result.success, true, reason: result.message);
+        final bls = t.calls.singleWhere(
+          (c) => c.$1 == 'chroot' && c.$2.contains('bls-validation'),
+        );
+        expect(bls.$2.sublist(5), [
+          'root=UUID=${uuid(6)}',
+          '',
+          'systemd.gpt_auto=0',
+        ]);
+        expect(
+          t.calls.any(
+            (c) => c.$2.contains(postInstallXfsInitramfsValidationScript),
+          ),
+          fs == 'xfs',
+        );
+      });
+    }
+
+    test('an XFS root mounted as anything else is refused', () async {
+      final t = Target(approvalOf('xfsRoot'))..rootMount = 'btrfs /root';
+      final ctx = contextFor(t);
+      expect(
+        (await const TargetFinalizationStage().execute(ctx)).success,
+        true,
+      );
+      expect((await const BootloaderStage().execute(ctx)).success, false);
+    });
+
+    test('an initramfs without xfs fails stage 8', () async {
+      final t = Target(approvalOf('xfsRoot'))..rootMount = 'xfs /';
+      final ctx = await finished(t);
+      t.failing.add(
+        'chroot /mnt sh -c ${postInstallXfsInitramfsValidationScript.substring(0, 20)}',
+      );
+      expect(
+        (await const PostInstallValidationStage().execute(ctx)).success,
+        false,
+      );
+    });
+  });
+
+  group('preflight (Task 7)', () {
+    StageContext preflightContext(
+      FakeCommandRunner f,
+      ApprovedManualV2Plan approved,
+    ) => StageContext(
+      state: {
+        'selectedDisk': '/dev/vda',
+        'partitionMethod': 'manual',
+        // The legacy key never decides a v2 root.
+        'fileSystem': 'btrfs',
+        '_approvedManualV2Plan': approved.json,
+      },
+      commandRunner: f,
+      mountSession: SimulatedMountSession(f),
+      log: (_) {},
+      onProgress: (_, _) {},
+      runCmd: (_, _, _, {isMock = false, allowedExitCodes = const [0]}) =>
+          throw StateError('Preflight must never run mutations'),
+      approvedManualV2Plan: approved,
+      manualV2Supported: true,
+    );
+    // The oracle plans have a 1 GiB /boot; a small /boot payload fits it.
+    const smallBoot =
+        'Number of files: 4 (reg: 3, dir: 1)\n'
+        'Total file size: 1048576 bytes\nTotal transferred file size: 0 bytes\n';
+    FakeCommandRunner source({String? bootStats = smallBoot}) {
+      final f = FakeCommandRunner();
+      configurePreparedSource(
+        f,
+        disk: '/dev/vda',
+        diskBytes: 256 << 30,
+        bootStats: bootStats,
+      );
+      return f;
+    }
+
+    List<String> fsChecks(FakeCommandRunner f) => [
+      for (final c in f.commandLog)
+        if (c.command == 'sh' &&
+            c.args.length == 4 &&
+            c.args[2] == 'ro-installer-filesystem')
+          c.args[3],
+    ];
+
+    for (final (name, types) in [
+      ('xfsRoot', ['ext4', 'vfat', 'xfs']),
+      ('ext4Root', ['ext4', 'vfat']),
+      ('kept', ['ext4', 'ntfs3', 'vfat']),
+    ]) {
+      test(
+        '$name: root and /boot rows are budgeted, every type checked',
+        () async {
+          final f = source();
+          expect(
+            await const InstallPreflight().check(
+              preflightContext(f, approvalOf(name)),
+            ),
+            isTrue,
+          );
+          expect(fsChecks(f), types);
+        },
+      );
+    }
+
+    test('a kernel without the root file system fails', () async {
+      final f = source()
+        ..addResponse('sh', [
+          '-c',
+          r'grep -qw "$1" /proc/filesystems || modprobe -n -q "$1"',
+          'ro-installer-filesystem',
+          'xfs',
+        ], exitCode: 1);
+      expect(
+        await const InstallPreflight().check(
+          preflightContext(f, approvalOf('xfsRoot')),
+        ),
+        isFalse,
+      );
+    });
+
+    test('a root below the measured budget (40 GiB floor) fails', () async {
+      final approved = approvalOf('xfsRoot');
+      final request = requestFromIntent(
+        jsonDecode(jsonEncode(approved.approval['intent']))
+            as Map<String, dynamic>,
+      );
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == '/') op['sizeMiB'] = 30720;
+      }
+      final plan = ManualPlanV2.build(
+        snapshot: approved.plan.snapshot.json,
+        request: request,
+      );
+      final small = ApprovedManualV2Plan.fromJson({
+        'snapshot': approved.json['snapshot'],
+        'approval': {...approved.approval, 'intent': plan.intentJson},
+      });
+      expect(
+        await const InstallPreflight().check(preflightContext(source(), small)),
+        isFalse,
+      );
+    });
+
+    test(
+      'a 1 GiB /boot fails the measured /boot budget (300 MB payload)',
+      () async {
+        // PreparedBootCapacity: payload + (kernels + 1) x 192 MiB + 448 MiB
+        // rescue + 64 MiB must fit 90% of the partition: about 2 GiB is needed.
+        expect(
+          await const InstallPreflight().check(
+            preflightContext(source(bootStats: null), approvalOf('xfsRoot')),
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test('a layout phase 1 cannot finish fails', () async {
+      expect(
+        await const InstallPreflight().check(
+          preflightContext(source(), approvalOf('growIntoDeleted')),
+        ),
+        isFalse,
+      );
+      // The kept 40 GiB ext4 /srv as the root: large enough, but kept.
+      final approved = approvalOf('kept');
+      final request = requestFromIntent(
+        jsonDecode(jsonEncode(approved.approval['intent']))
+            as Map<String, dynamic>,
+      );
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == '/') op['mountPoint'] = '/fresh';
+      }
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == '/srv') op['mountPoint'] = '/';
+      }
+      final plan = ManualPlanV2.build(
+        snapshot: approved.plan.snapshot.json,
+        request: request,
+      );
+      expect(manualV2TargetProblem(plan), 'kept_system');
+      final keptRoot = ApprovedManualV2Plan.fromJson({
+        'snapshot': approved.json['snapshot'],
+        'approval': {...approved.approval, 'intent': plan.intentJson},
+      });
+      expect(
+        await const InstallPreflight().check(
+          preflightContext(source(), keptRoot),
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('SELinux relabel', () {

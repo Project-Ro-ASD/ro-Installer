@@ -6,7 +6,7 @@ import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/models/installer_handoff.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart'
-    show grubenvFileCheck;
+    show grubenvFileCheck, manualV2XfsDracutConf, manualV2XfsDracutLine;
 import 'package:ro_installer/services/install_stages/kernel_install_config.dart';
 import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
@@ -1730,6 +1730,54 @@ void main() {
         await run(['root=UUID=$rootUuid', '', 'systemd.gpt_auto=0']),
         isNot(0),
       );
+    });
+  });
+
+  group('manual v2 XFS root initramfs', () {
+    late TechnicalTarget target;
+    const version = '6.17.1-300.fc43.x86_64';
+    setUp(() {
+      target = TechnicalTarget();
+      target.kernel(version);
+      Directory(
+        '${target.root.path}/etc/dracut.conf.d',
+      ).createSync(recursive: true);
+      target.write(
+        manualV2XfsDracutConf.substring(1),
+        '$manualV2XfsDracutLine\n',
+      );
+    });
+    tearDown(() => target.dispose());
+
+    void lsinitrd(String module) => target.executable(
+      'lsinitrd',
+      'echo "-rw-r--r-- 1 root root 1 Jan 1 00:00 usr/lib/modules/$version/$module"',
+    );
+    Future<int> run() async => (await target.run(
+      postInstallXfsInitramfsValidationScript.replaceAll(
+        manualV2XfsDracutConf,
+        '${target.root.path}$manualV2XfsDracutConf',
+      ),
+    )).exitCode;
+
+    for (final module in [
+      'kernel/fs/xfs/xfs.ko.xz',
+      'kernel/fs/xfs/xfs.ko.zst',
+      'kernel/fs/xfs/xfs.ko',
+    ]) {
+      test('xfs module $module passes', () async {
+        lsinitrd(module);
+        expect(await run(), 0);
+      });
+    }
+    test('no xfs module fails', () async {
+      lsinitrd('kernel/fs/ext4/ext4.ko.xz');
+      expect(await run(), isNot(0));
+    });
+    test('a missing dracut drop-in fails', () async {
+      lsinitrd('kernel/fs/xfs/xfs.ko.xz');
+      target.file(manualV2XfsDracutConf.substring(1)).deleteSync();
+      expect(await run(), isNot(0));
     });
   });
 }

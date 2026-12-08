@@ -157,6 +157,17 @@ $candidates
 CANDIDATES
 ''';
 
+/// Manual v2 with an XFS root: XFS is a module in Fedora's kernel, so every
+/// initramfs (this install's and every later kernel's) must carry it to mount
+/// the root. ext4 and Btrfs are built into the kernel.
+const manualV2XfsDracutConf =
+    '/etc/dracut.conf.d/90-ro-installer-root-xfs.conf';
+const manualV2XfsDracutLine = 'add_drivers+=" xfs "';
+
+/// Writes [manualV2XfsDracutConf] into the target (path and line as argv).
+const manualV2XfsDracutScript =
+    r'mkdir -p "/mnt$(dirname "$1")" && printf "%s\n" "$2" > "/mnt$1"';
+
 /// AŞAMA 7: Bootloader (Önyükleyici Kurulumu)
 ///
 /// Fedora UEFI boot zincirini kurar ve yapılandırır:
@@ -356,6 +367,17 @@ EOF
       'stage_progress_boot_update_initramfs',
       'Initramfs imajları güncelleniyor (Dracut)...',
     );
+
+    if (v2 && target!.rootFileSystem == 'xfs') {
+      final conf = await _requireCommand(ctx, 'sh', [
+        '-c',
+        manualV2XfsDracutScript,
+        'ro-installer-write',
+        manualV2XfsDracutConf,
+        manualV2XfsDracutLine,
+      ], 'XFS kök için dracut ayarı yazılamadı.');
+      if (conf != null) return conf;
+    }
 
     final dracutResult = await _requireCommand(ctx, 'chroot', [
       '/mnt',

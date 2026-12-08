@@ -401,6 +401,38 @@ void main() {
       expect((await s.cleanup()).success, isTrue);
     });
 
+    test('an XFS root is mounted whole: no top level, no subvolume', () async {
+      final g = V2Graph(approvalOf('xfsRoot'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(calls(g).take(6), [
+        'writer --mounts ${g.steps}',
+        'mkdir -p /mnt',
+        'mount -t xfs -o rw /dev/vda6 /mnt',
+        'chmod 0755 /mnt',
+        'writer --mount-point /mnt/boot',
+        'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
+      ]);
+      expect(calls(g).where((c) => c.startsWith('btrfs')), isEmpty);
+      expect(calls(g).where((c) => c.contains('subvol')), isEmpty);
+      expect((await s.cleanup()).success, isTrue);
+    });
+
+    test('an ext4 root beside a Btrfs /home: both plain mounts', () async {
+      final g = V2Graph(approvalOf('ext4Root'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(calls(g).where((c) => c.startsWith('mount -t')).take(3), [
+        'mount -t ext4 -o noatime,rw /dev/vda6 /mnt',
+        'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
+        'mount -t btrfs -o rw /dev/vda7 /mnt/home',
+      ]);
+      expect(calls(g).where((c) => c.startsWith('btrfs')), isEmpty);
+      expect((await s.cleanup()).success, isTrue);
+    });
+
     test('separate /var and /tmp: subvolumes follow, no scratch tmpfs', () async {
       final g = V2Graph(approvalOf('separate'));
       final s = await ready(g);
@@ -479,8 +511,10 @@ void main() {
       expect((await s.cleanup()).success, isTrue);
     });
 
+    // Task 7: an ext4 or XFS root is no longer refused; a mount below a
+    // read-only (kept NTFS) mount still is.
     test('an unmountable layout is refused before the first write', () async {
-      final approved = approvalOf('xfsRoot');
+      final approved = approvalOf('belowReadOnly');
       final g = V2Graph(approved);
       final ctx = contextFor(g, await ready(g), nextStep: 0);
       final result = await partitionApprovedManualV2(ctx);
@@ -574,6 +608,15 @@ void main() {
       }
       // Nothing twice.
       expect(await s.mount(b.argv(mounts['/home']!)), isFalse);
+    });
+
+    test('a non-Btrfs root has no top level to mount', () async {
+      final (g, s, b) = await bound('xfsRoot');
+      final count = g.commandLog.where((c) => c.command == 'mount').length;
+      expect(await s.mount(b.topLevelArgv), isFalse);
+      expect(g.commandLog.where((c) => c.command == 'mount'), hasLength(count));
+      await rooted(s, b);
+      expect((await s.cleanup()).success, isTrue);
     });
 
     test('the protected ESP waits for every mount before it', () async {
