@@ -132,8 +132,10 @@ void main() {
     'erased systems only under a confirmed new table, sorted, known slots',
     () async {
       final wipe = plan(newTable: true);
+      // Task 4b F1: LUKS / BitLocker come back as 'encrypted'.
       final erased = [
         {'number': 1, 'kind': 'windows'},
+        {'number': 2, 'kind': 'encrypted'},
         {'number': 3, 'kind': 'unknown'},
         {'number': 3, 'kind': 'windows'},
       ];

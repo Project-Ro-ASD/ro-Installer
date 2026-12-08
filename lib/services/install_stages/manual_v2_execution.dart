@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../../models/approved_manual_v2_plan.dart';
 import '../../models/manual_plan_v2.dart';
 import '../helper_protocol.dart';
+import '../storage_topology_guard.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -241,6 +242,25 @@ Future<StageResult> partitionApprovedManualV2(StageContext ctx) async {
     if (!available.started || available.exitCode != 0) {
       return StageResult.fail('Bölümleme araçları eksik; disk değiştirilmedi.');
     }
+  }
+  // LVM, RAID (md, IMSM, DDF), LUKS, multipath or nested devices anywhere on
+  // the disk: the lsblk guard of the full-disk and free-space paths (Task 4b
+  // F1; the helper's admission refuses members it can see on its own).
+  var topology = unsupportedStorageTopologyFromState(ctx.state);
+  if (!topology.hasBlockers && !ctx.isMock) {
+    topology = await detectUnsupportedStorageTopologyOnDisk(
+      ctx.commandRunner,
+      approved.device.path,
+    );
+  }
+  if (topology.inspectionFailed) {
+    return StageResult.fail(
+      'Disk topolojisi doğrulanamadı; disk değiştirilmedi: '
+      '${topology.inspectionError}',
+    );
+  }
+  if (topology.hasBlockers) {
+    return StageResult.fail(unsupportedStorageTopologyMessage(topology));
   }
   if (!await _stillApproved(ctx, approved)) {
     return StageResult.fail('Disk onaydan sonra değişti; disk değiştirilmedi.');

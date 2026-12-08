@@ -1224,7 +1224,12 @@ MANUAL_V2_TOOLS = {('shrink','ntfs'):'/usr/bin/ntfsresize',('grow','ntfs'):'/usr
                    ('shrink','btrfs'):'/usr/sbin/btrfs',('grow','btrfs'):'/usr/sbin/btrfs',('grow','xfs'):'/usr/sbin/xfs_growfs'}
 MANUAL_V2_FACT_REFUSALS = {'hibernated':'hibernated','dirty':'dirty','unreadable':'unreadable','multi_device':'unreadable','busy_fs':'busy'}
 MANUAL_V2_LINUX = ('ext4','btrfs','xfs')
-MANUAL_V2_KINDS = ('linux','unknown','windows')
+MANUAL_V2_KINDS = ('encrypted','linux','unknown','windows')
+# Task 4b F1: LVM physical volumes and RAID members (md, Intel IMSM, DDF) by content signature, and the Linux
+# LVM / Linux RAID partition types: refused in every role (lvm_raid), confirmed or not, a new table too.
+MANUAL_V2_MEMBERS = ('LVM2_member','linux_raid_member','isw_raid_member','ddf_raid_member')
+MANUAL_V2_MEMBER_TYPES = ('e6d6d379-f507-44c2-a23c-238f2a3df928','a19d880f-05fc-4d3b-a006-743f0f84911e')
+MANUAL_V2_ENCRYPTED = ('crypto_LUKS','BitLocker')
 
 
 def refuse_manual(code, number=None):
@@ -1304,8 +1309,9 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     Erased (deleted, formatted, or under a new table): never an ESP a detected system loads from or the
     scan could not read, a Windows MSR/Recovery partition, a platform-required entry, a partition holding
     an operating system, another system's boot files or EFI loaders, content that cannot be inspected
-    (encrypted, LVM/RAID member, unknown, unmountable), a hibernated volume or swap area. A new table
-    turns these into erasedSystems instead of refusals; a non-blank 'other' disk always lists itself. On
+    (encrypted, unknown, unmountable), a hibernated volume or swap area. A new table turns these into
+    erasedSystems instead of refusals (kind 'encrypted' for LUKS/BitLocker); a non-blank 'other' disk always
+    lists itself. An LVM PV or RAID member (signature, type GUID or whole disk) is refused in every role. On
     an existing table only an OS tree or boot files on a non-ESP partition becomes an erasedSystems item
     (the prototype's old-Linux root, Windows C:); everything else listed here stays a refusal.
     Every touched partition: not mounted / held open, not live, not active swap. Kept or resized: the
@@ -1326,7 +1332,10 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     def erase(number, kind, code, confirmable=False):
         if plan['newTable'] or confirmable:erased.append({'number':number,'kind':kind})
         else:refuse_manual(code, number)
-    if other and snapshot['reason'] != 'blank':erase(0, 'unknown', 'other_os')
+    if other and snapshot['signature'] in MANUAL_V2_MEMBERS:refuse_manual('lvm_raid', 0)
+    if other and snapshot['reason'] != 'blank':erase(0, 'encrypted' if snapshot['signature'] in MANUAL_V2_ENCRYPTED else 'unknown', 'other_os')
+    for part, _ in slots:
+        if part.get('typeGuid') in MANUAL_V2_MEMBER_TYPES:refuse_manual('lvm_raid', part['number'])
     # 1. Detected systems (ESP scan) and partition types: refused before any partition is opened.
     for part, role in slots:
         if role != 'erase' or other:continue
@@ -1343,6 +1352,7 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     for (part, role), row in zip(slots, evidence['rows']):
         n = part['number']; state = row['state']
         if state in ('busy','live','swap_active'):refuse_manual(state, n)
+        if row['fileSystem'] in MANUAL_V2_MEMBERS:refuse_manual('lvm_raid', n)
         if row['fileSystem'] in MANUAL_V2_LINUX:linux.append(n)
         unknown_swap = unknown_swap or row['swapUnknown']
         if role == 'keep':
@@ -1351,7 +1361,7 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
             if row['swapHibernated']:refuse_manual('hibernated', n)
             continue
         if state == 'hibernated':erase(n, 'windows' if row['fileSystem'] == 'ntfs' else 'unknown', 'hibernated')
-        if state == 'unreadable':erase(n, 'unknown', 'unreadable')
+        if state == 'unreadable':erase(n, 'encrypted' if row['fileSystem'] in MANUAL_V2_ENCRYPTED else 'unknown', 'unreadable')
         if row['fileSystem'] == 'swap' and row['swapHibernated']:erase(n, 'linux', 'hibernated')
         # An OS or its boot files on a data partition: erasable with the confirmation; on an ESP never (another system's boot).
         for kind in sorted({row['system'], row['bootFiles']} - {None}):erase(n, kind, 'other_os', part.get('typeGuid') != gpt.ESP_TYPE)

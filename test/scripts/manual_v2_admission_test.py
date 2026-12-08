@@ -222,6 +222,12 @@ class OtherDiskForm(unittest.TestCase):
                 self.assertEqual(self.raw(offset, magic).v2(kernel={})['signature'], name)
         md_end = ((size & ~65535) - 65536)
         self.assertEqual(self.raw(md_end, struct.pack('<I', 0xa92b4efc)).v2(kernel={})['signature'], 'linux_raid_member')
+        # Intel IMSM and DDF metadata at the disk's end (Task 4b F1: DDF's anchor in the last or second-last block).
+        self.assertEqual(self.raw(size - 1024, b'Intel Raid ISM Cfg Sig. ').v2(kernel={})['signature'], 'isw_raid_member')
+        for at in (size - 512, size - 1024):
+            for magic in (b'\xde\x11\xde\x11', b'\x11\xde\x11\xde'):
+                self.assertEqual(self.raw(at, magic).v2(kernel={})['signature'], 'ddf_raid_member')
+        self.assertIsNone(self.raw(size - 1536, b'\xde\x11\xde\x11').v2(kernel={})['signature'])
         luks_ext4 = self.raw(1080, b'\x53\xef', self.raw(0, b'LUKS\xba\xbe'))
         self.assertEqual(luks_ext4.v2(kernel={})['signature'], 'crypto_LUKS')  # a container wins
         self.assertIsNone(self.raw(0, self.mbr()).v2(kernel={1: (MIB, MIB)})['signature'])
@@ -268,8 +274,14 @@ class EvidenceWorker(unittest.TestCase):
                          [({'number': 1, 'startSector': 2048, 'endSector': 206847}, 'erase'),
                           ({'number': 5, 'startSector': 409600, 'endSector': 409607}, 'erase')])
 
-    def inspect(self, *, signature=b'TYPE=ext4\nUSAGE=filesystem\n', mount=None, tree=None, live=(), swaps=(), opened=None, suspend=False):
-        snapshot = linux_disk().v2(); part = snapshot['partitions'][1]
+    def inspect(self, *, signature=b'TYPE=ext4\nUSAGE=filesystem\n', mount=None, tree=None, live=(), swaps=(), opened=None, suspend=False,
+                type_guid=None, ends=None):
+        snapshot = linux_disk().v2(); part = dict(snapshot['partitions'][1])
+        if type_guid is not None:
+            part['typeGuid'] = type_guid
+        if type_guid == '':
+            part = {k: part[k] for k in ('number', 'startSector', 'endSector')}  # a kernel partition of an 'other' disk
+        zero_ends = mock.Mock(side_effect=AssertionError('ends not read') if ends is None else None, return_value=ends)
 
         class Opened:
             def __enter__(self):
@@ -298,8 +310,49 @@ class EvidenceWorker(unittest.TestCase):
         with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/vda2', '252:2')), \
                 mock.patch.object(worker, 'opened_partition', return_value=Opened()), mock.patch.object(worker, 'run_probe', side_effect=probe), \
                 mock.patch.object(worker, 'mount_and_read', side_effect=mounted), mock.patch.object(worker, 'require_single_btrfs'), \
-                mock.patch.object(worker, 'suspend_signature', return_value=suspend):
-            return worker.inspect_v2_row(snapshot, part, 'erase', worker.time.monotonic() + 30, set(live), set(swaps))
+                mock.patch.object(worker, 'suspend_signature', return_value=suspend), \
+                mock.patch.object(worker, 'partition_ends_zero', zero_ends):
+            row = worker.inspect_v2_row(snapshot, part, 'erase', worker.time.monotonic() + 30, set(live), set(swaps))
+        if ends is not None:
+            self.assertEqual(zero_ends.call_args.args, (5, (part['endSector'] - part['startSector'] + 1) * snapshot['logicalSectorBytes']))
+        return row
+
+    def test_no_signature_is_empty_only_for_plain_types_or_zero_ends(self):
+        # Task 4b F3: blkid finding nothing proves nothing for a foreign type (plain dm-crypt, a format blkid
+        # does not know): such a partition is empty only when its first and last MiB are all zero.
+        base = worker.v2_row(2, 'erase')
+        for kind in (gpt.LINUX_TYPE, gpt.SWAP_TYPE, gpt.BASIC_DATA_TYPE, gpt.ESP_TYPE):
+            for signature in (None, b'PART_ENTRY_NUMBER=2\n'):
+                self.assertEqual(self.inspect(signature=signature, type_guid=kind), dict(base, state='none'))
+        for kind in ('48465300-0000-11aa-aa11-00306543ecac', 'e6d6d379-f507-44c2-a23c-238f2a3df928', ''):
+            for signature in (None, b'PART_ENTRY_NUMBER=2\n'):
+                with self.subTest(kind=kind, signature=signature):
+                    self.assertEqual(self.inspect(signature=signature, type_guid=kind, ends=True), dict(base, state='none'))
+                    self.assertEqual(self.inspect(signature=signature, type_guid=kind, ends=False), base)
+
+    def test_partition_ends_zero_reads_the_first_and_last_mib(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / 'part'
+            for size, offset, expected in ((4 * MIB, None, True), (4 * MIB, 0, False), (4 * MIB, MIB - 1, False),
+                                           (4 * MIB, MIB, True), (4 * MIB, 3 * MIB - 1, True), (4 * MIB, 3 * MIB, False),
+                                           (4 * MIB, 4 * MIB - 1, False), (512 * 1024, None, True), (512 * 1024, 4096, False)):
+                with self.subTest(size=size, offset=offset):
+                    path.write_bytes(bytes(size))
+                    if offset is not None:
+                        with path.open('r+b') as stream:
+                            stream.seek(offset); stream.write(b'\x01')
+                    fd = os.open(path, os.O_RDONLY)
+                    try:
+                        self.assertIs(worker.partition_ends_zero(fd, size), expected)
+                    finally:
+                        os.close(fd)
+            path.write_bytes(bytes(MIB))
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                with self.assertRaises(ValueError):
+                    worker.partition_ends_zero(fd, 2 * MIB)  # a short read is never 'zero'
+            finally:
+                os.close(fd)
 
     def test_row_states(self):
         base = worker.v2_row(2, 'erase')
@@ -631,11 +684,58 @@ class Admission(Fixture):
         self.refused('Manual plan refused: hibernated 2', swap, OLD_LINUX_OPS)
 
     def test_content_that_cannot_be_inspected_is_never_erased(self):
-        for row in ({'state': 'unreadable', 'fileSystem': 'crypto_LUKS'}, {'state': 'unreadable', 'fileSystem': 'LVM2_member'},
-                    {'state': 'unreadable', 'fileSystem': 'linux_raid_member'}, {'state': 'unreadable', 'fileSystem': 'BitLocker'},
+        for row in ({'state': 'unreadable', 'fileSystem': 'crypto_LUKS'}, {'state': 'unreadable', 'fileSystem': 'BitLocker'},
                     {'state': 'unreadable', 'fileSystem': None}):
             system = V2System(linux_disk()); system.rows[2] = row
             self.refused('Manual plan refused: unreadable 2', system, OLD_LINUX_OPS)
+        # Task 4b F1: LVM and RAID members have their own refusal (was: unreadable 2).
+        for kind in ('LVM2_member', 'linux_raid_member'):
+            system = V2System(linux_disk()); system.rows[2] = {'state': 'unreadable', 'fileSystem': kind}
+            self.refused('Manual plan refused: lvm_raid 2', system, OLD_LINUX_OPS)
+
+    def test_lvm_and_raid_members_are_refused_in_every_role(self):
+        # Task 4b F1: an LVM PV or a RAID member (md, Intel IMSM, DDF) is never erased, kept or resized, confirmed
+        # or not, under a new table too: by its content signature, by its type GUID, or as the whole disk.
+        for kind in helper.MANUAL_V2_MEMBERS:
+            for number, ops, new_table in ((2, OLD_LINUX_OPS, False), (3, OLD_LINUX_OPS, False), (2, NewTable.OPS, True)):
+                for erase in (False, True):
+                    with self.subTest(kind=kind, number=number, new_table=new_table, erase=erase):
+                        system = V2System(linux_disk()); system.rows[number] = {'state': 'unreadable', 'fileSystem': kind}
+                        self.refused('Manual plan refused: lvm_raid %d' % number, system, ops, new_table, erase)
+        for guid in helper.MANUAL_V2_MEMBER_TYPES:
+            # (A resize of such a type never gets here: the plan refuses it as resize_type.)
+            for number, ops, new_table in ((2, OLD_LINUX_OPS, False), (3, OLD_LINUX_OPS, False), (2, NewTable.OPS, True)):
+                with self.subTest(guid=guid, number=number, new_table=new_table):
+                    disk = linux_disk(); disk.put(dict(disk.row(number), typeGuid=guid))
+                    system = V2System(disk); system.rows[number] = {'state': 'ok', 'fileSystem': 'ext4'}
+                    system.fs[3] = 'ext4'; system.facts[3] = ext4_facts(part_bytes(disk.v2(), 3))
+                    self.refused('Manual plan refused: lvm_raid %d' % number, system, ops, new_table, new_table)
+                    self.assertEqual(system.calls, ['probe'])  # before any partition is opened
+        size = RawDisk().device['size']
+        for magic in ((512, b'LABELONE' + bytes(16) + b'LVM2 001'), (4096, struct.pack('<I', 0xa92b4efc)),
+                      (size - 1024, b'Intel Raid ISM Cfg Sig. '), (size - 512, b'\xde\x11\xde\x11')):
+            disk = RawDisk(); disk.extra[magic[0]] = magic[1]
+            for erase in (False, True):
+                system = V2System(disk)
+                self.refused('Manual plan refused: lvm_raid 0', system, NewTable.OPS, True, erase)
+                self.assertEqual(system.calls, ['probe'])
+        # A kernel partition of a disk without a GPT (an MBR LVM PV) by its content.
+        mbr = bytearray(512); mbr[510:512] = b'\x55\xaa'; mbr[450] = 0x8e; struct.pack_into('<II', mbr, 454, 2048, 204800)
+        disk = RawDisk(); disk.extra[0] = bytes(mbr)
+        system = V2System(disk, kernel={1: (MIB, 100 * MIB)}); system.rows[1] = {'state': 'unreadable', 'fileSystem': 'LVM2_member'}
+        self.refused('Manual plan refused: lvm_raid 1', system, NewTable.OPS, True, True)
+
+    def test_encrypted_content_is_named_encrypted(self):
+        # Task 4b F1: LUKS and BitLocker are 'encrypted' in erasedSystems (a new table); an existing table still refuses them.
+        for kind in ('crypto_LUKS', 'BitLocker'):
+            system = V2System(linux_disk()); system.rows[2] = {'state': 'unreadable', 'fileSystem': kind}
+            self.assertEqual(self.validate(system, NewTable.OPS, True, True)['erasedSystems'], [{'number': 2, 'kind': 'encrypted'}])
+            self.refused('Manual plan refused: unreadable 2', system, OLD_LINUX_OPS, erase=True)
+        system = V2System(linux_disk()); system.rows[2] = {'state': 'unreadable', 'fileSystem': None}
+        self.assertEqual(self.validate(system, NewTable.OPS, True, True)['erasedSystems'], [{'number': 2, 'kind': 'unknown'}])
+        for offset, magic in ((0, b'LUKS\xba\xbe'), (3, b'-FVE-FS-')):
+            disk = RawDisk(); disk.extra[offset] = magic
+            self.assertEqual(self.validate(V2System(disk), NewTable.OPS, True, True)['erasedSystems'], [{'number': 0, 'kind': 'encrypted'}])
 
     def test_kept_esp_checks(self):
         for change, code in (({'usable': False}, 'esp_unusable'), ({'availableBytes': 10 * MIB}, 'esp_space'),
@@ -664,7 +764,8 @@ class Admission(Fixture):
         # Not blank by itself: a whole-disk LUKS container or file system needs the same confirmation.
         luks = RawDisk(); luks.extra[0] = b'LUKS\xba\xbe'
         self.refused('Manual plan refused: erase_systems', V2System(luks), NewTable.OPS, True)
-        self.assertEqual(self.validate(V2System(luks), NewTable.OPS, True, True)['erasedSystems'], [{'number': 0, 'kind': 'unknown'}])
+        # Task 4b F1: a LUKS container is 'encrypted' (was 'unknown').
+        self.assertEqual(self.validate(V2System(luks), NewTable.OPS, True, True)['erasedSystems'], [{'number': 0, 'kind': 'encrypted'}])
 
     def test_table_drift_is_device_changed(self):
         system = V2System(linux_disk()); data = validate_request(system.disk, OLD_LINUX_OPS)

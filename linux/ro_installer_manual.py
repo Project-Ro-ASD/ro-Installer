@@ -1312,6 +1312,11 @@ V2_ROW_KEYS = ('number', 'role', 'state', 'fileSystem', 'system', 'bootFiles', '
 V2_ROW_STATES = ('ok', 'none', 'busy', 'live', 'swap_active', 'unreadable', 'hibernated')
 V2_ESP_KEYS = ('number', 'usable', 'availableBytes', 'requiredBytes', 'fedora')
 BOOT_DIRECTORIES = ('grub', 'grub2', 'loader')
+# Types whose partitions blkid finding no signature on are empty (Task 4b F3): Linux data, Linux swap,
+# Microsoft basic data and the ESP. Any other type (LVM, RAID, a foreign OS, plain dm-crypt behind any
+# GUID) is empty only when its first and last MiB are all zero; else it is unreadable.
+V2_UNSIGNED_EMPTY_TYPES = (gpt.LINUX_TYPE, gpt.SWAP_TYPE, gpt.BASIC_DATA_TYPE, gpt.ESP_TYPE)
+V2_ZERO_SPAN = 1048576
 BOOT_FILE_PREFIXES = ('vmlinuz', 'initrd', 'initramfs')
 
 
@@ -1372,6 +1377,19 @@ def v2_row(number, role):
             'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False}
 
 
+def partition_ends_zero(fd, size):
+    """True when the first and last MiB (the whole partition when smaller) of an opened partition are
+    all zero; a short read raises."""
+    span = min(size, V2_ZERO_SPAN)
+    for offset in sorted({0, size - span}):
+        raw = os.pread(fd, span, offset)
+        if len(raw) != span:
+            raise ValueError('Short partition read')
+        if any(raw):
+            return False
+    return True
+
+
 def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
     """What one touched partition holds. Never raises for one partition: what cannot be told is 'unreadable'."""
     row = v2_row(part['number'], role)
@@ -1385,11 +1403,13 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
             return dict(row, state='swap_active')
         with opened_partition(snapshot, part) as (_, fd, inherited):
             try:
-                fields = blkid_fields(run_probe('signature', fd, inherited))
+                fields = blkid_fields(run_probe('signature', fd, inherited)); unsigned = False
             except NoSignature:
-                return dict(row, state='none')
-            if fields and all(key == 'DEVNAME' or key.startswith('PART_ENTRY_') for key in fields):
-                return dict(row, state='none')
+                fields = {}; unsigned = True
+            if unsigned or fields and all(key == 'DEVNAME' or key.startswith('PART_ENTRY_') for key in fields):
+                size = (part['endSector'] - part['startSector'] + 1) * snapshot['logicalSectorBytes']
+                empty = part.get('typeGuid') in V2_UNSIGNED_EMPTY_TYPES or partition_ends_zero(fd, size)
+                return dict(row, state='none') if empty else row
             kind = fields.get('TYPE', '')
             if not re.fullmatch(r'[A-Za-z0-9_+.-]{1,20}', kind):
                 return row
