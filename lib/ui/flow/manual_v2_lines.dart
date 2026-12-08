@@ -77,13 +77,9 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
     };
     switch (p.operation) {
       case ManualV2Kind.create:
-        lines.add(
-          SummaryLine(SummaryTone.ro, s.t('m2_sum_create', params)),
-        );
+        lines.add(SummaryLine(SummaryTone.ro, s.t('m2_sum_create', params)));
       case ManualV2Kind.format:
-        lines.add(
-          SummaryLine(SummaryTone.erase, s.t('m2_sum_format', params)),
-        );
+        lines.add(SummaryLine(SummaryTone.erase, s.t('m2_sum_format', params)));
       case ManualV2Kind.resize:
         final shrink = p.endSector < p.oldEndSector!;
         final from = size(p.startSector, p.oldEndSector!);

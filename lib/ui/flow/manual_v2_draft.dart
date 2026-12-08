@@ -65,8 +65,7 @@ String autoFileSystem(String? mount) => switch (mount) {
 };
 
 /// File systems that may be made at [mount] (null: no mount).
-List<String> fileSystemsFor(String? mount) =>
-    mount == null
+List<String> fileSystemsFor(String? mount) => mount == null
     ? const ['btrfs', 'ext4', 'xfs', 'vfat', 'swap', 'none']
     : ManualPlanV2Rules.mountFileSystems[mount] ??
           const ['btrfs', 'ext4', 'xfs', 'vfat'];
@@ -126,6 +125,33 @@ final class DraftPart {
   bool get formatted => isNew || format;
   String? get finalFs => formatted ? fs : existingFs;
   bool get protected => locked || foreignEsp;
+
+  DraftPart _copy({int? id}) {
+    final c = DraftPart._(
+      id: id ?? this.id,
+      isNew: isNew,
+      number: number,
+      startSector: startSector,
+      endSector: endSector,
+      typeGuid: typeGuid,
+      attributesHex: attributesHex,
+      name: name,
+      existingFs: existingFs,
+      locked: locked,
+      foreignEsp: foreignEsp,
+    );
+    return c
+      ..deleted = deleted
+      ..mount = mount
+      ..format = format
+      ..fs = fs
+      ..sizeMiB = sizeMiB
+      ..flags = {...flags}
+      ..label = label
+      ..gptName = gptName
+      ..options = [...options]
+      ..reserved = reserved;
+  }
 }
 
 /// A free range of the disk (sectors, inclusive) and the partitions marked
@@ -226,6 +252,19 @@ class ManualV2Draft {
     };
   }
 
+  /// The flags an existing entry's type and attributes stand for.
+  static Set<String> _flagsOf(GptPartitionSnapshot p) {
+    final bits = BigInt.parse(p.attributesHex, radix: 16);
+    return {
+      if (p.typeGuid == ManualInstallationPlan.espTypeGuid) 'esp',
+      if (p.typeGuid == ManualPlanV2Rules.biosBootTypeGuid) 'bios_grub',
+      if (p.typeGuid == ManualInstallationPlan.basicDataTypeGuid) 'msftdata',
+      if (bits.bitLength > 62 && (bits >> 62) & BigInt.one == BigInt.one)
+        'hidden',
+      if ((bits >> 2) & BigInt.one == BigInt.one) 'boot',
+    };
+  }
+
   void _load() {
     _parts.clear();
     _wiped = false;
@@ -234,8 +273,7 @@ class ManualV2Draft {
       final candidate = _candidates[p.number];
       final unread =
           isEsp &&
-          (candidate == null ||
-              candidate.state != ManualCandidateState.known);
+          (candidate == null || candidate.state != ManualCandidateState.known);
       _parts.add(
         DraftPart._(
           id: _next++,
@@ -252,7 +290,7 @@ class ManualV2Draft {
               p.typeGuid == ManualInstallationPlan.msrTypeGuid ||
               p.typeGuid == ManualInstallationPlan.recoveryTypeGuid,
           foreignEsp: isEsp && (_foreign.contains(p.number) || unread),
-        ),
+        )..flags = _flagsOf(p),
       );
     }
     version++;
@@ -467,6 +505,81 @@ class ManualV2Draft {
       if (p.fs != 'ext4') p.reserved = 5;
     }
     if (p.mount == null || p.mount == 'swap') p.options = [];
+    if (!p.isNew && p.format) p.sizeMiB = null;
+  }
+
+  /// A copy of [p] the edit panel may change freely; [commit] applies it.
+  DraftPart scratchOf(DraftPart p) => p._copy();
+
+  /// A new partition at the start of [gap] for the panel, not yet in the
+  /// draft: the first missing role is suggested, as the prototype does.
+  DraftPart scratchNew(FreeGap gap) {
+    final (start, room) = gapMiB(gap);
+    final live = _final;
+    bool has(String m) => live.any((p) => p.mount == m);
+    final mount = !has('/boot/efi')
+        ? '/boot/efi'
+        : !has('/')
+        ? '/'
+        : !has('/boot')
+        ? '/boot'
+        : !has('/home')
+        ? '/home'
+        : null;
+    final p = DraftPart._(
+      id: -1,
+      isNew: true,
+      startSector: start * spm,
+      endSector: (start + (room < 1 ? 1 : room)) * spm - 1,
+    );
+    p
+      ..format = true
+      ..mount = mount
+      ..fs = autoFileSystem(mount)
+      ..sizeMiB = defaultSizeMiB(mount, room);
+    normalise(p);
+    return p;
+  }
+
+  /// The size a new partition for [mount] starts with (MiB), at most [room].
+  static int defaultSizeMiB(String? mount, int room) {
+    final want = switch (mount) {
+      '/boot/efi' => 600,
+      '/boot' => 1024,
+      'swap' => 4096,
+      '/var' => 20480,
+      '/tmp' => 5120,
+      _ => room,
+    };
+    return want < room ? want : room;
+  }
+
+  /// Applies an edited [scratch]: onto the part with its id, or as a new part.
+  DraftPart? commit(DraftPart scratch) {
+    normalise(scratch);
+    if (scratch.id < 0) {
+      final copy = scratch._copy(id: _next++);
+      if (copy.sizeMiB == null || copy.sizeMiB! < 1) return null;
+      copy.endSector = copy.startSector + copy.sizeMiB! * spm - 1;
+      _parts.add(copy);
+      version++;
+      return copy;
+    }
+    final target = byId(scratch.id);
+    if (target == null) return null;
+    target
+      ..mount = scratch.mount
+      ..format = scratch.format
+      ..fs = scratch.fs
+      ..sizeMiB = scratch.sizeMiB
+      ..flags = {...scratch.flags}
+      ..label = scratch.label
+      ..gptName = scratch.gptName
+      ..options = [...scratch.options]
+      ..reserved = scratch.reserved;
+    if (target.isNew) target.endSector = endOf(target);
+    version++;
+    return target;
   }
 
   /// Sets the resize target of an existing partition, clamped; [mib] equal to
@@ -578,9 +691,10 @@ class ManualV2Draft {
       }
       if (!const {'ext4', 'btrfs', 'xfs'}.contains(p.existingFs)) continue;
       final label = _candidates[p.number]?.label ?? '';
-      if (RegExp('home', caseSensitive: false).hasMatch(
-        '${sanitizeDiskText(p.name)} ${sanitizeDiskText(label)}',
-      )) {
+      if (RegExp(
+        'home',
+        caseSensitive: false,
+      ).hasMatch('${sanitizeDiskText(p.name)} ${sanitizeDiskText(label)}')) {
         return p;
       }
     }
@@ -657,10 +771,7 @@ class ManualV2Draft {
   ({ManualPlanV2? plan, String? error}) build() {
     try {
       return (
-        plan: ManualPlanV2.build(
-          snapshot: snapshot.json,
-          request: requestJson,
-        ),
+        plan: ManualPlanV2.build(snapshot: snapshot.json, request: requestJson),
         error: null,
       );
     } on ManualPlanV2Error catch (e) {
@@ -727,9 +838,7 @@ class ManualV2Draft {
             'need': '$need',
             'mount': small.mount ?? '',
           });
-    if (root != null &&
-        _fsOf(root) == 'xfs' &&
-        !byMount.containsKey('/boot')) {
+    if (root != null && _fsOf(root) == 'xfs' && !byMount.containsKey('/boot')) {
       add(ReqLevel.err, 'm2_req_boot_xfs_err');
     }
     if (buildError != null &&
@@ -770,15 +879,18 @@ class ManualV2Draft {
     final system = const {'/', '/boot', '/var', '/tmp', '/usr', '/etc'};
     final kept = [
       for (final p in parts)
-        if (!p.isNew && !p.format && p.mount != null && system.contains(p.mount))
+        if (!p.isNew &&
+            !p.format &&
+            p.mount != null &&
+            system.contains(p.mount))
           p,
     ];
     kept.isEmpty
         ? add(ReqLevel.ok, 'm2_req_kept_ok')
         : add(ReqLevel.warn, 'm2_req_kept_warn', {
-            'parts': [for (final p in kept) '${p.number} → ${p.mount}'].join(
-              ', ',
-            ),
+            'parts': [
+              for (final p in kept) '${p.number} → ${p.mount}',
+            ].join(', '),
           });
     return items;
   }

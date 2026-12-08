@@ -141,8 +141,7 @@ class ManualV2Flow implements MethodFlow {
     _buildError = built.error;
     _requirements = draft.requirements(buildError: built.error);
     final blocked =
-        _requirements.any((r) => r.level == ReqLevel.err) ||
-        built.plan == null;
+        _requirements.any((r) => r.level == ReqLevel.err) || built.plan == null;
     if (blocked || !state.selectManualV2(ManualV2Selection(built.plan!))) {
       state.clearConfirmation();
       state.notifyListeners();

@@ -73,7 +73,12 @@ class DiskFlowController extends ChangeNotifier {
   /// Flows whose answers belong to one method on one disk. The old pickers
   /// were keyed by disk and disposed when the method changed; these are
   /// reset instead, which drops what they read and any answer in flight.
-  List<MethodFlow> get _methodFlows => [shrinkFlow, replaceFlow, manualFlow, manualV2Flow];
+  List<MethodFlow> get _methodFlows => [
+    shrinkFlow,
+    replaceFlow,
+    manualFlow,
+    manualV2Flow,
+  ];
   late String _flowMethod, _flowDisk;
 
   void _onState() {
