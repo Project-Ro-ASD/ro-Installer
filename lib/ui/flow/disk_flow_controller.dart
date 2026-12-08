@@ -405,6 +405,30 @@ class DiskFlowController extends ChangeNotifier {
           _isConfirming ||
           _discovery?.succeeded != true);
 
+  /// What [canContinue] checks, except the replace and shrink ticks: the
+  /// Summary asks for those. True when the plan for the method is selected
+  /// and the flow is ready for that tick.
+  bool get summaryReady =>
+      !(_isLoading ||
+          _systemsLoading ||
+          _systems == null ||
+          _scanningFree ||
+          (state.partitionMethod == 'manual' &&
+              state.selectedManualPlan == null) ||
+          (state.partitionMethod == 'free_space' &&
+              state.selectedFreeSpacePlan == null) ||
+          (state.partitionMethod == 'replace' &&
+              (state.selectedReplacePlan == null ||
+                  _replace == null ||
+                  !identical(_replace!.plan, state.selectedReplacePlan) ||
+                  replaceFedoraTaken(_replace!.plan))) ||
+          (state.partitionMethod == 'shrink' &&
+              (state.selectedShrinkPlan == null ||
+                  _shrink == null ||
+                  !identical(_shrink!.plan, state.selectedShrinkPlan))) ||
+          _isConfirming ||
+          _discovery?.succeeded != true);
+
   /// Systems on the selected disk that a full-disk install erases.
   List<DetectedSystem> erasedSystems(DetectedSystems scan) =>
       state.partitionMethod == 'full'

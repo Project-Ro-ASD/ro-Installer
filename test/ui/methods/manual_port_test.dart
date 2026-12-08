@@ -218,7 +218,6 @@ void main() {
       expect(state.confirmedManualPlan, isNull);
       await tester.tap(primary);
       await tester.pumpAndSettle();
-      expect(probe.calls.last, 'validate');
       // Nothing existing is touched: no talk of erasing or of broken systems.
       expect(find.textContaining(state.t('manual_new_only')), findsWidgets);
       for (final key in [
@@ -228,15 +227,15 @@ void main() {
       ]) {
         expect(find.textContaining(state.t(key)), findsNothing, reason: key);
       }
-      await tester.tap(find.text(state.t('cancel')));
-      await tester.pumpAndSettle();
+      await leaveSummary(tester);
       expect(state.currentStep, 1);
       expect(state.confirmedManualPlan, isNull);
       await tester.tap(primary);
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text(state.t('manual_install_new')));
-      await tester.tap(find.text(state.t('manual_install_new')));
-      await tester.pumpAndSettle();
+      await approveSummary(tester);
+      // The helper validated the plan on the Summary's button, before the
+      // confirmation.
+      expect(probe.calls.last, 'validate');
       expect(state.currentStep, 2);
       expect(identical(state.confirmedManualPlan, plan), true);
     },
@@ -277,7 +276,9 @@ void main() {
     final state = await show(tester, probe);
     await tester.tap(primary);
     await tester.pumpAndSettle();
-    expect(find.text(state.t('manual_confirm')), findsNothing);
+    await approveSummary(tester);
+    // The press reached the helper's validation, which refused.
+    expect(probe.calls.last, 'validate');
     expect(state.currentStep, 1);
     expect(state.confirmedManualPlan, isNull);
   });
@@ -294,6 +295,7 @@ void main() {
       final state = await show(tester, probe);
       await tester.tap(primary);
       await tester.pumpAndSettle();
+      await approveSummary(tester);
       expect(find.text(state.t(entry.value)), findsOneWidget);
       expect(find.text(state.t('manual_confirm')), findsNothing);
       expect(state.currentStep, 1);
@@ -307,6 +309,8 @@ void main() {
     final old = state.selectedManualPlan!;
     probe.validation = pending.future;
     await tester.tap(primary);
+    await tester.pumpAndSettle();
+    await tester.tap(summaryAction);
     await tester.pump();
     state.updatePartitionMethod('full');
     state.updatePartitionMethod('manual');
@@ -602,8 +606,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining(state.t('manual_erase')), findsOneWidget);
     expect(find.text(state.t('manual_install')), findsOneWidget);
-    await tester.tap(find.text(state.t('cancel')));
-    await tester.pumpAndSettle();
+    await leaveSummary(tester);
     await choose(tester, 'root', 'existing:2');
     expect(warnings(), ['manual_root_warning', 'manual_esp_warning']);
   });
@@ -975,9 +978,9 @@ void main() {
     await tester.pumpAndSettle();
     state.updatePartitionMethod('full');
     state.updatePartitionMethod('manual');
-    await tester.ensureVisible(find.text(state.t('manual_install_new')));
-    await tester.tap(find.text(state.t('manual_install_new')));
     await tester.pumpAndSettle();
+    // The Summary left with the method: no button is left to press.
+    expect(summaryAction, findsNothing);
     expect(state.currentStep, 1);
     expect(state.confirmedManualPlan, isNull);
   });
@@ -986,7 +989,7 @@ void main() {
       tester,
     ) async {
       await loadRealFonts();
-      final state = await show(
+      await show(
         tester,
         Probe(),
         viewport: const Size(1600, 1000),
@@ -994,10 +997,8 @@ void main() {
       );
       await tester.tap(primary);
       await tester.pumpAndSettle();
-      expect(find.text(state.t('manual_confirm')), findsOneWidget);
-      await tester.ensureVisible(find.text(state.t('cancel')));
-      await tester.tap(find.text(state.t('cancel')));
-      await tester.pumpAndSettle();
+      expect(summaryAction, findsOneWidget);
+      await leaveSummary(tester);
       expect(tester.takeException(), isNull);
     }, skip: !realFontsInstalled);
   }

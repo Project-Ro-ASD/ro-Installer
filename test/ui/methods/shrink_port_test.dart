@@ -147,6 +147,8 @@ void main() {
   Finder next(InstallerState state) => primary;
   bool nextEnabled(WidgetTester tester, InstallerState state) =>
       tester.widget<RoMorphButton>(primary).onPressed != null;
+  bool summaryEnabled(WidgetTester tester) =>
+      tester.widget<RoMorphButton>(summaryAction).onPressed != null;
 
   Future<void> tapKey(WidgetTester tester, String key) async {
     final f = find.byKey(ValueKey(key));
@@ -179,6 +181,13 @@ void main() {
   Future<void> prepare(WidgetTester tester) async {
     await tester.tap(primary);
     await tester.pumpAndSettle();
+  }
+
+  /// Devam to the Summary, where the backup tick is, and the tick.
+  Future<void> tick(WidgetTester tester) async {
+    await tester.tap(primary);
+    await tester.pumpAndSettle();
+    await tapKey(tester, 'shrink-backup-check');
   }
 
   Future<void> focusRing(WidgetTester tester) async {
@@ -458,14 +467,14 @@ void main() {
       find.text(state.t('replace_layout_boot', {'size': '2.0 GiB'})),
       findsOneWidget,
     );
-    // Planned but not ticked: still no way on.
-    expect(nextEnabled(tester, state), isFalse);
-    await tapKey(tester, 'shrink-backup-check');
-    expect(nextEnabled(tester, state), isTrue);
+    // Planned but not ticked: still no way on (the tick is on the Summary).
     await tester.tap(next(state));
     await tester.pumpAndSettle();
+    expect(summaryEnabled(tester), isFalse);
+    await tapKey(tester, 'shrink-backup-check');
+    expect(summaryEnabled(tester), isTrue);
     expect(state.confirmedShrinkPlan, isNull);
-    await tester.tap(find.text(state.t('shrink_install')).last);
+    await tester.tap(summaryAction);
     await tester.pumpAndSettle();
     expect(
       identical(state.confirmedShrinkPlan, state.selectedShrinkPlan),
@@ -480,16 +489,18 @@ void main() {
     final state = await show(tester, Probe());
     await pick(tester, 2);
     await prepare(tester);
-    await tapKey(tester, 'shrink-backup-check');
-    expect(nextEnabled(tester, state), isTrue);
+    await tick(tester);
+    expect(summaryEnabled(tester), isTrue);
+    await leaveSummary(tester);
     await tapKey(tester, 'shrink-preset-min');
     expect(state.selectedShrinkPlan, isNull);
     expect(find.byKey(const ValueKey('shrink-summary')), findsNothing);
     expect(find.byKey(const ValueKey('shrink-backup-check')), findsNothing);
     await prepare(tester);
-    await tapKey(tester, 'shrink-backup-check');
-    expect(nextEnabled(tester, state), isTrue);
+    await tick(tester);
+    expect(summaryEnabled(tester), isTrue);
     // The row: back to the partition question, choose it again.
+    await leaveSummary(tester);
     await tester.tap(find.byKey(const ValueKey('rehber-back')));
     await tester.pumpAndSettle();
     expect(state.selectedShrinkPlan, isNull);
@@ -506,11 +517,8 @@ void main() {
     final state = await show(tester, Probe());
     await pick(tester, 2);
     await prepare(tester);
-    await tapKey(tester, 'shrink-backup-check');
-    await tester.tap(next(state));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text(state.t('cancel')));
-    await tester.pumpAndSettle();
+    await tick(tester);
+    await leaveSummary(tester);
     expect(state.confirmedShrinkPlan, isNull);
     expect(state.currentStep, 1);
   });
@@ -561,9 +569,10 @@ void main() {
     final state = await show(tester, Probe());
     await pick(tester, 2);
     await prepare(tester);
-    await tapKey(tester, 'shrink-backup-check');
-    expect(nextEnabled(tester, state), isTrue);
+    await tick(tester);
+    expect(summaryEnabled(tester), isTrue);
     // The rescan lives on the method question: back to it, rescan, ask again.
+    await leaveSummary(tester);
     await tester.tap(find.byKey(const ValueKey('rehber-back')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('rehber-back')));
@@ -586,7 +595,7 @@ void main() {
     final state = await show(tester, Probe());
     await pick(tester, 2);
     await prepare(tester);
-    await tapKey(tester, 'shrink-backup-check');
+    await tick(tester);
     state.updatePartitionMethod('full');
     await tester.pumpAndSettle();
     state.updatePartitionMethod('shrink');
@@ -704,8 +713,9 @@ void main() {
     final state = await show(tester, probe);
     await pick(tester, 2);
     await prepare(tester);
-    await tapKey(tester, 'shrink-backup-check');
-    expect(nextEnabled(tester, state), isTrue);
+    await tick(tester);
+    expect(summaryEnabled(tester), isTrue);
+    await leaveSummary(tester);
     await tester.tap(find.byKey(const ValueKey('rehber-back')));
     await tester.pumpAndSettle();
     expect(state.selectedShrinkPlan, isNull);
@@ -721,7 +731,7 @@ void main() {
     expect(state.confirmedShrinkPlan, isNull);
     // The answer row of the partition does the same.
     await prepare(tester);
-    await tapKey(tester, 'shrink-backup-check');
+    await tick(tester);
     await tester.tap(find.byKey(const ValueKey('rehber-answer-3')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('shrink-row-2')), findsOneWidget);

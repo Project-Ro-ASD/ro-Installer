@@ -473,6 +473,7 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    void Function(FailureDetail)? onFailureDetail,
     required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
@@ -491,10 +492,12 @@ class HelperClient {
         'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
+        if (onFailureDetail != null) 'includeFailureTail': true,
       },
       onProgress: onProgress,
       onCopyProgress: onCopyProgress,
       onReport: onReport,
+      onFailureDetail: onFailureDetail,
     );
     if (!exactFields(result, {
           'protocolVersion',
@@ -514,6 +517,7 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    void Function(FailureDetail)? onFailureDetail,
     required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
@@ -532,10 +536,12 @@ class HelperClient {
         'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
+        if (onFailureDetail != null) 'includeFailureTail': true,
       },
       onProgress: onProgress,
       onCopyProgress: onCopyProgress,
       onReport: onReport,
+      onFailureDetail: onFailureDetail,
     );
     if (!exactFields(result, {
           'protocolVersion',
@@ -555,6 +561,7 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    void Function(FailureDetail)? onFailureDetail,
     required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
@@ -573,10 +580,12 @@ class HelperClient {
         'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
+        if (onFailureDetail != null) 'includeFailureTail': true,
       },
       onProgress: onProgress,
       onCopyProgress: onCopyProgress,
       onReport: onReport,
+      onFailureDetail: onFailureDetail,
     );
     if (!exactFields(result, {
           'protocolVersion',
@@ -596,6 +605,7 @@ class HelperClient {
     void Function(SessionReport? report, String status)? onReport,
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
+    void Function(FailureDetail)? onFailureDetail,
     ApprovedFullDiskPlan? confirmedPlan,
     String? systemsFingerprint,
   }) async {
@@ -607,6 +617,7 @@ class HelperClient {
             (protocolVersion != 2 ||
                 !samePlanValue(confirmedPlan.device.json, identity.json))) ||
         (onCopyProgress != null && protocolVersion != 2) ||
+        (onFailureDetail != null && protocolVersion != 2) ||
         uiLanguage != null &&
             (protocolVersion != 2 ||
                 !installerUiLanguages.contains(uiLanguage))) {
@@ -619,11 +630,13 @@ class HelperClient {
         'confirmedSystemsFingerprint': ?systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
+        if (onFailureDetail != null) 'includeFailureTail': true,
         if (confirmedPlan != null) 'confirmedPlan': confirmedPlan.json,
       },
       onProgress: onProgress,
       onReport: onReport,
       onCopyProgress: onCopyProgress,
+      onFailureDetail: onFailureDetail,
     );
     if (!exactFields(result, {
           'protocolVersion',
@@ -643,6 +656,7 @@ class HelperClient {
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
+    void Function(FailureDetail)? onFailureDetail,
     required String systemsFingerprint,
   }) async {
     if (protocolVersion != 2 ||
@@ -662,10 +676,12 @@ class HelperClient {
         'confirmedSystemsFingerprint': systemsFingerprint,
         'uiLanguage': ?uiLanguage,
         if (onCopyProgress != null) 'includeCopyProgress': true,
+        if (onFailureDetail != null) 'includeFailureTail': true,
       },
       onProgress: onProgress,
       onCopyProgress: onCopyProgress,
       onReport: onReport,
+      onFailureDetail: onFailureDetail,
     );
     if (!exactFields(result, {
           'protocolVersion',
@@ -684,6 +700,7 @@ class HelperClient {
     void Function(double, String)? onProgress,
     void Function(SessionReport? report, String status)? onReport,
     void Function(CopyProgress)? onCopyProgress,
+    void Function(FailureDetail)? onFailureDetail,
     Duration? readLimit,
   }) async {
     if (protocolVersion != 1 && protocolVersion != 2) {
@@ -697,6 +714,7 @@ class HelperClient {
       'install-shrink',
     ].contains(request['operation']);
     var reportSeen = false;
+    FailureDetail? detail;
     var currentStage = 0;
     CopyProgress? lastCopy;
     SessionReport? report;
@@ -799,8 +817,15 @@ class HelperClient {
                   : message['status'] == 'unavailable'
                   ? 'unavailable'
                   : 'invalid';
+            } else if (message['type'] == 'failure-detail' &&
+                installing &&
+                protocolVersion == 2 &&
+                onFailureDetail != null) {
+              if (reportSeen || detail != null) throw const FormatException();
+              detail = FailureDetail.parse(message);
             } else if (message['type'] == 'copy-progress' && installing) {
               if (reportSeen ||
+                  detail != null ||
                   protocolVersion != 2 ||
                   onCopyProgress == null) {
                 throw const FormatException('Unexpected copy progress');
@@ -817,7 +842,7 @@ class HelperClient {
                 onCopyProgress(copy);
               } catch (_) {}
             } else if (message['type'] == 'progress' && installing) {
-              if (reportSeen) throw const FormatException();
+              if (reportSeen || detail != null) throw const FormatException();
               validateProgress(message, expectedVersion: protocolVersion);
               currentStage = message['stage'];
               onProgress?.call(
@@ -863,6 +888,15 @@ class HelperClient {
         if (status == 126) throw const HelperException('AUTH_CANCELLED');
         if (status == 127) throw const HelperException('AUTH_DENIED');
         throw HelperException(status == 0 ? 'PROTOCOL_ERROR' : 'HELPER_FAILED');
+      }
+      // A failure-detail belongs to a failed install only.
+      if (detail != null && result['ok'] != false) {
+        throw const HelperException('PROTOCOL_ERROR');
+      }
+      if (detail != null) {
+        try {
+          onFailureDetail!(detail);
+        } catch (_) {}
       }
       notifyReport(
         result['ok'] == false || status == 0 ? report : null,

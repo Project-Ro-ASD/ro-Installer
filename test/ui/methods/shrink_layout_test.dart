@@ -52,7 +52,7 @@ void main() {
             'shrink-preset-min',
             'shrink-slider',
             'rehber-primary',
-            if (planned) 'shrink-backup-check',
+            // The backup tick is on the Summary now.
           ]) {
             final rect = tester.getRect(find.byKey(ValueKey(key)));
             expect(view.expandToInclude(rect), view, reason: key);
@@ -63,11 +63,7 @@ void main() {
               box.localToGlobal(box.size.bottomRight(Offset.zero)).dx -
               box.localToGlobal(Offset.zero).dx;
           expect(diameter, greaterThanOrEqualTo(200));
-          if (planned) {
-            await tester.tap(find.byKey(const ValueKey('shrink-backup-check')));
-            await tester.pumpAndSettle();
-            expect(tester.takeException(), isNull);
-          }
+          expect(tester.takeException(), isNull);
         }, skip: !realFontsInstalled);
       }
     }
@@ -122,7 +118,8 @@ void main() {
         );
         expect(scrollable.position.maxScrollExtent, 0);
         expectUnderRingInside(tester);
-        for (final key in const ['shrink-backup-check', 'rehber-primary']) {
+        // The backup tick is on the Summary now.
+        for (final key in const ['rehber-primary']) {
           final rect = tester.getRect(find.byKey(ValueKey(key)));
           expect(view.expandToInclude(rect), view, reason: key);
         }

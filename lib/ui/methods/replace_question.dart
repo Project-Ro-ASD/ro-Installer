@@ -5,7 +5,6 @@ import '../../services/helper_client.dart';
 import '../../state/installer_state.dart';
 import '../../widgets/helper_error_text.dart';
 import '../../widgets/replace_partition_picker.dart';
-import '../controls/morph_checkbox.dart';
 import '../disk/disk_layout.dart';
 import '../disk/layout_marks.dart';
 import '../flow/disk_flow_controller.dart';
@@ -19,7 +18,8 @@ import 'layout_ring.dart';
 
 /// "Hangi bölümün yerine kurulsun?": one answer per partition of the disk,
 /// the ones that cannot be replaced greyed with their reason, and (once the
-/// helper has made a plan) what will happen and the "I understand" tick.
+/// helper has made a plan) what will happen. The "I understand" tick is on
+/// the Summary.
 class ReplaceQuestionView extends StatefulWidget {
   const ReplaceQuestionView({
     super.key,
@@ -212,17 +212,6 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
             ),
           ),
         ],
-        gap,
-        RoMorphCheckbox(
-          key: const ValueKey('replace-confirm-check'),
-          value: selection.acknowledged && !taken,
-          enabled: _enabled && !taken,
-          label: _state.t('replace_confirm_check', {
-            'label': replaceLabel(candidate),
-            'size': replaceSize(candidate.sizeBytes),
-          }),
-          onChanged: _replace.acknowledge,
-        ),
       ],
     );
   }
@@ -398,7 +387,8 @@ class _ReplaceQuestionViewState extends State<ReplaceQuestionView> {
       backLabel: _state.t('rehber_back'),
       onBack: widget.onBack,
       primaryLabel: _state.t('rehber_continue'),
-      onPrimary: flow.canContinue ? widget.onContinue : null,
+      // The "I understand" tick is on the Summary.
+      onPrimary: flow.summaryReady ? widget.onContinue : null,
       primaryBusy: widget.busy,
     );
   }

@@ -7,7 +7,6 @@ import '../../state/installer_state.dart';
 import '../../widgets/helper_error_text.dart';
 import '../../widgets/replace_partition_picker.dart' show replaceSize;
 import '../../widgets/shrink_partition_picker.dart';
-import '../controls/morph_checkbox.dart';
 import '../disk/disk_layout.dart';
 import '../disk/layout_marks.dart';
 import '../flow/disk_flow_controller.dart';
@@ -290,7 +289,8 @@ class _ShrinkPartitionQuestionViewState
 
 /// "Ro-ASD'ye ne kadar yer ayıralım?": three presets, a slider and the ring's
 /// dial (the Ro-ASD part is the tail of the partition); Devam asks the helper
-/// for the plan of that size, then shows what will happen and the backup tick.
+/// for the plan of that size, then shows what will happen (the backup tick
+/// is on the Summary).
 class ShrinkSizeQuestionView extends StatefulWidget {
   const ShrinkSizeQuestionView({
     super.key,
@@ -306,7 +306,7 @@ class ShrinkSizeQuestionView extends StatefulWidget {
   final InstallerState state;
   final List<RehberAnswer> answers;
 
-  /// Null while the plan is not ticked; confirms the plan.
+  /// Null while there is no plan; opens the Summary.
   final VoidCallback? onContinue;
   final VoidCallback? onBack;
   final bool busy;
@@ -426,24 +426,6 @@ class _ShrinkSizeQuestionViewState extends State<ShrinkSizeQuestionView> {
       ],
     );
   }
-
-  /// The backup tick, for the plan the helper made.
-  Widget _tick(ShrinkSelection selection, bool compact) => Column(
-    key: const ValueKey('shrink-summary'),
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      SizedBox(height: compact ? 6 : 14),
-      RoMorphCheckbox(
-        key: const ValueKey('shrink-backup-check'),
-        value: selection.acknowledged,
-        enabled: _enabled,
-        label: _state.t('shrink_backup_check', {
-          'label': shrinkLabel(selection.candidate),
-        }),
-        onChanged: _shrink.acknowledge,
-      ),
-    ],
-  );
 
   /// What the plan will do (under the ring, where the room is).
   Widget _plan_(ShrinkSelection selection) {
@@ -610,7 +592,10 @@ class _ShrinkSizeQuestionViewState extends State<ShrinkSizeQuestionView> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _controls(candidate, ro, selection, compact),
-              if (selection != null) _tick(selection, compact),
+              // The plan is made: what it does is under the ring, the
+              // backup tick on the Summary.
+              if (selection != null)
+                const SizedBox(key: ValueKey('shrink-summary')),
               if (error != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 10),
@@ -637,7 +622,7 @@ class _ShrinkSizeQuestionViewState extends State<ShrinkSizeQuestionView> {
       primaryLabel: _state.t('rehber_continue'),
       onPrimary: selection == null
           ? (canPlan ? _plan : null)
-          : (widget.flow.canContinue ? widget.onContinue : null),
+          : (widget.flow.summaryReady ? widget.onContinue : null),
       primaryBusy: widget.busy || _shrink.validating,
     );
   }

@@ -2,19 +2,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 
+import '../../models/detected_systems.dart';
 import '../../models/gpt_disk_snapshot.dart';
 import '../../services/disk_service.dart';
 import '../../services/helper_client.dart';
 import '../../state/installer_state.dart';
 import '../disk/disk_layout.dart';
-import '../flow/approval_dialogs.dart';
+import '../flow/approval.dart';
+import '../flow/approval_dialogs.dart' show reportConfirmResult;
 import '../flow/disk_flow_controller.dart';
+import '../flow/summary_view.dart';
 import '../format.dart';
 import '../methods/free_space_question.dart';
 import '../methods/manual_question.dart';
 import '../methods/method_question.dart';
 import '../methods/replace_question.dart';
 import '../methods/shrink_questions.dart';
+import '../methods/summary_question.dart';
 import '../motion_policy.dart';
 import '../rehber/rehber_option.dart';
 import '../rehber/rehber_scaffold.dart';
@@ -32,6 +36,10 @@ enum DiskQuestion {
   shrinkPartition,
   shrinkSize,
   manual,
+
+  /// What will happen, the one tick, the destructive button: the only
+  /// question that confirms a plan.
+  summary,
 }
 
 /// The name a disk is shown under: its model, or the device path.
@@ -62,8 +70,39 @@ class _DiskStepState extends State<DiskStep> {
   bool _busy = false;
   HelperException? _error;
   bool _noFreePlans = false;
-  // An approval dialog is open: Devam is not "working" behind it.
-  bool _dialogOpen = false;
+
+  // The Summary as the user sees it: built when it opens and again only
+  // when what it describes changed (or a confirmation did not go through).
+  SummaryView? _summary;
+  DiskQuestion _summaryFrom = DiskQuestion.method;
+  String? _summaryMethod;
+  int? _summaryRevision;
+  DetectedSystems? _summaryScan;
+  // A new generation is a new Summary widget: its erase tick starts empty.
+  int _summaryGeneration = 0;
+  // What the shown Summary describes no longer holds; its button is off
+  // until it is built again.
+  bool _summaryStale = false;
+  // The disk changed under a Summary the user had seen: say so.
+  bool _summaryChanged = false;
+  // The Summary's button is running a confirmation.
+  bool _confirmRunning = false;
+  // The disk list is read again after a fresh probe disagreed with it.
+  bool _reloading = false;
+  // After that read the disk is gone or still disagrees: the Summary
+  // cannot be built for it; the user goes back to the disk question.
+  bool _summaryDiskGone = false;
+  // Counts the Summaries opened and left: a reload that started for an
+  // earlier one is dropped when it lands.
+  int _summaryEpoch = 0;
+  // The plan was confirmed from this page, for this step.
+  int? _confirmedStep;
+  // The shell's rail, to say the Summary is the "Özet" stage.
+  StageWithin? _stageWithin;
+
+  /// The disk flow, for tests that change what a Summary describes.
+  @visibleForTesting
+  DiskFlowController get flow => _flow;
 
   @override
   void initState() {
@@ -81,6 +120,14 @@ class _DiskStepState extends State<DiskStep> {
 
   @override
   void dispose() {
+    // The rail leaves "Özet" once this step is gone (after the frame: the
+    // rail must not be told to rebuild while the tree is being torn down).
+    final rail = _stageWithin;
+    if (rail != null && rail.stageOverride != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => rail.stageOverride = null,
+      );
+    }
     _state.removeListener(_onState);
     _flow
       ..removeListener(_onFlow)
@@ -92,6 +139,7 @@ class _DiskStepState extends State<DiskStep> {
     if (!mounted) return;
     final disk = _state.selectedDisk;
     if (disk.isNotEmpty) _flow.loadLayout(disk);
+    _checkSummary();
     setState(() {});
   }
 
@@ -103,20 +151,104 @@ class _DiskStepState extends State<DiskStep> {
     DiskQuestion.shrinkPartition ||
     DiskQuestion.shrinkSize => _state.partitionMethod == 'shrink',
     DiskQuestion.manual => _state.partitionMethod == 'manual',
+    DiskQuestion.summary => _summaryMethod == _state.partitionMethod,
   };
 
   /// The method changed under a sub-question (not by the user on the method
   /// question): back to the method question, nothing picked, so a Devam
   /// meant for the old method never confirms the new one.
   void _onState() {
-    if (!mounted || _methodMatches) return;
+    if (!mounted) return;
+    if (_confirmedStep != null && _state.currentStep != _confirmedStep) {
+      _confirmedStep = null;
+    }
+    if (_methodMatches && _question != DiskQuestion.summary) return;
     if (SchedulerBinding.instance.schedulerPhase ==
         SchedulerPhase.persistentCallbacks) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _onState());
       return;
     }
+    if (_methodMatches) {
+      // On the Summary: a disk or plan change makes it build again.
+      _checkSummary();
+      setState(() {});
+      return;
+    }
     _methodPicked = false;
     _ask(DiskQuestion.method);
+  }
+
+  /// Takes the backup and replace ticks away (the erase tick goes with its
+  /// Summary widget).
+  void _clearTicks() {
+    _flow.replaceFlow.acknowledge(false);
+    _flow.shrinkFlow.acknowledge(false);
+  }
+
+  void _freeze(SummaryView view) {
+    _summary = view;
+    _summaryMethod = view.method;
+    _summaryRevision = _state.diskSelectionRevision;
+    _summaryScan = _flow.systems;
+    _summaryStale = false;
+  }
+
+  /// Whether the shown Summary still describes the selection: the same
+  /// revision, the same systems scan and the same plan object.
+  bool get _summaryCurrent {
+    final shown = _summary;
+    if (shown == null ||
+        _state.diskSelectionRevision != _summaryRevision ||
+        !identical(_flow.systems, _summaryScan)) {
+      return false;
+    }
+    final now = summaryFor(_state, _flow);
+    return now != null &&
+        now.method == shown.method &&
+        identical(now.planRef, shown.planRef) &&
+        now.liveBlocked == shown.liveBlocked &&
+        now.diskBytes == shown.diskBytes;
+  }
+
+  /// On the Summary, outside a confirmation: if what it shows no longer
+  /// holds, its ticks go, it says the disk changed, and it is built again
+  /// as soon as the flow is ready.
+  void _checkSummary() {
+    if (_question != DiskQuestion.summary ||
+        _confirmRunning ||
+        _reloading ||
+        _summaryDiskGone ||
+        _flow.isConfirming ||
+        _confirmedStep != null) {
+      return;
+    }
+    if (!_summaryStale && !_summaryCurrent) {
+      _summaryStale = true;
+      _summaryChanged = true;
+      _summaryGeneration++;
+      _clearTicks();
+    }
+    if (_summaryStale) {
+      final view = summaryFor(_state, _flow);
+      if (view != null && view.method == _summaryMethod) {
+        _freeze(view);
+        _summaryGeneration++;
+      }
+    }
+  }
+
+  /// A Devam that used to confirm: opens the Summary for the selected plan.
+  void _toSummary() {
+    if (_locked || !_methodMatches) return;
+    final view = summaryFor(_state, _flow);
+    if (view == null) return;
+    _summaryFrom = _question;
+    _summaryEpoch++;
+    _freeze(view);
+    _summaryChanged = false;
+    _summaryGeneration++;
+    _clearTicks();
+    _ask(DiskQuestion.summary);
   }
 
   /// A sub-question's Devam, checked again when it runs: a button of a
@@ -156,29 +288,51 @@ class _DiskStepState extends State<DiskStep> {
     DiskQuestion.disk => .25,
     DiskQuestion.method => _methodPicked ? .6 : .45,
     DiskQuestion.shrinkSize => .8,
+    DiskQuestion.summary => .4,
     _ => .7,
   };
 
   void _report() {
     if (!mounted) return;
-    StageWithinScope.read(context)?.report('Disk', _within);
+    final rail = _stageWithin = StageWithinScope.read(context);
+    rail?.report('Disk', _within);
+    rail?.stageOverride = _question == DiskQuestion.summary ? 2 : null;
   }
 
   void _ask(DiskQuestion question) {
+    final leaving =
+        _question == DiskQuestion.summary && question != DiskQuestion.summary;
+    if (leaving) _summaryEpoch++;
     setState(() {
       _question = question;
       _error = null;
       _noFreePlans = false;
       if (question == DiskQuestion.disk) _methodPicked = false;
+      if (leaving) {
+        _summary = null;
+        _summaryStale = false;
+        _summaryChanged = false;
+        _summaryDiskGone = false;
+      }
     });
+    // Leaving the Summary takes its ticks: a tick never carries to the plan
+    // the user goes on to make.
+    if (leaving) _clearTicks();
     WidgetsBinding.instance.addPostFrameCallback((_) => _report());
   }
 
   /// Like `previousStep`: proposals made on the later questions are dropped
   /// and the revision moves on, so nothing approved there survives going back.
   void _jump(DiskQuestion question) {
-    if (_question == DiskQuestion.shrinkSize &&
-        question == DiskQuestion.shrinkPartition) {
+    if (_question == DiskQuestion.summary && question == _summaryFrom) {
+      // Back to the question the Summary came from: nothing is confirmed
+      // yet, the plan stays on offer there (the ticks go).
+      _ask(question);
+      return;
+    }
+    if (question == DiskQuestion.shrinkPartition &&
+        (_question == DiskQuestion.shrinkSize ||
+            _question == DiskQuestion.summary)) {
       // The rows of the scan stay on offer; the plan does not.
       _flow.shrinkFlow.backToPartitions();
     } else {
@@ -189,8 +343,8 @@ class _DiskStepState extends State<DiskStep> {
     _ask(question);
   }
 
-  /// Devam shows its spinner: a scan or a probe runs, no dialog is open.
-  bool get _working => _busy || (_flow.isConfirming && !_dialogOpen);
+  /// Devam shows its spinner: a scan or a confirmation runs.
+  bool get _working => _busy || _flow.isConfirming;
 
   /// Busy with something that must not be interrupted by a jump.
   bool get _locked =>
@@ -204,6 +358,8 @@ class _DiskStepState extends State<DiskStep> {
     DiskQuestion.disk => null,
     DiskQuestion.method => DiskQuestion.disk,
     DiskQuestion.shrinkSize => DiskQuestion.shrinkPartition,
+    // A Summary whose disk is gone has nothing to go back to but the disk.
+    DiskQuestion.summary => _summaryDiskGone ? DiskQuestion.disk : _summaryFrom,
     _ => DiskQuestion.method,
   };
 
@@ -214,18 +370,112 @@ class _DiskStepState extends State<DiskStep> {
     return () => _jump(previous);
   }
 
+  /// The Summary's button. The controller asks its approval prompt only
+  /// what it is about to confirm; the answer is yes only while that is
+  /// exactly what the Summary showed (no dialog). Anything else builds the
+  /// Summary again, without its ticks.
   Future<void> _confirm() async {
-    final result = await _flow.confirm((r) async {
-      if (!mounted) return false;
-      setState(() => _dialogOpen = true);
-      try {
-        return await showApprovalDialog(context, _state, r);
-      } finally {
-        if (mounted) setState(() => _dialogOpen = false);
-      }
-    });
+    final view = _summary;
+    if (view == null ||
+        _question != DiskQuestion.summary ||
+        _summaryStale ||
+        _confirmRunning ||
+        _confirmedStep != null) {
+      return;
+    }
+    // Changed since it was drawn (the frame not yet rebuilt): ask again.
+    _checkSummary();
+    if (_summaryStale || !identical(view, _summary)) {
+      setState(() {});
+      return;
+    }
+    _confirmRunning = true;
+    ConfirmResult result;
+    // The size the fresh probe read (full disk), for a disagreement below.
+    int? probed;
+    try {
+      result = await _flow.confirm((request) async {
+        if (request is FullDiskApproval) probed = request.identity.size;
+        return mounted && view.matches(request);
+      });
+    } finally {
+      _confirmRunning = false;
+    }
     if (!mounted) return;
+    if (result.outcome == ConfirmOutcome.confirmed) {
+      setState(() => _confirmedStep = _state.currentStep);
+      return;
+    }
+    final changed =
+        result.outcome == ConfirmOutcome.declined ||
+        result.outcome == ConfirmOutcome.stale;
+    if (_question == DiskQuestion.summary) {
+      setState(() {
+        if (changed) _summaryChanged = true;
+        _summaryGeneration++;
+        final now = summaryFor(_state, _flow);
+        if (now != null && now.method == _summaryMethod) {
+          _freeze(now);
+        } else {
+          _summaryStale = true;
+        }
+      });
+      _clearTicks();
+    }
     reportConfirmResult(context, _state, result);
+    final size = probed;
+    if (result.outcome == ConfirmOutcome.declined &&
+        view.method == 'full' &&
+        size != null &&
+        size != view.diskBytes &&
+        _question == DiskQuestion.summary) {
+      await _reloadAfterMismatch(_state.selectedDisk, size);
+    }
+  }
+
+  /// The fresh probe read another size than the disk list showed: the list
+  /// is read again (as the disk question's refresh does), so the Summary is
+  /// built from what is there now. A disk that is gone, or whose listing
+  /// still disagrees with the probe, gets no Summary: the user goes back to
+  /// the disk question.
+  Future<void> _reloadAfterMismatch(String path, int probed) async {
+    final epoch = _summaryEpoch;
+    setState(() => _reloading = true);
+    try {
+      await _flow.loadDisks();
+    } finally {
+      if (mounted) setState(() => _reloading = false);
+    }
+    // Dropped when the Summary was left (or left and opened again) meanwhile.
+    if (!mounted ||
+        _question != DiskQuestion.summary ||
+        epoch != _summaryEpoch) {
+      return;
+    }
+    Map<String, dynamic>? found;
+    for (final disk in _flow.disks) {
+      if (disk['name'] == path) found = disk;
+    }
+    if (found == null || _diskBytes(found) != probed) {
+      setState(() {
+        _summaryDiskGone = true;
+        _summaryStale = true;
+        _summaryChanged = true;
+        _summaryGeneration++;
+      });
+      _clearTicks();
+      // The list put another disk in the selection (or the same disk with a
+      // size nobody confirmed): it is not the user's choice, so it goes.
+      _state.clearDiskSelection();
+      return;
+    }
+    if (_state.selectedDisk != path) _state.selectDisk(found);
+    setState(() {
+      _summaryStale = true;
+      _summaryChanged = true;
+      _summaryGeneration++;
+      _checkSummary();
+    });
   }
 
   Future<void> _continueFromMethod() async {
@@ -239,7 +489,7 @@ class _DiskStepState extends State<DiskStep> {
     });
     switch (_state.partitionMethod) {
       case 'full':
-        await _confirm();
+        _toSummary();
       case 'free_space':
         var confirmNow = false;
         await _scan(() async {
@@ -270,7 +520,7 @@ class _DiskStepState extends State<DiskStep> {
           }
           return null;
         });
-        if (confirmNow && mounted) await _confirm();
+        if (confirmNow && mounted) _toSummary();
       case 'shrink':
         await _scan(() async {
           final error = await _flow.shrinkFlow.scan();
@@ -355,10 +605,12 @@ class _DiskStepState extends State<DiskStep> {
       RehberAnswer(
         _state.t('rehber_answer_method'),
         _state.t('method_name_$method'),
-        onTap: jump(() => _jump(DiskQuestion.method)),
+        // Nothing to pick a method for while the disk is gone.
+        onTap: _summaryDiskGone ? null : jump(() => _jump(DiskQuestion.method)),
       ),
     );
-    if (_question == DiskQuestion.shrinkSize) {
+    if (_question == DiskQuestion.shrinkSize ||
+        (_question == DiskQuestion.summary && method == 'shrink')) {
       final picked = _flow.shrinkFlow.picked;
       if (picked != null) {
         answers.add(
@@ -414,7 +666,7 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
+        onContinue: _subContinue(_flow.summaryReady ? _toSummary : null),
         onBack: _onBack,
         busy: _working,
       ),
@@ -423,7 +675,7 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
+        onContinue: _subContinue(_flow.summaryReady ? _toSummary : null),
         onBack: _onBack,
         busy: _working,
       ),
@@ -445,7 +697,7 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
+        onContinue: _subContinue(_flow.summaryReady ? _toSummary : null),
         onBack: _onBack,
         busy: _working,
       ),
@@ -454,10 +706,14 @@ class _DiskStepState extends State<DiskStep> {
         flow: _flow,
         state: state,
         answers: _answers(),
-        onContinue: _subContinue(_flow.canContinue ? _confirm : null),
+        onContinue: _subContinue(_flow.summaryReady ? _toSummary : null),
         onBack: _onBack,
         busy: _working,
         error: _error,
+      ),
+      DiskQuestion.summary => KeyedSubtree(
+        key: key,
+        child: _summaryView(state),
       ),
     };
     return AnimatedSwitcher(
@@ -469,6 +725,32 @@ class _DiskStepState extends State<DiskStep> {
         child: FadeTransition(opacity: animation, child: child),
       ),
       child: child,
+    );
+  }
+}
+
+extension on _DiskStepState {
+  Widget _summaryView(InstallerState state) {
+    final view = _summary;
+    if (view == null) return const SizedBox.shrink();
+    return SummaryQuestion(
+      key: ValueKey('summary-$_summaryGeneration'),
+      flow: _flow,
+      view: view,
+      state: state,
+      answers: _answers(),
+      onBack: _onBack,
+      changed: _summaryChanged,
+      diskGone: _summaryDiskGone,
+      onAction:
+          _summaryStale ||
+              _summaryDiskGone ||
+              _reloading ||
+              _confirmRunning ||
+              _confirmedStep != null ||
+              !_flow.summaryReady
+          ? null
+          : _confirm,
     );
   }
 }

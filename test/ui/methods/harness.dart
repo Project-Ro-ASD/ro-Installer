@@ -16,6 +16,8 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/theme/app_theme.dart';
+import 'package:ro_installer/ui/controls/morph_checkbox.dart';
+import 'package:ro_installer/ui/shell/stage_progress.dart';
 import 'package:ro_installer/ui/steps/disk_step.dart';
 
 const gib = 1024 * 1024 * 1024;
@@ -147,6 +149,28 @@ FakeCommandRunner oneDiskRunner({String? model = 'Fixture', int? size}) {
   return runner;
 }
 
+/// Queues one disk-list read (the discovery's own lsblk call, so a disk's
+/// analysis does not take it) listing `vda` with [sizes] (empty: no disk).
+void addListing(FakeCommandRunner runner, List<int> sizes) {
+  runner.addResponse(
+    'lsblk',
+    const ['-J', '-b', '-o', 'NAME,MODEL,SIZE,TYPE,RM,MOUNTPOINTS'],
+    stdout: jsonEncode({
+      'blockdevices': [
+        for (final size in sizes)
+          {
+            'name': 'vda',
+            'type': 'disk',
+            'model': 'Fixture',
+            'size': size,
+            'rm': false,
+            'mountpoints': [null],
+          },
+      ],
+    }),
+  );
+}
+
 InstallerTranslationCatalog? _catalog;
 
 /// Pumps [DiskStep] (the disk question first) in a real-size window and
@@ -160,6 +184,7 @@ Future<InstallerState> pumpDiskStep(
   Locale? locale,
   void Function(InstallerState state)? prepare,
   double chrome = 0,
+  StageWithin? within,
 }) async {
   _catalog ??= await t.runAsync(InstallerTranslationCatalog.loadBundled);
   if (disks == null) {
@@ -184,22 +209,26 @@ Future<InstallerState> pumpDiskStep(
   addTearDown(t.view.resetPhysicalSize);
   addTearDown(t.view.resetDevicePixelRatio);
   final rtl = locale?.languageCode == 'ar' || locale?.languageCode == 'fa';
+  Widget scoped(Widget child) =>
+      within == null ? child : StageWithinScope(within: within, child: child);
   await t.pumpWidget(
     ChangeNotifierProvider.value(
       value: state,
-      child: MaterialApp(
-        theme: AppTheme.darkTheme,
-        home: Directionality(
-          textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
-          child: Scaffold(
-            // `chrome` stands in for the shell's header and progress bar.
-            body: Column(
-              children: [
-                SizedBox(height: chrome),
-                Expanded(
-                  child: DiskStep(diskService: disks, helperClient: helper),
-                ),
-              ],
+      child: scoped(
+        MaterialApp(
+          theme: AppTheme.darkTheme,
+          home: Directionality(
+            textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
+            child: Scaffold(
+              // `chrome` stands in for the shell's header and progress bar.
+              body: Column(
+                children: [
+                  SizedBox(height: chrome),
+                  Expanded(
+                    child: DiskStep(diskService: disks, helperClient: helper),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -259,4 +288,35 @@ void expectUnderRingInside(WidgetTester tester) {
   expect(block.bottom, lessThanOrEqualTo(room.bottom + 0.5), reason: 'bottom');
   expect(block.left, greaterThanOrEqualTo(room.left - 0.5), reason: 'left');
   expect(block.right, lessThanOrEqualTo(room.right + 0.5), reason: 'right');
+}
+
+/// The Summary's destructive button and its "Önceki soru".
+Finder get summaryAction => find.byKey(const ValueKey('summary-action'));
+Finder get summaryBack => find.byKey(const ValueKey('summary-back'));
+
+/// On the Summary: gives the one tick it asks for (if not given yet) and
+/// presses its button; the approval dialog's "confirm" in the old tests.
+Future<void> approveSummary(WidgetTester tester) async {
+  for (final key in const [
+    'summary-erase-check',
+    'shrink-backup-check',
+    'replace-confirm-check',
+  ]) {
+    final check = find.byKey(ValueKey(key));
+    if (check.evaluate().isEmpty) continue;
+    if (!tester.widget<RoMorphCheckbox>(check).value) {
+      await tester.ensureVisible(check);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+    }
+  }
+  await tester.tap(summaryAction);
+  await tester.pumpAndSettle();
+}
+
+/// On the Summary: "Önceki soru"; the approval dialog's "cancel" in the old
+/// tests.
+Future<void> leaveSummary(WidgetTester tester) async {
+  await tester.tap(summaryBack);
+  await tester.pumpAndSettle();
 }

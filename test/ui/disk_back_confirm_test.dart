@@ -58,21 +58,26 @@ class FakeClient extends HelperClient {
 
 FakeCommandRunner oneDisk() {
   final runner = FakeCommandRunner();
-  runner.addResponseForCommand(
-    'lsblk',
-    stdout: jsonEncode({
-      'blockdevices': [
-        {
-          'name': 'vda',
-          'type': 'disk',
-          'model': 'Fixture SSD',
-          'size': 256 * gib,
-          'rm': false,
-          'mountpoints': [null],
-        },
-      ],
-    }),
-  );
+  // The discovery's own read, twice: a Summary whose probe disagrees with
+  // the list reads it again (a disk's analysis keeps the default answer).
+  for (var read = 0; read < 2; read++) {
+    runner.addResponse(
+      'lsblk',
+      const ['-J', '-b', '-o', 'NAME,MODEL,SIZE,TYPE,RM,MOUNTPOINTS'],
+      stdout: jsonEncode({
+        'blockdevices': [
+          {
+            'name': 'vda',
+            'type': 'disk',
+            'model': 'Fixture SSD',
+            'size': 256 * gib,
+            'rm': false,
+            'mountpoints': [null],
+          },
+        ],
+      }),
+    );
+  }
   return runner;
 }
 
@@ -117,8 +122,10 @@ void main() {
   }
 
   final devamFinder = find.byKey(const ValueKey('rehber-primary'));
-  TextButton backButton(WidgetTester tester) =>
-      tester.widget<TextButton>(find.byKey(const ValueKey('rehber-back')));
+  final summaryAction = find.byKey(const ValueKey('summary-action'));
+  final summaryBackFinder = find.byKey(const ValueKey('summary-back'));
+  TextButton summaryBackButton(WidgetTester tester) =>
+      tester.widget<TextButton>(summaryBackFinder);
   RoMorphButton devam(WidgetTester tester) => tester.widget<RoMorphButton>(
     find.byKey(const ValueKey('rehber-primary')),
   );
@@ -130,31 +137,43 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('method-full')));
       await tester.pumpAndSettle();
-      h.client.probeAnswer = Completer();
       await tester.tap(devamFinder);
-      await tester.pump();
-      expect(backButton(tester).onPressed, isNull);
-      await tester.tap(
-        find.byKey(const ValueKey('rehber-back')),
-        warnIfMissed: false,
-      );
-      // Devam's spinner runs while the probe is held: pump, do not settle.
-      await tester.pump(const Duration(milliseconds: 100));
-      // Still on the method question: the dialog belongs to this page.
-      expect(find.byKey(const ValueKey('method-full')), findsOneWidget);
-      h.client.probeAnswer!.complete(h.client.identity);
       await tester.pumpAndSettle();
-      expect(
-        find.text(h.state.t('disk_danger_confirm_action')),
-        findsOneWidget,
+      await tester.tap(find.byKey(const ValueKey('summary-erase-check')));
+      await tester.pumpAndSettle();
+      h.client.probeAnswer = Completer();
+      await tester.tap(summaryAction);
+      await tester.pump();
+      expect(summaryBackButton(tester).onPressed, isNull);
+      await tester.tap(summaryBackFinder, warnIfMissed: false);
+      // The button's spinner runs while the probe is held: pump, do not
+      // settle.
+      await tester.pump(const Duration(milliseconds: 100));
+      // Still on the Summary: the confirmation belongs to this page.
+      expect(summaryAction, findsOneWidget);
+      // A probe that differs from the Summary is declined (the dialog's
+      // cancel).
+      h.client.probeAnswer!.complete(
+        DeviceIdentity(
+          path: '/dev/vda',
+          majorMinor: '252:0',
+          size: 128 * gib,
+          diskSequence: 11,
+        ),
       );
-      await tester.tap(find.text(h.state.t('cancel')));
       await tester.pumpAndSettle();
       expect(h.state.confirmedDevice, isNull);
-      expect(backButton(tester).onPressed, isNotNull);
-      await tester.tap(find.byKey(const ValueKey('rehber-back')));
+      expect(summaryBackButton(tester).onPressed, isNotNull);
+      // The disk list was read again after the mismatch: Back goes straight
+      // to the disk question, and the disk is not chosen until tapped.
+      await tester.tap(summaryBackFinder);
       await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('disk-question')), findsOneWidget);
       expect(find.byKey(const ValueKey('disk-/dev/vda')), findsOneWidget);
+      expect(h.state.selectedDisk, isEmpty);
+      expect(devam(tester).onPressed, isNull);
+      await tester.tap(find.byKey(const ValueKey('disk-/dev/vda')));
+      await tester.pumpAndSettle();
       expect(devam(tester).onPressed, isNotNull);
       expect(h.state.currentStep, 1);
     });

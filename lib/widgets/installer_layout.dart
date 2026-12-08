@@ -94,7 +94,7 @@ class InstallerLayout extends StatelessWidget {
         Padding(
           padding: EdgeInsets.fromLTRB(pad.left, 6, pad.right, 0),
           child: RoStageProgress(
-            stage: stageFor(state),
+            stage: stageFor(state, StageWithinScope.maybeOf(context)),
             within:
                 StageWithinScope.maybeOf(
                   context,
@@ -128,13 +128,16 @@ class InstallerLayout extends StatelessWidget {
                     animation: animation,
                     child: FadeTransition(
                       opacity: animation,
-                      child: SlideTransition(
-                        position: Tween(
-                          begin: const Offset(0, 0.02),
-                          end: Offset.zero,
-                        ).animate(animation),
-                        child: child,
-                      ),
+                      // Reduced motion: a plain fade, nothing moves.
+                      child: MotionScope.reducedOf(context)
+                          ? child
+                          : SlideTransition(
+                              position: Tween(
+                                begin: const Offset(0, 0.02),
+                                end: Offset.zero,
+                              ).animate(animation),
+                              child: child,
+                            ),
                     ),
                   ),
                   child: KeyedSubtree(

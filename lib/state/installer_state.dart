@@ -20,9 +20,26 @@ class InstallerState extends ChangeNotifier {
   // Disk discovery may still complete after the state has been disposed.
   bool _isDisposed = false;
 
+  final List<VoidCallback> _disposeCallbacks = [];
+
+  /// Runs [callback] once when this state is disposed (for objects that live
+  /// exactly as long as the state, like its install run).
+  void addDisposeCallback(VoidCallback callback) {
+    if (_isDisposed) {
+      callback();
+      return;
+    }
+    _disposeCallbacks.add(callback);
+  }
+
   @override
   void dispose() {
     _isDisposed = true;
+    final callbacks = List.of(_disposeCallbacks);
+    _disposeCallbacks.clear();
+    for (final callback in callbacks) {
+      callback();
+    }
     super.dispose();
   }
 

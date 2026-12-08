@@ -57,13 +57,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('512 MiB FAT32'), findsOneWidget);
     expect(state.confirmedFreeSpacePlan, isNull);
-    await tester.tap(find.text(state.t('cancel')));
-    await tester.pumpAndSettle();
+    await leaveSummary(tester);
     expect(state.currentStep, 1);
     await tester.tap(primary);
     await tester.pumpAndSettle();
-    await tester.tap(find.text(state.t('disk_free_space_confirm_action')));
-    await tester.pumpAndSettle();
+    await approveSummary(tester);
     expect(state.currentStep, 2);
     expect(state.confirmedFreeSpacePlan, same(state.selectedFreeSpacePlan));
     expect(state.confirmedDevice!.json, probe.freeValue.device.json);
@@ -102,8 +100,9 @@ void main() {
     await tester.pumpAndSettle();
     state.updatePartitionMethod('full');
     state.updatePartitionMethod('free_space');
-    await tester.tap(find.text(state.t('disk_free_space_confirm_action')));
     await tester.pumpAndSettle();
+    // The Summary left with the method: no button is left to press.
+    expect(summaryAction, findsNothing);
     expect(state.currentStep, 1);
     expect(state.confirmedFreeSpacePlan, isNull);
     expect(state.confirmedDevice, isNull);
@@ -259,8 +258,7 @@ void main() {
       expect(find.textContaining('512 MiB FAT32'), findsOneWidget);
       expect(find.byKey(const ValueKey('free-$_firstGap')), findsNothing);
       expect(state.confirmedFreeSpacePlan, isNull);
-      await tester.tap(find.text(state.t('disk_free_space_confirm_action')));
-      await tester.pumpAndSettle();
+      await approveSummary(tester);
       expect(state.confirmedFreeSpacePlan, isNotNull);
       expect(state.confirmedFreeSpacePlan, same(state.selectedFreeSpacePlan));
       expect(state.currentStep, 2);
@@ -274,8 +272,7 @@ void main() {
       await tester.tap(primary);
       await tester.pumpAndSettle();
       expect(find.textContaining('512 MiB FAT32'), findsOneWidget);
-      await tester.tap(find.text(state.t('cancel')));
-      await tester.pumpAndSettle();
+      await leaveSummary(tester);
       expect(state.confirmedFreeSpacePlan, isNull);
       expect(state.confirmedDevice, isNull);
       expect(state.currentStep, 1);

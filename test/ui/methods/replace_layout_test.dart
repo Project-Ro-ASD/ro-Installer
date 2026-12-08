@@ -10,8 +10,8 @@ import 'harness.dart';
 import 'replace_port_test.dart' show Probe;
 
 void main() {
-  // The replace question with a plan chosen (layout, leftovers, warnings and
-  // the tick) must not scroll at 1280x720, with and without the shell's
+  // The replace question with a plan chosen (layout, leftovers and
+  // warnings; the tick is on the Summary) must not scroll at 1280x720, with and without the shell's
   // 120 px of header; Devam stays on screen.
   for (final locale in const [Locale('en'), Locale('de'), Locale('ar')]) {
     for (final chrome in const [0.0, 120.0]) {
@@ -41,12 +41,11 @@ void main() {
         expect(scrollable.position.maxScrollExtent, 0);
         expectUnderRingInside(tester);
         final view = Offset.zero & const Size(1280, 720);
-        for (final key in const ['replace-confirm-check', 'rehber-primary']) {
+        // The "I understand" tick is on the Summary now.
+        for (final key in const ['rehber-primary']) {
           final rect = tester.getRect(find.byKey(ValueKey(key)));
           expect(view.expandToInclude(rect), view, reason: key);
         }
-        await tester.tap(find.byKey(const ValueKey('replace-confirm-check')));
-        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
       }, skip: !realFontsInstalled);
     }
@@ -124,7 +123,8 @@ void main() {
           );
           expect(scrollable.position.maxScrollExtent, 0);
           expectUnderRingInside(tester);
-          for (final key in const ['replace-confirm-check', 'rehber-primary']) {
+          // The "I understand" tick is on the Summary now.
+          for (final key in const ['rehber-primary']) {
             final rect = tester.getRect(find.byKey(ValueKey(key)));
             expect(view.expandToInclude(rect), view, reason: key);
           }

@@ -15,7 +15,7 @@ import 'ui/shell/stage_progress.dart';
 import 'package:flutter/scheduler.dart';
 import 'ui/steps/language_step.dart';
 import 'ui/steps/disk_step.dart';
-import 'screens/installing_screen.dart';
+import 'ui/steps/install_step.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -169,7 +169,7 @@ class MainScreenWrapper extends StatelessWidget {
         currentScreen = const DiskStep();
         break;
       case "Install":
-        currentScreen = const InstallingScreen();
+        currentScreen = const InstallStep();
         break;
       default:
         currentScreen = Center(child: Text(state.t('page_not_found')));

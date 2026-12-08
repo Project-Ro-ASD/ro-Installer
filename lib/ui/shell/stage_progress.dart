@@ -6,7 +6,13 @@ import '../tokens.dart';
 
 /// Which of the five stages (Dil, Disk, Özet, Kurulum, Tamam) is current.
 /// Stage 4 ("Tamam") belongs to the finish screen and is set there.
-int stageFor(InstallerState state) {
+///
+/// A step screen that shows a later stage inside its own step (the disk
+/// step's Summary is stage 2, "Özet") sets [StageWithin.stageOverride]; a
+/// running install is stage 3 whatever it says.
+int stageFor(InstallerState state, [StageWithin? within]) {
+  final override = within?.stageOverride;
+  if (override != null && !state.installationActive) return override;
   switch (state.steps[state.currentStep]) {
     case 'Welcome':
       return 0;
@@ -21,12 +27,30 @@ int stageFor(InstallerState state) {
 /// screens so the stage rail can advance between stage boundaries.
 class StageWithin extends ChangeNotifier {
   final Map<String, double> _values = {};
+  int? _stageOverride;
+  bool _disposed = false;
+
+  /// The stage the current step screen stands in, when it is not the one its
+  /// step maps to; null otherwise.
+  int? get stageOverride => _stageOverride;
+
+  set stageOverride(int? value) {
+    if (_disposed || value == _stageOverride) return;
+    _stageOverride = value;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   double of(String step) => _values[step] ?? 0.5;
 
   void report(String step, double within) {
     final value = within.clamp(0.0, 1.0).toDouble();
-    if (value == of(step)) return;
+    if (_disposed || value == of(step)) return;
     _values[step] = value;
     notifyListeners();
   }
