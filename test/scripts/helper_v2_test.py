@@ -262,8 +262,8 @@ class SystemsBindingTests(unittest.TestCase):
             self.error('AMBIGUOUS_TOPOLOGY',run,'print("{")\n')
             self.error('AMBIGUOUS_TOPOLOGY',run,'print(\'{"a":1,"a":2}\')\n')
     def test_install_requires_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace,shrink_install_test as shrink
-        for data in [dict(V2),free.public_request(),manual.request(),replace.install_request(replace.System()),shrink.install_request(shrink.System())]:
+        import free_space_install_test as free,replace_install_test as replace,shrink_install_test as shrink
+        for data in [dict(V2),free.public_request(),replace.install_request(replace.System()),shrink.install_request(shrink.System())]:
             data={**data,'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT}
             self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).systems_fingerprint,legacy.EMPTY_SYSTEMS_FINGERPRINT)
             missing={k:v for k,v in data.items() if k!='confirmedSystemsFingerprint'}
@@ -275,8 +275,8 @@ class SystemsBindingTests(unittest.TestCase):
         for op in ['probe-disk','probe-free-space']:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':2,'operation':op,'disk':'/dev/vda','confirmedSystemsFingerprint':'a'*64}).encode(),2)
     def test_install_rejects_changed_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace,shrink_install_test as shrink
-        for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),(manual.request(),manual.System()),
+        import free_space_install_test as free,replace_install_test as replace,shrink_install_test as shrink
+        for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),
                             ({**replace.install_request(replace.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},replace.System()),
                             ({**shrink.install_request(shrink.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},shrink.System())]:
             with self.subTest(operation=data['operation']):
@@ -406,7 +406,7 @@ class SystemsBindingTests(unittest.TestCase):
             spawn.assert_not_called()
         self.assertEqual(error.message,'Too many partitions and detected systems for one installation.')
     def test_payload_with_16_systems_fits_message_limit(self):
-        import free_space_install_test as free,manual_install_test as manual
+        import free_space_install_test as free
         systems=[long_system(i) for i in range(16)]
         unreadable=[{'disk':'/dev/nvme14n14','partitionNumber':4096-i} for i in range(16)]
         scan=legacy.systems_output(systems,unreadable)
@@ -416,7 +416,7 @@ class SystemsBindingTests(unittest.TestCase):
         request=helper.parse_request(json.dumps(data).encode(),2)
         with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend:
             helper.handle(request,system);sizes['full']=helper.backend_payload(*backend.call_args.args[:2])
-        for module,data,system in [(free,free.public_request(),free.System()),(manual,manual.request(0),manual.System(0)),(manual,manual.request(5),manual.System(5))]:
+        for module,data,system in [(free,free.public_request(),free.System())]:
             system.systems=scan
             data={**data,'confirmedSystemsFingerprint':scan['systemsFingerprint'],'uiLanguage':'pt_BR','includeCopyProgress':True}
             with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend, \

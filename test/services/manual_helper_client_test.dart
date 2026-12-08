@@ -9,10 +9,6 @@ import 'helper_client_test.dart' as f;
 
 ManualInstallationPlan proposal() =>
     ManualInstallationPlan.fromJson(m.fixture());
-Map<String, dynamic> response(Object? plan) => {
-  ...f.result('validate-manual-plan', {'plan': plan}),
-  'protocolVersion': 2,
-};
 
 void main() {
   test(
@@ -93,33 +89,6 @@ void main() {
       ]);
       expect(result.exitCode, 0, reason: result.stderr.toString());
       expect(jsonDecode(result.stdout as String), expected);
-    },
-  );
-  test(
-    'v2 sends choices only and requires the exact independently computed intent',
-    () async {
-      final plan = proposal();
-      final process = f.FakeHelperProcess(
-        f.messages([response(plan.intentJson)]),
-      );
-      final client = HelperClient(
-        protocolVersion: 2,
-        start: (_, args) async {
-          expect(args.last, '--protocol=2');
-          return process;
-        },
-      );
-      expect(await client.validateManualPlan(plan), same(plan));
-      expect(jsonDecode(process.sent), {
-        'protocolVersion': 2,
-        'operation': 'validate-manual-plan',
-        'disk': '/dev/vda',
-        'expectedDevice': plan.snapshot.device.expected,
-        'tableFingerprint': plan.snapshot.tableFingerprint,
-        'esp': plan.esp.choice.json,
-        'boot': plan.boot.choice.json,
-        'root': plan.root.choice.json,
-      });
     },
   );
   group('candidate descriptions', () {
@@ -284,55 +253,4 @@ void main() {
       expect(starts, 0);
     });
   });
-  test('v1 manual validation is rejected before launching pkexec', () async {
-    var starts = 0;
-    final client = HelperClient(
-      start: (_, _) async {
-        starts++;
-        throw StateError('unexpected');
-      },
-    );
-    await expectLater(
-      client.validateManualPlan(proposal()),
-      throwsA(f.helperError('INVALID_REQUEST')),
-    );
-    expect(starts, 0);
-  });
-  test(
-    'changed format decisions, source identity, unexpected fields or success exit mismatch fail',
-    () async {
-      for (final mutation in <void Function(Map<String, dynamic>)>[
-        (v) => v['esp']['formatOnInstall'] = true,
-        (v) =>
-            v['root']['partitionGuid'] = '55555555-5555-5555-5555-555555555555',
-        (v) => v['device']['diskSequence'] = 12,
-        (v) => v['tableFingerprint'] = 'b' * 64,
-        (v) => v['root']['number'] = 7,
-        (v) => v['diskSwap'] = true,
-        (v) => v['extra'] = true,
-      ]) {
-        final value = proposal().intentJson;
-        mutation(value);
-        final process = f.FakeHelperProcess(f.messages([response(value)]));
-        await expectLater(
-          HelperClient(
-            protocolVersion: 2,
-            start: (_, _) async => process,
-          ).validateManualPlan(proposal()),
-          throwsA(f.helperError('PROTOCOL_ERROR')),
-        );
-      }
-      final process = f.FakeHelperProcess(
-        f.messages([response(proposal().intentJson)]),
-        status: 1,
-      );
-      await expectLater(
-        HelperClient(
-          protocolVersion: 2,
-          start: (_, _) async => process,
-        ).validateManualPlan(proposal()),
-        throwsA(isA<HelperException>()),
-      );
-    },
-  );
 }

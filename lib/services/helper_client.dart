@@ -258,33 +258,6 @@ class HelperClient {
     return proposed;
   }
 
-  Future<ManualInstallationPlan> validateManualPlan(
-    ManualInstallationPlan proposed,
-  ) async {
-    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
-    final result = await _call({
-      'protocolVersion': 2,
-      'operation': 'validate-manual-plan',
-      'disk': proposed.snapshot.device.path,
-      'expectedDevice': proposed.snapshot.device.expected,
-      'tableFingerprint': proposed.snapshot.tableFingerprint,
-      'esp': proposed.esp.choice.json,
-      'boot': proposed.boot.choice.json,
-      'root': proposed.root.choice.json,
-    });
-    if (!exactFields(result, {
-          'protocolVersion',
-          'type',
-          'operation',
-          'ok',
-          'plan',
-        }) ||
-        !samePlanValue(result['plan'], proposed.intentJson)) {
-      throw const HelperException('PROTOCOL_ERROR');
-    }
-    return proposed;
-  }
-
   /// The helper's whole v2 admission (fresh probe, rebuilt plan, every rule)
   /// of [plan] under the lease. [eraseSystems] is the full-disk confirmation,
   /// after the user saw what the plan erases (a new table, or OS partitions an
@@ -567,50 +540,6 @@ class HelperClient {
       }
       return plan;
     } on FormatException {
-      throw const HelperException('PROTOCOL_ERROR');
-    }
-  }
-
-  Future<void> installManualPlan(
-    ManualInstallationPlan plan,
-    void Function(double, String) onProgress, {
-    String? uiLanguage,
-    void Function(CopyProgress)? onCopyProgress,
-    void Function(SessionReport?, String)? onReport,
-    void Function(FailureDetail)? onFailureDetail,
-    required String systemsFingerprint,
-  }) async {
-    if (protocolVersion != 2 ||
-        !DetectedSystems.validFingerprint(systemsFingerprint) ||
-        uiLanguage != null && !installerUiLanguages.contains(uiLanguage)) {
-      throw const HelperException('INVALID_REQUEST');
-    }
-    final result = await _call(
-      {
-        'protocolVersion': 2,
-        'operation': 'install-manual',
-        'disk': plan.snapshot.device.path,
-        'expectedDevice': plan.snapshot.device.expected,
-        'confirmDestructive': true,
-        'confirmedPlan': plan.intentJson,
-        'confirmedSystemsFingerprint': systemsFingerprint,
-        'uiLanguage': ?uiLanguage,
-        if (onCopyProgress != null) 'includeCopyProgress': true,
-        if (onFailureDetail != null) 'includeFailureTail': true,
-      },
-      onProgress: onProgress,
-      onCopyProgress: onCopyProgress,
-      onReport: onReport,
-      onFailureDetail: onFailureDetail,
-    );
-    if (!exactFields(result, {
-          'protocolVersion',
-          'type',
-          'operation',
-          'ok',
-          'installed',
-        }) ||
-        result['installed'] != true) {
       throw const HelperException('PROTOCOL_ERROR');
     }
   }

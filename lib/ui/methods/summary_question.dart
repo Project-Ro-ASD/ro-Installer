@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../../models/free_space_installation_plan.dart';
-import '../../models/manual_installation_plan.dart';
 import '../../models/manual_plan_v2.dart';
 import '../../models/manual_v2_selection.dart';
 import '../../models/gpt_disk_snapshot.dart';
@@ -405,48 +404,6 @@ class _SummaryQuestionState extends State<SummaryQuestion> {
               (color: RoColors.danger, name: erase, bytes: erased),
             if (occupied > 0)
               (color: RoColors.accent, name: ro, bytes: occupied),
-          ],
-        );
-      case 'manual':
-        final plan = view.planRef! as ManualInstallationPlan;
-        final sector = plan.snapshot.logicalSectorBytes;
-        int size(ManualPartitionBinding p) =>
-            (p.endSector - p.startSector + 1) * sector;
-        var made = 0, erased = 0;
-        final marks = <LayoutMark>[];
-        for (final part in plan.parts) {
-          if (part.isNew) {
-            made += size(part);
-            marks.add(
-              LayoutMark(
-                startSector: part.startSector,
-                endSector: part.endSector,
-                color: RoColors.accent,
-                emphasized: true,
-              ),
-            );
-          } else if (part.formatOnInstall) {
-            erased += size(part);
-            marks.add(
-              LayoutMark(
-                startSector: part.startSector,
-                endSector: part.endSector,
-                color: RoColors.danger,
-                emphasized: true,
-                hatched: true,
-              ),
-            );
-          }
-        }
-        return (
-          painted: paintLayout(DiskLayout.fromSnapshot(plan.snapshot), marks),
-          // All Ro-ASD roles, as the legend sums them (new + formatted).
-          bytes: made + erased,
-          caption: ro,
-          legend: [
-            if (erased > 0)
-              (color: RoColors.danger, name: erase, bytes: erased),
-            if (made > 0) (color: RoColors.accent, name: ro, bytes: made),
           ],
         );
       case 'replace':

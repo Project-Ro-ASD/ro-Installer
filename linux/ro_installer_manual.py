@@ -74,7 +74,6 @@ spec = importlib.util.spec_from_file_location('ro_manual_gpt', Path(__file__).wi
 gpt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gpt)
 probe_device = gpt.probe_device
-manual_plan = gpt.manual_plan
 
 
 def ntfs_module():
@@ -1272,20 +1271,6 @@ def probe_replace_evidence(path, expected, request):
     return {'tableFingerprint': snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
 
 
-def probe_manual(path, expected, choices, *, admission=False):
-    snapshot = probe_device(path, expected)
-    plan = manual_plan(snapshot, choices)
-    for role in gpt.ROLES:
-        binding = plan[role]
-        if binding['source'] == 'existing':
-            fs = probe_filesystem(snapshot, binding, admission=True) if admission else probe_filesystem(snapshot, binding)
-            if fs not in ROLE_SIGNATURES[role]:
-                raise ValueError('Filesystem does not match selected role')
-    if probe_device(path, expected) != snapshot:
-        raise ValueError('GPT changed during filesystem eligibility probe')
-    return {'snapshot': snapshot, 'plan': plan}
-
-
 def probe_layout(path, expected, slots, *, shrunk=None):
     """Preservation proof of everything but `slots`; with `shrunk`, that slot (one of
     them) is masked only in its endSector, so a fourth slot is allowed."""
@@ -1602,8 +1587,6 @@ def main():
             available=gpt.integer(int(sys.argv[2]),512*1048576,gpt.MAX_BYTES)
             budget=source_budget(EFI_SOURCE,1048576)
             result={**budget,'availableBytes':available,'sufficient':available>=budget['requiredBytes']}
-        elif len(sys.argv)==5 and sys.argv[1]=='--admit':
-            result=probe_manual(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),admission=True)
         elif len(sys.argv)==5 and sys.argv[1]=='--admit-v2':
             result=probe_manual_v2(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
         elif len(sys.argv)==4 and sys.argv[1]=='--candidates':
@@ -1622,8 +1605,6 @@ def main():
                 if not re.fullmatch('[1-9][0-9]{0,3}',sys.argv[5]) or int(sys.argv[5])>4096:return 2
                 shrunk=int(sys.argv[5])
             result=probe_layout(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),shrunk=shrunk)
-        elif len(sys.argv)==4:
-            result=probe_manual(sys.argv[1],json.loads(sys.argv[2]),json.loads(sys.argv[3]))
         else:
             return 2
         raw = json.dumps(result, separators=(',', ':'))

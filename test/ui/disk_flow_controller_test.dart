@@ -12,7 +12,6 @@ import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
-import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/ui/flow/approval.dart';
 import 'package:ro_installer/ui/disk/disk_layout.dart';
 import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
@@ -62,15 +61,6 @@ class FakeClient extends HelperClient {
   Future<DeviceIdentity> probe(String disk) {
     probed.add(disk);
     return probeAnswer?.future ?? Future.value(identity);
-  }
-
-  HelperException? manualError;
-  @override
-  Future<ManualInstallationPlan> validateManualPlan(
-    ManualInstallationPlan proposed,
-  ) async {
-    if (manualError != null) throw manualError!;
-    return proposed;
   }
 
   @override

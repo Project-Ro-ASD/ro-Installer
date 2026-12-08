@@ -1,7 +1,5 @@
 import '../../models/detected_systems.dart';
-import '../../models/manual_installation_plan.dart';
 import '../../state/installer_state.dart';
-import '../../widgets/manual_plan_editor.dart';
 import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
 import 'approval.dart';
@@ -18,21 +16,6 @@ final class SummaryLine {
   const SummaryLine(this.tone, this.text);
   final SummaryTone tone;
   final String text;
-}
-
-/// One partition of a manual plan as the approval dialog described it.
-String manualRoleLine(
-  InstallerState state,
-  ManualInstallationPlan plan,
-  ManualPartitionBinding part,
-) {
-  final sector = plan.snapshot.logicalSectorBytes;
-  final bytes = (part.endSector - part.startSector + 1) * sector;
-  final start = part.startSector * sector / 1048576;
-  final end = (part.endSector + 1) * sector / 1048576;
-  return '${part.target} · ${(bytes / 1048576).toStringAsFixed(0)} MiB (${start.round()}–${end.round()} MiB) · '
-      // Nothing is erased where a new partition is made.
-      '${part.isNew ? state.t('manual_new') : '${state.t('manual_existing')} · ${state.t(part.formatOnInstall ? 'manual_erase' : 'manual_reuse')}'}';
 }
 
 /// What the Summary shows for the plan that is selected, and which approval
@@ -110,8 +93,6 @@ final class SummaryView {
           _sameKeys(_erasedKeys(erasedSystems), _erasedKeys(erased)),
     FreeSpaceApproval(:final plan) =>
       method == 'free_space' && planRef != null && identical(plan, planRef),
-    ManualApproval(:final plan) =>
-      method == 'manual' && planRef != null && identical(plan, planRef),
     ManualV2Approval(:final selection) =>
       method == 'manual' && planRef != null && identical(selection, planRef),
     ReplaceApproval(:final plan) =>
@@ -207,39 +188,6 @@ SummaryView? summaryFor(InstallerState s, DiskFlowController f) {
       final risky = manualV2Risky(selection);
       if (risky) tick = SummaryTick.erase;
       actionKey = risky ? 'm2_install' : 'summary_action_install';
-    case 'manual':
-      final plan = s.selectedManualPlan!;
-      planRef = plan;
-      lines.add(line(SummaryTone.info, plan.snapshot.device.path));
-      for (final (label, part) in [
-        ('EFI', plan.esp),
-        ('/boot', plan.boot),
-        ('Root', plan.root),
-      ]) {
-        lines.add(
-          line(
-            part.isNew
-                ? SummaryTone.ro
-                : part.formatOnInstall
-                ? SummaryTone.erase
-                : SummaryTone.keep,
-            '$label: ${manualRoleLine(s, plan, part)}',
-          ),
-        );
-      }
-      for (final key in manualPlanWarnings(plan)) {
-        lines.add(
-          line(
-            key == 'manual_root_warning' || key == 'manual_esp_warning'
-                ? SummaryTone.erase
-                : SummaryTone.info,
-            t(key),
-          ),
-        );
-      }
-      final formatsKept = plan.parts.any((p) => !p.isNew && p.formatOnInstall);
-      if (formatsKept) tick = SummaryTick.erase;
-      actionKey = formatsKept ? 'manual_install' : 'summary_action_install';
     case 'replace':
       final selection = f.replace!;
       planRef = selection.plan;

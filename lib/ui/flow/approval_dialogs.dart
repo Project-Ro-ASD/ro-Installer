@@ -2,10 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../../state/installer_state.dart';
 import '../../models/detected_systems.dart';
-import '../../models/manual_installation_plan.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/helper_error_text.dart';
-import '../../widgets/manual_plan_editor.dart';
 import '../../widgets/nebula_ui.dart';
 import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
@@ -72,37 +70,6 @@ Future<bool> showApprovalDialog(
               'efi': '512 MiB FAT32',
             }),
             confirmLabel: state.t('disk_free_space_confirm_action'),
-            cancelLabel: state.t('cancel'),
-          ) ==
-          true;
-    case ManualApproval(:final plan):
-      String describe(ManualPartitionBinding part) {
-        final bytes =
-            (part.endSector - part.startSector + 1) *
-            plan.snapshot.logicalSectorBytes;
-        final start =
-            part.startSector * plan.snapshot.logicalSectorBytes / 1048576;
-        final end =
-            (part.endSector + 1) * plan.snapshot.logicalSectorBytes / 1048576;
-        return '${part.target} · ${(bytes / 1048576).toStringAsFixed(0)} MiB (${start.round()}–${end.round()} MiB) · '
-            // Nothing is erased where a new partition is made.
-            '${part.isNew ? state.t('manual_new') : '${state.t('manual_existing')} · ${state.t(part.formatOnInstall ? 'manual_erase' : 'manual_reuse')}'}';
-      }
-
-      return await _showDecisionDialog(
-            context,
-            accent: Colors.orangeAccent,
-            icon: Icons.tune_rounded,
-            title: state.t('manual_confirm'),
-            message:
-                '${plan.snapshot.device.path}\nEFI: ${describe(plan.esp)}\n'
-                '/boot: ${describe(plan.boot)}\nRoot: ${describe(plan.root)}\n\n'
-                '${manualPlanWarnings(plan).map(state.t).join('\n')}',
-            confirmLabel: state.t(
-              plan.parts.any((p) => !p.isNew && p.formatOnInstall)
-                  ? 'manual_install'
-                  : 'manual_install_new',
-            ),
             cancelLabel: state.t('cancel'),
           ) ==
           true;

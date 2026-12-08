@@ -261,8 +261,10 @@ class InstallService {
         }
       } else if (state.containsKey('_approvedManualV2Plan')) {
         throw const FormatException('Wrong mode');
-      } else if (state['partitionMethod'] == 'manual' ||
-          state['partitionMethod'] == 'replace' ||
+      } else if (state['partitionMethod'] == 'manual') {
+        // The v1 manual plan is gone; manual needs a v2 approval.
+        throw const FormatException('Manual plan v1 is no longer supported');
+      } else if (state['partitionMethod'] == 'replace' ||
           state['partitionMethod'] == 'shrink') {
         approvedManualPlan = ApprovedManualPlan.fromJson(
           state['_approvedManualPlan'],

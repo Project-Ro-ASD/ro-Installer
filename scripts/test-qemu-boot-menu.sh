@@ -15,9 +15,6 @@ set -Eeuo pipefail
 #   v1  t1 with the live ISO on a built-in disk (as Ventoy does): menu shown
 #   w1  real Windows disk (RO_DISK1_FROM, SATA, TPM): free-space install beside it,
 #       menu shown, the Windows entry starts Windows (it writes RO_WINDOWS_UP to COM1)
-#   m1  manual install, new ESP + /boot + root beside an existing partition
-#   m2  manual install reusing the fake Windows ESP
-#   m3  manual install formatting an existing empty ESP
 #   r1  copy of the real Windows disk (as w1) + a fake Ubuntu ext4 partition; its
 #       EFI/ubuntu stub and NVRAM entry exist; "replace one partition" on the Ubuntu
 #       partition: EFI/ubuntu and its entry are gone, Windows stays and starts
@@ -52,8 +49,8 @@ set -Eeuo pipefail
 #   l5  as an ext4 data disk like s6: the guest powers off at the partition-table write, right after
 #       the resize succeeded; a second live boot reinstalls: "resumable", resized:false, install ends
 #   u1..u9  manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
-#       the packaged helper admits it and runs the real backend, stages 1-9). Named u here because m1..m3 above
-#       are the old manual-v1 scenarios; the campaign calls them M1..M9. RO_U_CASE picks a variant:
+#       the packaged helper admits it and runs the real backend, stages 1-9). The campaign calls them M1..M9
+#       (the old manual-v1 scenarios m1..m3 are gone). RO_U_CASE picks a variant:
 #   u1  blank disk, new table: new ESP, ext4 /boot (2 GiB), Btrfs root, swap, separate /var (ext4) and /tmp (XFS):
 #       boots, stage 8 passed, swap active, no resume=
 #   u2  as u1 with an ext4 root; u3 an XFS root (xfs.ko in every initramfs)
@@ -74,7 +71,7 @@ set -Eeuo pipefail
 #   RO_ENFORCING      live system enforcing while the installer runs
 #   RO_U_CASE         u5, u7, u8, u9: the variant (see above)
 #   RO_U_CRASH_AFTER  u7 crash: the guest powers off after this table write (default 2)
-#   RO_ESP_MIB        size of the pre-made ESP (t3, m2, m3)
+#   RO_ESP_MIB        size of the pre-made ESP (t3)
 #   RO_SREL           put loader/entries.srel (type1) on the pre-made ESP
 #   RO_NTFS           NTFS image written into the fake Windows data partition
 #   RO_KILL_COPY      kill QEMU during the copy (regex: leading GB digits)
@@ -94,10 +91,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5|s1..s6|l1..l5|u1..u9 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u9 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5, u1..u9 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u9 (see header of this script).
   --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
                          stop (no ISO, RPM or KVM needed; for u1..u9).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
@@ -157,8 +154,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5, u1..u9. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u9. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -646,8 +643,6 @@ live_grubenv() {
     record FAIL "${label}: grubenv is not a regular 1024-byte file"
   fi
   local esp_row='RoASD_EFI c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat 512M'
-  # m2/m3 use an existing ESP, which keeps its own name and size.
-  [[ ! ${SCENARIO} =~ ^m[23]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat ${RO_ESP_MIB:-[0-9]+}M"
   # The replace scenarios reuse the disk's ESP (any size) except r5, which gets a new one.
   [[ ! ${SCENARIO} =~ ^(r[124]|s[15]|l1)$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
   if grep -aqE " ${esp_row}\$" "${out}" &&
@@ -1067,9 +1062,6 @@ boot_live_and_install() {
     t2) expect=windows ;;
     t3|w1) mode=free-space; expect=windows ;;
     v1) mode='full --allow-unreadable' ;;
-    m1) mode=manual ;;
-    m3) mode='manual --existing-esp 1 --format-esp' ;;
-    m2) mode='manual --existing-esp 1'; expect=windows ;;
     r?) mode="replace ${REPL_DRIVER}"; expect=${REPL_SYSTEMS} ;;
     u?) mode="manual-v2 --v2-plan ${GUEST_STAGE}/$([[ ${PHASE} == 2 ]] && echo v2-plan2.json || echo v2-plan.json) ${U_DRIVER_EXTRA}"; expect=${U_SYSTEMS} ;;
     [sl]?) mode="shrink ${REPL_DRIVER}"; expect=${REPL_SYSTEMS}
@@ -2072,7 +2064,7 @@ TRAP
       sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
     mkdir -p "${RUN_DIR}/data-src"; cp "${REPO_ROOT}/linux/ro-installer-helper" "${RUN_DIR}/data-src/"
     mkfs_ext4_in "${DISK1}" 1 userdata "$(cat /proc/sys/kernel/random/uuid)" "${RUN_DIR}/data-src" ;;
-  t3|m2) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" --esp-mib "${RO_ESP_MIB:-260}"
+  t3) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" --esp-mib "${RO_ESP_MIB:-260}"
     # MSR and a data partition with random content, like a Windows disk.
     printf 'size=32768, type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE, name="Microsoft reserved partition"\nsize=8388608, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Basic data partition"\n' |
       sfdisk --quiet --append --no-reread --no-tell-kernel "${DISK1}"
@@ -2084,14 +2076,6 @@ TRAP
       MTOOLS_SKIP_CHECK=1 mcopy -i "${DISK1}@@1048576" "${RUN_DIR}/entries.srel" ::/loader/entries.srel
     fi
     [[ ! -f "${RO_NTFS:-/x}" ]] || dd if="${RO_NTFS}" of="${DISK1}" bs=1M seek=$((off / 2048)) conv=notrunc status=none ;;
-  m3) truncate -s "${DISK_SIZE}" "${DISK1}"
-    # an existing FAT ESP without any system, then free space
-    printf 'label: gpt\nstart=2048, size=1228800, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\n' | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
-    MTOOLS_SKIP_CHECK=1 mformat -i "${DISK1}@@1048576" -F -T 1228800 -h 64 -s 32 -N 5A1E0002 -v OLDESP :: ;;
-  m1) truncate -s "${DISK_SIZE}" "${DISK1}"
-    # an existing Linux data partition (ext4 with a file) and free space
-    printf 'label: gpt\nstart=2048, size=8388608, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"\n' | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
-    mkfs.ext4 -q -F -d "${REPO_ROOT}/linux" -E offset=1048576 -L userdata "${DISK1}" 4G ;;
   *) if [[ -n "${RO_DISK1_FROM:-}" ]]; then cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; cp -f "${RO_VARS_FROM:-${OVMF_VARS}}" "${VARS}"; fi
     truncate -s "${DISK_SIZE}" "${DISK1}" ;;
 esac
@@ -2171,7 +2155,7 @@ if (( install_ok )); then
       wait_booted boot1 && { sleep 45; shot screen-boot1; } || true
       power_off
       foreign_hash after-boots ;;
-    t1|m1|m3)
+    t1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing for a single-system install"
@@ -2196,7 +2180,7 @@ if (( install_ok )); then
       shot windows-boot1
       qmp quit >/dev/null 2>&1 || true
       wait_qemu_exit 30 || true ;;
-    t2|t3|m2|w1|r1|s1)
+    t2|t3|w1|r1|s1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"

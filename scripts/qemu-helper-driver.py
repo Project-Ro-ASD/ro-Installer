@@ -201,24 +201,6 @@ def free_space_install_request(intent, systems_fingerprint, ui_language='en', co
     return request
 
 
-def manual_choices(snapshot, extent, existing_esp, format_esp=False):
-    """Campaign extension: new /boot and root (and ESP unless reused) in one gap."""
-    sector = snapshot['logicalSectorBytes']
-    align = 1048576 // sector
-    cursor = (extent['startSector'] + align - 1) // align * align
-    choices = {}
-    if existing_esp:
-        choices['esp'] = {'source': 'existing', 'number': existing_esp, 'formatOnInstall': format_esp}
-    else:
-        choices['esp'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + ESP_BYTES // sector - 1}
-        cursor += ESP_BYTES // sector
-    choices['boot'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + BOOT_BYTES // sector - 1}
-    cursor += BOOT_BYTES // sector
-    choices['root'] = {'source': 'create', 'startSector': cursor,
-                       'endSector': (extent['endSector'] + 1) // align * align - 1}
-    return choices
-
-
 def describe_replace_request(snapshot):
     return {'protocolVersion': PROTOCOL_VERSION, 'operation': 'describe-replace-candidates',
             'disk': require_disk(snapshot['device']['path']),
@@ -616,21 +598,6 @@ def run(args, out, helper=call):
         identity = device_identity(probed.get('device'), args.disk)
         out.line('DEVICE %s' % json.dumps(identity, sort_keys=True))
         request = full_install_request(identity, fingerprint, args.ui_language)
-    elif args.mode == 'manual':
-        snapshot = helper(probe_free_space_request(args.disk), out).get('snapshot')
-        device_identity(snapshot.get('device'), args.disk)
-        choices = manual_choices(snapshot, largest_extent(snapshot), args.existing_esp, args.format_esp)
-        validated = helper({'protocolVersion': PROTOCOL_VERSION, 'operation': 'validate-manual-plan',
-                            'disk': args.disk, 'expectedDevice': expected_device(snapshot['device']),
-                            'tableFingerprint': snapshot['tableFingerprint'], **choices}, out)
-        plan = validated['plan']
-        for role, choice in choices.items():
-            for key, value in choice.items():
-                if plan[role][key] != value:
-                    raise DriverError('PROTOCOL_ERROR', 'manual plan differs: ' + role + ' ' + key)
-        out.line('MANUAL_PLAN %s' % json.dumps({r: plan[r] for r in choices}, sort_keys=True))
-        request = free_space_install_request(plan, fingerprint, args.ui_language)
-        request['operation'] = 'install-manual'
     else:
         probed = helper(probe_free_space_request(args.disk), out)
         snapshot = probed.get('snapshot')
@@ -847,7 +814,7 @@ def run_manual_v2(args, out, helper, fingerprint):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--mode', choices=('full', 'free-space', 'manual', 'replace', 'shrink', 'manual-v2'), required=True)
+    parser.add_argument('--mode', choices=('full', 'free-space', 'replace', 'shrink', 'manual-v2'), required=True)
     parser.add_argument('--replace-number', type=int, default=0, help='replace mode: GPT slot of the partition')
     parser.add_argument('--expect-reason', default='', help='replace/shrink mode: expect this refusal, write nothing')
     parser.add_argument('--expect-refusal', default='', metavar='CODE[:N]',
@@ -867,8 +834,6 @@ def main(argv=None):
                         help='manual-v2 mode: after an expected refusal ask again with eraseSystems and print the list')
     parser.add_argument('--expect-install-failure', action='store_true',
                         help='manual-v2 mode: the install must fail before its first write (recorded, exit 0)')
-    parser.add_argument('--existing-esp', type=int, default=0)
-    parser.add_argument('--format-esp', action='store_true')
     parser.add_argument('--disk', required=True)
     parser.add_argument('--expect-systems', choices=('none', 'windows', 'any'), default='any')
     parser.add_argument('--allow-unreadable', action='store_true',
