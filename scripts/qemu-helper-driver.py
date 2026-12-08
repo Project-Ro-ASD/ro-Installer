@@ -797,6 +797,10 @@ def run_manual_v2(args, out, helper, fingerprint):
         got = ','.join(sorted(erased_label(erased).split(','))) if erased else '-'
         if want != got:
             raise DriverError('UNEXPECTED_ERASED', 'got %s want %s' % (got, want))
+    reuses = validated.get('reusesEspFedora') is True
+    out.line('V2_REUSES_ESP_FEDORA %s' % ('true' if reuses else 'false'))
+    if args.expect_reuses_esp_fedora and not reuses:
+        raise DriverError('UNEXPECTED_ESP_REUSE', 'the helper did not prove the kept EFI/fedora (D2)')
     out.line('INSTALL_START operation=install-manual disk=%s' % args.disk)
     try:
         result = install(erased)
@@ -832,6 +836,8 @@ def main(argv=None):
                         help='manual-v2 mode: the validated erased-systems list must be exactly this ("" = none)')
     parser.add_argument('--list-erased', action='store_true',
                         help='manual-v2 mode: after an expected refusal ask again with eraseSystems and print the list')
+    parser.add_argument('--expect-reuses-esp-fedora', action='store_true',
+                        help='manual-v2 mode: the helper must reuse the kept ESP\'s EFI/fedora (D2, the erased old Fedora\'s)')
     parser.add_argument('--expect-install-failure', action='store_true',
                         help='manual-v2 mode: the install must fail before its first write (recorded, exit 0)')
     parser.add_argument('--disk', required=True)

@@ -108,7 +108,14 @@ final class ApprovedManualV2Plan {
     'proofSpec',
     'preservationFingerprint',
     'steps',
+    'reusesEspFedora',
   };
+
+  /// D2: the helper proved that the kept ESP's `EFI/fedora` belongs to a
+  /// system this plan erases (its GRUB stub names that system's unique
+  /// identity), so the mount session may rewrite that folder in place. Only
+  /// ever true on an existing table with a kept ESP at /boot/efi.
+  bool get reusesEspFedora => approval['reusesEspFedora'] as bool;
 
   DeviceIdentity get device => plan.snapshot.device;
   int get logicalSectorBytes => plan.snapshot.logicalSectorBytes;
@@ -160,6 +167,17 @@ final class ApprovedManualV2Plan {
             (fingerprint is! String ||
                 !RegExp(r'^[0-9a-f]{64}$').hasMatch(fingerprint))) {
       throw const FormatException('Invalid preservation fingerprint');
+    }
+    final reuses = approval['reusesEspFedora'];
+    if (reuses is! bool ||
+        reuses &&
+            (plan.newTable ||
+                !plan.partitions.any(
+                  (p) =>
+                      p.operation == ManualV2Kind.keep &&
+                      p.mountPoint == '/boot/efi',
+                ))) {
+      throw const FormatException('Invalid EFI/fedora reuse verdict');
     }
     final steps = List<ManualV2Step>.unmodifiable(
       rawSteps.map(ManualV2Step.fromJson),

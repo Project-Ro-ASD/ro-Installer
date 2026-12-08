@@ -76,9 +76,7 @@ void main() {
                 ).readAsStringSync(),
               )
               as Map<String, dynamic>;
-      final layout = ManualV2MountLayout.fromPlan(
-        ManualPlanV2.fromJson(value),
-      );
+      final layout = ManualV2MountLayout.fromPlan(ManualPlanV2.fromJson(value));
       expect(layout.mounts.map((m) => m.mountPoint), [
         '/',
         '/boot',
@@ -403,7 +401,13 @@ void main() {
     };
 
     test('exactly the mounted numbers, each a node of the disk', () {
-      final bound = ManualV2BoundMounts.bind(layout, '/dev/vda', 7, answer());
+      final bound = ManualV2BoundMounts.bind(
+        layout,
+        '/dev/vda',
+        7,
+        answer(),
+        reusesEspFedora: false,
+      );
       expect(bound.node(layout.mounts.first), '/dev/vda6');
       expect(bound.majorMinor(layout.mounts.first), '252:6');
       expect(bound.topLevelArgv, [
@@ -423,6 +427,53 @@ void main() {
         '/mnt/home',
       ]);
       expect(bound.disk, '/dev/vda');
+      expect(bound.reusesEspFedora, isFalse);
+    });
+
+    test('D2: reusing EFI/fedora needs the protected (kept) ESP', () {
+      final bound = ManualV2BoundMounts.bind(
+        layout,
+        '/dev/vda',
+        7,
+        answer(),
+        reusesEspFedora: true,
+      );
+      expect(layout.reusesEsp, isTrue);
+      expect(bound.reusesEspFedora, isTrue);
+      final fresh = ManualV2MountLayout.fromPlan(
+        plan([
+          create(1, 600, 'vfat', '/boot/efi', flags: ['esp']),
+          create(601, 1024, 'ext4', '/boot'),
+          create(1625, 40960, 'btrfs', '/'),
+        ], newTable: true),
+      );
+      final nodes = {
+        'step': 1,
+        'mounts': [
+          for (final n in [1, 2, 3])
+            {'number': n, 'node': '/dev/vda$n', 'majorMinor': '252:$n'},
+        ],
+      };
+      expect(
+        ManualV2BoundMounts.bind(
+          fresh,
+          '/dev/vda',
+          1,
+          nodes,
+          reusesEspFedora: false,
+        ).reusesEspFedora,
+        isFalse,
+      );
+      expect(
+        () => ManualV2BoundMounts.bind(
+          fresh,
+          '/dev/vda',
+          1,
+          nodes,
+          reusesEspFedora: true,
+        ),
+        throwsFormatException,
+      );
     });
 
     test('anything else is refused', () {
@@ -438,8 +489,7 @@ void main() {
         'the disk': (a) => (a['mounts'] as List)[0]['node'] = '/dev/vda',
         'bad node': (a) => (a['mounts'] as List)[0]['node'] = '/dev/vda1 x',
         'bad maj:min': (a) => (a['mounts'] as List)[0]['majorMinor'] = '8',
-        'shared node': (a) =>
-            (a['mounts'] as List)[1]['node'] = '/dev/vda1',
+        'shared node': (a) => (a['mounts'] as List)[1]['node'] = '/dev/vda1',
         'shared maj:min': (a) =>
             (a['mounts'] as List)[1]['majorMinor'] = '252:1',
         'extra key': (a) => a['extra'] = 1,
@@ -453,17 +503,35 @@ void main() {
         final value = jsonDecode(jsonEncode(answer())) as Map<String, dynamic>;
         change(value);
         expect(
-          () => ManualV2BoundMounts.bind(layout, '/dev/vda', 7, value),
+          () => ManualV2BoundMounts.bind(
+            layout,
+            '/dev/vda',
+            7,
+            value,
+            reusesEspFedora: false,
+          ),
           throwsFormatException,
           reason: name,
         );
       });
       expect(
-        () => ManualV2BoundMounts.bind(layout, '/dev/vda', 6, answer()),
+        () => ManualV2BoundMounts.bind(
+          layout,
+          '/dev/vda',
+          6,
+          answer(),
+          reusesEspFedora: false,
+        ),
         throwsFormatException,
       );
       expect(
-        () => ManualV2BoundMounts.bind(layout, '/dev/vda', 7, null),
+        () => ManualV2BoundMounts.bind(
+          layout,
+          '/dev/vda',
+          7,
+          null,
+          reusesEspFedora: false,
+        ),
         throwsFormatException,
       );
     });

@@ -22,13 +22,22 @@ EXT4_ROOT_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888,
                  create(206848, 8192, 'btrfs', '/home'), create(215040, 2048, 'swap', 'swap')]
 BELOW_READ_ONLY_OPS = KEPT_OPS + [create(169473, 1024, 'ext4', '/data', mountOptions=['ro']), create(170497, 1024, 'ext4', '/data/linux')]
 
+
+
+def reusing(case):
+    """D2: the helper proved the kept ESP's EFI/fedora belongs to a system the plan erases."""
+    case.reuses = True
+    return case
+
+
 CASES = {'mixed': lambda: Case(fixture_disk(), MIXED_OPS), 'reuse': lambda: Case(fixture_disk(), REUSE_OPS),
          'multi': lambda: Case(multi_disk(), MULTI_OPS), 'growIntoDeleted': lambda: Case(multi_disk(), GROW_INTO_DELETED_OPS),
          'newTable': lambda: Case(fixture_disk(), NEW_TABLE_OPS, True), 'blank': lambda: Case(RawDisk(), NEW_TABLE_OPS, True),
          'mixed4k': lambda: Case(fixture_disk(4096), MIXED_OPS),
          'separate': lambda: Case(fixture_disk(), SEPARATE_OPS), 'xfsRoot': lambda: Case(fixture_disk(), XFS_ROOT_OPS),
          'kept': lambda: Case(multi_disk(), KEPT_OPS), 'ext4Root': lambda: Case(fixture_disk(), EXT4_ROOT_OPS),
-         'belowReadOnly': lambda: Case(multi_disk(), BELOW_READ_ONLY_OPS)}
+         'belowReadOnly': lambda: Case(multi_disk(), BELOW_READ_ONLY_OPS),
+         'reusesFedora': lambda: reusing(Case(fixture_disk(), MIXED_OPS))}
 
 if __name__ == '__main__':
     print(json.dumps({name: (lambda case: {'snapshot': case.snapshot, 'approval': case.approval()})(build())

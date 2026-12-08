@@ -157,9 +157,8 @@ final class ManualV2MountLayout {
     if (!const {'btrfs', 'ext4', 'xfs'}.contains(root.fileSystem)) {
       throw const FormatException('Unsupported root file system');
     }
-    bool covered(String path) => points.any(
-      (p) => p != '/' && (path == p || path.startsWith('$p/')),
-    );
+    bool covered(String path) =>
+        points.any((p) => p != '/' && (path == p || path.startsWith('$p/')));
     // Subvolumes only on a Btrfs root; an ext4 or XFS root is one plain mount.
     final subvolumes = root.fileSystem != 'btrfs'
         ? const <String, String>{}
@@ -240,10 +239,20 @@ final _majorMinor = RegExp(r'^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$');
 /// (`ro_installer_partition.py --mounts`): each mounted slot's node and
 /// MAJ:MIN, after the whole program ran.
 final class ManualV2BoundMounts {
-  ManualV2BoundMounts._(this.layout, this.disk, this._nodes);
+  ManualV2BoundMounts._(
+    this.layout,
+    this.disk,
+    this._nodes,
+    this.reusesEspFedora,
+  );
   final ManualV2MountLayout layout;
   final String disk;
   final Map<int, (String, String)> _nodes;
+
+  /// D2 (the approval's `reusesEspFedora`): the protected ESP may take over an
+  /// existing plain `EFI/fedora` directory, which the helper proved belongs to
+  /// a system this plan erases. False: an existing one is refused.
+  final bool reusesEspFedora;
 
   String node(ManualV2Mount m) => _nodes[m.number]!.$1;
   String majorMinor(ManualV2Mount m) => _nodes[m.number]!.$2;
@@ -261,13 +270,18 @@ final class ManualV2BoundMounts {
 
   /// [answer] is the writer's `{step, mounts: [{number, node, majorMinor}]}`
   /// for [step] (the program's length): exactly the layout's slots, by
-  /// number, each a distinct partition node of [disk].
+  /// number, each a distinct partition node of [disk]. [reusesEspFedora] is
+  /// the approved D2 verdict; it needs a kept (protected) ESP.
   factory ManualV2BoundMounts.bind(
     ManualV2MountLayout layout,
     String disk,
     int step,
-    Object? answer,
-  ) {
+    Object? answer, {
+    required bool reusesEspFedora,
+  }) {
+    if (reusesEspFedora && !layout.reusesEsp) {
+      throw const FormatException('EFI/fedora reuse without a kept ESP');
+    }
     if (answer is! Map<String, dynamic> ||
         !exactFields(answer, {'step', 'mounts'}) ||
         answer['step'] != step ||
@@ -303,6 +317,11 @@ final class ManualV2BoundMounts {
         {for (final v in nodes.values) v.$2}.length != nodes.length) {
       throw const FormatException('Mount nodes are not the plan\'s');
     }
-    return ManualV2BoundMounts._(layout, disk, Map.unmodifiable(nodes));
+    return ManualV2BoundMounts._(
+      layout,
+      disk,
+      Map.unmodifiable(nodes),
+      reusesEspFedora,
+    );
   }
 }

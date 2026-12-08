@@ -514,6 +514,7 @@
   "m2_sum_format": "{part} biçimlendirilecek: {size} · {fs} · {mount} (içindeki her şey silinir)",
   "m2_sum_grow": "{part} büyütülecek: {from} → {to}",
   "m2_sum_keep": "{part}, {mount} olarak kullanılacak ({fs}, verisi korunur)",
+  "m2_sum_esp_fedora": "{part} üzerindeki eski sistemin önyükleme dosyaları (EFI/fedora) Ro-ASD'ninkilerle değiştirilecek",
   "m2_sum_newtable": "Yeni bir bölüm tablosu yazılır: eski bölümlerin hepsi silinir.",
   "m2_sum_removed": "Silinecek: {part} ({size})",
   "m2_sum_shrink": "{part} küçültülecek: {from} → {to}",

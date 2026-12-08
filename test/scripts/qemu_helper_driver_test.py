@@ -375,7 +375,7 @@ class ManualV2Tests(unittest.TestCase):
 
     def args(self, **kw):
         base = dict(disk='/dev/vda', v2_plan='', ui_language='en', expect_refusal='', confirm_erase=False, expect_erased=None,
-                    list_erased=False, expect_install_failure=False)
+                    list_erased=False, expect_install_failure=False, expect_reuses_esp_fedora=False)
         return types.SimpleNamespace(**{**base, **kw})
 
     def run_flow(self, spec, answers, **kw):
@@ -439,6 +439,24 @@ class ManualV2Tests(unittest.TestCase):
             'validate-manual-plan': [self.refused('Manual plan refused: erase_systems')]})
         self.assertEqual(error.code, 'INVALID_REQUEST')
         self.assertNotIn('install-manual', calls)
+
+    def test_esp_fedora_reuse_is_printed_and_can_be_required(self):
+        # D2 (u10): the helper's verdict that the kept ESP's EFI/fedora is the erased old Fedora's.
+        answer = lambda reuses: {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [self.refused('Manual plan refused: erase_systems')],
+            'validate-manual-plan:erase': [{'plan': self.PLAN, 'erasedSystems': [{'number': 2, 'kind': 'linux'}],
+                                            'reusesEspFedora': reuses}],
+            'install-manual': [{'installed': True}]}
+        calls, sink, error = self.run_flow(self.SPEC, answer(True), confirm_erase=True, expect_erased='2:linux',
+                                           expect_reuses_esp_fedora=True)
+        self.assertIsNone(error)
+        self.assertIn('V2_REUSES_ESP_FEDORA true', sink.lines)
+        calls, sink, error = self.run_flow(self.SPEC, answer(False), confirm_erase=True, expect_erased='2:linux',
+                                           expect_reuses_esp_fedora=True)
+        self.assertEqual(error.code, 'UNEXPECTED_ESP_REUSE')
+        self.assertNotIn('install-manual', calls)
+        self.assertIn('V2_REUSES_ESP_FEDORA false', sink.lines)
 
     def test_wrong_erased_list_stops_before_the_install(self):
         calls, sink, error = self.run_flow(self.SPEC, {

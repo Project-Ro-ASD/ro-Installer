@@ -74,10 +74,12 @@ class Case:
                                                            self.approved.spec)
         self.steps = gpt.executor_steps_v2(self.snapshot, self.plan, self.alloc, shrinks_for(self.plan))
         self.states = gpt.executor_states_v2(self.snapshot, self.plan, self.alloc, self.steps)
+        self.reuses = False  # D2: the helper proved the kept ESP's EFI/fedora belongs to an erased system
 
     def approval(self):
         return {'intent': self.plan, 'allocationGuids': self.alloc, 'proofSpec': self.spec,
-                'preservationFingerprint': self.approved.first.get('preservationFingerprint'), 'steps': self.steps}
+                'preservationFingerprint': self.approved.first.get('preservationFingerprint'), 'steps': self.steps,
+                'reusesEspFedora': self.reuses}
 
     def program(self):
         return writer.Program({'snapshot': self.snapshot, 'approval': self.approval()}, '/dev/vda', self.snapshot['device'])
@@ -564,7 +566,9 @@ class Approval(unittest.TestCase):
             'no fingerprint': lambda a: a.update(preservationFingerprint=None),
             'allocation': lambda a: a.update(allocationGuids={'diskGuid': None, 'partitions': {}}),
             'plan': lambda a: a['intent']['partitions'][-1].update(gptName='other name'),
-            'extra key': lambda a: a.update(extra=1)}
+            'extra key': lambda a: a.update(extra=1),
+            'no reuse verdict': lambda a: a.pop('reusesEspFedora'),
+            'reuse verdict not a bool': lambda a: a.update(reusesEspFedora=1)}
         for name, change in tampered.items():
             value = copy.deepcopy(good); change(value['approval'])
             with self.subTest(name), self.assertRaises(ValueError):
@@ -576,6 +580,13 @@ class Approval(unittest.TestCase):
         # A different fingerprint in a shrink step is a different (still consistent) program: the shrink CLI checks it.
         value = copy.deepcopy(good); value['approval']['steps'][0]['inspectionFingerprint'] = 'b' * 64
         self.assertEqual(writer.Program(value, '/dev/vda', case.snapshot['device']).steps[0]['inspectionFingerprint'], 'b' * 64)
+        # D2: reusing an existing EFI/fedora needs a kept ESP at /boot/efi on an existing table.
+        value = copy.deepcopy(good); value['approval']['reusesEspFedora'] = True
+        self.assertTrue(writer.Program(value, '/dev/vda', case.snapshot['device']).reuses_esp_fedora)
+        self.assertFalse(case.program().reuses_esp_fedora)
+        new = Case(fixture_disk(), NEW_TABLE_OPS, True); new.reuses = True
+        with self.assertRaisesRegex(ValueError, 'EFI/fedora'):
+            new.program()
 
     def test_node_step(self):
         case = Case(multi_disk(), MULTI_OPS); program = case.program()
@@ -652,8 +663,8 @@ class Helper(admission.Fixture):
     def test_ready_gate_rebuilds_the_program(self):
         system = self.multi_system(); request = self.parse(install_request(system.disk, MULTI_OPS)); device = system.device()
         shrinks = {}
-        snapshot, plan, _ = helper.manual_v2_admission(request, system, device, admission.scan_with(), shrinks)
-        approval = helper.manual_v2_approval(system, device, snapshot, plan, shrinks)
+        snapshot, plan, _, reuses = helper.manual_v2_admission(request, system, device, admission.scan_with(), shrinks)
+        approval = helper.manual_v2_approval(system, device, snapshot, plan, shrinks, reuses=reuses)
         effective = dataclasses.replace(request, confirmed_plan=approval, source_snapshot=snapshot)
         with mock.patch.object(helper, 'systems_scan', return_value=admission.scan_with()), mock.patch.object(helper, 'refuse_live_target'):
             helper.manual_v2_readmission(effective, system, device)

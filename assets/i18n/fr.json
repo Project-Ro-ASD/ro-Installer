@@ -514,6 +514,7 @@
   "m2_sum_format": "{part} sera formatée : {size} · {fs} · {mount} (tout son contenu est effacé)",
   "m2_sum_grow": "{part} sera agrandie : {from} → {to}",
   "m2_sum_keep": "{part} est conservée comme {mount} ({fs}, données conservées)",
+  "m2_sum_esp_fedora": "Les fichiers de démarrage de l'ancien système sur {part} (EFI/fedora) seront remplacés par ceux de Ro-ASD",
   "m2_sum_newtable": "Une nouvelle table de partitions est écrite : toutes les anciennes partitions sont effacées.",
   "m2_sum_removed": "Effacée : {part} ({size})",
   "m2_sum_shrink": "{part} sera réduite : {from} → {to}",

@@ -143,6 +143,20 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
         break;
     }
   }
+  // D2: the old system's EFI/fedora on the kept ESP is rewritten in place.
+  if (selection.reusesEspFedora) {
+    final esp = plan.partitions.where(
+      (p) => p.operation == ManualV2Kind.keep && p.mountPoint == '/boot/efi',
+    );
+    if (esp.isNotEmpty) {
+      lines.add(
+        SummaryLine(
+          SummaryTone.erase,
+          s.t('m2_sum_esp_fedora', {'part': name(esp.first.number)}),
+        ),
+      );
+    }
+  }
   for (final e in selection.erasedSystems) {
     if (merged.contains(e.number)) continue;
     lines.add(

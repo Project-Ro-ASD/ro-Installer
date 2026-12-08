@@ -514,6 +514,7 @@
   "m2_sum_format": "{part} فرمت می‌شود: {size} · {fs} · {mount} (همه‌چیز آن پاک می‌شود)",
   "m2_sum_grow": "{part} بزرگ می‌شود: {from} → {to}",
   "m2_sum_keep": "{part} به‌عنوان {mount} می‌ماند ({fs}، داده حفظ می‌شود)",
+  "m2_sum_esp_fedora": "فایل‌های راه‌اندازی سیستم قدیمی روی {part} ‏(EFI/fedora) با فایل‌های Ro-ASD جایگزین می‌شوند",
   "m2_sum_newtable": "جدول پارتیشن جدیدی نوشته می‌شود: همهٔ پارتیشن‌های قدیمی پاک می‌شوند.",
   "m2_sum_removed": "پاک می‌شود: {part} ({size})",
   "m2_sum_shrink": "{part} کوچک می‌شود: {from} → {to}",

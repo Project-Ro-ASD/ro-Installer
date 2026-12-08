@@ -514,6 +514,7 @@
   "m2_sum_format": "ستُهيَّأ {part}: {size} · {fs} · {mount} (يُمسح كل ما فيها)",
   "m2_sum_grow": "سيُكبَّر {part}: {from} → {to}",
   "m2_sum_keep": "يبقى {part} كـ {mount} ({fs}، البيانات محفوظة)",
+  "m2_sum_esp_fedora": "ستُستبدل ملفات إقلاع النظام القديم على {part} ‏(EFI/fedora) بملفات Ro-ASD",
   "m2_sum_newtable": "تُكتب جدول أقسام جديد: تُمسح كل الأقسام القديمة.",
   "m2_sum_removed": "سيُمسح: {part} ({size})",
   "m2_sum_shrink": "سيُصغَّر {part}: {from} → {to}",

@@ -30,6 +30,7 @@ void main() {
   ManualV2Selection plan(
     ManualV2Draft d, {
     List<Map<String, dynamic>>? erased,
+    bool reusesEspFedora = false,
   }) {
     final built = d.build();
     expect(built.error, isNull);
@@ -39,9 +40,56 @@ void main() {
       erased ?? const [],
       s.plan,
       eraseSystems: erased != null && erased.isNotEmpty,
+      reusesEspFedora: reusesEspFedora,
     );
     return s;
   }
+
+  test('D2: replacing an old Fedora in place says its EFI/fedora is '
+      'rewritten', () {
+    ManualV2Draft oldFedora() {
+      final f = linuxDraft();
+      f.byNumber(1)!.mount = '/boot/efi';
+      f.normalise(f.byNumber(1)!);
+      f.byNumber(2)!
+        ..mount = '/'
+        ..format = true;
+      f.normalise(f.byNumber(2)!);
+      return f;
+    }
+
+    final erased = [
+      {'number': 2, 'kind': 'linux'},
+    ];
+    for (final lang in v2Locales) {
+      final lines = manualV2Lines(
+        stateOf(lang),
+        plan(oldFedora(), erased: erased, reusesEspFedora: true),
+      );
+      final line = lines.where((l) => l.text.contains('EFI/fedora')).toList();
+      expect(line, hasLength(1), reason: lang);
+      expect(line.single.tone, SummaryTone.erase, reason: lang);
+      expect(line.single.text, contains('/dev/vda1'), reason: lang);
+      expect(line.single.text, isNot(contains('{')), reason: lang);
+    }
+    final en = manualV2Lines(
+      stateOf('en'),
+      plan(oldFedora(), erased: erased, reusesEspFedora: true),
+    );
+    expect(
+      en.singleWhere((l) => l.text.contains('EFI/fedora')).text,
+      "The old system's boot files on /dev/vda1 (EFI/fedora) will be "
+      "replaced with Ro-ASD's",
+    );
+    // Without the helper's verdict nothing is said about EFI/fedora.
+    expect(
+      manualV2Lines(
+        stateOf('en'),
+        plan(oldFedora(), erased: erased),
+      ).where((l) => l.text.contains('EFI/fedora')),
+      isEmpty,
+    );
+  });
 
   test('every operation has its own line and the risky ones are red', () {
     final d = linuxDraft();

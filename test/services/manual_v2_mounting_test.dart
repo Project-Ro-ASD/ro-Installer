@@ -34,6 +34,10 @@ class V2Graph extends MountGraph {
   /// Mount points whose walker refuses (a symlink, a non-empty directory).
   final refusedMountPoints = <String>{};
 
+  /// D2: what the kept ESP already holds at EFI/fedora: nothing (null), a
+  /// plain directory ('dir') or a symlink ('link').
+  String? existingFedora;
+
   /// node -> MAJ:MIN lsblk reports (default 252:N for /dev/vdaN).
   final lsblk = <String, String>{};
 
@@ -149,7 +153,13 @@ class V2Graph extends MountGraph {
     }
     if (command == 'test' && args.last.startsWith(stage)) {
       commandLog.add(RecordedCommand(command: command, args: args));
-      return _result(command, args, args.last.endsWith('/fedora') ? 1 : 0);
+      if (!args.last.endsWith('/fedora')) return _result(command, args);
+      final there = switch (args.first) {
+        '-L' => existingFedora == 'link',
+        '-d' => existingFedora == 'dir',
+        _ => existingFedora != null,
+      };
+      return _result(command, args, there ? 0 : 1);
     }
     if (command == 'lsblk' && args.first == '-dnro') {
       commandLog.add(RecordedCommand(command: command, args: args));
@@ -245,7 +255,7 @@ ManualV2BoundMounts boundOf(V2Graph g) {
       for (final n in layout.numbers.toList()..sort())
         {'number': n, 'node': '/dev/vda$n', 'majorMinor': '252:$n'},
     ],
-  });
+  }, reusesEspFedora: g.approved.reusesEspFedora);
 }
 
 StageContext contextFor(
@@ -265,10 +275,17 @@ StageContext contextFor(
     log: (_) {},
     onProgress: (_, _) {},
     commandRunner: g,
-    runCmd: (command, args, _, {isMock = false, allowedExitCodes = const [0]}) async {
-      final r = await g.run(command, args);
-      return r.started && allowedExitCodes.contains(r.exitCode);
-    },
+    runCmd:
+        (
+          command,
+          args,
+          _, {
+          isMock = false,
+          allowedExitCodes = const [0],
+        }) async {
+          final r = await g.run(command, args);
+          return r.started && allowedExitCodes.contains(r.exitCode);
+        },
     mountSession: session,
     approvedManualV2Plan: approved,
     manualV2Supported: supported,
@@ -303,103 +320,140 @@ void main() {
   });
 
   group('mounting stage', () {
-    test('kept ESP, /boot, Btrfs root, separate /home: exact sequence', () async {
-      final g = V2Graph(approvalOf('mixed'));
-      final s = await ready(g);
-      final ctx = contextFor(g, s);
-      expect(ctx.reusesEsp, isTrue);
-      final result = await const MountingStage().execute(ctx);
-      expect(result.success, isTrue, reason: result.message);
-      final root = 'compress=zstd:1,noatime,rw';
-      expect(calls(g), [
-        'writer --mounts 9',
-        'mkdir -p /mnt',
-        'mount -t btrfs -o subvolid=5 /dev/vda6 /mnt',
-        'btrfs subvolume create /mnt/root',
-        'btrfs subvolume create /mnt/var_log',
-        'btrfs subvolume create /mnt/var_cache',
-        'btrfs subvolume create /mnt/var_tmp',
-        'umount /mnt',
-        'mount -t btrfs -o $root,subvol=root /dev/vda6 /mnt',
-        'chmod 0755 /mnt',
-        'writer --mount-point /mnt/boot',
-        'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
-        'chmod 0755 /mnt/boot',
-        'writer --mount-point /mnt/home',
-        'mount -t xfs -o nodev,nosuid,rw /dev/vda7 /mnt/home',
-        'chmod 0755 /mnt/home',
-        'writer --mount-point $stage',
-        'writer --mount-point $base',
-        'mkdir -p $stage $base',
-        'mount -t vfat -o rw,nosuid,nodev,noexec,umask=0077 /dev/vda1 $stage',
-        'budget',
-        'mkdir -p $stage/EFI',
-        'mkdir $stage/EFI/fedora',
-        'mount --bind $stage $base',
-        'mount -o remount,bind,ro,nosuid,nodev,noexec $base',
-        'mount --bind $stage/EFI/fedora $owned',
-        'umount $stage',
-        'writer --mount-point /mnt/var/cache',
-        'mount -t btrfs -o $root,subvol=var_cache /dev/vda6 /mnt/var/cache',
-        'chmod 0755 /mnt/var/cache',
-        'writer --mount-point /mnt/var/log',
-        'mount -t btrfs -o $root,subvol=var_log /dev/vda6 /mnt/var/log',
-        'chmod 0755 /mnt/var/log',
-        'writer --mount-point /mnt/var/tmp',
-        'mount -t btrfs -o $root,subvol=var_tmp /dev/vda6 /mnt/var/tmp',
-        'chmod 1777 /mnt/var/tmp',
-      ]);
-      // Mount point modes go to the walker; the ESP's parent dirs are 0700.
-      expect(
-        [
-          for (final c in g.commandLog)
-            if (c.args.length > 3 && c.args[2] == '--mount-point')
-              '${c.args[3]} ${c.args[4]}',
-        ],
-        [
-          '/mnt/boot 0555',
-          '/mnt/home 0755',
-          '$stage 0700',
-          '$base 0700',
-          '/mnt/var/cache 0755',
-          '/mnt/var/log 0755',
-          '/mnt/var/tmp 1777',
-        ],
-      );
-      expect(await s.verifyProtectedEsp(), isTrue);
-      expect(ctx.manualV2Mounts?.layout.mounts.length, 7);
-      expect(mountTargets(g), [
-        '/mnt',
-        '/mnt/boot',
-        '/mnt/home',
-        base,
-        owned,
-        '/mnt/var/cache',
-        '/mnt/var/log',
-        '/mnt/var/tmp',
-      ]);
-      // The installer's scratch tmpfs is still allowed: the plan has no /tmp.
-      expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isTrue);
-      final report = await s.cleanup();
-      expect(report.success, isTrue, reason: report.reason);
-      expect(mountTargets(g), isEmpty);
+    test(
+      'kept ESP, /boot, Btrfs root, separate /home: exact sequence',
+      () async {
+        final g = V2Graph(approvalOf('mixed'));
+        final s = await ready(g);
+        final ctx = contextFor(g, s);
+        expect(ctx.reusesEsp, isTrue);
+        final result = await const MountingStage().execute(ctx);
+        expect(result.success, isTrue, reason: result.message);
+        final root = 'compress=zstd:1,noatime,rw';
+        expect(calls(g), [
+          'writer --mounts 9',
+          'mkdir -p /mnt',
+          'mount -t btrfs -o subvolid=5 /dev/vda6 /mnt',
+          'btrfs subvolume create /mnt/root',
+          'btrfs subvolume create /mnt/var_log',
+          'btrfs subvolume create /mnt/var_cache',
+          'btrfs subvolume create /mnt/var_tmp',
+          'umount /mnt',
+          'mount -t btrfs -o $root,subvol=root /dev/vda6 /mnt',
+          'chmod 0755 /mnt',
+          'writer --mount-point /mnt/boot',
+          'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
+          'chmod 0755 /mnt/boot',
+          'writer --mount-point /mnt/home',
+          'mount -t xfs -o nodev,nosuid,rw /dev/vda7 /mnt/home',
+          'chmod 0755 /mnt/home',
+          'writer --mount-point $stage',
+          'writer --mount-point $base',
+          'mkdir -p $stage $base',
+          'mount -t vfat -o rw,nosuid,nodev,noexec,umask=0077 /dev/vda1 $stage',
+          'budget',
+          'mkdir -p $stage/EFI',
+          'mkdir $stage/EFI/fedora',
+          'mount --bind $stage $base',
+          'mount -o remount,bind,ro,nosuid,nodev,noexec $base',
+          'mount --bind $stage/EFI/fedora $owned',
+          'umount $stage',
+          'writer --mount-point /mnt/var/cache',
+          'mount -t btrfs -o $root,subvol=var_cache /dev/vda6 /mnt/var/cache',
+          'chmod 0755 /mnt/var/cache',
+          'writer --mount-point /mnt/var/log',
+          'mount -t btrfs -o $root,subvol=var_log /dev/vda6 /mnt/var/log',
+          'chmod 0755 /mnt/var/log',
+          'writer --mount-point /mnt/var/tmp',
+          'mount -t btrfs -o $root,subvol=var_tmp /dev/vda6 /mnt/var/tmp',
+          'chmod 1777 /mnt/var/tmp',
+        ]);
+        // Mount point modes go to the walker; the ESP's parent dirs are 0700.
+        expect(
+          [
+            for (final c in g.commandLog)
+              if (c.args.length > 3 && c.args[2] == '--mount-point')
+                '${c.args[3]} ${c.args[4]}',
+          ],
+          [
+            '/mnt/boot 0555',
+            '/mnt/home 0755',
+            '$stage 0700',
+            '$base 0700',
+            '/mnt/var/cache 0755',
+            '/mnt/var/log 0755',
+            '/mnt/var/tmp 1777',
+          ],
+        );
+        expect(await s.verifyProtectedEsp(), isTrue);
+        expect(ctx.manualV2Mounts?.layout.mounts.length, 7);
+        expect(mountTargets(g), [
+          '/mnt',
+          '/mnt/boot',
+          '/mnt/home',
+          base,
+          owned,
+          '/mnt/var/cache',
+          '/mnt/var/log',
+          '/mnt/var/tmp',
+        ]);
+        // The installer's scratch tmpfs is still allowed: the plan has no /tmp.
+        expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isTrue);
+        final report = await s.cleanup();
+        expect(report.success, isTrue, reason: report.reason);
+        expect(mountTargets(g), isEmpty);
+      },
+    );
+
+    test('D2: an existing EFI/fedora is rewritten only with the approved '
+        'reuse verdict', () async {
+      Future<(bool, List<String>)> run(String name, String? existing) async {
+        final g = V2Graph(approvalOf(name))..existingFedora = existing;
+        final s = await ready(g);
+        final result = await const MountingStage().execute(contextFor(g, s));
+        final done = result.success && await s.verifyProtectedEsp();
+        await s.cleanup();
+        return (done, calls(g));
+      }
+
+      // Without the helper's proof (every plan before D2): refused as before,
+      // nothing of the ESP is bound.
+      var (ok, log) = await run('mixed', 'dir');
+      expect(ok, isFalse);
+      expect(log, isNot(contains('mount --bind $stage $base')));
+      // With it: the old folder is reused in place (no mkdir), bound as the
+      // only writable part of the ESP.
+      (ok, log) = await run('reusesFedora', 'dir');
+      expect(ok, isTrue);
+      expect(log, isNot(contains('mkdir $stage/EFI/fedora')));
+      expect(log, contains('mount --bind $stage/EFI/fedora $owned'));
+      // A symlink is never taken over, proof or not.
+      (ok, log) = await run('reusesFedora', 'link');
+      expect(ok, isFalse);
+      expect(log, isNot(contains('mount --bind $stage $base')));
+      // No folder at all: made as for every plan.
+      (ok, log) = await run('reusesFedora', null);
+      expect(ok, isTrue);
+      expect(log, contains('mkdir $stage/EFI/fedora'));
     });
 
-    test('a new table: the formatted ESP is a plain allowlisted mount', () async {
-      final g = V2Graph(approvalOf('newTable'));
-      final s = await ready(g);
-      final ctx = contextFor(g, s);
-      expect(ctx.reusesEsp, isFalse);
-      final result = await const MountingStage().execute(ctx);
-      expect(result.success, isTrue, reason: result.message);
-      expect(
-        calls(g).where((c) => c.startsWith('mount -t vfat')),
-        ['mount -t vfat -o rw /dev/vda1 /mnt/boot/efi'],
-      );
-      expect(calls(g), isNot(contains('chmod 0755 /mnt/boot/efi')));
-      expect(calls(g), contains('btrfs subvolume create /mnt/home'));
-      expect((await s.cleanup()).success, isTrue);
-    });
+    test(
+      'a new table: the formatted ESP is a plain allowlisted mount',
+      () async {
+        final g = V2Graph(approvalOf('newTable'));
+        final s = await ready(g);
+        final ctx = contextFor(g, s);
+        expect(ctx.reusesEsp, isFalse);
+        final result = await const MountingStage().execute(ctx);
+        expect(result.success, isTrue, reason: result.message);
+        expect(calls(g).where((c) => c.startsWith('mount -t vfat')), [
+          'mount -t vfat -o rw /dev/vda1 /mnt/boot/efi',
+        ]);
+        expect(calls(g), isNot(contains('chmod 0755 /mnt/boot/efi')));
+        expect(calls(g), contains('btrfs subvolume create /mnt/home'));
+        expect((await s.cleanup()).success, isTrue);
+      },
+    );
 
     test('an XFS root is mounted whole: no top level, no subvolume', () async {
       final g = V2Graph(approvalOf('xfsRoot'));
@@ -433,32 +487,41 @@ void main() {
       expect((await s.cleanup()).success, isTrue);
     });
 
-    test('separate /var and /tmp: subvolumes follow, no scratch tmpfs', () async {
-      final g = V2Graph(approvalOf('separate'));
-      final s = await ready(g);
-      final result = await const MountingStage().execute(contextFor(g, s));
-      expect(result.success, isTrue, reason: result.message);
-      expect(
-        calls(g).where((c) => c.startsWith('btrfs subvolume create')),
-        ['btrfs subvolume create /mnt/root', 'btrfs subvolume create /mnt/home'],
-      );
-      expect(calls(g), contains('mount -t ext4 -o noatime,rw /dev/vda7 /mnt/var'));
-      expect(
-        calls(g),
-        contains('mount -t xfs -o nodev,nosuid,rw /dev/vda8 /mnt/tmp'),
-      );
-      expect(calls(g), contains('chmod 1777 /mnt/tmp'));
-      // The plan's /tmp partition is the target's /tmp: the installer's tmpfs
-      // never stacks on it (refused without marking the session unsafe).
-      final count = g.commandLog.length;
-      expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isFalse);
-      expect(g.commandLog.length, count);
-      expect((await s.cleanup()).success, isTrue);
-    });
+    test(
+      'separate /var and /tmp: subvolumes follow, no scratch tmpfs',
+      () async {
+        final g = V2Graph(approvalOf('separate'));
+        final s = await ready(g);
+        final result = await const MountingStage().execute(contextFor(g, s));
+        expect(result.success, isTrue, reason: result.message);
+        expect(calls(g).where((c) => c.startsWith('btrfs subvolume create')), [
+          'btrfs subvolume create /mnt/root',
+          'btrfs subvolume create /mnt/home',
+        ]);
+        expect(
+          calls(g),
+          contains('mount -t ext4 -o noatime,rw /dev/vda7 /mnt/var'),
+        );
+        expect(
+          calls(g),
+          contains('mount -t xfs -o nodev,nosuid,rw /dev/vda8 /mnt/tmp'),
+        );
+        expect(calls(g), contains('chmod 1777 /mnt/tmp'));
+        // The plan's /tmp partition is the target's /tmp: the installer's tmpfs
+        // never stacks on it (refused without marking the session unsafe).
+        final count = g.commandLog.length;
+        expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isFalse);
+        expect(g.commandLog.length, count);
+        expect((await s.cleanup()).success, isTrue);
+      },
+    );
 
     test('fails closed before any command or mount', () async {
       for (final (name, change) in <(String, void Function(V2Graph))>[
-        ('writer refused', (g) => g.writerAnswer = (3, '{"step":6,"refusal":"unchanged"}')),
+        (
+          'writer refused',
+          (g) => g.writerAnswer = (3, '{"step":6,"refusal":"unchanged"}'),
+        ),
         ('writer lost', (g) => g.writerAnswer = (2, '')),
         (
           'other slots',
@@ -494,22 +557,30 @@ void main() {
       }
     });
 
-    test('the first failure stops: a refused mount point is never mounted', () async {
-      for (final target in ['/mnt/boot', '/mnt/var', '/mnt/tmp']) {
-        final g = V2Graph(approvalOf('separate'))..refusedMountPoints.add(target);
+    test(
+      'the first failure stops: a refused mount point is never mounted',
+      () async {
+        for (final target in ['/mnt/boot', '/mnt/var', '/mnt/tmp']) {
+          final g = V2Graph(approvalOf('separate'))
+            ..refusedMountPoints.add(target);
+          final s = await ready(g);
+          final result = await const MountingStage().execute(contextFor(g, s));
+          expect(result.success, isFalse, reason: target);
+          expect(calls(g).last, startsWith('writer --mount-point $target'));
+          expect(mountTargets(g), isNot(contains(target)));
+          expect((await s.cleanup()).success, isTrue);
+        }
+        final g = V2Graph(approvalOf('separate'))
+          ..failedMountTargets.add('/mnt/var');
         final s = await ready(g);
-        final result = await const MountingStage().execute(contextFor(g, s));
-        expect(result.success, isFalse, reason: target);
-        expect(calls(g).last, startsWith('writer --mount-point $target'));
-        expect(mountTargets(g), isNot(contains(target)));
+        expect(
+          (await const MountingStage().execute(contextFor(g, s))).success,
+          isFalse,
+        );
+        expect(calls(g).last, startsWith('mount -t ext4'));
         expect((await s.cleanup()).success, isTrue);
-      }
-      final g = V2Graph(approvalOf('separate'))..failedMountTargets.add('/mnt/var');
-      final s = await ready(g);
-      expect((await const MountingStage().execute(contextFor(g, s))).success, isFalse);
-      expect(calls(g).last, startsWith('mount -t ext4'));
-      expect((await s.cleanup()).success, isTrue);
-    });
+      },
+    );
 
     // Task 7: an ext4 or XFS root is no longer refused; a mount below a
     // read-only mount still is (final fixes G3: below a kept NTFS is now a
@@ -540,25 +611,28 @@ void main() {
       expect(await s.mount(b.argv(b.layout.mounts.first)), isTrue);
     }
 
-    test('binding: once, verified target, excludes every other layout', () async {
-      final g = V2Graph(approvalOf('separate'));
-      final s = g.session();
-      expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
-      await s.initialize();
-      expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
-      await s.validateTarget('/dev/vda');
-      s.bindManualV2Layout(boundOf(g));
-      expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
-      expect(s.useFullDiskLayout, throwsStateError);
-      final other = await ready(V2Graph(approvalOf('separate')));
-      other.useFullDiskLayout();
-      expect(() => other.bindManualV2Layout(boundOf(g)), throwsStateError);
-      final wrongDisk = V2Graph(approvalOf('separate'));
-      final w = wrongDisk.session();
-      await w.initialize();
-      await w.validateTarget('/dev/vdb');
-      expect(() => w.bindManualV2Layout(boundOf(g)), throwsStateError);
-    });
+    test(
+      'binding: once, verified target, excludes every other layout',
+      () async {
+        final g = V2Graph(approvalOf('separate'));
+        final s = g.session();
+        expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
+        await s.initialize();
+        expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
+        await s.validateTarget('/dev/vda');
+        s.bindManualV2Layout(boundOf(g));
+        expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
+        expect(s.useFullDiskLayout, throwsStateError);
+        final other = await ready(V2Graph(approvalOf('separate')));
+        other.useFullDiskLayout();
+        expect(() => other.bindManualV2Layout(boundOf(g)), throwsStateError);
+        final wrongDisk = V2Graph(approvalOf('separate'));
+        final w = wrongDisk.session();
+        await w.initialize();
+        await w.validateTarget('/dev/vdb');
+        expect(() => w.bindManualV2Layout(boundOf(g)), throwsStateError);
+      },
+    );
 
     test('only the exact argv of the next mount in depth order', () async {
       final (g, s, b) = await bound('separate');
@@ -638,7 +712,10 @@ void main() {
       g.lsblk['/dev/vda6'] = '252:66';
       final before = g.commandLog.where((c) => c.command == 'mount').length;
       expect(await s.mount(b.argv(b.layout.mounts.first)), isFalse);
-      expect(g.commandLog.where((c) => c.command == 'mount'), hasLength(before));
+      expect(
+        g.commandLog.where((c) => c.command == 'mount'),
+        hasLength(before),
+      );
       expect(mountTargets(g), isEmpty);
       // The kernel reports something else after the mount: unsafe.
       for (final (name, change) in <(String, void Function(V2Graph))>[
@@ -650,20 +727,29 @@ void main() {
       ]) {
         (g, s, b) = await bound('separate');
         change(g);
-        expect(await s.mount(b.argv(b.layout.mounts.first)), isFalse, reason: name);
+        expect(
+          await s.mount(b.argv(b.layout.mounts.first)),
+          isFalse,
+          reason: name,
+        );
         expect((await s.cleanup()).success, isFalse, reason: name);
       }
       for (final (name, change) in <(String, void Function(V2Graph))>[
         ('ext4 device', (g) => g.reportedDevice['/mnt/var'] = '252:9'),
         ('ext4 root', (g) => g.reportedRoot['/mnt/var'] = '/x'),
         ('ext4 type', (g) => g.reportedType['/mnt/var'] = 'xfs'),
-        ('missing nosuid', (g) => g.reportedOptions['/mnt/tmp'] = {'rw', 'nodev'}),
+        (
+          'missing nosuid',
+          (g) => g.reportedOptions['/mnt/tmp'] = {'rw', 'nodev'},
+        ),
       ]) {
         (g, s, b) = await bound('separate');
         change(g);
         var ok = true;
         for (final m in b.layout.mounts) {
-          ok = m.protectedEsp ? await s.mountProtectedEsp() : await s.mount(b.argv(m));
+          ok = m.protectedEsp
+              ? await s.mountProtectedEsp()
+              : await s.mount(b.argv(m));
           if (!ok) break;
         }
         expect(ok, isFalse, reason: name);

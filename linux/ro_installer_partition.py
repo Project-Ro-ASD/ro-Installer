@@ -59,7 +59,7 @@ _spec.loader.exec_module(gpt)
 
 RUN_DIRECTORY = '/run/ro-installer'
 INPUT_LIMIT = gpt.V2_MAX_BACKEND_BYTES
-APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps'}
+APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps', 'reusesEspFedora'}
 TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
 SFDISK_TIMEOUT = 60          # the dry run on the image only
 WRITE_TIMEOUT = None         # sfdisk / wipefs on the disk: never killed half way
@@ -108,6 +108,12 @@ class Program:
         self.fingerprint = approval['preservationFingerprint']
         if (self.fingerprint is None) != self.spec['newTable'] or self.fingerprint is not None and not gpt._hex64(self.fingerprint):
             raise ValueError('Invalid preservation fingerprint')
+        # D2: the helper proved the kept ESP's EFI/fedora belongs to an erased system (only on an existing table with
+        # a kept ESP at /boot/efi); the mount session may then rewrite that folder in place.
+        self.reuses_esp_fedora = approval['reusesEspFedora']
+        if type(self.reuses_esp_fedora) is not bool or self.reuses_esp_fedora and (self.spec['newTable'] or not any(
+                r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi' for r in self.plan['partitions'])):
+            raise ValueError('Invalid EFI/fedora reuse verdict')
         self.states = gpt.executor_states_v2(self.snapshot, self.plan, self.allocation, self.steps)
         self.tables = gpt.executor_tables_v2(self.snapshot, self.plan, self.allocation, self.steps)
         self.sector = self.snapshot['logicalSectorBytes']

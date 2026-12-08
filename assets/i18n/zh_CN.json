@@ -514,6 +514,7 @@
   "m2_sum_format": "格式化 {part}：{size} · {fs} · {mount}（其中所有内容都会被擦除）",
   "m2_sum_grow": "扩大 {part}：{from} → {to}",
   "m2_sum_keep": "保留 {part} 作为 {mount}（{fs}，数据保留）",
+  "m2_sum_esp_fedora": "{part} 上旧系统的启动文件（EFI/fedora）将被 Ro-ASD 的文件替换",
   "m2_sum_newtable": "将写入新的分区表：所有旧分区都会被擦除。",
   "m2_sum_removed": "将擦除：{part}（{size}）",
   "m2_sum_shrink": "缩小 {part}：{from} → {to}",

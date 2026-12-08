@@ -533,7 +533,8 @@ class Admission(Fixture):
     def test_windows_fixture_plan_is_admitted(self):
         system = self.windows()
         result = self.validate(system, FIXTURE['operations'])
-        self.assertEqual(result, {'plan': gpt.manual_plan_v2(system.disk.v2(), manual_request(FIXTURE['operations'])), 'erasedSystems': []})
+        self.assertEqual(result, {'plan': gpt.manual_plan_v2(system.disk.v2(), manual_request(FIXTURE['operations'])), 'erasedSystems': [],
+                                  'reusesEspFedora': False})
         self.assertEqual(system.calls, ['probe', 'evidence', ('facts', 3), 'probe'])
 
     def test_old_linux_reuse_with_kept_home_and_grows(self):
@@ -582,7 +583,7 @@ class Admission(Fixture):
         self.refused('Manual plan refused: erase_systems', system, OLD_LINUX_OPS)
         result = self.validate(system, OLD_LINUX_OPS, erase=True, scan=scan_with([esp_system(kind='linux', directory='ubuntu')]))
         self.assertEqual(result, {'plan': gpt.manual_plan_v2(system.disk.v2(), manual_request(OLD_LINUX_OPS)),
-                                  'erasedSystems': [{'number': 2, 'kind': 'linux'}]})
+                                  'erasedSystems': [{'number': 2, 'kind': 'linux'}], 'reusesEspFedora': False})
         home = next(r for r in result['plan']['partitions'] if r['number'] == 3)
         self.assertEqual((home['operation'], home['mountPoint']), ('keep', '/home'))
 
@@ -822,6 +823,66 @@ class Admission(Fixture):
         self.refused('Manual plan refused: shares_boot_dir 1', V2System(linux_disk()), OLD_LINUX_OPS,
                      scan=scan_with([esp_system(kind='linux', directory='Fedora')]))
 
+    def test_old_fedora_esp_folder_is_reused_only_when_its_stub_proves_the_erased_system(self):
+        # D2: an old Fedora / Ro-ASD on an existing table: its root (2) is formatted, the ESP (1) is kept and its
+        # EFI/fedora stub names the erased root's file-system UUID (or its PARTUUID), unique on the computer: the
+        # install may rewrite EFI/fedora in place (reusesEspFedora). Any other evidence keeps shares_boot_dir.
+        root_uuid = '0b6c3f4e-1111-4222-8333-444455556666'
+        root_guid = '66666666-6666-4666-8666-666666666666'
+        home_uuid = '7c1e3a52-5d7e-4c9a-8d21-9a4c7e5b1f31'
+        fedora = esp_system(kind='linux', directory='fedora')
+
+        def old_fedora(change=None):
+            system = V2System(linux_disk()); system.esp = {'fedora': True}
+            system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux', 'bootFiles': 'linux'}
+            system.identities[2] = {'fsUuid': root_uuid, 'fsUnique': True, 'partUnique': True}
+            system.identities[3] = {'fsUuid': home_uuid, 'fsUnique': True, 'partUnique': True}
+            system.stubs[(1, 'fedora')] = {'kind': 'fs', 'uuid': root_uuid}
+            if change:
+                change(system)
+            return system
+
+        system = old_fedora()
+        result = self.validate(system, OLD_LINUX_OPS, erase=True, scan=scan_with([fedora]))
+        self.assertEqual(result, {'plan': gpt.manual_plan_v2(system.disk.v2(), manual_request(OLD_LINUX_OPS)),
+                                  'erasedSystems': [{'number': 2, 'kind': 'linux'}], 'reusesEspFedora': True})
+        # Read-only evidence: the ESP's fedora stub and the identity of the erased system's partition, nothing else.
+        self.assertEqual([c for c in system.calls if isinstance(c, tuple) and c[0] == 'replace-evidence'],
+                         [('replace-evidence', None, 1, ('fedora',)), ('replace-evidence', 2, None, ())])
+        # The PARTUUID form of the stub, and a deleted (not formatted) root, prove it too; so does a folder no scan found.
+        self.assertTrue(self.validate(old_fedora(lambda s: s.stubs.update({(1, 'fedora'): {'kind': 'part', 'uuid': root_guid}})),
+                                      OLD_LINUX_OPS, erase=True)['reusesEspFedora'])
+        delete = [ESP_KEEP, {'kind': 'delete', 'number': 2}, HOME_KEEP, create(600, 40000, 'btrfs', '/')]
+        self.assertTrue(self.validate(old_fedora(), delete, erase=True)['reusesEspFedora'])
+        # Without the confirmation the plan is refused for the erase (the UI asks again with eraseSystems), never accepted.
+        self.refused('Manual plan refused: erase_systems', old_fedora(), OLD_LINUX_OPS)
+        refusals = {
+            'stub names the kept /home': lambda s: s.stubs.update({(1, 'fedora'): {'kind': 'fs', 'uuid': home_uuid}}),
+            'stub names a partition on another disk': lambda s: s.stubs.update(
+                {(1, 'fedora'): {'kind': 'fs', 'uuid': '1' * 8 + '-1111-4111-8111-' + '1' * 12}}),
+            'file-system UUID exists twice': lambda s: s.identities[2].update(fsUnique=False),
+            'PARTUUID exists twice': lambda s: (s.stubs.update({(1, 'fedora'): {'kind': 'part', 'uuid': root_guid}}),
+                                                s.identities[2].update(partUnique=False)),
+            'no file-system UUID': lambda s: s.identities[2].update(fsUuid=None, fsUnique=False),
+            'stub cannot be read': lambda s: s.stubs.clear(),
+            'evidence fails': lambda s: setattr(s, 'evidence_fails', True),
+            'formatted root is no erased system': lambda s: s.rows.update({2: {'state': 'ok', 'fileSystem': 'ext4'}}),
+        }
+        for name, change in refusals.items():
+            with self.subTest(name):
+                system = old_fedora(change)
+                erase = name != 'formatted root is no erased system'
+                self.refused('Manual plan refused: shares_boot_dir 1', system, OLD_LINUX_OPS, erase=erase)
+        # A Windows loader in EFI/fedora (the folder is not only the old Fedora's): refused.
+        odd = dict(esp_system(kind='windows', directory='fedora'))
+        self.refused('Manual plan refused: shares_boot_dir 1', old_fedora(), OLD_LINUX_OPS, erase=True, scan=scan_with([fedora, odd]))
+        # A new table never reuses anything; no evidence is read.
+        system = old_fedora()
+        self.assertFalse(helper.manual_v2_fedora_reusable(system, system.device(), system.disk.v2(),
+                                                          {'newTable': True, 'removed': [{'number': 2}], 'partitions': []}, 1,
+                                                          [{'number': 2, 'kind': 'linux'}], scan_with(), '/dev/vda'))
+        self.assertEqual(system.calls, [])
+
     def test_new_table_over_a_disk_with_windows(self):
         system = self.windows(); scan = scan_with([esp_system()])
         error = self.refused('Manual plan refused: erase_systems', system, NewTable.OPS, True, False, scan)
@@ -912,7 +973,9 @@ class Install(Fixture):
         effective, confirmed = backend.call_args.args[:2]
         self.assertEqual(confirmed, system.device())
         self.assertEqual(effective.source_snapshot, system.disk.v2())
-        self.assertEqual(set(effective.confirmed_plan), {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps'})
+        self.assertEqual(set(effective.confirmed_plan), {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps',
+                                                        'reusesEspFedora'})
+        self.assertIs(effective.confirmed_plan['reusesEspFedora'], False)
         # The old root keeps its Linux type, attributes and name: no table write, only its mkfs.
         self.assertEqual(effective.confirmed_plan['steps'], [{'kind': 'format', 'number': 2, 'fileSystem': 'btrfs'}])
         self.assertEqual((effective.retained_systems, effective.boot_menu), ([], 'hidden'))
@@ -959,8 +1022,8 @@ class Install(Fixture):
         request = self.parse(install_request(system.disk, ops, new_table, erased, scan))
         device = system.device()
         with mock.patch.object(helper, 'systems_scan', return_value=scan or scan_with()):
-            snapshot, plan, _ = helper.manual_v2_admission(request, system, device, scan or scan_with())
-            approval = helper.manual_v2_approval(system, device, snapshot, plan)
+            snapshot, plan, _, reuses = helper.manual_v2_admission(request, system, device, scan or scan_with())
+            approval = helper.manual_v2_approval(system, device, snapshot, plan, reuses=reuses)
         return dataclasses.replace(request, confirmed_plan=approval, source_snapshot=snapshot), device
 
     def readmit(self, request, system, device, scan=None):
@@ -1005,6 +1068,40 @@ class Install(Fixture):
         system.disk.put(dict(system.disk.row(3), name='moved'))
         with self.assertRaises(helper.HelperError) as caught:
             self.readmit(request, system, device)
+        self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+
+    def test_old_fedora_esp_reuse_is_approved_and_rechecked_at_the_gate(self):
+        # D2: the verdict travels in the approval (reusesEspFedora) and the ready gate recomputes it.
+        root_uuid = '0b6c3f4e-1111-4222-8333-444455556666'
+        fedora = scan_with([esp_system(kind='linux', directory='fedora')])
+        system = V2System(linux_disk()); system.esp = {'fedora': True}
+        system.rows[2] = {'state': 'ok', 'fileSystem': 'ext4', 'system': 'linux'}
+        system.identities[2] = {'fsUuid': root_uuid, 'fsUnique': True, 'partUnique': True}
+        system.stubs[(1, 'fedora')] = {'kind': 'fs', 'uuid': root_uuid}
+        backend = mock.Mock(return_value={'installed': True})
+        self.run_handle(install_request(system.disk, OLD_LINUX_OPS, erased=[{'number': 2, 'kind': 'linux'}], scan=fedora),
+                        system, fedora, backend)
+        effective = backend.call_args.args[0]
+        self.assertIs(effective.confirmed_plan['reusesEspFedora'], True)
+        self.assertEqual(effective.retained_systems, [])  # D1: the old Fedora leaves the menu by the same proof
+        request, device = self.approved(system, OLD_LINUX_OPS, erase=True, scan=fedora)
+        self.assertIs(request.confirmed_plan['reusesEspFedora'], True)
+        self.readmit(request, system, device, fedora)
+        tampered = dataclasses.replace(request, confirmed_plan=dict(request.confirmed_plan, reusesEspFedora=False))
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(tampered, system, device, fedora)
+        self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
+        # The stub changed after the approval: the gate refuses before any write.
+        system.stubs[(1, 'fedora')] = {'kind': 'fs', 'uuid': '1' * 8 + '-1111-4111-8111-' + '1' * 12}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(request, system, device, fedora)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: shares_boot_dir 1')
+        # An approval without the proof cannot be turned into one at the gate either.
+        system = V2System(linux_disk()); request, device = self.approved(system, OLD_LINUX_OPS)
+        self.assertIs(request.confirmed_plan['reusesEspFedora'], False)
+        tampered = dataclasses.replace(request, confirmed_plan=dict(request.confirmed_plan, reusesEspFedora=True))
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(tampered, system, device)
         self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
 
     def test_retained_systems_drop_what_a_new_table_erases(self):

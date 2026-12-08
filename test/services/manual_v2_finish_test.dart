@@ -235,6 +235,7 @@ StageContext contextFor(
             {'number': n, 'node': '/dev/vda$n', 'majorMinor': '252:$n'},
         ],
       },
+      reusesEspFedora: approved.reusesEspFedora,
     );
   }
   return ctx;

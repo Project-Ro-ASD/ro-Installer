@@ -54,9 +54,11 @@ ManualPlanV2 plan({bool newTable = false, Object? snapshot}) =>
 Map<String, dynamic> answer(
   ManualPlanV2 p, [
   List<Object?> erased = const [],
+  Object? reusesEspFedora = false,
 ]) => h.response('validate-manual-plan', {
   'plan': p.intentJson,
   'erasedSystems': erased,
+  'reusesEspFedora': reusesEspFedora,
 });
 
 Future<ManualV2Validation> validate(
@@ -273,6 +275,85 @@ void main() {
       );
     },
   );
+
+  test('D2: the kept ESP\'s EFI/fedora reuse verdict is read', () async {
+    final ops = fixtureOps();
+    final formatted = ManualPlanV2.build(
+      snapshot: h.v2Snapshot(),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': false,
+        'operations': [
+          ops[0],
+          {...create(0, 1, 'btrfs', '/'), 'kind': 'format', 'number': 3}
+            ..remove('startMiB')
+            ..remove('sizeMiB'),
+        ],
+      },
+    );
+    final erased = [
+      {'number': 3, 'kind': 'linux'},
+    ];
+    final yes = await validate(
+      formatted,
+      answer(formatted, erased, true),
+      erase: true,
+    );
+    expect(yes.reusesEspFedora, isTrue);
+    expect(
+      (await validate(
+        formatted,
+        answer(formatted, erased),
+        erase: true,
+      )).reusesEspFedora,
+      isFalse,
+    );
+    final wipe = plan(newTable: true);
+    final freshEsp = ManualPlanV2.build(
+      snapshot: h.v2Snapshot(),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': false,
+        'operations': [
+          {...create(0, 1, 'vfat', '/boot/efi'), 'kind': 'format', 'number': 1}
+            ..remove('startMiB')
+            ..remove('sizeMiB'),
+          {...create(0, 1, 'btrfs', '/'), 'kind': 'format', 'number': 3}
+            ..remove('startMiB')
+            ..remove('sizeMiB'),
+        ],
+      },
+    );
+    for (final (p, bad, erase, reason) in [
+      (freshEsp, answer(freshEsp, erased, true), true, 'formatted ESP'),
+      (formatted, answer(formatted, erased, 1), true, 'not a bool'),
+      (formatted, answer(formatted, erased, null), true, 'null'),
+      (
+        formatted,
+        answer(formatted, erased)..remove('reusesEspFedora'),
+        true,
+        'missing',
+      ),
+      // Only for a system the plan erases, on an existing table, with a kept ESP.
+      (plan(), answer(plan(), const [], true), false, 'nothing erased'),
+      (
+        wipe,
+        answer(wipe, [
+          {'number': 1, 'kind': 'linux'},
+        ], true),
+        true,
+        'new table',
+      ),
+    ]) {
+      await expectLater(
+        validate(p, bad, erase: erase),
+        throwsA(f.helperError('PROTOCOL_ERROR')),
+        reason: reason,
+      );
+    }
+  });
 
   test('a plan other than the proposed one is a protocol error', () async {
     final p = plan();

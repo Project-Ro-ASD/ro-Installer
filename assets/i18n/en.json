@@ -514,6 +514,7 @@
   "m2_sum_format": "Format {part}: {size} · {fs} · {mount} (everything on it is erased)",
   "m2_sum_grow": "Grow {part}: {from} → {to}",
   "m2_sum_keep": "Keep {part} as {mount} ({fs}, data kept)",
+  "m2_sum_esp_fedora": "The old system's boot files on {part} (EFI/fedora) will be replaced with Ro-ASD's",
   "m2_sum_newtable": "A new partition table is written: every old partition is erased.",
   "m2_sum_removed": "Erased: {part} ({size})",
   "m2_sum_shrink": "Shrink {part}: {from} → {to}",

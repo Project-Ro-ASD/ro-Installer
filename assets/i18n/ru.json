@@ -514,6 +514,7 @@
   "m2_sum_format": "Форматировать {part}: {size} · {fs} · {mount} (всё на нём стирается)",
   "m2_sum_grow": "Увеличить {part}: {from} → {to}",
   "m2_sum_keep": "{part} остаётся как {mount} ({fs}, данные сохраняются)",
+  "m2_sum_esp_fedora": "Загрузочные файлы старой системы на {part} (EFI/fedora) будут заменены файлами Ro-ASD",
   "m2_sum_newtable": "Записывается новая таблица разделов: все старые разделы стираются.",
   "m2_sum_removed": "Будет стёрт: {part} ({size})",
   "m2_sum_shrink": "Уменьшить {part}: {from} → {to}",

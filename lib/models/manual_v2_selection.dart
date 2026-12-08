@@ -14,4 +14,7 @@ final class ManualV2Selection {
   List<ManualV2ErasedSystem> get erasedSystems =>
       validation?.erasedSystems ?? const [];
   bool get eraseSystems => erasedSystems.isNotEmpty;
+
+  /// D2: the helper said the kept ESP's old EFI/fedora is rewritten.
+  bool get reusesEspFedora => validation?.reusesEspFedora ?? false;
 }

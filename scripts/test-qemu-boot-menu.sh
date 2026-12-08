@@ -48,7 +48,7 @@ set -Eeuo pipefail
 #       (the journal is never replayed), the whole disk byte-identical
 #   l5  as an ext4 data disk like s6: the guest powers off at the partition-table write, right after
 #       the resize succeeded; a second live boot reinstalls: "resumable", resized:false, install ends
-#   u1..u9  manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
+#   u1..u10 manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
 #       the packaged helper admits it and runs the real backend, stages 1-9). The campaign calls them M1..M9
 #       (the old manual-v1 scenarios m1..m3 are gone). RO_U_CASE picks a variant:
 #   u1  blank disk, new table: new ESP, ext4 /boot (2 GiB), Btrfs root, swap, separate /var (ext4) and /tmp (XFS):
@@ -63,6 +63,9 @@ set -Eeuo pipefail
 #   u8  refusals, disk byte-identical (RO_U_CASE=mbr|lvm|lvmkeep|luks|hiber)
 #   u9  RO_U_CASE=4k (4096-byte logical sectors) | clone (kept ext4 with a duplicate UUID: PARTUUID in fstab) |
 #       ntfs (kept NTFS at a custom path: ntfs3, ro, nofail, partition byte-identical)
+#   u10 fake old Fedora/Ro-ASD (ESP with EFI/fedora whose stub names the old ext4 /boot's UUID, ext4 /boot,
+#       Btrfs root): format /boot and the root in place, keep the ESP (D2: the helper proves EFI/fedora is the
+#       erased system's and reuses it); EFI/fedora/grub.cfg then names the new /boot, the system boots, no old entry
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -91,12 +94,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u9 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u10 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u9 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u10 (see header of this script).
   --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
-                         stop (no ISO, RPM or KVM needed; for u1..u9).
+                         stop (no ISO, RPM or KVM needed; for u1..u10).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -154,8 +157,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u9. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u10. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -166,7 +169,7 @@ case "${SCENARIO}:${U_CASE}" in
   u7:crash) ;;
   u8:mbr|u8:lvm|u8:lvmkeep|u8:luks|u8:hiber) ;;
   u9:4k|u9:clone|u9:ntfs) ;;
-  u[1-4]:|u6:) ;;
+  u[1-4]:|u6:|u10:) ;;
   u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
@@ -272,7 +275,7 @@ PHASE=1
 TWO_PHASE=0
 [[ ${SCENARIO} =~ ^(s6|l5)$ || ${SCENARIO}:${U_CASE} == u7:crash ]] && TWO_PHASE=1
 
-# Manual v2 (u1..u9): what the driver plans and what the booted system must show (the plan itself is written
+# Manual v2 (u1..u10): what the driver plans and what the booted system must show (the plan itself is written
 # with the disk, see write_u_plan). FH_SKIP: the pre-existing slots the plan changes (left out of the byte compare).
 U_MENU=hidden; U_ROOT=btrfs; U_SWAPS=0; U_SYSTEMS=none; U_MOUNTS="/:btrfs /boot:ext4 /boot/efi:vfat"
 U_DRIVER_EXTRA="--expect-erased ''"; U_FSTAB_RE=(); U_FSTAB_ABSENT=(); FH_SKIP=""; U_TRAP=""
@@ -298,6 +301,8 @@ case "${SCENARIO}:${U_CASE}" in
         U_FSTAB_RE=('^PARTUUID=[^ ]+ +/home +ext4 ' '^PARTUUID=[^ ]+ +/data +ext4 ')
         U_FSTAB_ABSENT=('^UUID=3b1f0a52-9b7e-4c9a-8d21-9a4c7e5b1f77 ') ;;
   u9:ntfs) U_MOUNTS="${U_MOUNTS} /windata:ntfs3"; U_FSTAB_RE=(' /windata +ntfs3 [^ ]*\bro\b' ' /windata +ntfs3 [^ ]*\bnofail\b') ;;
+  u10:*) U_SYSTEMS=any; FH_SKIP='2|3'
+        U_DRIVER_EXTRA="--confirm-erase --expect-erased 2:linux,3:linux --expect-reuses-esp-fedora" ;;
 esac
 
 cleanup() {
@@ -1203,7 +1208,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
   fi
   if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks
   else live_grubenv "after-install" || true; fi
-  if [[ ${SCENARIO} =~ ^u[1-79]$ ]]; then
+  if [[ ${SCENARIO} =~ ^(u[1-79]|u10)$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
     save_driver_serial "phase${PHASE}"
@@ -1468,7 +1473,7 @@ scenario_t4() {
     record FAIL "boot3: /boot/grub2/grubenv is no longer a regular 1024-byte file"
 }
 
-# ---- Manual partitioning v2 (scenarios u1..u9) -------------------------------------------------------------
+# ---- Manual partitioning v2 (scenarios u1..u10) ------------------------------------------------------------
 # The driver sends a v2 plan exactly like the GUI (probe-manual-v2, validate-manual-plan, install-manual); the
 # packaged helper admits it and runs the real backend (mount, fstab, bootloader, validation = Dart stages 1-9).
 # Verdicts: the disk image offline (scripts/qemu-v2-grade.py), then the installed system's own boot.
@@ -1677,6 +1682,34 @@ size=8G, type=${U_NTFS_T}, name=\"u9-windata\""
 
 # The plan files (JSON, the driver resolves the symbolic sizes; see resolve_v2_spec in qemu-helper-driver.py).
 U_OP_ESP='{"kind":"create","startMiB":"prev","sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}'
+U10_BOOT_UUID=4f1d2c3b-6a5e-4d7c-8b9a-0e1f2a3b4c5d
+make_u10_disk() {
+  # The old Fedora / Ro-ASD: ESP with EFI/fedora (shim, GRUB and Fedora's stock stub naming the old /boot's UUID),
+  # ext4 /boot (kernel, initramfs, BLS entry, grub2), Btrfs root with an os-release. The plan formats 2 and 3.
+  u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=2G, type=${U_LIN_T}, name=\"fedora-boot\"
+size=50G, type=${U_LIN_T}, name=\"fedora-root\""
+  u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E0010
+  local boot="${RUN_DIR}/u10-boot" root="${RUN_DIR}/u10-root" esp="${RUN_DIR}/u10-esp" off="${DISK1}@@$((2048 * 512))"
+  mkdir -p "${boot}/loader/entries" "${boot}/grub2" "${root}/etc" "${esp}"
+  head -c 65536 /dev/urandom > "${boot}/vmlinuz-6.8.5-301.fc40.x86_64"
+  head -c 65536 /dev/urandom > "${boot}/initramfs-6.8.5-301.fc40.x86_64.img"
+  printf 'title Fedora Linux (6.8.5-301.fc40.x86_64) 40\nlinux /vmlinuz-6.8.5-301.fc40.x86_64\n' > "${boot}/loader/entries/old-6.8.5.conf"
+  printf 'blscfg\n' > "${boot}/grub2/grub.cfg"
+  printf 'NAME="Fedora Linux"\nID=fedora\nVERSION_ID=40\nPRETTY_NAME="Fedora Linux 40"\n' > "${root}/etc/os-release"
+  mkfs_ext4_in "${DISK1}" 2 fedora-boot "${U10_BOOT_UUID}" "${boot}"
+  put_fs "${DISK1}" 3 btrfs fedora "${root}"
+  head -c 4096 /dev/urandom > "${esp}/shimx64.efi"; head -c 8192 /dev/urandom > "${esp}/grubx64.efi"
+  printf 'search --no-floppy --root-dev-only --fs-uuid --set=dev %s\nset prefix=($dev)/grub2\nexport $prefix\nconfigfile $prefix/grub.cfg\n' \
+    "${U10_BOOT_UUID}" > "${esp}/grub.cfg"
+  MTOOLS_SKIP_CHECK=1 mmd -i "${off}" ::/EFI ::/EFI/fedora
+  MTOOLS_SKIP_CHECK=1 mcopy -i "${off}" "${esp}/shimx64.efi" "${esp}/grubx64.efi" "${esp}/grub.cfg" ::/EFI/fedora/
+  # Both old file systems are formatted: no file of theirs is graded.
+  : > "${U_FILES}"
+  rm -rf "${boot}" "${root}"
+}
+
 u_op_boot() { printf '{"kind":"create","startMiB":%s,"sizeMiB":2048,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot"}' "$1"; }
 u_op_root() { printf '{"kind":"create","startMiB":%s,"sizeMiB":"fill","fileSystem":"%s","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":%s}' "$1" "$2" "${3:-[]}"; }
 U_OP_KEEP_ESP='{"kind":"keep","number":1,"fileSystem":"vfat","mountPoint":"/boot/efi","mountOptions":[]}'
@@ -1741,6 +1774,9 @@ write_u_plan() {
     u9:ntfs) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
       '{"kind":"keep","number":2,"fileSystem":"ntfs","mountPoint":"/windata","mountOptions":[]}' \
       "$(u_op_boot '{"after":2}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u10:*) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
+      '{"kind":"format","number":2,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot","mountOptions":[]}' \
+      '{"kind":"format","number":3,"fileSystem":"btrfs","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":["compress=zstd:1","noatime"]}' ;;
   esac
 }
 
@@ -1902,6 +1938,16 @@ v2_inspect() {
       while read -r _ _ hash path; do
         grep -aq "^${hash}  ${path#/user/}\$" "${RUN_DIR}/u6-home-${label}.txt" && record PASS "u6: /home${path} reads unchanged in the booted system" || record FAIL "u6: /home${path} differs in the booted system (u6-home-${label}.txt)"
       done < "${U_FILES}" ;;
+    u10:*)
+      if grep -aq '41_ro_other_systems' "${RUN_DIR}/system-${label}.txt"; then record FAIL "u10: 41_ro_other_systems exists: the erased old Fedora is still a menu entry (D1)"
+      else record PASS "u10: no 41_ro_other_systems: the erased old Fedora is not in the boot menu (D1)"; fi
+      guest_to "${RUN_DIR}/u10-stub-${label}.txt" 30 "findmnt -no UUID /boot; cat /boot/efi/EFI/fedora/grub.cfg" || true
+      local new_boot; new_boot="$(head -n 1 "${RUN_DIR}/u10-stub-${label}.txt" | tr -d '\r\0 ')"
+      if [[ -n "${new_boot}" && ${new_boot} != "${U10_BOOT_UUID}" ]] &&
+          grep -aqE "^search --no-floppy --root-dev-only --fs-uuid --set=dev ${new_boot}\$" "${RUN_DIR}/u10-stub-${label}.txt" &&
+          ! grep -aqi "${U10_BOOT_UUID}" "${RUN_DIR}/u10-stub-${label}.txt"; then
+        record PASS "u10: EFI/fedora/grub.cfg names the new /boot (${new_boot}), not the old one (D2)"
+      else record FAIL "u10: EFI/fedora/grub.cfg does not name the new /boot (u10-stub-${label}.txt)"; fi ;;
     u9:4k)
       [[ "$(tail -n 1 "${RUN_DIR}/lsblk-${label}.txt" | tr -d '\r\0 ')" == 4096 ]] && record PASS "u9 4k: the installed system sees 4096-byte logical sectors" || record FAIL "u9 4k: the guest does not see 4096-byte sectors (lsblk-${label}.txt)" ;;
     u9:ntfs)
@@ -1936,7 +1982,7 @@ u_boot_checks() {
 }
 
 u_finish() {
-  # Everything after a finished v2 install, for u1..u7 and u9 (u8 never installs).
+  # Everything after a finished v2 install, for u1..u7, u9 and u10 (u8 never installs).
   check_v2_install_log
   u_offline_checks
   read_grubenv "after-install" || true
@@ -2033,6 +2079,7 @@ TRAP
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt"
     else make_u8_disk; fi ;;
   u9) make_u9_disk ;;
+  u10) make_u10_disk ;;
   l1) make_l1_disk ;;
   l2|l5) make_linux_data_disk "$([[ ${SCENARIO} == l2 ]] && echo btrfs || echo ext4)" ;;
   l3) make_linux_data_disk xfs; sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
@@ -2107,7 +2154,7 @@ if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^l[125]$ ]]; then check_linux_fs done; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
-    u[1-79]) u_finish ;;
+    u[1-79]|u10) u_finish ;;
     r3|s2|l3|l4|u8)
       # Refused: not one byte of the disk may differ.
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"

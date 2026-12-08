@@ -236,6 +236,54 @@ void main() {
       );
     });
 
+    test('D2: the EFI/fedora reuse verdict is an approval key', () async {
+      final python = await Process.run('python3', [
+        '-I',
+        '-c',
+        'import importlib.util, json, sys\n'
+            'spec = importlib.util.spec_from_file_location("w", "linux/ro_installer_partition.py")\n'
+            'w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)\n'
+            'print(json.dumps(sorted(w.APPROVAL_KEYS)))',
+      ]);
+      expect(python.exitCode, 0, reason: python.stderr.toString());
+      final keys = (jsonDecode(python.stdout as String) as List).toSet();
+      expect(ApprovedManualV2Plan.approvalKeys, keys);
+      expect(
+        ApprovedManualV2Plan.approvalKeys,
+        (oracle['mixed']['approval'] as Map).keys.toSet(),
+      );
+      expect(ApprovedManualV2Plan.approvalKeys, contains('reusesEspFedora'));
+      expect(
+        ApprovedManualV2Plan.fromJson(
+          approvalOf('reusesFedora'),
+        ).reusesEspFedora,
+        isTrue,
+      );
+      expect(
+        ApprovedManualV2Plan.fromJson(approvalOf('mixed')).reusesEspFedora,
+        isFalse,
+      );
+      final cases = <String, Map<String, dynamic> Function()>{
+        'missing': () =>
+            approvalOf('mixed')..['approval'].remove('reusesEspFedora'),
+        'not a bool': () =>
+            approvalOf('mixed')..['approval']['reusesEspFedora'] = 1,
+        'null': () =>
+            approvalOf('mixed')..['approval']['reusesEspFedora'] = null,
+        'new table': () =>
+            approvalOf('newTable')..['approval']['reusesEspFedora'] = true,
+        'blank disk': () =>
+            approvalOf('blank')..['approval']['reusesEspFedora'] = true,
+      };
+      cases.forEach((name, value) {
+        expect(
+          () => ApprovedManualV2Plan.fromJson(value()),
+          throwsFormatException,
+          reason: name,
+        );
+      });
+    });
+
     test('a tampered approval is refused', () {
       final cases = <String, void Function(Map<String, dynamic>)>{
         'extra key': (a) => a['extra'] = 1,

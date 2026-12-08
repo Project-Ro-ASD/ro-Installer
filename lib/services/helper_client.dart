@@ -299,6 +299,7 @@ class HelperClient {
         'ok',
         'plan',
         'erasedSystems',
+        'reusesEspFedora',
       })) {
         throw const FormatException();
       }
@@ -307,6 +308,7 @@ class HelperClient {
         result['erasedSystems'],
         plan,
         eraseSystems: eraseSystems,
+        reusesEspFedora: result['reusesEspFedora'],
       );
     } on FormatException {
       throw const HelperException('PROTOCOL_ERROR');

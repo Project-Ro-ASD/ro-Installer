@@ -52,7 +52,13 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
   final ManualV2BoundMounts bound;
   try {
     if (code != 0) throw const FormatException('Mount nodes refused');
-    bound = ManualV2BoundMounts.bind(layout, approved.device.path, k, answer);
+    bound = ManualV2BoundMounts.bind(
+      layout,
+      approved.device.path,
+      k,
+      answer,
+      reusesEspFedora: approved.reusesEspFedora,
+    );
     session.bindManualV2Layout(bound);
   } on Object {
     return StageResult.fail('Bağlanacak bölümler doğrulanamadı.');

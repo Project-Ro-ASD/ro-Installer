@@ -1316,7 +1316,7 @@ def manual_v2_read_only(row):
 
 def manual_v2_admission(request, system, device, scan, shrinks=None):
     """Admission of a v2 manual request under the lease: a fresh v2 probe, the plan rebuilt from it, then
-    every rule below. Returns (snapshot, plan, erasedSystems); erasedSystems ([{number, kind}], number 0 =
+    every rule below. Returns (snapshot, plan, erasedSystems, reusesEspFedora); erasedSystems ([{number, kind}], number 0 =
     the whole disk) is what the plan erases (a new table; on an existing table a deleted or formatted
     partition holding an operating system or its boot files), which needs eraseSystems (the full-disk
     confirmation); eraseSystems with nothing erased is refused (nothing_to_erase). An install (and so its
@@ -1333,7 +1333,8 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     Every touched partition: not mounted / held open, not live, not active swap. Kept or resized: the
     probed file system equals the claim; at /, /boot or /var (the copy's targets) no OS tree or boot files, at any other
     mount point only read-only (G1); EFI loaders on a kept FAT only at /boot/efi (G4). Linux file systems (any role): no hibernation image anywhere.
-    A kept ESP: v1 reuse checks, the Ro-ASD budget, and no EFI/fedora already there. Resized: Faz 3
+    A kept ESP: v1 reuse checks, the Ro-ASD budget, and no EFI/fedora already there unless D2 proves it belongs
+    to a system this plan erases (manual_v2_fedora_reusable; reusesEspFedora True: the install rewrites it). Resized: Faz 3
     shrink rules (clean facts, keep floor, file-system minimum) or grow rules (into free space only,
     clean, tool present). `shrinks`, when a dict, receives {number: {targetBytes, inspectionFingerprint}} of every
     shrinking resize (the executor program's shrink steps)."""
@@ -1404,6 +1405,7 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     kept = next((r for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi'), None)
     if (kept is None) != (evidence['esp'] is None) or kept is not None and evidence['esp']['number'] != kept['number']:
         fail('AMBIGUOUS_TOPOLOGY', 'Invalid manual inspection.')
+    reuses = False
     if kept is not None:
         esp = evidence['esp']; n = kept['number']
         if not esp['usable']:refuse_manual('esp_unusable', n)
@@ -1412,7 +1414,10 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
             detected = any(row['disk'] == disk and row['partitionNumber'] == n
                            and systems_module().system_directory(row).lower() == systems_module().RO_ASD_DIR for row in scan['systems'])
         except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected system.')
-        if esp['fedora'] or detected:refuse_manual('shares_boot_dir', n)
+        # D2: an EFI/fedora already there is rewritten in place only when its stub proves it is an erased system's.
+        if esp['fedora'] or detected:
+            if not manual_v2_fedora_reusable(system, device, snapshot, plan, n, erased, scan, disk):refuse_manual('shares_boot_dir', n)
+            reuses = True
     # 4. Resized partitions.
     final = [(r['number'], r['startSector'], r['endSector']) for r in plan['partitions']]
     touched = {r['number'] for r in plan['partitions']} | {r['number'] for r in plan['removed']}
@@ -1442,18 +1447,68 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
         refuse_manual('erase_systems' if erased else 'nothing_to_erase')
     if erased and not request.erase_systems:refuse_manual('erase_systems')
     if request.erase_systems and not erased:refuse_manual('nothing_to_erase')
-    return snapshot, plan, erased
+    return snapshot, plan, erased, reuses
+
+
+def manual_v2_erased_numbers(plan):
+    """The GPT numbers an existing-table plan deletes or formats."""
+    return sorted({r['number'] for r in plan['removed']} | {r['number'] for r in plan['partitions'] if r['operation'] == 'format'})
+
+
+def manual_v2_erased_identities(system, device, snapshot, numbers):
+    """{number: replaced identity (fsUuid, fsUnique, partUnique)} of erased partitions, read by the replace path's
+    read-only worker (systems/manual replaced_identity: unique among every block device of the computer)."""
+    return {n: replace_evidence(system, device, snapshot, {'replaced': n, 'esp': None, 'directories': []})['replaced']
+            for n in numbers}
+
+
+def manual_v2_stub_names(stub, identities, guids):
+    """D1/D2 proof: the numbers whose file-system UUID or PARTUUID a GRUB stub ({kind, uuid} or None) names, each
+    identity counting only when it exists on that partition alone (unknown = elsewhere)."""
+    if stub is None:return set()
+    return {n for n, found in identities.items()
+            if stub['kind'] == 'fs' and found['fsUnique'] is True and isinstance(found['fsUuid'], str)
+            and stub['uuid'].lower() == found['fsUuid'].lower()
+            or stub['kind'] == 'part' and found['partUnique'] is True and stub['uuid'].lower() == guids[n].lower()}
+
+
+def manual_v2_fedora_reusable(system, device, snapshot, plan, esp, erased, scan, disk):
+    """D2: True when the kept ESP `esp`'s EFI/fedora provably belongs to a system this existing-table plan erases,
+    so the install may rewrite it in place (like the replace path's 'hide' of Ro-ASD's own folder): its GRUB stub
+    names the unique file-system UUID or PARTUUID of exactly one partition the plan deletes or formats that is
+    also an erasedSystems item (the user confirms erasing it). Every scanned system loading from that folder
+    must be a Linux one. Anything else (no or unreadable stub, a stub naming a kept partition or another disk,
+    an identity found twice, failing evidence, a new table) is False: shares_boot_dir as before."""
+    if plan['newTable'] or snapshot.get('partitionTable') != 'gpt':return False
+    candidates = sorted({row['number'] for row in erased} & set(manual_v2_erased_numbers(plan)))
+    if not candidates:return False
+    systems = systems_module(); folder = systems.RO_ASD_DIR
+    try:
+        if any(row['disk'] == disk and row['partitionNumber'] == esp and systems.system_directory(row).lower() == folder
+               and row['kind'] != 'linux' for row in scan['systems']):
+            return False
+    except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected system.')
+    try:
+        evidence = replace_evidence(system, device, snapshot, {'replaced': None, 'esp': esp, 'directories': [folder]})
+        stub = evidence['esp']['directories'][0]['stub']
+        if stub is None:return False
+        identities = manual_v2_erased_identities(system, device, snapshot, candidates)
+    except HelperError as error:
+        if error.code == 'DEVICE_CHANGED':raise
+        return False  # any doubt keeps the folder refused
+    guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
+    return len(manual_v2_stub_names(stub, identities, guids)) == 1
 
 
 def manual_v2_erased_loaders(system, device, snapshot, plan, scan, disk):
     """D1: {(ESP number, folder)} of scanned systems on the target disk whose GRUB stub provably starts a
     partition this existing-table plan erases (deleted or formatted): they cannot boot any more, so they leave
     the boot menu. The replace path's proof: the stub (systems.stub_target) names the erased partition's
-    file-system UUID or PARTUUID and that identity exists on no other block device (replaced_identity). A
+    file-system UUID or PARTUUID and that identity exists on no other block device (manual_v2_stub_names). A
     system without such a stub (Windows, a loader on another disk, unreadable evidence) stays. Reads only;
     never writes another ESP or firmware entry."""
     if plan['newTable'] or snapshot.get('partitionTable') != 'gpt':return frozenset()
-    erased = sorted({r['number'] for r in plan['removed']} | {r['number'] for r in plan['partitions'] if r['operation'] == 'format'})
+    erased = manual_v2_erased_numbers(plan)
     guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
     folder = systems_module().system_directory
     by_esp = {}
@@ -1464,27 +1519,23 @@ def manual_v2_erased_loaders(system, device, snapshot, plan, scan, disk):
     if not erased or not by_esp:return frozenset()
     dropped = set()
     try:
-        identities = {n: replace_evidence(system, device, snapshot, {'replaced': n, 'esp': None, 'directories': []})['replaced']
-                      for n in erased}
+        identities = manual_v2_erased_identities(system, device, snapshot, erased)
         for esp, directories in sorted(by_esp.items()):
             evidence = replace_evidence(system, device, snapshot, {'replaced': None, 'esp': esp, 'directories': sorted(directories)})
             for row in evidence['esp']['directories']:
-                stub = row['stub']
-                if stub is None:continue
-                for n, found in identities.items():
-                    if (stub['kind'] == 'fs' and found['fsUnique'] is True and isinstance(found['fsUuid'], str)
-                            and stub['uuid'].lower() == found['fsUuid'].lower()
-                            or stub['kind'] == 'part' and found['partUnique'] is True and stub['uuid'].lower() == guids[n].lower()):
-                        dropped.add((esp, row['directory']))
+                if manual_v2_stub_names(row['stub'], identities, guids):
+                    dropped.add((esp, row['directory']))
     except HelperError:
         return frozenset()  # any doubt keeps every system in the menu (a stale entry, never a lost one)
     return frozenset(dropped)
 
 
-def manual_v2_approval(system, device, snapshot, plan, shrinks=None):
+def manual_v2_approval(system, device, snapshot, plan, shrinks=None, *, reuses):
     """Helper-allocated identities, the proof spec of the rebuilt plan, the executor program (gpt
-    executor_steps_v2, with the admission's shrink facts) and the first proof (every owned slot, or the
-    whole table, still 'before'): what the executor and the ready gate are bound to."""
+    executor_steps_v2, with the admission's shrink facts), the first proof (every owned slot, or the
+    whole table, still 'before') and the admission's D2 verdict (reusesEspFedora): what the executor, the
+    mount session and the ready gate are bound to."""
+    if type(reuses) is not bool:raise TypeError('reuses must be a bool')
     gpt = gpt_module()
     allocation = allocation_guids_v2(snapshot, plan)
     try:
@@ -1495,24 +1546,26 @@ def manual_v2_approval(system, device, snapshot, plan, shrinks=None):
     if not same_plan_value(proof['snapshot'], snapshot) or not gpt.proof_states(proof, spec, 'before'):
         fail('DEVICE_CHANGED', 'GPT changed during manual admission.')
     return {'intent': plan, 'allocationGuids': allocation, 'proofSpec': spec, 'preservationFingerprint': proof.get('preservationFingerprint'),
-            'steps': steps}
+            'steps': steps, 'reusesEspFedora': reuses}
 
 
 def manual_v2_readmission(request, system, confirmed):
     """The ready gate of a v2 manual install: the whole admission again on a fresh probe; the rebuilt
     plan, the proof spec rebuilt with the approved identities, the executor program rebuilt with fresh
-    shrink facts (inspection fingerprints included) and a fresh proof must be the approved ones."""
+    shrink facts (inspection fingerprints included), the D2 verdict (reusesEspFedora) and a fresh proof must
+    be the approved ones."""
     approval = request.confirmed_plan; gpt = gpt_module()
     refuse_live_target(system, request.disk)
     scan = admitted_systems(request, system)
     shrinks = {}
-    snapshot, plan, _ = manual_v2_admission(request, system, confirmed, scan, shrinks)
+    snapshot, plan, _, reuses = manual_v2_admission(request, system, confirmed, scan, shrinks)
     try:
         spec = gpt.proof_spec_v2(snapshot, plan, approval['allocationGuids'])
         steps = gpt.executor_steps_v2(snapshot, plan, approval['allocationGuids'], shrinks)
     except (ValueError, TypeError, KeyError):fail('DEVICE_CHANGED', 'Manual plan changed before mutation.')
     if (not same_plan_value(snapshot, request.source_snapshot) or not same_plan_value(plan, approval['intent'])
-            or not same_plan_value(spec, approval['proofSpec']) or not same_plan_value(steps, approval['steps'])):
+            or not same_plan_value(spec, approval['proofSpec']) or not same_plan_value(steps, approval['steps'])
+            or reuses is not approval.get('reusesEspFedora')):
         fail('DEVICE_CHANGED', 'Manual plan changed before mutation.')
     proof = system.gpt_snapshot(confirmed, owned=spec)
     if (not same_plan_value(proof['snapshot'], snapshot) or proof.get('preservationFingerprint') != approval['preservationFingerprint']
@@ -2620,9 +2673,9 @@ def handle(request, system, emit=lambda _: None):
                     if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during GPT planning.')
                     return {'snapshot':snapshot}
                 if request.manual_v2 is not None:
-                    _,plan,erased=manual_v2_admission(request,system,before,scan)
+                    _,plan,erased,reuses=manual_v2_admission(request,system,before,scan)
                     if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual validation.')
-                    return {'plan':plan,'erasedSystems':erased}
+                    return {'plan':plan,'erasedSystems':erased,'reusesEspFedora':reuses}
                 snapshot=system.gpt_snapshot(before)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during GPT planning.')
                 try:snapshot=v1_snapshot(snapshot,before.public())
@@ -2667,8 +2720,8 @@ def handle(request, system, emit=lambda _: None):
                 before=validate_device(system,request.disk)
                 if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
                 shrinks={}
-                initial,intent,_=manual_v2_admission(request,system,before,scan,shrinks)
-                approval=manual_v2_approval(system,before,initial,intent,shrinks)
+                initial,intent,_,reuses=manual_v2_admission(request,system,before,scan,shrinks)
+                approval=manual_v2_approval(system,before,initial,intent,shrinks,reuses=reuses)
                 dropped=manual_v2_erased_loaders(system,before,initial,intent,scan,request.disk)
                 effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
