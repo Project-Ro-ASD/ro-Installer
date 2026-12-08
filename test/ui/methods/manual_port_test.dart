@@ -9,7 +9,10 @@ import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
 import 'package:ro_installer/models/manual_v2_selection.dart';
+import 'package:ro_installer/models/manual_v2_validation.dart';
+import 'package:ro_installer/ui/tokens.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/install_log_export_service.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -528,5 +531,571 @@ void main() {
           .mountOptions,
       ['noatime'],
     );
+  });
+
+  testWidgets('values that would overlap are laid out again', (tester) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    // The root has nothing behind it: asking for more than the free space
+    // right behind a partition is refused, with the range.
+    await selectRow(tester, 5);
+    await openEdit(tester);
+    await typeSize(tester, '999');
+    expect(find.text(state.t('m2_panel_err_size')), findsWidgets);
+    expect(tester.widget<FilledButton>(key('m2-save')).onPressed, isNull);
+    await tapKey(tester, 'm2-size-max');
+    expect(tester.widget<FilledButton>(key('m2-save')).onPressed, isNotNull);
+    await tapKey(tester, 'm2-cancel');
+    // The plan is as it was: the neighbours were never moved.
+    final plan = state.selectedManualV2!.plan;
+    expect(plan.partitions[2].startSector, plan.partitions[1].endSector + 1);
+  });
+
+  testWidgets('a small role takes the smallest piece beside typed ranges', (
+    tester,
+  ) async {
+    // A 300 MB gap between two partitions.
+    final tight = GptDiskSnapshot.fromJson(
+      snapshotV2([
+        (1, 1, 100, espType, 'EFI'),
+        (2, 401, 5000, dataType, 'data'),
+      ]),
+    );
+    final state = await showManual(tester, V2Probe(value: tight));
+    await selectRow(tester, 1);
+    final gap = find.byWidgetPredicate(
+      (w) =>
+          w.key is ValueKey &&
+          '${(w.key! as ValueKey).value}'.startsWith('m2-free-'),
+    );
+    await tester.ensureVisible(gap.first);
+    await tester.tap(gap.first);
+    await tester.pumpAndSettle();
+    await tapKey(tester, 'm2-add');
+    // The EFI default is 600 MB; the gap only has 300: the field says so.
+    final field = tester.widget<TextField>(key('m2-size'));
+    expect(field.controller!.text, '0.29');
+    await saveSheet(tester);
+    expect(state.selectedManualV2, isNull);
+    final op = find.textContaining('300 MB');
+    expect(op, findsWidgets);
+  });
+
+  testWidgets('a new scan forgets typed values', (tester) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    expect(state.selectedManualV2, isNotNull);
+    // Back to the method question and Devam again: the disk is read afresh.
+    await tester.tap(find.byKey(const ValueKey('rehber-back')));
+    await tester.pumpAndSettle();
+    await tester.tap(primary);
+    await tester.pumpAndSettle();
+    expect(state.selectedManualV2, isNull);
+    expect(find.byKey(const ValueKey('m2-row-4')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('m2-req-m2_req_root_err')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('choosing a gap lays out every role in it again', (tester) async {
+    final state = await showManual(tester, V2Probe());
+    await selectRow(tester, 3);
+    await tapKey(tester, 'm2-delete');
+    // Windows' C: is free now: one big gap, the suggestion uses all of it.
+    await fill(tester);
+    final plan = state.selectedManualV2!.plan;
+    final root = plan.partitions.last;
+    expect(
+      (root.endSector - root.startSector + 1) * 512,
+      greaterThan(250 * gibBytes),
+    );
+    expect(plan.removed.single.number, 3);
+    // Suggesting again after manual edits lays it out again, deletion kept.
+    await fill(tester);
+    expect(state.selectedManualV2!.plan.removed.single.number, 3);
+    expect(state.selectedManualV2!.plan.partitions.length, 3);
+  });
+
+  testWidgets('the layout guidance is shown above the roles, without hover', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe());
+    expect(find.byKey(const ValueKey('m2-requirements')), findsOneWidget);
+    for (final k in const [
+      'm2_req_root_err',
+      'm2_req_esp_err',
+      'm2_req_dup_ok',
+      'm2_req_btrfs_idle',
+    ]) {
+      expect(find.byKey(ValueKey('m2-req-$k')), findsOneWidget, reason: k);
+    }
+    expect(find.text(state.t('m2_req_root_err')), findsOneWidget);
+    expect(find.text(state.t('m2_req_root_err_d')), findsOneWidget);
+    // After the list, in the left region.
+    expect(
+      tester.getTopLeft(key('m2-requirements')).dy,
+      greaterThan(tester.getTopLeft(key('m2-row-3')).dy),
+    );
+  });
+
+  // The requirement texts are never scaled down, in every language, and the
+  // question stays inside the window: Devam on screen, the block under the
+  // ring inside its room.
+  for (final locale in v2Locales) {
+    for (final size in const [Size(1280, 720), Size(1600, 1000)]) {
+      testWidgets('guidance fits $locale at ${size.width}x${size.height}', (
+        tester,
+      ) async {
+        await loadRealFonts();
+        final state = await showManual(
+          tester,
+          V2Probe(),
+          viewport: size,
+          locale: locale,
+        );
+        expect(tester.takeException(), isNull);
+        final view = Offset.zero & size;
+        for (final k in const [
+          'm2_req_root_err',
+          'm2_req_root_err_d',
+          'm2_req_esp_err_d',
+        ]) {
+          final text = find.text(state.t(k));
+          expect(text, findsOneWidget, reason: k);
+          expect(tester.getRect(text).height, greaterThanOrEqualTo(13));
+          expectNaturalSize(tester, text, k);
+        }
+        expect(view.expandToInclude(tester.getRect(primary)), view);
+        expectUnderRingInside(tester);
+        // The suggestion and the warnings after it.
+        await fill(tester);
+        expect(tester.takeException(), isNull);
+        for (final k in const ['m2_req_boot_ok', 'm2_req_btrfs_ok']) {
+          final text = find.text(state.t(k));
+          expect(text, findsOneWidget, reason: k);
+          expectNaturalSize(tester, text, k);
+        }
+        expect(view.expandToInclude(tester.getRect(primary)), view);
+        expectUnderRingInside(tester);
+      }, skip: !realFontsInstalled);
+    }
+  }
+
+  testWidgets('a role without any candidate shows the hint', (tester) async {
+    final state = await showManual(tester, emptyProbe());
+    expect(find.text(state.t('m2_row_unused')), findsOneWidget);
+    expect(find.text(state.t('m2_row_free')), findsWidgets);
+    expect(tester.widget<OutlinedButton>(key('m2-add')).onPressed, isNotNull);
+    expect(state.selectedManualV2, isNull);
+  });
+
+  testWidgets('/boot below 2 GiB revokes the proposal', (tester) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    expect(state.selectedManualV2, isNotNull);
+    // /boot made the root's place: the root floor is 10 GB, the partition has 1.
+    await selectRow(tester, 4);
+    await openEdit(tester);
+    await tapKey(tester, 'm2-mount-/');
+    await saveSheet(tester);
+    expect(state.selectedManualV2, isNull);
+    expect(
+      find.byKey(const ValueKey('m2-req-m2_req_small_err')),
+      findsOneWidget,
+    );
+    // And the sheet itself refuses a /boot below its floor.
+    await selectRow(tester, 4);
+    await openEdit(tester);
+    await tapKey(tester, 'm2-mount-/boot');
+    await typeSize(tester, '0.25');
+    expect(find.byKey(const ValueKey('m2-size-error')), findsOneWidget);
+    expect(tester.widget<FilledButton>(key('m2-save')).onPressed, isNull);
+    await tapKey(tester, 'm2-cancel');
+  });
+
+  testWidgets('the confirmation names /boot and its partition', (tester) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    await devam(tester);
+    expect(summaryAction, findsOneWidget);
+    expect(
+      find.textContaining(
+        state.t('m2_sum_create', {
+          'part': '/dev/vda4',
+          'size': '1.0 GB',
+          'fs': 'ext4',
+          'mount': '/boot',
+        }),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining(
+        state.t('m2_sum_keep', {
+          'part': '/dev/vda1',
+          'fs': 'FAT32',
+          'mount': '/boot/efi',
+        }),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a changed selection cannot accept an already open dialog', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    await devam(tester);
+    expect(summaryAction, findsOneWidget);
+    state.updatePartitionMethod('full');
+    state.updatePartitionMethod('manual');
+    await tester.pumpAndSettle();
+    // The Summary left with the method: no button is left to press.
+    expect(summaryAction, findsNothing);
+    expect(state.currentStep, 1);
+    expect(state.confirmedManualV2, isNull);
+  });
+
+  for (final locale in v2Locales) {
+    testWidgets('manual editor and confirmation fit $locale at 1600x1000', (
+      tester,
+    ) async {
+      await loadRealFonts();
+      final probe = V2Probe(value: linuxDisk());
+      await showManual(
+        tester,
+        probe,
+        viewport: const Size(1600, 1000),
+        locale: locale,
+      );
+      await selectRow(tester, 2);
+      await tapKey(tester, 'm2-delete');
+      await fill(tester);
+      // The edit sheet, in this language.
+      await selectRow(tester, 1);
+      await openEdit(tester);
+      expect(tester.takeException(), isNull);
+      await tapKey(tester, 'm2-advanced');
+      expect(tester.takeException(), isNull);
+      await tapKey(tester, 'm2-cancel');
+      await devam(tester);
+      expect(summaryAction, findsOneWidget);
+      await leaveSummary(tester);
+      expect(tester.takeException(), isNull);
+    }, skip: !realFontsInstalled);
+  }
+
+  for (final installed in [true, false]) {
+    testWidgets(
+      'install screen requires manual terminal installed=$installed',
+      (tester) async {
+        tester.view.physicalSize = const Size(1600, 1000);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final state = InstallerState(translations: catalog)
+          ..selectedLanguage = 'en'
+          ..selectedDisk = '/dev/vda'
+          ..partitionMethod = 'manual';
+        final draft = ManualV2Draft(snapshot: windowsDisk());
+        draft.fillRecommended(newEsp: true);
+        final selection = ManualV2Selection(draft.build().plan!);
+        state.selectManualV2(selection);
+        final erased = [const ManualV2ErasedSystem(3, 'windows')];
+        selection.validation = ManualV2Validation.fromHelper(
+          selection.plan.intentJson,
+          const [],
+          selection.plan,
+          eraseSystems: false,
+        );
+        state.confirmManualV2(selection, state.diskSelectionRevision);
+        state.confirmedSystemsFingerprint = 'ab' * 32;
+        expect(erased.single.json, {'number': 3, 'kind': 'windows'});
+        final process = f.FakeHelperProcess(
+          f.messages([
+            {
+              'protocolVersion': 2,
+              'type': 'result',
+              'operation': 'install-manual',
+              'ok': true,
+              'installed': installed,
+            },
+          ]),
+        );
+        bool? exported;
+        await tester.pumpWidget(
+          ChangeNotifierProvider.value(
+            value: state,
+            child: MaterialApp(
+              theme: AppTheme.darkTheme,
+              home: Scaffold(
+                body: InstallStep(
+                  helperClient: HelperClient(
+                    protocolVersion: 2,
+                    start: (_, _) async => process,
+                  ),
+                  exportSession:
+                      ({
+                        required startedAt,
+                        required finishedAt,
+                        required success,
+                        required finalStatus,
+                        required statusHistory,
+                        required technicalLogs,
+                        required installContext,
+                      }) async {
+                        exported = success;
+                        return const InstallLogExportResult(success: true);
+                      },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+        expect(exported, installed);
+        final request = jsonDecode(process.sent);
+        expect(request['operation'], 'install-manual');
+        expect(request['manual'], selection.plan.request.json);
+        expect(request['tableFingerprint'], windowsDisk().tableFingerprint);
+        expect(request['eraseSystems'], false);
+        // The confirmed list travels with the install (it is empty here).
+        expect(request['erasedSystems'], isEmpty);
+        expect(request['confirmedSystemsFingerprint'], 'ab' * 32);
+        expect(request.containsKey('confirmedPlan'), false);
+        expect(request.containsKey('manualPartitions'), false);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 10));
+      },
+    );
+  }
+
+  testWidgets('compact manual controls remain usable at 1000x800', (
+    tester,
+  ) async {
+    final state = await showManual(
+      tester,
+      V2Probe(),
+      viewport: const Size(1000, 800),
+    );
+    await fill(tester);
+    expect(state.selectedManualV2, isNotNull);
+    await devam(tester);
+    await approveSummary(tester);
+    expect(state.confirmedManualV2, isNotNull);
+  });
+
+  test('no signature is never called empty, unconfirmed never damaged', () {
+    const words = {
+      'en': (['empty', 'blank'], ['damaged', 'spans']),
+      'tr': (['boş'], ['hasarlı', 'yayılmış']),
+      'de': (['leer'], ['beschädigt']),
+    };
+    for (final MapEntry(key: code, value: (empty, damaged)) in words.entries) {
+      for (final word in empty) {
+        expect(
+          catalog.translate(code, 'manual_fs_none'),
+          isNot(contains(word)),
+        );
+      }
+      for (final word in damaged) {
+        expect(
+          catalog.translate(code, 'manual_fs_btrfs'),
+          isNot(contains(word)),
+        );
+      }
+    }
+    for (final locale in catalog.locales) {
+      expect(
+        catalog.translate(locale.code, 'manual_fs_btrfs'),
+        contains('Btrfs'),
+      );
+    }
+  });
+
+  test('the guidance states the limits the planner enforces', () {
+    const mib = 1048576;
+    final limits = {
+      for (final role in ManualPartitionRole.values)
+        role: ManualInstallationPlan.minimumBytesOf(role),
+    };
+    expect(limits[ManualPartitionRole.esp], 512 * mib);
+    expect(limits[ManualPartitionRole.boot], 2 * 1024 * mib);
+    expect(limits[ManualPartitionRole.root], 40 * 1024 * mib);
+    // The v2 screen's floors, as the requirement box states them.
+    expect(ManualPlanV2Rules.roleMinimumMib['/'], 10240);
+    expect(ManualPlanV2Rules.roleMinimumMib['/boot'], 512);
+    for (final locale in catalog.locales.map((l) => l.code)) {
+      expect(
+        catalog.translate(locale, 'manual_q_title'),
+        isNotEmpty,
+        reason: locale,
+      );
+      if (locale != 'en') {
+        expect(
+          catalog.translate(locale, 'manual_q_title'),
+          isNot(catalog.translate('en', 'manual_q_title')),
+          reason: locale,
+        );
+      }
+    }
+  });
+
+  // ---- new with the v2 screen ----
+
+  testWidgets('the ring colours each partition by its role', (tester) async {
+    final state = await showManual(tester, V2Probe());
+    await fill(tester);
+    RoRing ring() => tester.widget<RoRing>(find.byType(RoRing));
+    final colours = ring().segments.map((s) => s.color).toSet();
+    expect(colours, containsAll([RoColors.accent, RoColors.warn]));
+    expect(colours, contains(RoColors.accent2));
+    expect(state.selectedManualV2, isNotNull);
+  });
+
+  testWidgets('a failed scan shows its error and can be tried again', (
+    tester,
+  ) async {
+    final probe = V2Probe()
+      ..probeError = const HelperException('DEVICE_CHANGED');
+    final state = await showManual(tester, probe);
+    expect(find.textContaining('DEVICE_CHANGED'), findsOneWidget);
+    expect(find.byKey(const ValueKey('m2-requirements')), findsNothing);
+    probe.probeError = null;
+    await tester.tap(find.byKey(const ValueKey('m2-rescan')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('m2-requirements')), findsOneWidget);
+    expect(state.selectedManualV2, isNull);
+  });
+
+  testWidgets('Devam needs a plan and the way back is the method question', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe());
+    expect(state.selectedManualV2, isNull);
+    expect(
+      tester.widget<RoMorphButton>(primary).onPressed,
+      isNull,
+      reason: 'blocking requirements: no Devam',
+    );
+    await fill(tester);
+    expect(tester.widget<RoMorphButton>(primary).onPressed, isNotNull);
+    await tester.tap(find.byKey(const ValueKey('rehber-back')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('method-manual')), findsOneWidget);
+  });
+
+  testWidgets('an old /home is offered and reused only when you say yes', (
+    tester,
+  ) async {
+    final state = await showManual(
+      tester,
+      V2Probe(value: linuxDisk()),
+      home: null,
+    );
+    expect(find.byKey(const ValueKey('m2-home-dialog')), findsOneWidget);
+    expect(find.textContaining('/dev/vda3'), findsWidgets);
+    await tester.tap(find.byKey(const ValueKey('m2-home-yes')));
+    await tester.pumpAndSettle();
+    expect(rowText(tester, 3), contains('/home'));
+    expect(rowText(tester, 3), contains(state.t('m2_badge_keep')));
+    // Answering no leaves it alone.
+    await tester.pumpWidget(const SizedBox());
+    final second = await showManual(
+      tester,
+      V2Probe(value: linuxDisk()),
+      home: null,
+    );
+    await tester.tap(find.byKey(const ValueKey('m2-home-no')));
+    await tester.pumpAndSettle();
+    expect(rowText(tester, 3), isNot(contains('/home ')));
+    expect(second.selectedManualV2, isNull);
+  });
+
+  testWidgets('"Tüm bölümleri sil" starts a new table and Başa al returns', (
+    tester,
+  ) async {
+    final state = await showManual(tester, V2Probe());
+    await tapKey(tester, 'm2-wipe');
+    expect(find.byKey(const ValueKey('m2-wipe-dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('m2-wipe-yes')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('m2-wiped-banner')), findsOneWidget);
+    expect(find.byKey(const ValueKey('m2-row-1')), findsNothing);
+    await fill(tester);
+    expect(state.selectedManualV2!.plan.newTable, isTrue);
+    expect(state.selectedManualV2!.plan.removed.length, 3);
+    await tapKey(tester, 'm2-reset');
+    await tester.tap(find.byKey(const ValueKey('m2-reset-yes')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('m2-row-1')), findsOneWidget);
+    expect(state.selectedManualV2, isNull);
+  });
+
+  testWidgets('shrinking a partition is a red, risky operation', (
+    tester,
+  ) async {
+    final probe = V2Probe();
+    final state = await showManual(tester, probe);
+    await selectRow(tester, 3);
+    await openEdit(tester);
+    await typeSize(tester, '60');
+    expect(find.byKey(const ValueKey('m2-shrink-note')), findsOneWidget);
+    await saveSheet(tester);
+    expect(
+      rowText(tester, 3),
+      contains(state.t('m2_badge_shrink', {'from': '100 GB', 'to': '60.0 GB'})),
+    );
+    expect(find.byKey(const ValueKey('m2-risk')), findsOneWidget);
+    await fill(tester);
+    expect(
+      state.selectedManualV2!.plan.request.operations.any(
+        (o) => o.kind.name == 'resize',
+      ),
+      isFalse,
+      reason: 'the suggestion starts from the scanned partitions',
+    );
+    // By hand: shrink, then fill the gap behind it.
+    await selectRow(tester, 3);
+    await openEdit(tester);
+    await typeSize(tester, '60');
+    await saveSheet(tester);
+    await devam(tester);
+    expect(find.byKey(const ValueKey('summary-erase-check')), findsOneWidget);
+    expect(
+      find.textContaining(
+        state.t('m2_sum_shrink', {
+          'part': '/dev/vda3',
+          'from': '100 GB',
+          'to': '60.0 GB',
+        }),
+      ),
+      findsOneWidget,
+    );
+    await approveSummary(tester);
+    expect(state.confirmedManualV2, isNotNull);
+  });
+
+  testWidgets('an edit after the admission asks the helper again', (
+    tester,
+  ) async {
+    final probe = V2Probe();
+    final state = await showManual(tester, probe);
+    await fill(tester);
+    await devam(tester);
+    expect(probe.validated.length, 1);
+    await leaveSummary(tester);
+    // Same plan: the helper admitted it already, but any edit starts over.
+    await selectRow(tester, 5);
+    await openEdit(tester);
+    await typeSize(tester, '60');
+    await saveSheet(tester);
+    expect(state.selectedManualV2!.validation, isNull);
+    await devam(tester);
+    expect(probe.validated.length, 2);
   });
 }
