@@ -17,6 +17,9 @@ final class RehberAnswer {
 }
 
 const double _actionBarHeight = 72;
+
+/// The default height of [RehberScaffold.pinned].
+const double rehberPinnedBarHeight = 92;
 const double _underRingHeight = 96;
 
 /// Below this height of the left region the Rehber pieces switch to the
@@ -84,7 +87,7 @@ class RehberScaffold extends StatelessWidget {
     this.backAutofocus = false,
     this.pinned,
     this.afterPinned,
-    this.pinnedHeight = 92,
+    this.pinnedHeight = rehberPinnedBarHeight,
     this.status,
   });
 

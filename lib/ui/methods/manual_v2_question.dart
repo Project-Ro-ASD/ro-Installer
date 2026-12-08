@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/gpt_disk_snapshot.dart';
@@ -109,6 +110,52 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
   Object? _sel;
   String? _note;
   bool _homeShown = false;
+
+  /// The build context of each list row and of the disk header (to scroll
+  /// them clear of the pinned toolbar).
+  final _rowContexts = <Object, BuildContext>{};
+  BuildContext? _headerContext;
+
+  /// After this frame: scrolls the left region so the object of [context]
+  /// is below the pinned toolbar and above the bottom edge. Flutter's own
+  /// "scroll into view" (focus traversal) knows nothing of the toolbar.
+  void _revealLater(BuildContext? Function() context) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final c = context();
+      if (c == null || !c.mounted) return;
+      final ro = c.findRenderObject();
+      final viewport = ro is RenderBox && ro.attached
+          ? RenderAbstractViewport.maybeOf(ro)
+          : null;
+      final scrollable = Scrollable.maybeOf(c);
+      if (viewport == null || scrollable == null) return;
+      final position = scrollable.position;
+      final top = viewport.getOffsetToReveal(ro!, 0).offset;
+      final bottom = viewport.getOffsetToReveal(ro, 1).offset;
+      final lo = (top - rehberPinnedBarHeight).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      final hi = bottom.clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      var target = position.pixels;
+      if (position.pixels > lo) {
+        target = lo;
+      } else if (position.pixels < hi) {
+        target = hi > lo ? lo : hi;
+      }
+      if ((target - position.pixels).abs() > .5) {
+        position.animateTo(
+          target,
+          duration: const Duration(milliseconds: 200),
+          curve: RoMotion.out,
+        );
+      }
+    });
+  }
 
   ManualV2Flow get _manual => widget.flow.manualV2Flow;
   InstallerState get _s => widget.state;
@@ -445,7 +492,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
         if (gap.deleted.isEmpty)
           Text(
             _t('m2_row_unused'),
-            style: const TextStyle(fontSize: 12.5, color: RoColors.faint),
+            style: const TextStyle(fontSize: 12.5, color: RoColors.disabled),
           ),
       ];
     } else {
@@ -472,7 +519,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
                     text: '  “\u2068$label\u2069”',
                     style: const TextStyle(
                       fontSize: 12.5,
-                      color: RoColors.faint,
+                      color: RoColors.disabled,
                     ),
                   ),
               ],
@@ -512,73 +559,81 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
           ),
       ];
     }
+    final rowKey = _keyOf(row);
     return Semantics(
       container: true,
       selected: selected,
       button: true,
       child: Focus(
         onKeyEvent: (_, event) => _rowKey(event),
+        onFocusChange: (has) {
+          if (has) _revealLater(() => _rowContexts[rowKey]);
+        },
         child: Builder(
-          builder: (context) => GestureDetector(
-            key: key,
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              Focus.of(context).requestFocus();
-              setState(() => _sel = _keyOf(row));
-            },
-            child: Container(
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
-              decoration: BoxDecoration(
-                color: selected ? RoColors.raised : RoColors.surface,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: selected ? RoColors.accent : Colors.transparent,
-                  width: 1.5,
+          builder: (context) {
+            _rowContexts[rowKey] = context;
+            return GestureDetector(
+              key: key,
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                Focus.of(context).requestFocus();
+                setState(() => _sel = rowKey);
+              },
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+                decoration: BoxDecoration(
+                  color: selected ? RoColors.raised : RoColors.surface,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: selected ? RoColors.accent : Colors.transparent,
+                    width: 1.5,
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      margin: const EdgeInsets.only(top: 3),
+                      width: 14,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: row.isFree && row.gap!.deleted.isNotEmpty
+                            ? RoColors.danger.withValues(alpha: .5)
+                            : swatch,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              ...top.map(
+                                (w) => w is Expanded
+                                    ? w
+                                    : Padding(
+                                        padding:
+                                            const EdgeInsetsDirectional.only(
+                                              start: 8,
+                                            ),
+                                        child: w,
+                                      ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          ...bottom,
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    margin: const EdgeInsets.only(top: 3),
-                    width: 14,
-                    height: 14,
-                    decoration: BoxDecoration(
-                      color: row.isFree && row.gap!.deleted.isNotEmpty
-                          ? RoColors.danger.withValues(alpha: .5)
-                          : swatch,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          children: [
-                            ...top.map(
-                              (w) => w is Expanded
-                                  ? w
-                                  : Padding(
-                                      padding: const EdgeInsetsDirectional.only(
-                                        start: 8,
-                                      ),
-                                      child: w,
-                                    ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 3),
-                        ...bottom,
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+            );
+          },
         ),
       ),
     );
@@ -597,9 +652,13 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
     final i = rows.indexOf(sel);
     final k = event.logicalKey;
     if (k == LogicalKeyboardKey.arrowDown && i < rows.length - 1) {
-      setState(() => _sel = _keyOf(rows[i + 1]));
+      final next = _keyOf(rows[i + 1]);
+      setState(() => _sel = next);
+      _revealLater(() => _rowContexts[next]);
     } else if (k == LogicalKeyboardKey.arrowUp && i > 0) {
-      setState(() => _sel = _keyOf(rows[i - 1]));
+      final next = _keyOf(rows[i - 1]);
+      setState(() => _sel = next);
+      _revealLater(() => _rowContexts[next]);
     } else if (k == LogicalKeyboardKey.enter ||
         k == LogicalKeyboardKey.numpadEnter) {
       if (sel.isFree) {
@@ -696,16 +755,29 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
             ),
           ),
           if (!d.tableForced)
-            OutlinedButton(
-              key: const ValueKey('m2-wipe'),
-              onPressed: _enabled ? _wipe : null,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: RoColors.text,
-                side: BorderSide.none,
-                backgroundColor: RoColors.raised,
-                visualDensity: VisualDensity.compact,
+            Focus(
+              canRequestFocus: false,
+              skipTraversal: true,
+              onFocusChange: (has) {
+                if (has) _revealLater(() => _headerContext);
+              },
+              child: Builder(
+                builder: (context) {
+                  _headerContext = context;
+                  return OutlinedButton(
+                    key: const ValueKey('m2-wipe'),
+                    onPressed: _enabled ? _wipe : null,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: RoColors.text,
+                      disabledForegroundColor: RoColors.disabled,
+                      side: BorderSide.none,
+                      backgroundColor: RoColors.raised,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(_t('m2_wipe')),
+                  );
+                },
               ),
-              child: Text(_t('m2_wipe')),
             ),
         ],
       ),
@@ -751,7 +823,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       ReqLevel.ok: ('✓', RoColors.ok),
       ReqLevel.warn: ('⚠', RoColors.warn),
       ReqLevel.err: ('✕', RoColors.danger),
-      ReqLevel.idle: ('·', RoColors.faint),
+      ReqLevel.idle: ('·', RoColors.disabled),
     };
     return Container(
       key: const ValueKey('m2-requirements'),
@@ -829,7 +901,7 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
                                 : FontWeight.w600,
                             height: 1.35,
                             color: r.level == ReqLevel.idle
-                                ? RoColors.faint
+                                ? RoColors.disabled
                                 : RoColors.text,
                           ),
                         ),
@@ -1107,11 +1179,16 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
       diameter: 420,
       segments: segments,
       onSegmentTap: (i) {
-        if (i >= 0 && i < rows.length) setState(() => _sel = _keyOf(rows[i]));
+        if (i < 0 || i >= rows.length) return;
+        final next = _keyOf(rows[i]);
+        setState(() => _sel = next);
+        _revealLater(() => _rowContexts[next]);
       },
       center: ringCenter(
         _ltr(manualV2SizeText(bytes)),
         '${_ltr(name)}\n${_ltr(caption)}',
+        // "Shrinks: 100 GB → 80.0 GB" may need a second line.
+        captionLines: 3,
       ),
     );
   }

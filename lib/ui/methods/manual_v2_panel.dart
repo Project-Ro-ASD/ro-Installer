@@ -244,7 +244,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
         child: Center(
           widthFactor: 1,
           child: Text(
-            label,
+            ltr(label),
             style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w600,
@@ -298,6 +298,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
     hintText: hint,
     hintStyle: const TextStyle(color: RoColors.disabled),
     isDense: true,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
     filled: true,
     fillColor: RoColors.surface,
     border: OutlineInputBorder(
@@ -500,6 +501,9 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                   key: const ValueKey('m2-size'),
                   controller: _size,
                   enabled: b != null,
+                  style: TextStyle(
+                    color: b == null ? RoColors.disabled : RoColors.text,
+                  ),
                   decoration: _field('GB'),
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
@@ -593,7 +597,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                 key: ValueKey('m2-flag-$f'),
                 value: p.flags.contains(f),
                 enabled: _flagAllowed(f),
-                label: '$f — ${t('m2_flag_$f')}',
+                label: ltr('$f — ${t('m2_flag_$f')}'),
                 onChanged: (v) {
                   _flagsTouched = true;
                   v ? p.flags.add(f) : p.flags.remove(f);

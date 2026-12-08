@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/state/installer_state.dart';
@@ -145,6 +146,30 @@ void main() {
         expect(tester.takeException(), isNull);
       }, skip: !realFontsInstalled);
     }
+
+    testWidgets('arrow keys and the ring bring the selected row below the '
+        'toolbar', (tester) async {
+      await loadRealFonts();
+      await showManual(tester, V2Probe(), viewport: const Size(1280, 800));
+      await fill(tester);
+      await tester.drag(key('rehber-left'), const Offset(0, -3000));
+      await tester.pumpAndSettle();
+      // The last row, tapped (selected and focused), then up the list.
+      await tester.tap(key('m2-row-5'));
+      await tester.pumpAndSettle();
+      final bar = tester.getRect(key('m2-fill')).bottom;
+      for (var i = 0; i < 4; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pumpAndSettle();
+        // The selected row is the one with the accent border: find the row
+        // by the selected Semantics node.
+        final selected = find.byWidgetPredicate(
+          (w) => w is Semantics && w.properties.selected == true,
+        );
+        final top = tester.getRect(selected.first).top;
+        expect(top, greaterThanOrEqualTo(bar - 1), reason: 'step $i');
+      }
+    }, skip: !realFontsInstalled);
 
     for (final locale in v2Locales) {
       testWidgets('the toolbar fits its bar in $locale', (tester) async {
@@ -369,19 +394,21 @@ void main() {
       await showManual(tester, V2Probe(), locale: 'ar');
       final texts = allTexts(tester);
       expect(
-        texts.any((t) => t.contains('⁦/dev/vda1⁩')),
+        texts.any((t) => t.contains('\u2066/dev/vda1\u2069')),
         isTrue,
         reason: 'the path',
       );
       // The size line of a row is one isolate: "— · FAT32 · 100 MB".
       expect(
-        texts.any((t) => t.startsWith('⁦') && t.contains('FAT32 · 100 MB')),
+        texts.any(
+          (t) => t.startsWith('\u2066') && t.contains('FAT32 · 100 MB'),
+        ),
         isTrue,
         reason: 'the size line',
       );
       // The ring centre.
       expect(
-        texts.any((t) => t == '⁦100 MB⁩'),
+        texts.any((t) => t == '\u2066100 MB\u2069'),
         isTrue,
         reason: 'the ring size',
       );
@@ -390,7 +417,7 @@ void main() {
     test('isolateLtr keeps a requirement with sizes together', () {
       expect(
         isolateLtr('قسم الجذر (/) موجود (154 GB · Btrfs)', rtl: true),
-        contains('⁦(154 GB · Btrfs)⁩'),
+        contains('\u2066(154 GB · Btrfs)\u2069'),
       );
     });
   });
