@@ -167,7 +167,7 @@ class _LanguageStepState extends State<LanguageStep>
     final actionBar = SizedBox(
       height: _actionBarHeight,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 40),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
         child: Row(
           children: [
             ConstrainedBox(
@@ -248,52 +248,71 @@ class _LanguageStepState extends State<LanguageStep>
                   compact: compact,
                   child: FadeTransition(
                     opacity: _slide,
-                    child: SingleChildScrollView(
-                      key: const ValueKey('lang-list'),
-                      padding: EdgeInsets.symmetric(
-                        vertical: compact ? 10 : 24,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            state.t('lang_q_title'),
-                            style: TextStyle(
-                              fontFamily: 'Inter Display',
-                              fontFamilyFallback: const ['Inter'],
-                              fontSize: compact ? 26 : 32,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -0.8,
-                              height: 1.1,
-                              color: RoColors.text,
+                    // Centred on the ring's middle (the stage minus the
+                    // block under the ring); scrolls when it does not fit.
+                    child: LayoutBuilder(
+                      builder: (context, lc) {
+                        final vpad = compact ? 10.0 : 24.0;
+                        final ringMiddle = math.max(
+                          0.0,
+                          lc.maxHeight - _underRingHeight,
+                        );
+                        return SingleChildScrollView(
+                          key: const ValueKey('lang-list'),
+                          padding: EdgeInsets.symmetric(vertical: vpad),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minHeight: math.max(0.0, ringMiddle - 2 * vpad),
+                            ),
+                            child: Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    state.t('lang_q_title'),
+                                    style: TextStyle(
+                                      fontFamily: 'Inter Display',
+                                      fontFamilyFallback: const ['Inter'],
+                                      fontSize: compact ? 26 : 32,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: -0.8,
+                                      height: 1.1,
+                                      color: RoColors.text,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    state.t('lang_q_sub'),
+                                    style: const TextStyle(
+                                      fontSize: 15,
+                                      height: 1.5,
+                                      color: RoColors.muted,
+                                    ),
+                                  ),
+                                  SizedBox(height: compact ? 10 : 18),
+                                  RehberStagger(
+                                    columns: listWidth >= 400 ? 2 : 1,
+                                    children: [
+                                      for (final locale in locales)
+                                        RehberOption(
+                                          key: ValueKey('lang-${locale.code}'),
+                                          title: locale.nativeName,
+                                          selected:
+                                              locale.code ==
+                                              locales[committed].code,
+                                          onTap: () =>
+                                              state.updateLanguage(locale.code),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 6),
-                          Text(
-                            state.t('lang_q_sub'),
-                            style: const TextStyle(
-                              fontSize: 15,
-                              height: 1.5,
-                              color: RoColors.muted,
-                            ),
-                          ),
-                          SizedBox(height: compact ? 10 : 18),
-                          RehberStagger(
-                            columns: listWidth >= 400 ? 2 : 1,
-                            children: [
-                              for (final locale in locales)
-                                RehberOption(
-                                  key: ValueKey('lang-${locale.code}'),
-                                  title: locale.nativeName,
-                                  selected:
-                                      locale.code == locales[committed].code,
-                                  onTap: () =>
-                                      state.updateLanguage(locale.code),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
+                        );
+                      },
                     ),
                   ),
                 ),

@@ -308,10 +308,10 @@ void main() {
         find.byKey(const ValueKey('rehber-primary')),
       );
       final sw = tester.getRect(find.byType(RehberSwitchRow));
-      expect(primary.right, closeTo(1600 - 40, 1));
+      expect(primary.right, closeTo(1600 - 8, 1));
       expect(primary.center.dx, greaterThan(1300));
       expect(primary.bottom, greaterThan(1000 - 72));
-      expect(sw.left, closeTo(40, 1));
+      expect(sw.left, closeTo(8, 1));
       expect(sw.center.dy, closeTo(primary.center.dy, 2));
       // Still there after the list opens.
       await tester.tap(find.byKey(const ValueKey('lang-centre')));
@@ -414,7 +414,7 @@ void main() {
       final primary = tester.getRect(
         find.byKey(const ValueKey('rehber-primary')),
       );
-      expect(primary.left, closeTo(40, 1));
+      expect(primary.left, closeTo(8, 1));
       await tester.tap(find.byKey(const ValueKey('lang-centre')));
       await tester.pumpAndSettle();
       expect(tester.getRect(find.byType(RoRing)).center.dx, greaterThan(900));

@@ -79,9 +79,6 @@ class InstallerLayout extends StatelessWidget {
     InstallerState state,
     _InstallerViewportMetrics metrics,
   ) {
-    final contentMaxWidth = state.steps[state.currentStep] == 'Disk'
-        ? 1400.0
-        : 1260.0;
     final duration = MotionScope.durationOf(context, RoMotion.step);
     final pad = metrics.screenPadding;
     return Column(
@@ -116,10 +113,12 @@ class InstallerLayout extends StatelessWidget {
         Expanded(
           child: Padding(
             padding: EdgeInsets.fromLTRB(pad.left, 0, pad.right, pad.bottom),
+            // The whole window width: no centred column with empty
+            // gutters (user, 2026-12-08: "tüm ekranı kullanmak istiyorum").
             child: Align(
               alignment: Alignment.topCenter,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: contentMaxWidth),
+              child: SizedBox(
+                width: double.infinity,
                 child: AnimatedSwitcher(
                   duration: duration,
                   switchInCurve: RoMotion.enter,
