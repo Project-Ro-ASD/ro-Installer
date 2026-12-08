@@ -22,10 +22,9 @@ void main() {
             !f.path.endsWith('port_coverage_test.dart'))
           ..._names(f),
     };
-    final old = File('test/ui/methods/old_screen_tests.txt')
-        .readAsLinesSync()
-        .where((l) => l.trim().isNotEmpty)
-        .toList();
+    final old = File(
+      'test/ui/methods/old_screen_tests.txt',
+    ).readAsLinesSync().where((l) => l.trim().isNotEmpty).toList();
     expect(old.length, 86, reason: 'the frozen list is not edited');
     final missing = <String>[
       for (final line in old)
