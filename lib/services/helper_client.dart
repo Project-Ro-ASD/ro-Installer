@@ -624,6 +624,7 @@ class HelperClient {
     void Function(double, String) onProgress, {
     required String systemsFingerprint,
     required bool eraseSystems,
+    List<ManualV2ErasedSystem>? erasedSystems,
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
@@ -639,6 +640,10 @@ class HelperClient {
       'tableFingerprint': plan.snapshot.tableFingerprint,
       'manual': plan.request.json,
       'eraseSystems': eraseSystems,
+      // D3: the list the user confirmed; the helper requires it to equal the
+      // list it derives itself.
+      if (erasedSystems != null)
+        'erasedSystems': [for (final e in erasedSystems) e.json],
       'uiLanguage': ?uiLanguage,
       if (onCopyProgress != null) 'includeCopyProgress': true,
       if (onFailureDetail != null) 'includeFailureTail': true,

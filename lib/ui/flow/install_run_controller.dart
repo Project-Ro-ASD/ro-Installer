@@ -202,6 +202,7 @@ class InstallRunController extends ChangeNotifier {
       final isManual = state.partitionMethod == 'manual';
       final isReplace = state.partitionMethod == 'replace';
       final manualPlan = state.confirmedManualPlan;
+      final manualV2 = state.confirmedManualV2;
       final replacePlan = state.confirmedReplacePlan;
       final shrinkPlan = state.confirmedShrinkPlan;
       final plan = state.confirmedPlan;
@@ -225,6 +226,14 @@ class InstallRunController extends ChangeNotifier {
             replacePlan == null ||
             !identical(replacePlan, state.selectedReplacePlan) ||
             !samePlanValue(replacePlan.snapshot.device.json, identity.json) ||
+            state.fileSystem != 'btrfs') {
+          throw const HelperException('MISSING_CONFIRMATION');
+        }
+      } else if (isManual && manualV2 != null) {
+        if (client.protocolVersion != 2 ||
+            !identical(manualV2, state.selectedManualV2) ||
+            manualV2.validation == null ||
+            !samePlanValue(manualV2.plan.snapshot.device.json, identity.json) ||
             state.fileSystem != 'btrfs') {
           throw const HelperException('MISSING_CONFIRMATION');
         }
@@ -294,6 +303,18 @@ class InstallRunController extends ChangeNotifier {
           replacePlan!,
           progressChanged,
           systemsFingerprint: systemsFingerprint!,
+          uiLanguage: state.selectedLanguage,
+          onCopyProgress: copyChanged,
+          onReport: reportChanged,
+          onFailureDetail: failureChanged,
+        );
+      } else if (isManual && manualV2 != null) {
+        await client.installManualV2(
+          manualV2.plan,
+          progressChanged,
+          systemsFingerprint: systemsFingerprint!,
+          eraseSystems: manualV2.eraseSystems,
+          erasedSystems: manualV2.erasedSystems,
           uiLanguage: state.selectedLanguage,
           onCopyProgress: copyChanged,
           onReport: reportChanged,

@@ -14,6 +14,7 @@ import '../../widgets/shrink_partition_picker.dart';
 import '../disk/disk_layout.dart';
 import 'approval.dart';
 import 'manual_flow.dart';
+import 'manual_v2_flow.dart';
 import 'replace_flow.dart';
 import 'shrink_flow.dart';
 
@@ -49,6 +50,7 @@ class DiskFlowController extends ChangeNotifier {
     shrinkFlow = ShrinkFlow(this);
     replaceFlow = ReplaceFlow(this);
     manualFlow = ManualFlow(this);
+    manualV2Flow = ManualV2Flow(this);
     _flowMethod = state.partitionMethod;
     _flowDisk = state.selectedDisk;
     state.addListener(_onState);
@@ -65,10 +67,13 @@ class DiskFlowController extends ChangeNotifier {
   /// The manual question: its scan and the role targets.
   late final ManualFlow manualFlow;
 
+  /// The manual v2 screen's scan, draft and admission.
+  late final ManualV2Flow manualV2Flow;
+
   /// Flows whose answers belong to one method on one disk. The old pickers
   /// were keyed by disk and disposed when the method changed; these are
   /// reset instead, which drops what they read and any answer in flight.
-  List<MethodFlow> get _methodFlows => [shrinkFlow, replaceFlow, manualFlow];
+  List<MethodFlow> get _methodFlows => [shrinkFlow, replaceFlow, manualFlow, manualV2Flow];
   late String _flowMethod, _flowDisk;
 
   void _onState() {
@@ -395,7 +400,8 @@ class DiskFlowController extends ChangeNotifier {
           _systems == null ||
           _scanningFree ||
           (state.partitionMethod == 'manual' &&
-              state.selectedManualPlan == null) ||
+              state.selectedManualPlan == null &&
+              state.selectedManualV2 == null) ||
           (state.partitionMethod == 'free_space' &&
               state.selectedFreeSpacePlan == null) ||
           (state.partitionMethod == 'replace' &&
@@ -414,7 +420,8 @@ class DiskFlowController extends ChangeNotifier {
           _systems == null ||
           _scanningFree ||
           (state.partitionMethod == 'manual' &&
-              state.selectedManualPlan == null) ||
+              state.selectedManualPlan == null &&
+              state.selectedManualV2?.validation == null) ||
           (state.partitionMethod == 'free_space' &&
               state.selectedFreeSpacePlan == null) ||
           (state.partitionMethod == 'replace' &&
@@ -555,10 +562,43 @@ class DiskFlowController extends ChangeNotifier {
     return const ConfirmResult(ConfirmOutcome.stale);
   }
 
+  /// Manual v2: the helper admitted the plan when the user left the question
+  /// ([ManualV2Flow.validate]); here the Summary's approval ends the step. The
+  /// install admits it again, and again at its ready gate.
+  Future<ConfirmResult> _confirmManualV2(
+    DetectedSystems scan,
+    ApprovalPrompt approve,
+  ) async {
+    final selection = state.selectedManualV2;
+    if (selection == null ||
+        selection.validation == null ||
+        selection.validatedSystems != scan.fingerprint ||
+        _isConfirming) {
+      return const ConfirmResult(ConfirmOutcome.notReady);
+    }
+    final revision = state.diskSelectionRevision;
+    isConfirming = true;
+    final accepted = await _ask(approve, ManualV2Approval(selection));
+    if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
+    isConfirming = false;
+    if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
+    if (identical(scan, _systems) &&
+        identical(selection, state.selectedManualV2) &&
+        state.confirmManualV2(selection, revision)) {
+      state.confirmedSystemsFingerprint = scan.fingerprint;
+      state.nextStep();
+      return const ConfirmResult(ConfirmOutcome.confirmed);
+    }
+    return const ConfirmResult(ConfirmOutcome.stale);
+  }
+
   Future<ConfirmResult> _confirmManual(
     DetectedSystems scan,
     ApprovalPrompt approve,
   ) async {
+    if (state.selectedManualV2 != null) {
+      return _confirmManualV2(scan, approve);
+    }
     final plan = state.selectedManualPlan;
     if (plan == null || _isConfirming) {
       return const ConfirmResult(ConfirmOutcome.notReady);

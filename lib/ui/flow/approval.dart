@@ -1,6 +1,7 @@
 import '../../models/detected_systems.dart';
 import '../../models/free_space_installation_plan.dart';
 import '../../models/manual_installation_plan.dart';
+import '../../models/manual_v2_selection.dart';
 import '../../models/replace_installation_plan.dart';
 import '../../models/shrink_installation_plan.dart';
 import '../../services/helper_client.dart';
@@ -37,6 +38,11 @@ final class FreeSpaceApproval extends ApprovalRequest {
 final class ManualApproval extends ApprovalRequest {
   const ManualApproval(this.plan);
   final ManualInstallationPlan plan;
+}
+
+final class ManualV2Approval extends ApprovalRequest {
+  const ManualV2Approval(this.selection);
+  final ManualV2Selection selection;
 }
 
 final class ReplaceApproval extends ApprovalRequest {
