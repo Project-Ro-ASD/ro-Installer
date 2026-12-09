@@ -1,5 +1,6 @@
 import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_candidate.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/manual_v2_selection.dart';
 import '../../models/manual_v2_target.dart';
 import '../../models/manual_v2_validation.dart';
@@ -13,6 +14,10 @@ import 'manual_v2_draft.dart';
 /// helper admit it. Like the other method flows it does not notify from
 /// [reset] and drops answers of an earlier generation.
 class ManualV2Flow implements MethodFlow {
+  /// Phase 2a / F: whether new drafts offer LUKS (the build gate). A test
+  /// seam only; the app never changes it.
+  static bool luksEnabled = manualV2LuksImplemented;
+
   ManualV2Flow(this._flow);
   final DiskFlowController _flow;
   InstallerState get state => _flow.state;
@@ -24,6 +29,19 @@ class ManualV2Flow implements MethodFlow {
   List<Req> _requirements = const [];
   String? _buildError;
   DraftPart? _homeOffer;
+
+  /// Phase 2a / F: the two passphrase fields (only read while a row is
+  /// encrypted) and the last published selection (its passphrase buffer is
+  /// zeroed when a newer one replaces it).
+  String _passphrase = '', _passphraseAgain = '';
+  ManualV2Selection? _published;
+
+  /// The passphrase fields changed: requirements and the selection follow.
+  void setPassphrase(String value, String again) {
+    _passphrase = value;
+    _passphraseAgain = again;
+    edited();
+  }
 
   bool get loading => _loading;
   bool get validating => _validating;
@@ -56,6 +74,8 @@ class ManualV2Flow implements MethodFlow {
     _homeOffer = null;
     _requirements = const [];
     _buildError = null;
+    _passphrase = '';
+    _passphraseAgain = '';
   }
 
   Set<int> _foreignEsps(String path) {
@@ -113,6 +133,7 @@ class ManualV2Flow implements MethodFlow {
         snapshot: snapshot,
         candidates: candidates,
         foreignEsps: _foreignEsps(path),
+        luksEnabled: luksEnabled,
       );
       _revision = revision;
       _espTooFull = false;
@@ -140,18 +161,31 @@ class ManualV2Flow implements MethodFlow {
     if (draft == null || _flow.isConfirming || state.installationActive) return;
     final built = draft.build();
     _buildError = built.error;
-    _requirements = draft.requirements(buildError: built.error);
+    _requirements = draft.requirements(
+      buildError: built.error,
+      passphrase: _passphrase,
+      passphraseAgain: _passphraseAgain,
+    );
     // Also the check the install makes before its first write.
     final blocked =
         _requirements.any((r) => r.level == ReqLevel.err) ||
         built.plan == null ||
         manualV2TargetProblem(built.plan!) != null;
-    if (blocked ||
-        !state.selectManualV2(
-          ManualV2Selection(built.plan!, unsignedErased: draft.unsignedErased),
-        )) {
+    final selection = blocked
+        ? null
+        : ManualV2Selection(built.plan!, unsignedErased: draft.unsignedErased);
+    if (selection != null &&
+        built.plan!.partitions.any((p) => p.encrypt) &&
+        ManualV2Luks.validPassphrase(_passphrase)) {
+      selection.passphrase = LuksPassphrase.fromText(_passphrase);
+    }
+    if (selection == null || !state.selectManualV2(selection)) {
+      selection?.passphrase?.dispose();
       state.clearConfirmation();
       state.notifyListeners();
+    } else {
+      _published?.passphrase?.dispose();
+      _published = selection;
     }
     // The revision moved with the selection; this draft is still the current.
     _revision = state.diskSelectionRevision;

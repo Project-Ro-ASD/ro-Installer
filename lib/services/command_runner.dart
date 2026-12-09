@@ -94,6 +94,30 @@ abstract class CommandRunner {
     Duration? timeout,
     String? stdinText,
   });
+
+  /// Phase 2a / F: [command] with the isolated session's held LUKS passphrase
+  /// on its stdin (session op `keyed-command`; the session accepts only its
+  /// two fixed cryptsetup shapes on a partition of the target disk). The
+  /// engine never holds the passphrase. Any other runner has no key: fails
+  /// closed without starting anything.
+  Future<CommandResult> runKeyed(
+    String command,
+    List<String> args, {
+    CommandLogCallback? onLog,
+    Duration? timeout,
+  }) async => CommandResult(
+    command: command,
+    args: List.unmodifiable(args),
+    exitCode: -1,
+    stdout: '',
+    stderr: 'No encryption key channel.',
+    started: false,
+  );
+
+  /// Phase 2a / F: zero the session's held passphrase (no keyed command
+  /// works afterwards). True when the session confirmed it (or nothing is
+  /// held by this runner).
+  Future<bool> forgetKey() async => true;
 }
 
 class SecretRedactor {

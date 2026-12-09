@@ -578,6 +578,77 @@ def protected_write(command, args):
     return shrink_write(command, args) or table_write(command, args)
 
 
+# Phase 2a / F (LUKS): the passphrase arrives once, from the helper, on the pipe named by KEY_FD_ENV (only in
+# --backend mode). It stays in one bytearray of the supervisor; the engine never sees it. Only these two argv
+# shapes get it on stdin (op `keyed-command`), on a partition of the validated target disk; `forget-key` and the
+# end of the run zero it. The mapper name is the installer's own (`ro-luks-<GPT number>`), never user text.
+KEY_FD_ENV = 'RO_INSTALLER_KEY_FD'
+KEY_FD = re.compile(r'[3-9]|[1-9][0-9]{1,3}')
+KEY_MIN, KEY_MAX = 8, 512
+CRYPTSETUP = '/usr/sbin/cryptsetup'
+KEY_NODE = re.compile(r'/dev/[A-Za-z0-9_-]{1,64}')
+KEY_MAPPER = re.compile(r'ro-luks-[1-9][0-9]{0,3}')
+LUKS_FORMAT = ('luksFormat', '--type', 'luks2', '--batch-mode', '--key-file=-')
+LUKS_OPEN = ('open', '--type', 'luks2', '--key-file=-')
+
+
+def keyed_node(command, args):
+    """The partition node of an allowed keyed cryptsetup call, else None."""
+    if command != CRYPTSETUP or not isinstance(args, list):
+        return None
+    if len(args) == len(LUKS_FORMAT) + 1 and tuple(args[:-1]) == LUKS_FORMAT and KEY_NODE.fullmatch(args[-1]):
+        return args[-1]
+    if (len(args) == len(LUKS_OPEN) + 2 and tuple(args[:-2]) == LUKS_OPEN and KEY_NODE.fullmatch(args[-2])
+            and KEY_MAPPER.fullmatch(args[-1])):
+        return args[-2]
+    return None
+
+
+def partition_of(node, disk):
+    """True when `node` is a partition (sysfs) of the block device `disk`."""
+    try:
+        part = os.path.realpath('/sys/class/block/' + os.path.basename(node))
+        parent = os.path.realpath('/sys/class/block/' + os.path.basename(disk))
+        return (os.path.isfile(part + '/partition') and os.path.dirname(part) == parent
+                and os.path.basename(node) == os.path.basename(part))
+    except (OSError, ValueError):
+        return False
+
+
+def valid_key(view):
+    return KEY_MIN <= len(view) <= KEY_MAX and all(0x20 <= b <= 0x7e for b in view)
+
+
+def read_key(value):
+    """The passphrase from the helper's pipe as a bytearray (read straight into one buffer, then closed), or
+    ValueError. The buffer of a refused key is zeroed."""
+    if not isinstance(value, str) or not KEY_FD.fullmatch(value):
+        raise ValueError('invalid key descriptor')
+    fd = int(value)
+    buffer = bytearray(KEY_MAX + 1)
+    used = 0
+    try:
+        os.set_blocking(fd, True)
+        while used <= KEY_MAX:
+            with memoryview(buffer) as view:
+                count = os.readv(fd, [view[used:]])
+            if not count:
+                break
+            used += count
+        with memoryview(buffer) as view:
+            if not valid_key(view[:used]):
+                raise ValueError('invalid key')
+        return buffer[:used]
+    finally:
+        buffer[:] = bytes(len(buffer))
+        os.close(fd)
+
+
+def clear_key(key):
+    if key is not None:
+        key[:] = bytes(len(key))
+
+
 def refuse_write_fields(command, args, request):
     """A protected write runs to completion: no timeout, ever; no stdin either, except the table writer's approval."""
     if protected_write(command, args) and (request['timeoutMs'] is not None
@@ -775,8 +846,9 @@ TARGET_UNREADABLE_CODES = frozenset({'SYSTEM_ERROR', 'AMBIGUOUS_TOPOLOGY', 'DEVI
 
 
 class Supervisor:
-    def __init__(self, gate, lease, before, namespace, directory, recorder=None):
+    def __init__(self, gate, lease, before, namespace, directory, recorder=None, key=None):
         self.recorder = recorder
+        self.key = key  # Phase 2a / F: bytearray or None; zeroed by forget-key and at the end of run()
         self.gate, self.lease = gate, lease
         self.before, self.namespace = before, namespace
         self.directory = directory
@@ -879,6 +951,11 @@ class Supervisor:
                         emit({'idle':descendants(os.getpid()) == {self.engine.pid}})
                     elif op == 'command':
                         self.command(request, emit)
+                    elif op == 'keyed-command':
+                        self.keyed_command(request, emit)
+                    elif op == 'forget-key' and set(request) == {'op'}:
+                        self.forget_key()
+                        emit({'forgotten':True})
                     else:
                         raise RuntimeError('invalid operation')
             except Exception:
@@ -889,9 +966,25 @@ class Supervisor:
             finally:
                 stream.close()
 
-    def command(self, request, emit):
+    def forget_key(self):
+        key, self.key = self.key, None
+        clear_key(key)
+
+    def keyed_command(self, request, emit):
+        """An allowed cryptsetup call on a partition of the target disk, the held passphrase on its stdin."""
+        if set(request) != {'op','command','args','timeoutMs'} or self.key is None or self.expected is None:
+            raise RuntimeError('invalid keyed command')
+        node = keyed_node(request['command'], request['args'])
+        if node is None or not partition_of(node, self.expected.path):
+            raise RuntimeError('invalid keyed command')
+        self.command({'op':'command','command':request['command'],'args':request['args'],'stdin':None,
+                      'timeoutMs':request['timeoutMs']}, emit, key=self.key)
+
+    def command(self, request, emit, key=None):
         if set(request) != {'op','command','args','stdin','timeoutMs'}:
             raise RuntimeError('invalid command')
+        if key is None and keyed_node(request['command'], request['args']) is not None:
+            raise RuntimeError('keyed command without its channel')
         command, args = request['command'], request['args']
         if (not isinstance(command,str) or not command or '\0' in command or
                 not isinstance(args,list) or not all(isinstance(a,str) and '\0' not in a for a in args) or
@@ -906,7 +999,7 @@ class Supervisor:
         tail = Tail()
         measured=time.monotonic_ns()
         try:
-            process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None else subprocess.DEVNULL,
+            process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None or key is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ROOT_ENV, close_fds=True, pass_fds=(self.lease,),
                 text=True,encoding='utf-8',errors='replace'))
         except OSError:
@@ -942,7 +1035,14 @@ class Supervisor:
         for thread in pumps:thread.start()
         try:
             if process.stdin is not None:
-                try:process.stdin.write(request['stdin'])
+                try:
+                    if key is not None:
+                        # Straight from the held buffer into the pipe (no Python-level copy); a short write is a
+                        # failed command (cryptsetup then reads a wrong, shorter key and the step fails closed).
+                        with memoryview(key) as view:
+                            if os.write(process.stdin.fileno(), view) != len(view):
+                                raise OSError('short key write')
+                    else:process.stdin.write(request['stdin'])
                 finally:process.stdin.close()
             try:
                 status=process.wait(timeout=None if request['timeoutMs'] is None else request['timeoutMs']/1000)
@@ -1026,6 +1126,7 @@ class Supervisor:
                 try:os.waitpid(-1,0)
                 except ChildProcessError:break
             if previous is not None:signal.signal(signal.SIGTERM,previous)
+            self.forget_key()
         return 9 if leaked else status
 
 
@@ -1046,6 +1147,10 @@ def main():
             argv=(candidate,)
         except OSError:
             return 9
+    key=None
+    if mode=='--backend' and KEY_FD_ENV in os.environ:
+        try:key=read_key(os.environ[KEY_FD_ENV])
+        except (OSError,ValueError):return 9
     gate=helper_module()
     env=dict(ROOT_ENV)
     if mode=='--auto':
@@ -1075,7 +1180,8 @@ def main():
                 with power_inhibitor():
                     directory=tempfile.mkdtemp(prefix='session-',dir=gate.LOCK_DIRECTORY)
                     try:
-                        session=Supervisor(gate,lease,before,namespace,directory,recorder=recorder)
+                        session=Supervisor(gate,lease,before,namespace,directory,recorder=recorder,key=key)
+                        key=None
                         env[SESSION_ENV]=session.path
                         result=session.run(argv,env)
                     finally:
@@ -1101,6 +1207,8 @@ def main():
         warn('SESSION_INITIALIZATION_FAILED')
         result=9
     finally:
+        clear_key(key)
+        if session is not None:session.forget_key()
         publish_report(recorder,result,mode,mode_report,error)
     return result
 

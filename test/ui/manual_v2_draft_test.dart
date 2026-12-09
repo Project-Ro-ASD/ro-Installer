@@ -701,4 +701,106 @@ void main() {
       );
     });
   });
+
+  group('Phase 2a / F: LUKS encryption', () {
+    ManualV2Draft filled({bool luks = true}) {
+      final s = windowsDisk();
+      return ManualV2Draft(
+        snapshot: s,
+        candidates: candidatesFor(s, {1: 'vfat', 3: 'ntfs'}),
+        luksEnabled: luks,
+      )..fillRecommended();
+    }
+
+    DraftPart at(ManualV2Draft d, String mount) =>
+        d.parts.firstWhere((p) => p.mount == mount);
+    List<Req> reqs(ManualV2Draft d, [String a = '', String? b]) =>
+        d.requirements(
+          buildError: d.build().error,
+          passphrase: a,
+          passphraseAgain: b ?? a,
+        );
+    Req? find(List<Req> l, String key) =>
+        l.where((r) => r.key == key).firstOrNull;
+
+    test('only a new Btrfs/ext4/XFS with a mount point other than /boot can '
+        'be encrypted', () {
+      final d = filled();
+      expect(d.encryptable(at(d, '/')), isTrue);
+      expect(d.encryptable(at(d, '/boot')), isFalse);
+      expect(d.encryptable(at(d, '/boot/efi')), isFalse);
+      final root = at(d, '/')..fs = 'vfat';
+      expect(d.encryptable(root), isFalse);
+    });
+
+    test('the request carries encrypt: true only for encrypted rows, and '
+        'only when the build has LUKS', () {
+      for (final luks in [true, false]) {
+        final d = filled(luks: luks);
+        at(d, '/').encrypt = true;
+        final ops = (d.requestJson['operations'] as List)
+            .cast<Map<String, dynamic>>();
+        expect(
+          ops
+              .where((o) => o.containsKey('encrypt'))
+              .map((o) => o['mountPoint']),
+          luks ? ['/'] : isEmpty,
+        );
+        expect(d.encryptedMounts, luks ? ['/'] : isEmpty);
+        expect(d.build().plan!.partitions.any((p) => p.encrypt), luks);
+      }
+      // A row that is no longer encryptable keeps its flag but sends nothing.
+      final d = filled();
+      at(d, '/').encrypt = true;
+      at(d, '/').mount = '/data';
+      expect(d.encryptedMounts, ['/data']);
+      at(d, '/data').fs = 'vfat';
+      expect(d.encryptedMounts, isEmpty);
+      expect(jsonEncodeOps(d), isNot(contains('encrypt')));
+    });
+
+    test('requirements: the startup note, the passphrase and /boot', () {
+      final d = filled();
+      expect(find(reqs(d), 'm2_req_luks_ok'), isNull);
+      at(d, '/').encrypt = true;
+      var l = reqs(d);
+      expect(find(l, 'm2_req_luks_ok')!.params, {'mounts': '/'});
+      expect(find(l, 'm2_req_luks_ok')!.level, ReqLevel.ok);
+      expect(find(l, 'm2_req_luks_pass_err')!.level, ReqLevel.err);
+      expect(find(l, 'm2_req_luks_pass_err')!.params, {'min': '8'});
+      l = reqs(d, 'abcdefg');
+      expect(find(l, 'm2_req_luks_pass_err'), isNotNull);
+      l = reqs(d, 'şifreşifre1');
+      expect(find(l, 'm2_req_luks_pass_err'), isNotNull);
+      l = reqs(d, 'abcdefgh', 'abcdefgH');
+      expect(find(l, 'm2_req_luks_match_err')!.level, ReqLevel.err);
+      l = reqs(d, 'abcdefgh');
+      expect(l.where((r) => r.level == ReqLevel.err), isEmpty);
+      expect(find(l, 'm2_req_luks_weak_warn')!.level, ReqLevel.warn);
+      l = reqs(d, 'Long-Passphrase 2026');
+      expect(find(l, 'm2_req_luks_weak_warn'), isNull);
+      expect(l.where((r) => r.level == ReqLevel.err), isEmpty);
+      // An encrypted root without a separate /boot blocks (plan rule
+      // encrypt_boot, both languages); an encrypted /home alone does not.
+      at(d, '/boot').mount = null;
+      l = reqs(d, 'Long-Passphrase 2026');
+      expect(d.build().error, 'encrypt_boot');
+      expect(find(l, 'm2_req_luks_boot_err')!.level, ReqLevel.err);
+      expect(find(l, 'm2_req_build_err'), isNull);
+      at(d, '/').encrypt = false;
+      expect(
+        find(reqs(d, 'Long-Passphrase 2026'), 'm2_req_luks_boot_err'),
+        isNull,
+      );
+    });
+
+    test('the copy of a part keeps its flag (the edit sheet works on one)', () {
+      final d = filled();
+      final scratch = d.scratchOf(at(d, '/'))..encrypt = true;
+      d.commit(scratch);
+      expect(at(d, '/').encrypt, isTrue);
+    });
+  });
 }
+
+String jsonEncodeOps(ManualV2Draft d) => d.requestJson.toString();

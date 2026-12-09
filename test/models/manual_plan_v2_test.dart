@@ -311,6 +311,33 @@ final rejections = <(String, void Function(Map<String, dynamic>))>[
       ..['mountOptions'] = [],
   ),
   ('mount_point', (v) => op(v, mount: '/home')['mountPoint'] = '/efi/x'),
+  // Phase 2a / F: LUKS2 only under a new, mounted Btrfs/ext4/XFS (never /boot);
+  // an encrypted / needs a separate /boot.
+  ('encrypt', (v) => op(v, mount: '/home')['encrypt'] = 1),
+  ('encrypt', (v) => op(v, mount: '/home')['encrypt'] = null),
+  ('encrypt', (v) => op(v, mount: 'swap')['encrypt'] = true),
+  ('encrypt', (v) => op(v, mount: '/boot')['encrypt'] = true),
+  (
+    'encrypt',
+    (v) => (v['operations'] as List).add(
+      create(260000, 64, 'ext4', null, {'encrypt': true}),
+    ),
+  ),
+  (
+    'encrypt',
+    (v) => (v['operations'] as List)
+      ..removeWhere((o) => o['kind'] == 'keep')
+      ..add({...secondEsp(), 'encrypt': true}),
+  ),
+  ('shape', (v) => op(v, kind: 'keep')['encrypt'] = true),
+  ('shape', (v) => op(v, kind: 'resize')['encrypt'] = false),
+  (
+    'encrypt_boot',
+    (v) {
+      op(v, mount: '/')['encrypt'] = true;
+      op(v, mount: '/boot')['mountPoint'] = '/data';
+    },
+  ),
 ];
 
 Map<String, dynamic> secondEsp() => create(260000, 600, 'vfat', '/boot/efi', {
@@ -450,6 +477,23 @@ final acceptances = <void Function(Map<String, dynamic>)>[
       ..removeWhere((o) => o['kind'] == 'keep')
       ..add(secondEsp());
   },
+  // Phase 2a / F: encrypted root and /home beside a plain /boot; `false` is
+  // canonicalised away; an encrypted data path; a new table.
+  (v) {
+    op(v, mount: '/')['encrypt'] = true;
+    op(v, mount: '/home')['encrypt'] = true;
+  },
+  (v) => op(v, mount: '/')['encrypt'] = false,
+  (v) => (v['operations'] as List).add(
+    create(260000, 300, 'xfs', '/srv/data', {'encrypt': true}),
+  ),
+  (v) {
+    v['newTable'] = true;
+    v['operations'] = [
+      for (final o in standardCreates())
+        o['mountPoint'] == '/' ? {...o, 'encrypt': true} : o,
+    ];
+  },
   // Phase 2a / C: no separate /boot (it lives in the root) for every root
   // file system; an XFS root no longer needs one (boot_required is gone).
   for (final fs in const ['btrfs', 'ext4', 'xfs'])
@@ -464,6 +508,7 @@ final acceptances = <void Function(Map<String, dynamic>)>[
 ];
 
 const _pools = <String, List<Object?>>{
+  'encrypt': [true, false, 1, 'yes'],
   'kind': ['create', 'delete', 'format', 'keep', 'resize', 'move', null],
   'number': [1, 2, 3, 4, 5, 9, 0, true, '3'],
   'startMiB': [0, 1, 513, 102929, 164864, 260000, -1, 1.5],
@@ -571,7 +616,7 @@ List<Map<String, dynamic>> fuzzCases(int count) {
     for (var n = 1 + random.nextInt(3); n > 0; n--) {
       final choice = random.nextInt(10);
       if (choice == 0) {
-        ops.add({
+        ops.add(<String, dynamic>{
           'kind': 'delete',
           'number': pick([2, 3, 4, 9]),
         });
@@ -833,7 +878,9 @@ void rootOnSlot3(Map<String, dynamic> v, String kind) {
   final ops = v['operations'] as List;
   ops.removeWhere(
     (o) =>
-        o['mountPoint'] == '/' || o['mountPoint'] == '/boot' || o['number'] == 3,
+        o['mountPoint'] == '/' ||
+        o['mountPoint'] == '/boot' ||
+        o['number'] == 3,
   );
   ops.add(
     kind == 'keep'
@@ -920,7 +967,10 @@ final subvolumeRejections = <(String, void Function(Map<String, dynamic>))>[
       'subvolumes',
       (v) => (v['subvolumes'] as List).add(subvolume(name, mount)),
     ),
-  ('subvolumes', (v) => (v['subvolumes'] as List)[0]['mountPoint'] = '/var/logs'),
+  (
+    'subvolumes',
+    (v) => (v['subvolumes'] as List)[0]['mountPoint'] = '/var/logs',
+  ),
   ('subvolumes', (v) => (v['subvolumes'] as List)[0]['mountPoint'] = null),
   for (final mount in <Object?>[
     'swap',
@@ -979,13 +1029,7 @@ final subvolumeAcceptances = <void Function(Map<String, dynamic>)>[
   (_) {},
   (v) => rootOnSlot3(v, 'format'),
   (v) => v['subvolumes'] = [subvolume('root', '/')],
-  for (final compress in [
-    null,
-    'zstd',
-    'lzo',
-    'zlib',
-    'none',
-  ])
+  for (final compress in [null, 'zstd', 'lzo', 'zlib', 'none'])
     (v) => v['subvolumes'] = [
       subvolume('root', '/', compress),
       subvolume('x', '', compress),
@@ -1233,6 +1277,34 @@ void main() {
     );
   });
 
+  test('Phase 2a / F: encrypt travels only as true, per create/format row', () {
+    final v = fixtureV2();
+    op(v, mount: '/')['encrypt'] = true;
+    op(v, mount: '/home')['encrypt'] = false;
+    final plan = ManualPlanV2.fromJson(v);
+    expect(
+      [
+        for (final p in plan.partitions)
+          if (p.encrypt) p.mountPoint,
+      ],
+      ['/'],
+    );
+    final rows = (plan.intentJson['partitions'] as List)
+        .cast<Map<String, dynamic>>();
+    expect(rows.where((r) => r.containsKey('encrypt')).single, {
+      ...rows.firstWhere((r) => r['mountPoint'] == '/'),
+      'encrypt': true,
+    });
+    final ops = (plan.request.json['operations'] as List)
+        .cast<Map<String, dynamic>>();
+    expect(ops.where((o) => o.containsKey('encrypt')), hasLength(1));
+    // A plan without encrypted rows is byte-identical to before.
+    expect(
+      jsonEncode(ManualPlanV2.fromJson(fixtureV2()).intentJson),
+      isNot(contains('encrypt')),
+    );
+  });
+
   test('errors stay FormatExceptions for existing callers', () {
     expect(
       () => ManualPlanV2.fromJson(fixtureV2()..['mode'] = 'x'),
@@ -1430,16 +1502,11 @@ void main() {
       final plan = ManualPlanV2.fromJson(withSubvolumes());
       expect(plan.request.json['subvolumes'], expected);
       expect(plan.intentJson['subvolumes'], expected);
+      expect(Map.of(plan.intentJson)..remove('subvolumes'), resolvedV2());
       expect(
-        Map.of(plan.intentJson)..remove('subvolumes'),
-        resolvedV2(),
+        [for (final s in plan.subvolumes!) s.name],
+        ['root', 'data', 'scratch', 'var_log'],
       );
-      expect([for (final s in plan.subvolumes!) s.name], [
-        'root',
-        'data',
-        'scratch',
-        'var_log',
-      ]);
       expect(
         ManualPlanV2.fromJson(withSubvolumes(expected)).intentJson,
         plan.intentJson,
@@ -1475,7 +1542,11 @@ void main() {
       var accepted = 0;
       final codes = <String>{};
       for (var i = 0; i < cases.length; i++) {
-        expect(actual[i], expected[i], reason: jsonEncode(cases[i]['subvolumes']));
+        expect(
+          actual[i],
+          expected[i],
+          reason: jsonEncode(cases[i]['subvolumes']),
+        );
         if (expected[i]['plan'].containsKey('ok')) accepted++;
         codes.add('${expected[i]['plan']['error']}');
       }
@@ -1486,5 +1557,4 @@ void main() {
       );
     });
   });
-
 }

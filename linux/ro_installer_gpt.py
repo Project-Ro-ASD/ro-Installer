@@ -782,6 +782,10 @@ V2_SUBVOLUME_COMPRESS = r'zstd|lzo|zlib|none'
 V2_STANDARD_SUBVOLUMES = {'root': '/', 'home': '/home', 'var_log': '/var/log', 'var_cache': '/var/cache', 'var_tmp': '/var/tmp'}
 V2_SUBVOLUMES_LIMIT = 16
 V2_SUBVOLUME_RESERVED = ('/boot', '/boot/efi')
+# Phase 2a / F: `encrypt` (optional, create/format only) = LUKS2 under a new btrfs/ext4/xfs file system that is mounted
+# (never /boot, the ESP, swap or an unmounted row); an encrypted / needs a separate (never encrypted) /boot.
+V2_OPTIONAL_KEYS = {'encrypt'}
+V2_ENCRYPT_FILESYSTEMS = ('btrfs', 'ext4', 'xfs')
 
 
 class ManualPlanError(ValueError):
@@ -887,7 +891,7 @@ def _v2_operation(op):
     kind = op.get('kind')
     if not isinstance(kind, str) or kind not in V2_KEYS:
         raise ManualPlanError('kind')
-    if set(op) != V2_KEYS[kind]:
+    if set(op) - (V2_OPTIONAL_KEYS if kind in ('create', 'format') else set()) != V2_KEYS[kind]:
         raise ManualPlanError('shape')
     out = {'kind': kind}
     if kind == 'create':
@@ -916,6 +920,11 @@ def _v2_operation(op):
     out['mountOptions'] = _v2_options(op['mountOptions'], fs, mount)
     if kind == 'keep' and mount is None:
         raise ManualPlanError('noop')  # an unmounted, unchanged partition is simply not listed
+    if 'encrypt' in op:  # Phase 2a / F: LUKS2 on a new file system; absent = false (canonical form omits false)
+        if type(op['encrypt']) is not bool or op['encrypt'] and (fs not in V2_ENCRYPT_FILESYSTEMS or mount in (None, '/boot')):
+            raise ManualPlanError('encrypt')
+        if op['encrypt']:
+            out['encrypt'] = True
     return out
 
 
@@ -1044,6 +1053,8 @@ def manual_plan_v2(snapshot, request):
         row.update({key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions')})
         if op['kind'] == 'format':
             row.update({key: op[key] for key in ('label', 'gptName', 'flags', 'reservedPercent')})
+            if op.get('encrypt'):
+                row['encrypt'] = True
         rows.append(row)
     if req['newTable']:
         removed = [dict(p) for p in sorted(s['partitions'], key=lambda p: p['number'])]
@@ -1059,6 +1070,8 @@ def manual_plan_v2(snapshot, request):
         created.append({'operation': 'create', 'number': None, 'startSector': start, 'endSector': end, 'typeGuid': type_guid,
                         'attributesHex': attributes, **{key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions', 'label',
                                                                                  'gptName', 'flags', 'reservedPercent')}})
+        if op.get('encrypt'):
+            created[-1]['encrypt'] = True
     untouched = [] if req['newTable'] else [p for p in s['partitions'] if p['number'] not in touched]
     final = sorted([(r['startSector'], r['endSector']) for r in rows + created]
                    + [(p['startSector'], p['endSector']) for p in untouched])
@@ -1087,6 +1100,9 @@ def manual_plan_v2(snapshot, request):
     kept = [r['mountPoint'] for r in rows if r['operation'] in ('keep', 'resize') and r['mountPoint'] not in (None, 'swap', '/', '/boot')]
     if any(m.startswith(k + '/') for k in kept for m in mounts):
         raise ManualPlanError('below_kept')
+    # Phase 2a / F: GRUB reads the kernels from an unencrypted /boot; an encrypted / never holds them.
+    if any(r['mountPoint'] == '/' and r.get('encrypt') for r in rows + created) and '/boot' not in mounts:
+        raise ManualPlanError('encrypt_boot')
     result = {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
               'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
               'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
@@ -1305,6 +1321,7 @@ def request_from_plan_v2(plan):
             op['sizeMiB']=length//spm
         if kind not in V2_KEYS or kind=='delete':raise ValueError('Unknown plan operation')
         op.update({key:r[key] for key in V2_KEYS[kind]-set(op)})
+        if kind in ('create','format') and 'encrypt' in r:op['encrypt']=r['encrypt']
         ops.append(op)
     request={'schemaVersion':2,'mode':'manual','newTable':plan['newTable'],'operations':ops}
     if 'subvolumes' in plan:request['subvolumes']=plan['subvolumes']

@@ -406,6 +406,15 @@ class TargetFinalizationStage {
       '/mnt/etc/fstab',
     ], '/etc/fstab doğrulanamadı.');
     if (failure != null) return failure;
+    // Phase 2a / F: the encrypted rows' LUKS devices (only when there are any;
+    // otherwise /etc/crypttab stays the copied one).
+    if (v2) {
+      final crypttab = ctx.manualV2Target!.crypttab(ctx.manualV2Identities!);
+      if (crypttab != null) {
+        failure = await _writeTargetFile(ctx, '/mnt/etc/crypttab', crypttab);
+        if (failure != null) return failure;
+      }
+    }
 
     failure = await _requireCommand(ctx, 'mkdir', [
       '-p',

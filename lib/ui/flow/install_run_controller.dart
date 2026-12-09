@@ -304,17 +304,23 @@ class InstallRunController extends ChangeNotifier {
           onFailureDetail: failureChanged,
         );
       } else if (isManual && manualV2 != null) {
-        await client.installManualV2(
-          manualV2.plan,
-          progressChanged,
-          systemsFingerprint: systemsFingerprint!,
-          confirmedErasedSystems: manualV2.erasedSystems,
-          confirmedReusesEspFedora: manualV2.reusesEspFedora,
-          uiLanguage: state.selectedLanguage,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-          onFailureDetail: failureChanged,
-        );
+        try {
+          await client.installManualV2(
+            manualV2.plan,
+            progressChanged,
+            systemsFingerprint: systemsFingerprint!,
+            confirmedErasedSystems: manualV2.erasedSystems,
+            confirmedReusesEspFedora: manualV2.reusesEspFedora,
+            passphrase: manualV2.passphrase,
+            uiLanguage: state.selectedLanguage,
+            onCopyProgress: copyChanged,
+            onReport: reportChanged,
+            onFailureDetail: failureChanged,
+          );
+        } finally {
+          // Phase 2a / F: one install per passphrase buffer (zeroed now).
+          manualV2.passphrase?.dispose();
+        }
       } else if (isFree) {
         await client.installFreeSpace(
           freePlan!,

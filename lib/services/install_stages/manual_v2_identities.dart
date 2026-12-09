@@ -1,8 +1,11 @@
 import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/manual_v2_target.dart';
 import 'stage_context.dart';
 
-final _node = RegExp(r'^/dev/[A-Za-z0-9_-]{1,128}$');
+final _node = RegExp(
+  r'^/dev/[A-Za-z0-9_-]{1,128}$|^/dev/mapper/ro-luks-[1-9][0-9]{0,3}$',
+);
 final _uuid = RegExp(r'^[A-Za-z0-9-]{1,64}$');
 
 /// Reads, after mkfs and the copy, how fstab and the kernel command line can
@@ -42,6 +45,7 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
           '/dev/mock${r.number}',
           'MOCK-${r.number}',
           r.partitionGuid,
+          luksUuid: r.encrypt ? 'MOCK-LUKS-${r.number}' : null,
         ),
     };
   }
@@ -97,24 +101,68 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
           bound.layout.mounts.firstWhere((m) => m.number == row.number),
         );
       }
-      final probe = await ctx.commandRunner.run('blkid', [
-        '-p',
-        '-o',
-        'export',
-        node,
-      ], timeout: const Duration(seconds: 30));
-      if (!probe.started || probe.exitCode != 0) {
-        return refuse(point, 'blkid -p $node çıkış ${probe.exitCode}');
-      }
-      final fields = <String, String>{};
-      for (final line in probe.stdout.split('\n')) {
-        final eq = line.indexOf('=');
-        if (eq <= 0) continue;
-        final key = line.substring(0, eq);
-        if (fields.containsKey(key)) {
-          return refuse(point, 'blkid -p $node $key iki kez yazdı');
+      // `blkid -p -o export` of [device] as one map (a key twice: refused).
+      Future<(Map<String, String>?, String)> probeOf(String device) async {
+        final probe = await ctx.commandRunner.run('blkid', [
+          '-p',
+          '-o',
+          'export',
+          device,
+        ], timeout: const Duration(seconds: 30));
+        if (!probe.started || probe.exitCode != 0) {
+          return (null, 'blkid -p $device çıkış ${probe.exitCode}');
         }
-        fields[key] = line.substring(eq + 1).trim();
+        final fields = <String, String>{};
+        for (final line in probe.stdout.split('\n')) {
+          final eq = line.indexOf('=');
+          if (eq <= 0) continue;
+          final key = line.substring(0, eq);
+          if (fields.containsKey(key)) {
+            return (null, 'blkid -p $device $key iki kez yazdı');
+          }
+          fields[key] = line.substring(eq + 1).trim();
+        }
+        return (fields, '');
+      }
+
+      // Phase 2a / F: an encrypted row's partition carries a LUKS2 header
+      // (its GPT entry is the plan's, its LUKS UUID unique on the computer);
+      // the file system is read on the mapper, which has no GPT entry.
+      String? luksUuid;
+      var partitionFields = <String, String>{};
+      if (row.encrypt) {
+        final partition = bound.partitionNode(row.number);
+        if (node != ManualV2Luks.mapperNode(row.number)) {
+          return refuse(point, '$node şifreli bölümün aygıtı değil');
+        }
+        final (header, why) = await probeOf(partition);
+        if (header == null) return refuse(point, why);
+        if (header['TYPE'] != 'crypto_LUKS' || header['VERSION'] != '2') {
+          return refuse(
+            point,
+            '$partition TYPE ${header['TYPE'] ?? '(yok)'} sürüm '
+            '${header['VERSION'] ?? '(yok)'}, beklenen crypto_LUKS 2',
+          );
+        }
+        luksUuid = header['UUID'];
+        if (luksUuid == null || !_uuid.hasMatch(luksUuid)) {
+          return refuse(point, '$partition LUKS UUID yok veya geçersiz');
+        }
+        final byLuks = await devices('UUID=$luksUuid');
+        if (byLuks == null ||
+            byLuks.length != 1 ||
+            byLuks.single != partition) {
+          return refuse(point, 'LUKS UUID tek bir bölümde değil');
+        }
+        partitionFields = header;
+      }
+      final (fields, why) = await probeOf(node);
+      if (fields == null) return refuse(point, why);
+      if (row.encrypt) {
+        fields.remove('PART_ENTRY_UUID');
+        if (partitionFields['PART_ENTRY_UUID'] case final guid?) {
+          fields['PART_ENTRY_UUID'] = guid;
+        }
       }
       final uuid = fields['UUID'];
       if (fields['TYPE'] != row.blkidType) {
@@ -150,8 +198,10 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
           node,
           uuid,
           row.partitionGuid,
+          luksUuid: luksUuid,
         );
-      } else if (row.fileSystem != 'btrfs' &&
+      } else if (!row.encrypt &&
+          row.fileSystem != 'btrfs' &&
           // GRUB finds /boot by its file-system UUID (the ESP stub): the
           // /boot row, or the root when /boot is a directory of it.
           row.mountPoint != target.bootFileSystem.mountPoint &&

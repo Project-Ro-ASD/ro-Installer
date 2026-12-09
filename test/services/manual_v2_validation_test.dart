@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:test/test.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_luks.dart';
 import 'package:ro_installer/models/manual_v2_validation.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
@@ -452,6 +453,89 @@ void main() {
       });
     },
   );
+
+  test('Phase 2a / F: the passphrase follows the request as its own frame '
+      'and never appears in the request; the frame is zeroed', () async {
+    const secret = 'Correct-Horse 42';
+    ManualPlanV2 encrypted() => ManualPlanV2.build(
+      snapshot: h.v2Snapshot(),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': true,
+        'operations': [
+          for (final o in newTableOps())
+            o['mountPoint'] == '/' ? {...o, 'encrypt': true} : o,
+        ],
+      },
+    );
+    final p = encrypted();
+    final process = f.FakeHelperProcess(
+      f.messages([
+        h.response('install-manual', {'installed': true}),
+      ]),
+    );
+    final passphrase = LuksPassphrase.fromText(secret);
+    final frames = <List<int>>[];
+    await h
+        .client(process)
+        .installManualV2(
+          p,
+          (_, _) {},
+          systemsFingerprint: fingerprint,
+          confirmedErasedSystems: const [],
+          confirmedReusesEspFedora: false,
+          passphrase: passphrase,
+        );
+    frames.addAll(process.sentBytes);
+    expect(frames, [
+      [0x1e, ...secret.codeUnits, 0x0a],
+    ]);
+    expect(process.bytesAfterClose, isFalse);
+    expect(process.sentBuffers.single.every((b) => b == 0), isTrue);
+    expect(process.sent, isNot(contains(secret)));
+    expect(jsonDecode(process.sent)['manual'], p.request.json);
+    expect(passphrase.toString(), isNot(contains(secret)));
+    // Refused before any process: no passphrase for an encrypted plan, a
+    // passphrase for a plain one, a disposed one.
+    final disposed = LuksPassphrase.fromText(secret)..dispose();
+    for (final (plan, key) in [
+      (encrypted(), null),
+      (plan(newTable: true), LuksPassphrase.fromText(secret)),
+      (encrypted(), disposed),
+    ]) {
+      var started = false;
+      await expectLater(
+        HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async {
+            started = true;
+            throw StateError('never');
+          },
+        ).installManualV2(
+          plan,
+          (_, _) {},
+          systemsFingerprint: fingerprint,
+          confirmedErasedSystems: const [],
+          confirmedReusesEspFedora: false,
+          passphrase: key,
+        ),
+        throwsA(
+          isA<HelperException>().having(
+            (e) => e.code,
+            'code',
+            'INVALID_REQUEST',
+          ),
+        ),
+      );
+      expect(started, isFalse);
+    }
+    expect(() => LuksPassphrase.fromText('short'), throwsFormatException);
+    expect(() => LuksPassphrase.fromText('şifreşifre'), throwsFormatException);
+    expect(() => LuksPassphrase.fromText('tab\there12'), throwsFormatException);
+    final frame = LuksPassphrase.fromText(secret).frame();
+    expect(frame.first, 0x1e);
+  });
 
   test(
     'install-manual v2 sends the canonical request (Task 8 entry)',

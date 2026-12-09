@@ -390,6 +390,9 @@ Map<String, dynamic> requestFromIntent(Map<String, dynamic> intent) {
       }
       op[key] = raw[key];
     }
+    if ((kind == 'create' || kind == 'format') && raw.containsKey('encrypt')) {
+      op['encrypt'] = raw['encrypt'];
+    }
     operations.add(op);
   }
   return {

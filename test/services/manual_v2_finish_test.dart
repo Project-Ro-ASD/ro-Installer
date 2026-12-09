@@ -5,6 +5,7 @@ import 'package:ro_installer/models/approved_manual_v2_plan.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/installer_handoff.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_luks.dart';
 import 'package:ro_installer/models/manual_v2_mount_layout.dart';
 import 'package:ro_installer/models/manual_v2_target.dart';
 import 'package:ro_installer/services/command_runner.dart';
@@ -82,6 +83,20 @@ class Target extends CommandRunner {
       : 'boot_success=1\n';
 
   String node(int n) => '/dev/vda$n';
+
+  /// Phase 2a / F: an encrypted row's file system is on its mapper.
+  String source(int n) => row(n).encrypt ? '/dev/mapper/ro-luks-$n' : node(n);
+
+  /// `cryptsetup luksDump <partition>` overrides (default: LUKS2, luksUuid).
+  final dumps = <String, String>{};
+  String luksDump(int n) =>
+      'LUKS header information\nVersion:       \t2\nEpoch:         \t3\n'
+      'UUID:          \t${luksUuid(n)}\nLabel:         \t(no label)\n';
+  int numberOf(String device) => int.parse(
+    device.startsWith('/dev/mapper/ro-luks-')
+        ? device.substring('/dev/mapper/ro-luks-'.length)
+        : device.substring('/dev/vda'.length),
+  );
   ManualPlanV2Partition row(int n) =>
       approved.plan.partitions.firstWhere((p) => p.number == n);
   String guidOf(int n) =>
@@ -132,33 +147,56 @@ class Target extends CommandRunner {
         return answer(command, args, devices[token]!.join('\n'));
       }
       for (final n in rows) {
-        if (token == 'PARTUUID=${guidOf(n)}' || token == 'UUID=${uuid(n)}') {
+        if (token == 'PARTUUID=${guidOf(n)}' ||
+            row(n).encrypt && token == 'UUID=${luksUuid(n)}') {
           return answer(command, args, '${node(n)}\n');
+        }
+        if (token == 'UUID=${uuid(n)}') {
+          return answer(command, args, '${source(n)}\n');
         }
       }
       return answer(command, args, '', 2);
     }
     if (command == 'blkid' && args.first == '-p') {
-      final n = int.parse(args.last.substring('/dev/vda'.length));
+      final n = numberOf(args.last);
+      final mapper = args.last.startsWith('/dev/mapper/');
       return answer(
         command,
         args,
         probe[args.last] ??
-            'DEVNAME=${args.last}\nUUID=${uuid(n)}\nTYPE=${row(n).fileSystem}\n'
-                'PART_ENTRY_SCHEME=gpt\nPART_ENTRY_UUID=${guidOf(n)}\n',
+            (mapper
+                ? 'DEVNAME=${args.last}\nUUID=${uuid(n)}\n'
+                      'TYPE=${row(n).fileSystem}\n'
+                : row(n).encrypt
+                ? 'DEVNAME=${args.last}\nUUID=${luksUuid(n)}\nVERSION=2\n'
+                      'TYPE=crypto_LUKS\nPART_ENTRY_SCHEME=gpt\n'
+                      'PART_ENTRY_UUID=${guidOf(n)}\n'
+                : 'DEVNAME=${args.last}\nUUID=${uuid(n)}\n'
+                      'TYPE=${row(n).fileSystem}\n'
+                      'PART_ENTRY_SCHEME=gpt\nPART_ENTRY_UUID=${guidOf(n)}\n'),
       );
     }
     if (command == 'wipefs') {
-      final n = int.parse(args.last.substring('/dev/vda'.length));
+      final n = numberOf(args.last);
       return answer(
         command,
         args,
         signatures[args.last] ??
             // Real wipefs lists a FAT file system once per magic offset
-            // (0x52, 0x0, 0x1fe); every other type once (VM campaign 1).
+            // (0x52, 0x0, 0x1fe); every other type once (VM campaign 1);
+            // LUKS2 twice (primary and secondary header).
             (row(n).fileSystem == 'vfat'
                 ? 'vfat\nvfat\nvfat\n'
+                : row(n).encrypt && !args.last.startsWith('/dev/mapper/')
+                ? 'crypto_LUKS\ncrypto_LUKS\n'
                 : '${row(n).fileSystem}\n'),
+      );
+    }
+    if (command == '/usr/sbin/cryptsetup' && args.first == 'luksDump') {
+      return answer(
+        command,
+        args,
+        dumps[args.last] ?? luksDump(numberOf(args.last)),
       );
     }
     if (command == 'sh' && args.length == 4 && args[1] == exactFileReadScript) {
@@ -192,7 +230,7 @@ class Target extends CommandRunner {
           command,
           args,
           '${m.type} ${uuid(m.number)} $root '
-          '${m.subvolume == null ? node(m.number) : '${node(m.number)}[$root]'}\n',
+          '${m.subvolume == null ? source(m.number) : '${source(m.number)}[$root]'}\n',
         );
       }
       if (args.join(' ') == '-rn -o FSTYPE,FSROOT --mountpoint /mnt') {
@@ -313,6 +351,14 @@ StageContext contextFor(
       },
       reusesEspFedora: approved.reusesEspFedora,
     );
+    // Phase 2a / F: stage 4 mounts each encrypted row's mapper.
+    final encrypted = {
+      for (final p in approved.plan.partitions)
+        if (p.encrypt) p.number: '253:${p.number}',
+    };
+    if (encrypted.isNotEmpty) {
+      ctx.manualV2Mounts = ctx.manualV2Mounts!.withMappers(encrypted);
+    }
   }
   return ctx;
 }
@@ -321,9 +367,10 @@ Map<int, ManualV2Identity> expectedIds(Target t) => {
   for (final row in t.approved.plan.partitions)
     if (row.mountPoint != null)
       row.number: ManualV2Identity(
-        '/dev/vda${row.number}',
+        t.source(row.number),
         uuid(row.number),
         t.guidOf(row.number),
+        luksUuid: row.encrypt ? luksUuid(row.number) : null,
       ),
 };
 
@@ -348,6 +395,10 @@ Future<StageContext> finished(
 
 String uuid(int n) =>
     '${n.toString().padLeft(8, '0')}-1111-2222-3333-444444444444';
+
+/// Phase 2a / F: the LUKS header UUID of encrypted slot [n].
+String luksUuid(int n) =>
+    '${n.toString().padLeft(8, '0')}-5555-4666-8777-888888888888';
 
 void main() {
   setUpAll(() async {
@@ -666,6 +717,7 @@ void main() {
       ('newTable', 'btrfs'),
       ('ext4Root', 'ext4'),
       ('xfsRoot', 'xfs'),
+      ('luks', 'btrfs'),
     ]) {
       test('grub2-mkconfig regenerates the same cmdline ($name)', () async {
         final t = Target(approvalOf(name))
@@ -2324,6 +2376,279 @@ echo "$cmdline"
         (await run(unproven)).lastOutcome?.primaryFailure,
         'PREFLIGHT_FAILED',
       );
+    });
+  });
+
+  group('LUKS (phase 2a / F)', () {
+    String line(String command, List<String> args) =>
+        '$command ${args.join(' ')}';
+
+    test('identities: the LUKS header on the partition, the file system on '
+        'its mapper', () async {
+      final t = Target(approvalOf('luks'));
+      final ids = await readManualV2Identities(contextFor(t));
+      expect(ids, expectedIds(t));
+      expect(ids![6]!.node, '/dev/mapper/ro-luks-6');
+      expect(ids[6]!.luksUuid, luksUuid(6));
+      expect(ids[5]!.luksUuid, isNull);
+      final calls = t.calls.map((c) => line(c.$1, c.$2)).toList();
+      for (final n in [6, 7]) {
+        expect(calls, contains('blkid -p -o export /dev/vda$n'));
+        expect(calls, contains('blkid -p -o export /dev/mapper/ro-luks-$n'));
+        expect(
+          calls,
+          contains('blkid -c /dev/null -o device -t UUID=${luksUuid(n)}'),
+        );
+      }
+    });
+
+    final identityRefusals = <String, void Function(Target)>{
+      'a plain file system on the partition': (t) => t.probe['/dev/vda6'] =
+          'UUID=${uuid(6)}\nTYPE=btrfs\nPART_ENTRY_UUID=${t.guidOf(6)}\n',
+      'LUKS1': (t) => t.probe['/dev/vda6'] =
+          'UUID=${luksUuid(6)}\nVERSION=1\nTYPE=crypto_LUKS\n'
+          'PART_ENTRY_UUID=${t.guidOf(6)}\n',
+      'another GPT entry': (t) => t.probe['/dev/vda7'] =
+          'UUID=${luksUuid(7)}\nVERSION=2\nTYPE=crypto_LUKS\n'
+          'PART_ENTRY_UUID=${t.guidOf(5)}\n',
+      'the LUKS UUID on a second device': (t) =>
+          t.devices['UUID=${luksUuid(7)}'] = ['/dev/vda7', '/dev/sdb1'],
+      'a cloned file system UUID (never PARTUUID for a mapper)': (t) =>
+          t.devices['UUID=${uuid(7)}'] = ['/dev/mapper/ro-luks-7', '/dev/sdb3'],
+      'another file system on the mapper': (t) =>
+          t.probe['/dev/mapper/ro-luks-7'] = 'UUID=${uuid(7)}\nTYPE=ext4\n',
+    };
+    for (final entry in identityRefusals.entries) {
+      test('identities refused: ${entry.key}', () async {
+        final t = Target(approvalOf('luks'));
+        entry.value(t);
+        expect(await readManualV2Identities(contextFor(t)), isNull);
+      });
+    }
+
+    test('stages 6-8: crypttab, rd.luks.uuid in GRUB_CMDLINE_LINUX, the crypt '
+        'drop-in, and every check of stage 8', () async {
+      final t = Target(approvalOf('luks'));
+      final ctx = await finished(t);
+      expect(
+        t.writes['/mnt/etc/crypttab'],
+        '# /etc/crypttab generated by ro-Installer\n'
+        'luks-${luksUuid(6)} UUID=${luksUuid(6)} none discard\n'
+        'luks-${luksUuid(7)} UUID=${luksUuid(7)} none discard\n',
+      );
+      final token = 'rd.luks.uuid=${luksUuid(6)}';
+      final calls = t.calls.map((c) => line(c.$1, c.$2)).toList();
+      expect(
+        calls,
+        contains(
+          'sh -c echo "root=UUID=${uuid(6)} ro rootflags=subvol=root $token '
+          'systemd.gpt_auto=0 rhgb quiet" > /mnt/etc/kernel/cmdline',
+        ),
+      );
+      expect(
+        calls.singleWhere((c) => c.contains('/mnt/etc/default/grub')),
+        contains('GRUB_CMDLINE_LINUX="$token systemd.gpt_auto=0 rhgb quiet"'),
+      );
+      expect(
+        calls,
+        contains(
+          'sh -c $manualV2XfsDracutScript ro-installer-write '
+          '${ManualV2Luks.dracutConf} ${ManualV2Luks.dracutLine}',
+        ),
+      );
+      final dracutAt = calls.indexWhere(
+        (c) => c.contains(bootloaderDracutScript),
+      );
+      expect(
+        calls.indexWhere((c) => c.contains(ManualV2Luks.dracutConf)),
+        lessThan(dracutAt),
+      );
+      t.calls.clear();
+      final result = await const PostInstallValidationStage().execute(ctx);
+      expect(result.success, true, reason: result.message);
+      final stage8 = t.calls.map((c) => line(c.$1, c.$2)).toList();
+      expect(
+        [
+          for (final c in t.calls)
+            if (c.$1 == 'wipefs') c.$2.last,
+        ],
+        [
+          '/dev/vda5',
+          '/dev/mapper/ro-luks-6',
+          '/dev/mapper/ro-luks-7',
+          '/dev/vda8',
+          '/dev/vda6',
+          '/dev/vda7',
+        ],
+      );
+      expect(stage8, contains('/usr/sbin/cryptsetup luksDump /dev/vda6'));
+      expect(stage8, contains('/usr/sbin/cryptsetup luksDump /dev/vda7'));
+      expect(t.calls.singleWhere((c) => c.$2.contains('luks-cmdline')).$2, [
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallLuksCmdlineValidationScript,
+        'luks-cmdline',
+        token,
+        '$token systemd.gpt_auto=0 rhgb quiet',
+      ]);
+      expect(
+        stage8,
+        contains('chroot /mnt sh -c $postInstallLuksInitramfsValidationScript'),
+      );
+      // The mapper is the mounted source of / and /home.
+      expect(
+        stage8.where((c) => c.startsWith('findmnt -rn -o FSTYPE,UUID')),
+        isNotEmpty,
+      );
+    });
+
+    test('an encrypted /home alone: crypttab, no rd.luks.uuid, no crypt '
+        'drop-in', () async {
+      final t = Target(approvalOf('luksHome'))..rootMount = 'btrfs /root';
+      final ctx = await finished(t);
+      expect(
+        t.writes['/mnt/etc/crypttab'],
+        '# /etc/crypttab generated by ro-Installer\n'
+        'luks-${luksUuid(6)} UUID=${luksUuid(6)} none discard\n',
+      );
+      final calls = t.calls.map((c) => line(c.$1, c.$2)).toList();
+      expect(calls.where((c) => c.contains('rd.luks.uuid')), isEmpty);
+      expect(calls.where((c) => c.contains(ManualV2Luks.dracutConf)), isEmpty);
+      t.calls.clear();
+      final result = await const PostInstallValidationStage().execute(ctx);
+      expect(result.success, true, reason: result.message);
+      final stage8 = t.calls.map((c) => line(c.$1, c.$2)).toList();
+      expect(stage8, contains('/usr/sbin/cryptsetup luksDump /dev/vda6'));
+      expect(stage8.where((c) => c.contains('luks-cmdline')), isEmpty);
+    });
+
+    test(
+      'a plan without encrypted rows writes and checks no crypttab',
+      () async {
+        final t = Target(approvalOf('mixed'));
+        final ctx = await finished(t);
+        t.calls.clear();
+        expect(
+          (await const PostInstallValidationStage().execute(ctx)).success,
+          true,
+        );
+        expect(t.writes.containsKey('/mnt/etc/crypttab'), false);
+        expect(
+          t.calls.where(
+            (c) =>
+                c.$1 == '/usr/sbin/cryptsetup' ||
+                c.$2.any((a) => a.contains('crypttab')),
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    final stage8Refusals = <String, void Function(Target)>{
+      'crypttab edited': (t) => t.files['/mnt/etc/crypttab'] =
+          '${t.writes['/mnt/etc/crypttab']}luks-x UUID=x none\n',
+      'crypttab gone': (t) {
+        t.writes.remove('/mnt/etc/crypttab');
+      },
+      'LUKS1 header': (t) => t.dumps['/dev/vda7'] = t
+          .luksDump(7)
+          .replaceFirst('Version:       \t2', 'Version:       \t1'),
+      'another LUKS UUID in the header': (t) => t.dumps['/dev/vda6'] = t
+          .luksDump(6)
+          .replaceFirst(luksUuid(6), luksUuid(9)),
+      'two UUID lines in the header': (t) =>
+          t.dumps['/dev/vda6'] = '${t.luksDump(6)}UUID: ${luksUuid(6)}\n',
+      'luksDump failed': (t) =>
+          t.failing.add('/usr/sbin/cryptsetup luksDump /dev/vda6'),
+      'an old signature beside LUKS': (t) =>
+          t.signatures['/dev/vda6'] = 'crypto_LUKS\next4\n',
+      'three LUKS headers': (t) =>
+          t.signatures['/dev/vda7'] = 'crypto_LUKS\n' * 3,
+      'the plain file system on the partition too': (t) =>
+          t.signatures['/dev/vda7'] = 'xfs\n',
+      'kernel command line without the root': (t) => t.failing.add(
+        'chroot /mnt sh -c $postInstallLuksCmdlineValidationScript',
+      ),
+      'initramfs without crypt': (t) => t.failing.add(
+        'chroot /mnt sh -c $postInstallLuksInitramfsValidationScript',
+      ),
+      'a partition mounted instead of its mapper': (t) =>
+          t.mounts['/mnt/home'] = 'xfs ${uuid(7)} / /dev/vda7',
+    };
+    for (final entry in stage8Refusals.entries) {
+      test('stage 8 refused: ${entry.key}', () async {
+        final t = Target(approvalOf('luks'));
+        final ctx = await finished(t);
+        entry.value(t);
+        expect(
+          (await const PostInstallValidationStage().execute(ctx)).success,
+          false,
+        );
+      });
+    }
+
+    group('kernel command line check (real shell)', () {
+      Future<int> run(String grub, String cmdline, List<String> entries) async {
+        final dir = Directory.systemTemp.createTempSync('ro-luks-cmdline-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        File('${dir.path}/grub').writeAsStringSync(grub);
+        File('${dir.path}/cmdline').writeAsStringSync(cmdline);
+        Directory('${dir.path}/entries').createSync();
+        for (final (i, options) in entries.indexed) {
+          File('${dir.path}/entries/e$i.conf').writeAsStringSync(
+            'title x\nversion 6.1\noptions $options\nlinux /vmlinuz\n',
+          );
+        }
+        final script = postInstallLuksCmdlineValidationScript
+            .replaceAll('/etc/default/grub', '${dir.path}/grub')
+            .replaceAll('/etc/kernel/cmdline', '${dir.path}/cmdline')
+            .replaceAll('/boot/loader/entries', '${dir.path}/entries');
+        final result = await Process.run('sh', [
+          '-c',
+          script,
+          'luks-cmdline',
+          'rd.luks.uuid=U1',
+          'rd.luks.uuid=U1 systemd.gpt_auto=0 rhgb quiet',
+        ]);
+        return result.exitCode;
+      }
+
+      const grub =
+          'GRUB_TIMEOUT=5\n'
+          'GRUB_CMDLINE_LINUX="rd.luks.uuid=U1 systemd.gpt_auto=0 rhgb quiet"\n';
+      const good =
+          'root=UUID=R ro rd.luks.uuid=U1 systemd.gpt_auto=0 rhgb quiet';
+
+      test('accepts the token once everywhere', () async {
+        expect(await run(grub, '$good\n', [good, '$good x']), 0);
+      });
+      final bad = <String, (String, String, List<String>)>{
+        'GRUB_CMDLINE_LINUX without it': (
+          grub.replaceFirst('rd.luks.uuid=U1 ', ''),
+          good,
+          [good],
+        ),
+        'cmdline without it': (
+          grub,
+          good.replaceFirst('rd.luks.uuid=U1 ', ''),
+          [good],
+        ),
+        'one entry without it': (
+          grub,
+          good,
+          [good, good.replaceFirst('rd.luks.uuid=U1', '')],
+        ),
+        'twice': (grub, '$good rd.luks.uuid=U1', [good]),
+        'another LUKS device too': (grub, '$good rd.luks.uuid=U2', [good]),
+        'no entry at all': (grub, good, []),
+      };
+      for (final entry in bad.entries) {
+        test('refuses: ${entry.key}', () async {
+          final (g, c, e) = entry.value;
+          expect(await run(g, c, e), isNot(0));
+        });
+      }
     });
   });
 

@@ -76,8 +76,10 @@ export CXXFLAGS="${CXXFLAGS:-} -Wno-error=unused-command-line-argument -Wno-unus
 flutter pub get
 # --define 'ro_manual_v2 1' (VM test builds only): turns the manual v2 install
 # path on in the app and in the privileged backend. Default builds leave it off.
-flutter build linux --release %{?ro_manual_v2:--dart-define=RO_MANUAL_V2=true}
-dart compile exe %{?ro_manual_v2:-DRO_MANUAL_V2=true} bin/privileged_backend.dart -o ro-installer-backend
+# --define 'ro_manual_v2_luks 1' (VM test builds only, with ro_manual_v2): LUKS
+# encryption of new manual v2 partitions (app, backend and the helper's gate).
+flutter build linux --release %{?ro_manual_v2:--dart-define=RO_MANUAL_V2=true} %{?ro_manual_v2_luks:--dart-define=RO_MANUAL_V2_LUKS=true}
+dart compile exe %{?ro_manual_v2:-DRO_MANUAL_V2=true} bin/privileged_backend.dart -o ro-installer-backend %{?ro_manual_v2_luks:-DRO_MANUAL_V2_LUKS=true}
 
 %check
 bash scripts/check-stable.sh
@@ -104,6 +106,10 @@ install -Dm755 linux/ro-installer-session \
 
 install -Dm755 linux/ro-installer-helper \
     %{buildroot}%{_libexecdir}/ro-installer-helper
+%if 0%{?ro_manual_v2_luks}
+sed -i 's/^MANUAL_V2_LUKS = False$/MANUAL_V2_LUKS = True/' %{buildroot}%{_libexecdir}/ro-installer-helper
+grep -qx 'MANUAL_V2_LUKS = True' %{buildroot}%{_libexecdir}/ro-installer-helper
+%endif
 
 install -Dm644 linux/org.roasd.installer.helper.policy \
     %{buildroot}%{_datadir}/polkit-1/actions/org.roasd.installer.helper.policy

@@ -372,6 +372,41 @@ class Rejections(unittest.TestCase):
         self.assertEqual(code(with_sector(v, 4096)), 'below_minimum')
 
 
+class Encrypt(unittest.TestCase):
+    """Phase 2a / F: `encrypt` (optional on create/format) = LUKS2 under a new, mounted Btrfs/ext4/XFS; never /boot."""
+    def mutated(self, mutate):
+        value = copy.deepcopy(FIXTURE); mutate(value); return value
+
+    def test_only_true_travels_and_only_on_its_row(self):
+        value = self.mutated(lambda v: (op(v, mount='/').update(encrypt=True), op(v, mount='/home').update(encrypt=False)))
+        result = plan(value)
+        self.assertEqual([r['mountPoint'] for r in result['partitions'] if r.get('encrypt')], ['/'])
+        self.assertEqual([r for r in result['partitions'] if 'encrypt' in r and r['encrypt'] is not True], [])
+        request = gpt.manual_request_v2(split(value)[1])
+        self.assertEqual([o['mountPoint'] for o in request['operations'] if 'encrypt' in o], ['/'])
+        self.assertEqual(gpt.request_from_plan_v2(result), request)  # the proof spec rebuild sees the flag
+        self.assertNotIn('encrypt', json.dumps(plan(FIXTURE)))  # plans without it: byte-identical
+
+    def test_rejections(self):
+        cases = [
+            ('encrypt', lambda v: op(v, mount='/home').update(encrypt=1)),
+            ('encrypt', lambda v: op(v, mount='/home').update(encrypt=None)),
+            ('encrypt', lambda v: op(v, mount='swap').update(encrypt=True)),
+            ('encrypt', lambda v: op(v, mount='/boot').update(encrypt=True)),
+            ('encrypt', lambda v: v['operations'].append(create(260000, 64, 'ext4', None, encrypt=True))),
+            ('shape', lambda v: op(v, kind='keep').update(encrypt=True)),
+            ('shape', lambda v: op(v, kind='resize').update(encrypt=False)),
+            ('encrypt_boot', lambda v: (op(v, mount='/').update(encrypt=True), op(v, mount='/boot').update(mountPoint='/data'))),
+        ]
+        for expected, mutate in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(code(self.mutated(mutate)), expected)
+
+    def test_encrypted_home_without_boot_is_fine(self):
+        value = self.mutated(lambda v: (op(v, mount='/home').update(encrypt=True), op(v, mount='/boot').update(mountPoint='/data')))
+        self.assertIsNone(code(value))
+
+
 def subvolume(name, mount=None, compress=None):
     return {'name': name, 'mountPoint': mount, 'compress': compress}
 

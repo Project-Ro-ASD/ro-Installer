@@ -426,8 +426,10 @@ def mount_nodes(program, k, disk, *, descriptor=None, opener=None, signature=fil
             if descriptor(layout, binding, fd) != (path, number):
                 raise ValueError('Partition node changed')
             # Created/formatted rows hold what mkfs wrote; kept/resized rows what admission probed. Either way
-            # the content is re-read here, on the exclusive descriptor, right before mounting.
-            if signature(fd) != row['fileSystem']:
+            # the content is re-read here, on the exclusive descriptor, right before mounting. Phase 2a / F: an
+            # encrypted row's partition carries only its LUKS header (the file system is inside, on the mapper
+            # stage 4 opens after this answer; nothing may hold the partition now).
+            if signature(fd) != ('crypto_LUKS' if row.get('encrypt') is True else row['fileSystem']):
                 raise ValueError('File system is not the planned one')
             if descriptor(layout, binding, fd) != (path, number):
                 raise ValueError('Partition node changed')

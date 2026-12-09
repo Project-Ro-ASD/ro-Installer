@@ -1,5 +1,5 @@
 import '../command_runner.dart';
-import '../../models/manual_v2_target.dart';
+import '../../models/manual_v2_luks.dart';
 import 'kernel_install_config.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
@@ -453,7 +453,10 @@ class BootloaderStage {
     final grubDefaultsWrite = await _requireCommand(ctx, 'sh', [
       '-c',
       grubDefaultsScript(
-        v2 ? ManualV2Target.grubCmdlineLinux : standardGrubCmdlineLinux,
+        v2
+            // Phase 2a / F: an encrypted root's rd.luks.uuid= too.
+            ? target!.grubCmdlineLinuxFor(identities![target.root.number]!)
+            : standardGrubCmdlineLinux,
       ),
     ], '/etc/default/grub yazılamadı.');
     if (grubDefaultsWrite != null) return grubDefaultsWrite;
@@ -487,6 +490,18 @@ class BootloaderStage {
         manualV2XfsDracutConf,
         manualV2XfsDracutLine,
       ], 'XFS kök için dracut ayarı yazılamadı.');
+      if (conf != null) return conf;
+    }
+
+    // Phase 2a / F: an encrypted root needs dracut's crypt module.
+    if (v2 && target!.root.encrypt) {
+      final conf = await _requireCommand(ctx, 'sh', [
+        '-c',
+        manualV2XfsDracutScript,
+        'ro-installer-write',
+        ManualV2Luks.dracutConf,
+        ManualV2Luks.dracutLine,
+      ], 'Şifreli kök için dracut ayarı yazılamadı.');
       if (conf != null) return conf;
     }
 

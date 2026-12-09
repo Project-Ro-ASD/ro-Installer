@@ -1,3 +1,4 @@
+import 'manual_v2_execution.dart';
 import 'selinux_relabel.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
@@ -34,6 +35,10 @@ class CleanupStage {
       return StageResult.fail(
         'Kurulum oturumu bağlantıları güvenli biçimde kapatılamadı.',
       );
+    }
+    // Phase 2a / F: the LUKS mappers stage 4 opened, once nothing is mounted.
+    if (!await closeOpenLuksMappers(ctx)) {
+      return StageResult.fail('Şifreli aygıtlar kapatılamadı.');
     }
 
     if (relabel == null) {

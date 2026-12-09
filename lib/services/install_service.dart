@@ -1,6 +1,7 @@
 import '../models/approved_manual_plan.dart';
 import '../models/approved_manual_v2_plan.dart';
 import '../models/manual_v2_target.dart';
+import '../models/manual_v2_luks.dart';
 import 'install_stages/manual_v2_execution.dart';
 import 'install_observation.dart';
 import 'copy_progress.dart';
@@ -92,6 +93,7 @@ class InstallService {
 
   late final InstallArtifactCollector _artifactCollector;
   final bool _manualV2Supported;
+  final bool _manualV2LuksSupported;
 
   InstallService({
     CommandRunner? commandRunner,
@@ -104,8 +106,12 @@ class InstallService {
     // Test seam: a manual v2 layout is refused before any write until its
     // mounting, fstab and validation exist (Tasks 5-7).
     bool manualV2Supported = manualV2MountingImplemented,
+    // Test seam (Phase 2a / F): encrypted rows are refused before any write
+    // unless the LUKS build gate is on.
+    bool manualV2LuksSupported = manualV2LuksImplemented,
   }) : _contextObserver = contextObserver,
        _manualV2Supported = manualV2Supported,
+       _manualV2LuksSupported = manualV2LuksSupported,
        _observationFactory = observationFactory,
        _failureReasonSink = failureReasonSink,
        _sessionFactory = sessionFactory,
@@ -372,7 +378,10 @@ class InstallService {
     // /boot or /var) is refused the same way, before any write.
     if (approvedManualV2Plan != null &&
         (!_manualV2Supported ||
-            manualV2TargetProblem(approvedManualV2Plan.plan) != null)) {
+            manualV2TargetProblem(approvedManualV2Plan.plan) != null ||
+            // Phase 2a / F: LUKS stays behind its own build gate.
+            !_manualV2LuksSupported &&
+                approvedManualV2Plan.plan.partitions.any((p) => p.encrypt))) {
       log(
         'Elle bölümleme v2 kurulumu henüz desteklenmiyor (bağlama, fstab ve '
         'doğrulama hazır değil); disk işlemleri başlatılmadı.',
@@ -560,6 +569,7 @@ class InstallService {
         approvedManualPlan: approvedManualPlan,
         approvedManualV2Plan: approvedManualV2Plan,
         manualV2Supported: _manualV2Supported,
+        manualV2LuksSupported: _manualV2LuksSupported,
         beforeFirstMutation: () async {
           if (!matchesApprovedPlan(state, expected: approvedPlan) ||
               (approvedFreeSpacePlan != null &&
@@ -737,6 +747,24 @@ class InstallService {
         );
       } catch (_) {
         cleanup = const CleanupReport(false, reason: 'Cleanup exception');
+      }
+      // Phase 2a / F: a LUKS mapper still open (a failed install) is closed
+      // once its file system is unmounted; never while something is mounted.
+      final luks = stageContext;
+      if (cleanup.success && luks != null && luks.openLuksMappers.isNotEmpty) {
+        try {
+          if (!await closeOpenLuksMappers(luks)) {
+            cleanup = const CleanupReport(
+              false,
+              reason: 'LUKS mapper still open',
+            );
+          }
+        } catch (_) {
+          cleanup = const CleanupReport(
+            false,
+            reason: 'LUKS mapper still open',
+          );
+        }
       }
       lastOutcome = InstallOutcome(
         primaryFailure:

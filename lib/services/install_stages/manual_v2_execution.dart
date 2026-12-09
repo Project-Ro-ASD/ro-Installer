@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../../models/approved_manual_v2_plan.dart';
 import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/manual_v2_mount_layout.dart';
 import '../helper_protocol.dart';
 import '../storage_topology_guard.dart';
@@ -68,12 +69,20 @@ const manualV2MkfsTools = {
 /// a closed whitelist per file system; the label (already canonical in the
 /// plan) is re-validated and passed as its own argument, never through a
 /// shell. Null for `none` (no file system). Throws on anything else.
+///
+/// Phase 2a / F: an encrypted row's file system goes on its own LUKS mapper,
+/// `/dev/mapper/ro-luks-<number>`, and nowhere else; a plain row never on a
+/// mapper.
 List<String>? manualV2MkfsCommand(ManualPlanV2Partition row, String node) {
   if (row.operation != ManualV2Kind.create &&
       row.operation != ManualV2Kind.format) {
     throw const FormatException('Only created or formatted rows get mkfs');
   }
-  if (!_node.hasMatch(node)) throw const FormatException('Invalid node');
+  if (row.encrypt
+      ? node != ManualV2Luks.mapperNode(row.number)
+      : !_node.hasMatch(node)) {
+    throw const FormatException('Invalid node');
+  }
   final fs = row.fileSystem;
   final label = row.source.label;
   if (label != null && canonicalLabel(label, fs) != label) {
@@ -234,6 +243,14 @@ Future<StageResult> partitionApprovedManualV2(StageContext ctx) async {
       code: 'UNSUPPORTED_MODE',
     );
   }
+  // Phase 2a / F: encrypted rows only behind the LUKS build gate.
+  if (!ctx.manualV2LuksSupported &&
+      approved.plan.partitions.any((p) => p.encrypt)) {
+    return StageResult.fail(
+      'Şifreli bölümler bu sürümde açık değil; disk değiştirilmedi.',
+      code: 'UNSUPPORTED_MODE',
+    );
+  }
   // A layout stage 4 cannot mount (a mount point below a read-only mount) is
   // refused here, before the first write.
   try {
@@ -252,6 +269,12 @@ Future<StageResult> partitionApprovedManualV2(StageContext ctx) async {
     for (final s in approved.steps)
       if (s.kind == 'format' && manualV2MkfsTools.containsKey(s.fileSystem))
         manualV2MkfsTools[s.fileSystem]!,
+    // Phase 2a / F: cryptsetup here, and systemd-cryptsetup, which the
+    // installed system (a copy of this one) needs to ask for the passphrase.
+    if (approved.plan.partitions.any((p) => p.encrypt)) ...[
+      ManualV2Luks.cryptsetup,
+      ManualV2Luks.systemdCryptsetup,
+    ],
   }.toList()..sort();
   if (!ctx.isMock) {
     final available = await ctx.commandRunner.run('sh', [
@@ -478,7 +501,10 @@ Future<StageResult> formatApprovedManualV2(StageContext ctx) async {
     }
     final List<String>? mkfs;
     try {
-      mkfs = manualV2MkfsCommand(row, node);
+      mkfs = manualV2MkfsCommand(
+        row,
+        row.encrypt ? ManualV2Luks.mapperNode(row.number) : node,
+      );
     } on FormatException {
       return StageResult.fail('Bölüm ${step.number} için mkfs komutu yok.');
     }
@@ -491,7 +517,10 @@ Future<StageResult> formatApprovedManualV2(StageContext ctx) async {
     if (!wipe.started || wipe.exitCode != 0) {
       return StageResult.fail('Bölüm ${step.number} imzaları silinemedi.');
     }
-    if (mkfs != null) {
+    if (row.encrypt) {
+      final failure = await _encryptAndFormat(ctx, approved, k, row, node);
+      if (failure != null) return failure;
+    } else if (mkfs != null) {
       // Task 4b F5: proven again right before mkfs (table state, the node's
       // start, size and disk sequence on an O_EXCL descriptor). The mkfs
       // tools open their target exclusively themselves and run through the
@@ -517,4 +546,99 @@ Future<StageResult> formatApprovedManualV2(StageContext ctx) async {
   }
   ctx.manualV2NextStep = approved.steps.length;
   return StageResult.ok('Elle bölümleme v2 biçimlendirmesi tamamlandı.');
+}
+
+/// Phase 2a / F: the LUKS steps of one encrypted row, after its wipefs:
+/// luksFormat (LUKS2, cryptsetup's defaults) and open, each right after the
+/// writer proved the node again (nothing holds it yet: O_EXCL), the planned
+/// file system on the mapper, then the mapper is closed (stage 4 resolves
+/// the partition exclusively and opens it again). The passphrase is only in
+/// the session; the engine asks for each keyed step by its fixed argv.
+/// A failure after luksFormat leaves the partition carrying an unopenable
+/// (to anyone without the passphrase) LUKS header: a retry is re-admitted
+/// from a fresh probe, which refuses it (crash table, progress.md).
+Future<StageResult?> _encryptAndFormat(
+  StageContext ctx,
+  ApprovedManualV2Plan approved,
+  int k,
+  ManualPlanV2Partition row,
+  String node,
+) async {
+  final n = row.number;
+  final mapper = ManualV2Luks.mapperNode(n);
+  final mkfs = manualV2MkfsCommand(row, mapper)!;
+  if (await _verifiedNode(ctx, approved, k) != node) {
+    return StageResult.fail('Bölüm $n şifrelenmeden hemen önce doğrulanamadı.');
+  }
+  final format = await ctx.commandRunner.runKeyed(
+    ManualV2Luks.cryptsetup,
+    ManualV2Luks.formatArgs(node),
+    timeout: manualV2LuksTimeout,
+  );
+  if (!format.started || format.exitCode != 0) {
+    ctx.log(
+      'HATA: Bölüm $n LUKS2 ile şifrelenemedi (çıkış ${format.exitCode}).',
+    );
+    return StageResult.fail('Bölüm $n şifrelenemedi.');
+  }
+  if (await _verifiedNode(ctx, approved, k) != node) {
+    return StageResult.fail('Bölüm $n açılmadan önce doğrulanamadı.');
+  }
+  final open = await ctx.commandRunner.runKeyed(
+    ManualV2Luks.cryptsetup,
+    ManualV2Luks.openArgs(node, n),
+    timeout: manualV2LuksTimeout,
+  );
+  if (!open.started || open.exitCode != 0) {
+    ctx.log('HATA: Bölüm $n LUKS aygıtı açılamadı (çıkış ${open.exitCode}).');
+    return StageResult.fail('Bölüm $n şifreli aygıtı açılamadı.');
+  }
+  ctx.openLuksMappers.add(n);
+  final result = await ctx.commandRunner.run(
+    mkfs.first,
+    mkfs.sublist(1),
+    isMock: ctx.isMock,
+    timeout: manualV2MkfsTimeout,
+  );
+  if (!result.started || result.exitCode != 0) {
+    return StageResult.fail('Bölüm $n biçimlendirilemedi.');
+  }
+  if (!await closeManualV2Luks(ctx, n)) {
+    return StageResult.fail('Bölüm $n şifreli aygıtı kapatılamadı.');
+  }
+  return null;
+}
+
+/// LUKS steps never wait for ever (the session kills a keyed command at its
+/// timeout; a cut luksFormat leaves a partition that is re-admitted from a
+/// fresh probe and refused).
+const manualV2LuksTimeout = Duration(minutes: 10);
+
+/// Closes this install's mapper of slot [number] (not keyed).
+Future<bool> closeManualV2Luks(StageContext ctx, int number) async {
+  final result = await ctx.commandRunner.run(
+    ManualV2Luks.cryptsetup,
+    ManualV2Luks.closeArgs(number),
+    isMock: ctx.isMock,
+    timeout: const Duration(minutes: 2),
+  );
+  if (!result.started || result.exitCode != 0) return false;
+  ctx.openLuksMappers.remove(number);
+  return true;
+}
+
+/// Phase 2a / F: closes every LUKS mapper this install still has open, after
+/// the unmounts (stage 9, and the install's final cleanup on any failure).
+/// True when none is left open.
+Future<bool> closeOpenLuksMappers(StageContext ctx) async {
+  var ok = true;
+  for (final n in ctx.openLuksMappers.toList()..sort()) {
+    if (!await closeManualV2Luks(ctx, n)) {
+      ctx.log(
+        'HATA: Şifreli aygıt ${ManualV2Luks.mapperName(n)} kapatılamadı.',
+      );
+      ok = false;
+    }
+  }
+  return ok;
 }

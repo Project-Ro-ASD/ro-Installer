@@ -82,6 +82,27 @@ class MountNodes(unittest.TestCase):
                     self.assertTrue(flags & os.O_EXCL and flags & os.O_NOFOLLOW and not flags & (os.O_RDWR | os.O_WRONLY))
         self.assertEqual(mounted_numbers(Case(fixture_disk(), MIXED_OPS).plan), [1, 5, 6, 7])
 
+    def test_an_encrypted_row_carries_only_its_luks_header(self):
+        # Phase 2a / F: the partition of an encrypted row shows crypto_LUKS (its file system is inside, on the mapper
+        # stage 4 opens afterwards); the plain file system there, or LUKS on a plain row, is refused.
+        ops = [dict(o, encrypt=True) if o.get('mountPoint') == '/' else o for o in NEW_TABLE_OPS]
+        case = Case(RawDisk(), ops, True)
+        rows = {r['number']: r for r in case.plan['partitions']}
+        root = next(n for n, r in rows.items() if r['mountPoint'] == '/')
+        self.assertIs(rows[root]['encrypt'], True)
+        descriptor = Descriptor()
+
+        def luks(fd):
+            n = int(descriptor.calls[-1][0])
+            return 'crypto_LUKS' if n == root else rows[n]['fileSystem']
+        answer = self.nodes(case, descriptor=descriptor, signature=luks)
+        self.assertEqual([m['number'] for m in answer['mounts']], mounted_numbers(case.plan))
+        with self.assertRaisesRegex(ValueError, 'not the planned one'):
+            self.nodes(case)  # the plain file system on the encrypted partition
+        plain = Case(RawDisk(), NEW_TABLE_OPS, True)
+        with self.assertRaisesRegex(ValueError, 'not the planned one'):
+            self.nodes(plain, signature=lambda fd: 'crypto_LUKS')
+
     def test_refusals(self):
         case = Case(fixture_disk(), MIXED_OPS); program = case.program()
         before = case.disk.v2(case.spec)

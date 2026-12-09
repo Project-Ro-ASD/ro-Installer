@@ -1,6 +1,7 @@
 import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import '../models/manual_plan_v2.dart';
+import '../models/manual_v2_luks.dart';
 import '../models/manual_v2_validation.dart';
 import '../models/replace_candidate.dart';
 import '../models/replace_installation_plan.dart';
@@ -8,6 +9,7 @@ import '../models/shrink_candidate.dart';
 import '../models/shrink_installation_plan.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:io';
 import 'helper_protocol.dart';
 import 'copy_progress.dart';
@@ -22,6 +24,10 @@ abstract class HelperProcess {
   Stream<List<int>> get diagnostics;
   Future<int> get exitCode;
   void send(String value);
+
+  /// Phase 2a / F: raw bytes (the passphrase frame), handed to the process
+  /// before this completes, so the caller may zero [value] afterwards.
+  Future<void> sendBytes(List<int> value);
   Future<void> closeInput();
   void terminate();
 }
@@ -40,6 +46,12 @@ class _NativeHelperProcess implements HelperProcess {
   Future<int> get exitCode => process.exitCode;
   @override
   void send(String value) => process.stdin.write(value);
+  @override
+  Future<void> sendBytes(List<int> value) async {
+    process.stdin.add(value);
+    await process.stdin.flush();
+  }
+
   @override
   Future<void> closeInput() => process.stdin.close();
   @override
@@ -561,11 +573,18 @@ class HelperClient {
     required String systemsFingerprint,
     required List<ManualV2ErasedSystem> confirmedErasedSystems,
     required bool confirmedReusesEspFedora,
+    LuksPassphrase? passphrase,
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
     void Function(FailureDetail)? onFailureDetail,
   }) async {
+    // Phase 2a / F: a passphrase exactly when a row is encrypted; it goes
+    // only into the frame after the request (never the request itself).
+    final encrypts = plan.partitions.any((p) => p.encrypt);
+    if (encrypts != (passphrase != null) || passphrase?.disposed == true) {
+      throw const HelperException('INVALID_REQUEST');
+    }
     final request = {
       'protocolVersion': 2,
       'operation': 'install-manual',
@@ -599,6 +618,7 @@ class HelperClient {
       onCopyProgress: onCopyProgress,
       onReport: onReport,
       onFailureDetail: onFailureDetail,
+      secret: passphrase?.frame(),
     );
     if (!exactFields(result, {
           'protocolVersion',
@@ -804,6 +824,34 @@ class HelperClient {
     void Function(FailureDetail)? onFailureDetail,
     Duration? readLimit,
     int lineLimit = helperLineLimit,
+    Uint8List? secret,
+  }) async {
+    try {
+      return await _exchange(
+        request,
+        onProgress: onProgress,
+        onReport: onReport,
+        onCopyProgress: onCopyProgress,
+        onFailureDetail: onFailureDetail,
+        readLimit: readLimit,
+        lineLimit: lineLimit,
+        secret: secret,
+      );
+    } finally {
+      // Phase 2a / F: the frame's bytes are zeroed whatever happened.
+      secret?.fillRange(0, secret.length, 0);
+    }
+  }
+
+  Future<Map<String, dynamic>> _exchange(
+    Map<String, dynamic> request, {
+    void Function(double, String)? onProgress,
+    void Function(SessionReport? report, String status)? onReport,
+    void Function(CopyProgress)? onCopyProgress,
+    void Function(FailureDetail)? onFailureDetail,
+    Duration? readLimit,
+    int lineLimit = helperLineLimit,
+    Uint8List? secret,
   }) async {
     if (protocolVersion != 1 && protocolVersion != 2) {
       throw const HelperException('INVALID_REQUEST');
@@ -866,6 +914,9 @@ class HelperClient {
     );
     try {
       process.send('${jsonEncode(request)}\n');
+      // Phase 2a / F: the passphrase frame (0x1e, passphrase, newline)
+      // follows the request on the same stdin; the helper splits it off.
+      if (secret != null) await process.sendBytes(secret);
       await process.closeInput();
       while (await (installing
           ? output.moveNext()

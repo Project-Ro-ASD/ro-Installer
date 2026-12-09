@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../../models/approved_full_disk_plan.dart' show samePlanValue;
 import '../../models/installer_handoff.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/manual_v2_target.dart';
 import 'bootloader_stage.dart'
     show
@@ -538,6 +539,8 @@ List<String> identityDifferences(
       problems.add('$at: dosya sistemi UUID\'si değişti.');
     } else if (w.partitionGuid != r.partitionGuid) {
       problems.add('$at: PARTUUID değişti.');
+    } else if (w.luksUuid != r.luksUuid) {
+      problems.add('$at: LUKS UUID\'si değişti.');
     } else {
       problems.add(
         '$at: fstab kaynağı ${w.byPartition ? 'PARTUUID' : 'UUID'} yerine '
@@ -599,7 +602,58 @@ String? findmntRowProblem(
 /// signature next to the new one.
 bool showsOnlyOwnSignature(List<String> types, String type) => type == 'vfat'
     ? types.isNotEmpty && types.length <= 3 && types.every((t) => t == 'vfat')
+    // Phase 2a / F: LUKS2 has a primary and a secondary header.
+    : type == 'crypto_LUKS'
+    ? types.isNotEmpty &&
+          types.length <= 2 &&
+          types.every((t) => t == 'crypto_LUKS')
     : types.length == 1 && types.single == type;
+
+/// Phase 2a / F, stage 8 (in the target chroot): `$1` the exact
+/// `rd.luks.uuid=` token of the encrypted root, `$2` the exact
+/// GRUB_CMDLINE_LINUX value. /etc/default/grub carries exactly that value
+/// (grub2-mkconfig regenerates every entry from it), and /etc/kernel/cmdline
+/// and every BLS entry's options name exactly that one LUKS device, once.
+const postInstallLuksCmdlineValidationScript = r'''
+set -e
+token="$1"
+grep -Fxq "GRUB_CMDLINE_LINUX=\"$2\"" /etc/default/grub
+check() {
+  awk -v token="$token" '
+    { for (i=1; i<=NF; i++) { if ($i == token) n++; else if ($i ~ /^rd\.luks\.uuid=/) bad=1 } }
+    END { exit bad || n != 1 }
+  '
+}
+check < /etc/kernel/cmdline
+found=0
+for entry in /boot/loader/entries/*.conf; do
+  test -r "$entry"
+  awk '$1 == "options" { $1=""; print }' "$entry" | check
+  found=1
+done
+[ "$found" -eq 1 ]
+''';
+
+/// Phase 2a / F, stage 8 (in the target chroot): the crypt drop-in is there
+/// and every prepared kernel's initramfs holds dracut's crypt module,
+/// systemd-cryptsetup and dm-crypt (a module, or built into that kernel).
+const postInstallLuksInitramfsValidationScript =
+    'set -e\n$preparedKernelDiscoveryScript'
+    '\ngrep -Fxq \'${ManualV2Luks.dracutLine}\' ${ManualV2Luks.dracutConf}\n'
+    r'''
+candidates="$(discover_prepared_kernels)"
+[ -n "$candidates" ]
+while IFS="$(printf '\t')" read -r kver image; do
+  img="/boot/initramfs-$kver.img"
+  lsinitrd -m "$img" | grep -qx crypt
+  listing="$(lsinitrd "$img")"
+  printf '%s\n' "$listing" | grep -Eq ' usr/lib/systemd/systemd-cryptsetup$'
+  printf '%s\n' "$listing" | grep -Eq '/dm-crypt\.ko(\.(xz|zst|gz))?$' ||
+    grep -Eq '/dm-crypt\.ko$' "/lib/modules/$kver/modules.builtin"
+done <<CANDIDATES
+$candidates
+CANDIDATES
+''';
 
 /// Stage 8 verifies deployed storage, boot artifacts, cleanup, identity and
 /// firstboot handoff. It does not enforce Compose product composition policy.
@@ -720,8 +774,15 @@ class PostInstallValidationStage {
       failure = await _validateSingleSignatures(ctx, [
         for (final row in target.rows)
           if (row.formatted) (ids[row.number]!.node, row.blkidType),
+        // Phase 2a / F: the partition under a mapper carries only LUKS.
+        for (final row in target.encryptedRows)
+          (ctx.manualV2Mounts!.partitionNode(row.number), 'crypto_LUKS'),
       ]);
       if (failure != null) return failure;
+      if (target.encryptedRows.isNotEmpty) {
+        failure = await _validateLuks(ctx, target, ids);
+        if (failure != null) return failure;
+      }
       // Phase 2a / C: /boot inside the root is a real directory there.
       if (!target.separateBoot) {
         failure = await _requireCommand(ctx, 'sh', [
@@ -1030,6 +1091,86 @@ class PostInstallValidationStage {
       }
     }
     return ids;
+  }
+
+  /// Phase 2a / F: /etc/crypttab exactly the generated one; every encrypted
+  /// partition's header is LUKS2 with the identity's UUID (`cryptsetup
+  /// luksDump`: header fields only, never key material); an encrypted root:
+  /// the kernel command line names it ([postInstallLuksCmdlineValidationScript])
+  /// and every initramfs can open it ([postInstallLuksInitramfsValidationScript]).
+  Future<StageResult?> _validateLuks(
+    StageContext ctx,
+    ManualV2Target target,
+    Map<int, ManualV2Identity> ids,
+  ) async {
+    StageResult fail(String why) {
+      ctx.log('HATA: Şifreleme: $why.');
+      return StageResult.fail('Şifreli bölümler plana uymuyor.');
+    }
+
+    if (!ctx.isMock) {
+      final want = target.crypttab(ids)!;
+      final read = await _readFileExact(ctx, '/mnt/etc/crypttab');
+      if (read != want) {
+        return fail(
+          read == null
+              ? '/etc/crypttab okunamadı'
+              : '/etc/crypttab üretilenle aynı değil '
+                    '(${read.split('\n').length - 1} satır, beklenen '
+                    '${want.split('\n').length - 1})',
+        );
+      }
+    }
+    for (final row in target.encryptedRows) {
+      final partition = ctx.manualV2Mounts!.partitionNode(row.number);
+      final dump = await ctx.commandRunner.run(
+        ManualV2Luks.cryptsetup,
+        ['luksDump', partition],
+        isMock: ctx.isMock,
+        timeout: const Duration(seconds: 30),
+      );
+      if (ctx.isMock) continue;
+      final lines = dump.stdout.split('\n').map((l) => l.trim()).toList();
+      String? field(String key) {
+        final hits = [
+          for (final l in lines)
+            if (RegExp('^$key:\\s').hasMatch(l))
+              l.substring(key.length + 1).trim(),
+        ];
+        return hits.length == 1 ? hits.single : null;
+      }
+
+      if (!dump.started ||
+          dump.exitCode != 0 ||
+          field('Version') != '2' ||
+          field('UUID') != ids[row.number]!.luksUuid) {
+        return fail(
+          '${row.mountPoint} LUKS başlığı LUKS2 değil ya da UUID\'si farklı '
+          '(çıkış ${dump.exitCode})',
+        );
+      }
+    }
+    if (target.root.encrypt) {
+      final root = ids[target.root.number]!;
+      var failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallLuksCmdlineValidationScript,
+        'luks-cmdline',
+        target.luksRootToken(root)!,
+        target.grubCmdlineLinuxFor(root),
+      ], 'Çekirdek komut satırı şifreli kökü adlandırmıyor.');
+      if (failure != null) return failure;
+      failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallLuksInitramfsValidationScript,
+      ], 'Initramfs şifreli kökü açamıyor (crypt modülü eksik).');
+      if (failure != null) return failure;
+    }
+    return null;
   }
 
   /// New file systems on reused ranges (replace, shrink, manual v2) must each

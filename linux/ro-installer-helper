@@ -28,6 +28,18 @@ MAX_REQUEST_BYTES = 16384
 # A v2 manual request (validate-manual-plan / install-manual carrying `manual`) may be up to gpt
 # V2_MAX_REQUEST_JSON; every other request keeps MAX_REQUEST_BYTES. read_request reads up to this.
 MAX_V2_MANUAL_REQUEST_BYTES = 65536
+# Phase 2a / F (LUKS): off in every build unless the spec is built with --define 'ro_manual_v2_luks 1' (VM test
+# builds only), which rewrites exactly this line in the installed copy. Off: a manual request with an `encrypt`
+# row is refused at parse time (validate and install) and no passphrase frame is accepted.
+MANUAL_V2_LUKS = False
+# The passphrase frame follows the request on stdin: 0x1e, the passphrase (printable ASCII, 8..512 bytes; the
+# console that asks for it at boot may have no other keymap), '\n'. JSON never holds a raw 0x1e, so without one
+# the request is read exactly as before. The passphrase reaches the session only through a pipe named by
+# KEY_FD_ENV, never argv, environment values, frames, logs or records.
+SECRET_SEPARATOR = 0x1e
+LUKS_PASSPHRASE_MIN = 8
+LUKS_PASSPHRASE_MAX = 512
+KEY_FD_ENV = 'RO_INSTALLER_KEY_FD'
 REQUEST_TIMEOUT = 5
 TOOL_TIMEOUT = 5
 SYSTEMS_TIMEOUT = 30
@@ -287,6 +299,61 @@ class Request:
     erase_systems: bool = False
     confirmed_erased: list | None = None  # install-manual v2: the erasedSystems list the user confirmed
     confirmed_reuses: bool | None = None  # install-manual v2: the reusesEspFedora verdict the Summary showed (D2)
+    key: object = dataclasses.field(default=None, repr=False, compare=False)  # Phase 2a / F: Secret or None
+
+
+class Secret:
+    """One LUKS passphrase in one mutable buffer. Never printed, compared, serialised or put in a frame;
+    clear() overwrites it with zeros and drops it (idempotent)."""
+    __slots__ = ('_buffer',)
+
+    def __init__(self, buffer):
+        self._buffer = buffer
+
+    def __repr__(self):
+        return '<secret>'
+
+    __str__ = __repr__
+
+    def __reduce__(self):
+        raise TypeError('A secret is not serialisable.')
+
+    def view(self):
+        if self._buffer is None:
+            raise ValueError('Secret already cleared.')
+        return memoryview(self._buffer)
+
+    def clear(self):
+        buffer, self._buffer = self._buffer, None
+        if buffer is not None:
+            buffer[:] = bytes(len(buffer))  # same length: overwritten in place
+
+
+def valid_passphrase(view):
+    return LUKS_PASSPHRASE_MIN <= len(view) <= LUKS_PASSPHRASE_MAX and all(0x20 <= b <= 0x7e for b in view)
+
+
+def split_secret(raw):
+    """(request bytes, Secret | None). Without a 0x1e byte this is exactly the old request. Otherwise the request
+    ends before the first 0x1e and the frame after it must be `passphrase '\\n'`. A mutable `raw` is zeroed."""
+    at = raw.find(bytes((SECRET_SEPARATOR,)))
+    if at < 0:
+        return bytes(raw), None
+    try:
+        with memoryview(raw) as whole:
+            frame = whole[at + 1:]
+            if len(frame) < 1 or frame[-1] != 0x0a or not valid_passphrase(frame[:-1]):
+                fail('INVALID_REQUEST', 'Invalid encryption passphrase frame.')
+            key = Secret(bytearray(frame[:-1]))
+        return bytes(raw[:at]), key
+    finally:
+        if isinstance(raw, bytearray):
+            raw[:] = bytes(len(raw))
+
+
+def manual_v2_encrypts(manual):
+    """True when a canonical v2 manual request has an encrypted (LUKS) row."""
+    return manual is not None and any(op.get('encrypt') is True for op in manual['operations'])
 
 
 def full_disk_plan(device):
@@ -538,6 +605,8 @@ def parse_request(raw, version=1):
             fail('INVALID_REQUEST', 'Manual plan invalid: ' + code if isinstance(code, str) and re.fullmatch('[a-z_]{1,32}', code)
                  else 'Invalid manual request.')
         except (TypeError, KeyError, RecursionError):fail('INVALID_REQUEST', 'Invalid manual request.')
+        if manual_v2_encrypts(manual) and not MANUAL_V2_LUKS:
+            fail('INVALID_REQUEST', 'Encrypted partitions are not enabled in this build.')
         # eraseSystems (validate) is the full-disk confirmation of what the plan erases (a new table, or an OS
         # partition an existing-table plan deletes or formats); admission refuses it when nothing would be erased.
         # An install carries confirmedErasedSystems instead: the exact list validation answered and the user saw.
@@ -1644,18 +1713,25 @@ def manual_v2_readmission(request, system, confirmed):
 
 
 def read_request(fd):
+    """The whole request (and an optional passphrase frame) as a new bytearray. Read straight into one
+    preallocated buffer (os.readv), which is zeroed afterwards: no immutable copy of a passphrase is made."""
     deadline = time.monotonic() + REQUEST_TIMEOUT
-    raw = bytearray()
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
-            fail("REQUEST_TIMEOUT", "Request was not completed before the deadline.")
-        chunk = os.read(fd, min(4096, MAX_V2_MANUAL_REQUEST_BYTES + 1 - len(raw)))
-        if not chunk:
-            return bytes(raw)
-        raw.extend(chunk)
-        if len(raw) > MAX_V2_MANUAL_REQUEST_BYTES:
-            fail("REQUEST_TOO_LARGE", "Request exceeds the protocol size limit.")
+    buffer = bytearray(MAX_V2_MANUAL_REQUEST_BYTES + 1)
+    used = 0
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                fail("REQUEST_TIMEOUT", "Request was not completed before the deadline.")
+            with memoryview(buffer) as view:
+                count = os.readv(fd, [view[used:used + min(4096, MAX_V2_MANUAL_REQUEST_BYTES + 1 - used)]])
+            if not count:
+                return buffer[:used]
+            used += count
+            if used > MAX_V2_MANUAL_REQUEST_BYTES:
+                fail("REQUEST_TOO_LARGE", "Request exceeds the protocol size limit.")
+    finally:
+        buffer[:] = bytes(len(buffer))
 
 
 def mount_unescape(value):
@@ -2528,14 +2604,35 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     encoded=backend_payload(request,confirmed)
     # A manual v2 ready/continue pair carries the digest of this exact line, not the approval itself.
     digest=hashlib.sha256(encoded[:-1]).hexdigest() if manual_v2_install(request) else None
+    fds = () if lock_fd is None else (lock_fd,)
+    key_fd = None
     try:
+        if request.key is not None:
+            # Phase 2a / F: the passphrase goes into a pipe (far below its capacity) whose read end only the
+            # session inherits; the write end is closed and the buffer zeroed before the session starts.
+            key_fd, write_fd = os.pipe()
+            try:
+                with request.key.view() as view:
+                    complete = os.write(write_fd, view) == len(view)
+                if not complete:
+                    fail('BACKEND_ERROR', 'Privileged backend could not start.')
+            finally:
+                os.close(write_fd)
+                request.key.clear()
+            child_env = dict(child_env, **{KEY_FD_ENV: str(key_fd)})
+            fds = (*fds, key_fd)
         process = subprocess.Popen(BACKEND_ARGV, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env=child_env, close_fds=True, start_new_session=True,
-                                   pass_fds=() if lock_fd is None else (lock_fd,))
+                                   pass_fds=fds)
         BACKEND_RUN['started'] = True
     except OSError:
         fail("BACKEND_ERROR", "Privileged backend could not start.")
+    finally:
+        if request.key is not None:
+            request.key.clear()
+        if key_fd is not None:
+            os.close(key_fd)
     authorized = False
     # Set just before the continue gate is written: until then the backend
     # cannot have touched the disk, so a failure is reported as untouched.
@@ -2933,6 +3030,7 @@ def main():
     version = 1
     output_available = True
     request = None
+    key = None
     detail_sent = False
     BACKEND_RUN.update(started=False, succeeded=False)
     try:
@@ -2940,12 +3038,18 @@ def main():
         if sys.argv[1:] not in ([], ["--protocol=1"], ["--protocol=2"]):
             fail("INVALID_REQUEST", "Unsupported explicit helper protocol.")
         version = 2 if sys.argv[1:] == ['--protocol=2'] else 1
-        raw = read_request(sys.stdin.fileno())
+        raw, key = split_secret(read_request(sys.stdin.fileno()))
         # A refused request still names its operation when that is one of this
         # protocol's fixed names, so the client can match the answer.
         operation = requested_operation(raw, version)
         request = parse_request(raw, version=version)
         operation = request.operation
+        # Phase 2a / F: a passphrase frame exactly when an install encrypts a partition (the parse refused
+        # encrypted rows already unless MANUAL_V2_LUKS).
+        if (key is not None) != (request.operation == 'install-manual' and manual_v2_encrypts(request.manual_v2)):
+            fail('INVALID_REQUEST', 'Encryption passphrase frame does not match the request.')
+        if key is not None:
+            request = dataclasses.replace(request, key=key)
         def emit(message):
             nonlocal output_available, detail_sent
             if message.get('type') == 'failure-detail':
@@ -2968,6 +3072,9 @@ def main():
         output = {"protocolVersion": 1, "operation": operation, "ok": False,
                   "error": {"code": "SYSTEM_ERROR", "message": "Helper operation failed safely."}}
         status = 7
+    finally:
+        if key is not None:
+            key.clear()
     output["protocolVersion"] = version
     output["type"] = "result"
     if (status != 0 and output_available and request is not None and request.include_failure_tail

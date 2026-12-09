@@ -502,6 +502,37 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
     );
   }
 
+  // ---- LUKS encryption (phase 2a / F) ----
+
+  /// For a new Btrfs/ext4/XFS file system with a mount point other than
+  /// /boot. Disabled ("test aşamasında") unless the build has LUKS.
+  Widget _encryptSection() {
+    if (!draft.encryptable(p)) return const SizedBox.shrink();
+    final on = draft.luksEnabled;
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          RoMorphCheckbox(
+            key: const ValueKey('m2-encrypt'),
+            value: on && p.encrypt,
+            enabled: on,
+            label: t('m2_panel_encrypt'),
+            onChanged: (v) {
+              p.encrypt = v;
+              _refresh();
+            },
+          ),
+          _help(
+            t(on ? 'm2_panel_encrypt_help' : 'm2_panel_encrypt_off'),
+            key: const ValueKey('m2-encrypt-help'),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ---- Btrfs subvolumes (phase 2a / E) ----
 
   /// Controllers for every row of the shown list (made on first sight).
@@ -605,14 +636,11 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                     for (final c in manualV2SubvolumeCompressions)
                       DropdownMenuItem(
                         value: c,
-                        child: Text(
-                          switch (c) {
-                            null => t('m2_sv_compress_inherit'),
-                            'none' => t('m2_sv_compress_none'),
-                            _ => c,
-                          },
-                          style: const TextStyle(fontSize: 13),
-                        ),
+                        child: Text(switch (c) {
+                          null => t('m2_sv_compress_inherit'),
+                          'none' => t('m2_sv_compress_none'),
+                          _ => c,
+                        }, style: const TextStyle(fontSize: 13)),
                       ),
                   ],
                   onChanged: (c) {
@@ -1014,6 +1042,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                       _mountSection(),
                       _formatSection(),
                       _fsSection(),
+                      _encryptSection(),
                       _subvolumeSection(),
                       _sizeSection(),
                       _flagsSection(),

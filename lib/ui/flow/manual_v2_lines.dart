@@ -173,6 +173,20 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
       ),
     );
   }
+  // Phase 2a / F: encrypted file systems (mount points only; the passphrase
+  // is never shown).
+  final encrypted = [
+    for (final p in plan.partitions)
+      if (p.encrypt) p.mountPoint!,
+  ];
+  if (encrypted.isNotEmpty) {
+    lines.add(
+      SummaryLine(
+        SummaryTone.ro,
+        s.t('m2_sum_luks', {'mounts': encrypted.join(', ')}),
+      ),
+    );
+  }
   // D2: the old system's EFI/fedora on the kept ESP is rewritten in place.
   if (selection.reusesEspFedora) {
     final esp = plan.partitions.where(

@@ -2,6 +2,7 @@ import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_candidate.dart';
 import '../../models/manual_installation_plan.dart';
 import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/prepared_mount_capacity.dart';
 import '../../models/standard_storage_layout.dart';
 
@@ -177,6 +178,10 @@ final class DraftPart {
   /// Sent only while this part is a new Btrfs root.
   List<DraftSubvolume>? subvolumes;
 
+  /// Phase 2a / F: LUKS2 under the new file system. Sent only while the part
+  /// can be encrypted ([ManualV2Draft.encryptable]) and the build has LUKS.
+  bool encrypt = false;
+
   bool get isEsp => typeGuid == ManualInstallationPlan.espTypeGuid;
   bool get formatted => isNew || format;
   String? get finalFs => formatted ? fs : existingFs;
@@ -219,7 +224,8 @@ final class DraftPart {
       ..gptName = gptName
       ..options = [...options]
       ..reserved = reserved
-      ..subvolumes = subvolumes?.map((v) => v.copy()).toList();
+      ..subvolumes = subvolumes?.map((v) => v.copy()).toList()
+      ..encrypt = encrypt;
   }
 }
 
@@ -264,12 +270,17 @@ class ManualV2Draft {
     required this.snapshot,
     Map<int, ManualCandidate> candidates = const {},
     Set<int> foreignEsps = const {},
+    this.luksEnabled = manualV2LuksImplemented,
   }) : _candidates = candidates,
        _foreign = foreignEsps {
     _load();
   }
 
   final DiskTableSnapshot snapshot;
+
+  /// Phase 2a / F: the build has LUKS (`RO_MANUAL_V2_LUKS`); off, no row is
+  /// ever sent encrypted and the UI toggle is disabled ("test aşamasında").
+  final bool luksEnabled;
   final Map<int, ManualCandidate> _candidates;
   final Set<int> _foreign;
   final _parts = <DraftPart>[];
@@ -652,7 +663,8 @@ class ManualV2Draft {
       ..gptName = scratch.gptName
       ..options = [...scratch.options]
       ..reserved = scratch.reserved
-      ..subvolumes = scratch.subvolumes?.map((v) => v.copy()).toList();
+      ..subvolumes = scratch.subvolumes?.map((v) => v.copy()).toList()
+      ..encrypt = scratch.encrypt;
     if (target.isNew) target.endSector = endOf(target);
     version++;
     return target;
@@ -807,6 +819,7 @@ class ManualV2Draft {
         'gptName': p.gptName.isEmpty ? null : p.gptName,
         'flags': p.flags.toList(),
         'reservedPercent': p.fs == 'ext4' ? p.reserved : null,
+        if (encrypts(p)) 'encrypt': true,
       };
     }
     if (p.deleted) return {'kind': 'delete', 'number': p.number};
@@ -821,6 +834,7 @@ class ManualV2Draft {
         'gptName': p.gptName.isEmpty ? null : p.gptName,
         'flags': p.flags.toList(),
         'reservedPercent': p.fs == 'ext4' ? p.reserved : null,
+        if (encrypts(p)) 'encrypt': true,
       };
     }
     if (p.sizeMiB != null) {
@@ -861,6 +875,27 @@ class ManualV2Draft {
       if (list != null) 'subvolumes': [for (final v in list) v.json],
     };
   }
+
+  // ---- LUKS encryption (phase 2a / F) ----
+
+  /// A part that can be encrypted: a new (created or formatted) Btrfs, ext4
+  /// or XFS file system with a mount point other than /boot (the ESP and
+  /// swap have other file systems; encrypted swap is not offered).
+  bool encryptable(DraftPart p) =>
+      p.formatted &&
+      ManualPlanV2Rules.encryptFileSystems.contains(p.fs) &&
+      p.mount != null &&
+      p.mount != '/boot';
+
+  /// [p] is sent encrypted.
+  bool encrypts(DraftPart p) => luksEnabled && p.encrypt && encryptable(p);
+
+  /// Mount points of the parts that are sent encrypted (none: no passphrase
+  /// is asked).
+  List<String> get encryptedMounts => [
+    for (final p in _final)
+      if (!(newTable && !p.isNew) && encrypts(p)) p.mount!,
+  ];
 
   // ---- Btrfs subvolumes (phase 2a / E) ----
 
@@ -1012,7 +1047,11 @@ class ManualV2Draft {
   ];
 
   /// The requirement box: blocking errors, soft warnings and passed checks.
-  List<Req> requirements({String? buildError}) {
+  List<Req> requirements({
+    String? buildError,
+    String passphrase = '',
+    String passphraseAgain = '',
+  }) {
     final items = <Req>[];
     void add(ReqLevel l, String k, [Map<String, String> p = const {}]) =>
         items.add(Req(l, k, p));
@@ -1074,8 +1113,28 @@ class ManualV2Draft {
           'subvolumes',
           'subvolume_mount',
           'subvolumes_root',
+          'encrypt_boot',
         }.contains(buildError)) {
       add(ReqLevel.err, 'm2_req_build_err', {'code': buildError});
+    }
+    // Phase 2a / F: what encryption needs: a separate, plain /boot under an
+    // encrypted root, and one passphrase (twice, printable ASCII, >= 8).
+    final encrypted = encryptedMounts;
+    if (encrypted.isNotEmpty) {
+      add(ReqLevel.ok, 'm2_req_luks_ok', {'mounts': encrypted.join(', ')});
+      if (buildError == 'encrypt_boot' ||
+          encrypted.contains('/') && !byMount.containsKey('/boot')) {
+        add(ReqLevel.err, 'm2_req_luks_boot_err');
+      }
+      if (!ManualV2Luks.validPassphrase(passphrase)) {
+        add(ReqLevel.err, 'm2_req_luks_pass_err', {
+          'min': '${ManualV2Luks.minimumLength}',
+        });
+      } else if (passphrase != passphraseAgain) {
+        add(ReqLevel.err, 'm2_req_luks_match_err');
+      } else if (ManualV2Luks.weakPassphrase(passphrase)) {
+        add(ReqLevel.warn, 'm2_req_luks_weak_warn');
+      }
     }
     // Phase 2a / E: the root's own subvolume list.
     if (buildError == 'subvolume_mount' && root != null) {

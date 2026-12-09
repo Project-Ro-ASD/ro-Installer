@@ -1,4 +1,5 @@
 import 'manual_plan_v2.dart';
+import 'manual_v2_luks.dart';
 import 'manual_v2_mount_layout.dart';
 
 /// Why the install cannot finish [plan], or null. Checked by InstallService
@@ -55,6 +56,7 @@ final class ManualV2Target {
             mountPoint: p.mountPoint!,
             options: List.unmodifiable(p.source.mountOptions),
             partitionGuid: _guidOf(p, partitionGuids),
+            encrypt: p.encrypt,
           ),
     ]..sort((a, b) => a.number.compareTo(b.number));
     return ManualV2Target._(plan, layout, List.unmodifiable(rows));
@@ -223,10 +225,49 @@ final class ManualV2Target {
   /// Btrfs root, `rootflags=subvol=` itself).
   static const grubCmdlineLinux = '$gptAutoOff rhgb quiet';
 
+  /// Phase 2a / F: [grubCmdlineLinux] of this target; an encrypted root is
+  /// named first (`rd.luks.uuid=<LUKS UUID>`, from [root]'s identity), so
+  /// every regenerated BLS entry keeps asking for its passphrase in the
+  /// initramfs. Equal to [grubCmdlineLinux] when the root is not encrypted.
+  String grubCmdlineLinuxFor(ManualV2Identity root) =>
+      [?luksRootToken(root), grubCmdlineLinux].join(' ');
+
+  /// `rd.luks.uuid=<LUKS UUID>` of an encrypted root, else null.
+  String? luksRootToken(ManualV2Identity root) {
+    if (!this.root.encrypt) return null;
+    final uuid = root.luksUuid;
+    if (uuid == null) throw const FormatException('Missing LUKS identity');
+    return ManualV2Luks.cmdlineToken(uuid);
+  }
+
   /// `/etc/kernel/cmdline`. Never a `resume=`: no hibernation image is read
   /// from any swap area, least of all from another system's.
-  String kernelCmdline(ManualV2Identity root) =>
-      ['root=${root.spec}', 'ro', ?rootFlags, grubCmdlineLinux].join(' ');
+  String kernelCmdline(ManualV2Identity root) => [
+    'root=${root.spec}',
+    'ro',
+    ?rootFlags,
+    grubCmdlineLinuxFor(root),
+  ].join(' ');
+
+  /// Phase 2a / F: the encrypted rows (by number).
+  List<ManualV2TargetRow> get encryptedRows => [
+    for (final r in rows)
+      if (r.encrypt) r,
+  ];
+
+  /// Phase 2a / F: `/etc/crypttab` of the target, or null when nothing is
+  /// encrypted (then no crypttab is written or checked). One Fedora line per
+  /// encrypted row, by number: `luks-<U> UUID=<U> none discard`.
+  String? crypttab(Map<int, ManualV2Identity> identities) {
+    if (encryptedRows.isEmpty) return null;
+    final buffer = StringBuffer('${ManualV2Luks.crypttabHeader}\n');
+    for (final row in encryptedRows) {
+      final uuid = identities[row.number]?.luksUuid;
+      if (uuid == null) throw const FormatException('Missing LUKS identity');
+      buffer.writeln(ManualV2Luks.crypttabLine(uuid));
+    }
+    return buffer.toString();
+  }
 
   /// Install provenance: v1's keys (`filesystem` = the root's, `subvolumes`
   /// empty for a non-Btrfs root), `layout_schema_version` 2 and every used
@@ -265,8 +306,13 @@ final class ManualV2TargetRow {
     required this.mountPoint,
     required this.options,
     required this.partitionGuid,
+    this.encrypt = false,
   });
   final int number;
+
+  /// Phase 2a / F: the file system lives in a LUKS2 container on the
+  /// partition.
+  final bool encrypt;
   final ManualV2Kind operation;
 
   /// btrfs, ext4, xfs, vfat, swap or ntfs (a `none` row has no mount).
@@ -302,12 +348,16 @@ final class ManualV2Identity {
     this.uuid,
     this.partitionGuid, {
     this.byPartition = false,
+    this.luksUuid,
   });
 
-  /// The kernel node it was read from.
+  /// The kernel node it was read from (an encrypted row's: its mapper).
   final String node;
   final String uuid, partitionGuid;
   final bool byPartition;
+
+  /// Phase 2a / F: the LUKS header's UUID of an encrypted row, else null.
+  final String? luksUuid;
   String get spec => byPartition ? 'PARTUUID=$partitionGuid' : 'UUID=$uuid';
 
   @override
@@ -316,8 +366,10 @@ final class ManualV2Identity {
       other.node == node &&
       other.uuid == uuid &&
       other.partitionGuid == partitionGuid &&
-      other.byPartition == byPartition;
+      other.byPartition == byPartition &&
+      other.luksUuid == luksUuid;
 
   @override
-  int get hashCode => Object.hash(node, uuid, partitionGuid, byPartition);
+  int get hashCode =>
+      Object.hash(node, uuid, partitionGuid, byPartition, luksUuid);
 }

@@ -48,6 +48,7 @@ class StageContext {
     this.approvedManualPlan,
     this.approvedManualV2Plan,
     this.manualV2Supported = false,
+    this.manualV2LuksSupported = false,
     this.retainedSystems = const [],
     this.bootMenuHidden = false,
   });
@@ -94,6 +95,16 @@ class StageContext {
   /// the v2 path refuses before its first write. Tests set it to reach the
   /// executor.
   final bool manualV2Supported;
+
+  /// Phase 2a / F: whether a plan with encrypted (LUKS) rows may be written
+  /// (`manualV2LuksImplemented`); off, such a plan is refused before the
+  /// first write. Tests set it to reach the LUKS steps.
+  final bool manualV2LuksSupported;
+
+  /// Phase 2a / F: the LUKS mappers this install opened and has not closed
+  /// (GPT numbers); the mount session's cleanup closes them after the
+  /// unmounts.
+  final Set<int> openLuksMappers = {};
 
   /// The next step of the v2 program to run: set by stage 2 to its first mkfs
   /// step, by stage 3 to the end. Null until stage 2 finished.

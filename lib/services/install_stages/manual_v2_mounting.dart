@@ -1,4 +1,5 @@
 import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/manual_v2_mount_layout.dart';
 import '../mount_session.dart';
 import 'manual_v2_execution.dart';
@@ -67,7 +68,7 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
     k,
     limit: 16384,
   );
-  final ManualV2BoundMounts bound;
+  ManualV2BoundMounts bound;
   try {
     if (code != 0) throw const FormatException('Mount nodes refused');
     bound = ManualV2BoundMounts.bind(
@@ -77,6 +78,39 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
       answer,
       reusesEspFedora: approved.reusesEspFedora,
     );
+  } on Object {
+    return StageResult.fail('Bağlanacak bölümler doğrulanamadı.');
+  }
+  // Phase 2a / F: each encrypted partition (the writer proved it carries a
+  // LUKS header and nothing held it) is opened again; then the passphrase is
+  // forgotten by the session. Its mapper is mounted instead of it.
+  final encrypted = [
+    for (final p in approved.plan.partitions)
+      if (p.encrypt && layout.numbers.contains(p.number)) p,
+  ];
+  if (encrypted.isNotEmpty) {
+    final mappers = <int, String>{};
+    for (final row in encrypted) {
+      final mm = await openManualV2Mapper(ctx, bound, row);
+      if (mm == null) {
+        await ctx.commandRunner.forgetKey();
+        return StageResult.fail(
+          'Şifreli bölüm ${row.number} açılamadı veya doğrulanamadı.',
+        );
+      }
+      mappers[row.number] = mm;
+    }
+    if (!await ctx.commandRunner.forgetKey()) {
+      ctx.log('HATA: Oturum şifreleme parolasını silemedi.');
+      return StageResult.fail('Şifreleme parolası bellekten silinemedi.');
+    }
+    try {
+      bound = bound.withMappers(mappers);
+    } on FormatException {
+      return StageResult.fail('Şifreli bölümler doğrulanamadı.');
+    }
+  }
+  try {
     session.bindManualV2Layout(bound);
   } on Object {
     return StageResult.fail('Bağlanacak bölümler doğrulanamadı.');
@@ -182,4 +216,67 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
   }
   ctx.log('Elle bölümleme v2: ${layout.mounts.length} bağlama doğrulandı.');
   return StageResult.ok('Elle bölümleme v2 bağlamaları tamamlandı.');
+}
+
+/// Phase 2a / F: opens the LUKS mapper of encrypted [row] on the partition
+/// node the writer proved (keyed: the session supplies the passphrase), and
+/// proves what it opened: `lsblk -nrs` (the mapper and what it sits on) must
+/// be exactly `<X> crypt`, the writer's partition MAJ:MIN `part`, the target
+/// disk's MAJ:MIN `disk`; `blkid -p` on the mapper must show exactly the
+/// planned file system. Returns the mapper's MAJ:MIN, or null (a mapper that
+/// was opened stays in [StageContext.openLuksMappers] for the cleanup).
+Future<String?> openManualV2Mapper(
+  StageContext ctx,
+  ManualV2BoundMounts bound,
+  ManualPlanV2Partition row,
+) async {
+  final n = row.number;
+  final mapper = ManualV2Luks.mapperNode(n);
+  final open = await ctx.commandRunner.runKeyed(
+    ManualV2Luks.cryptsetup,
+    ManualV2Luks.openArgs(bound.partitionNode(n), n),
+    timeout: manualV2LuksTimeout,
+  );
+  if (!open.started || open.exitCode != 0) {
+    ctx.log('HATA: Bölüm $n LUKS aygıtı açılamadı (çıkış ${open.exitCode}).');
+    return null;
+  }
+  ctx.openLuksMappers.add(n);
+  final chain = await ctx.commandRunner.run('lsblk', [
+    '-nrs',
+    '-o',
+    'MAJ:MIN,TYPE',
+    mapper,
+  ]);
+  final lines = chain.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+  final mm = lines.isEmpty ? '' : lines.first.split(' ').first;
+  if (!chain.started ||
+      chain.exitCode != 0 ||
+      lines.length != 3 ||
+      !RegExp(r'^[0-9]+:[0-9]+$').hasMatch(mm) ||
+      lines[0] != '$mm crypt' ||
+      lines[1] != '${bound.partitionMajorMinor(n)} part' ||
+      lines[2] != '${ctx.approvedManualV2Plan!.device.majorMinor} disk') {
+    ctx.log('HATA: Bölüm $n LUKS aygıtı beklenen bölümün üstünde değil.');
+    return null;
+  }
+  final type = await ctx.commandRunner.run('blkid', [
+    '-p',
+    '-o',
+    'value',
+    '-s',
+    'TYPE',
+    mapper,
+  ], timeout: const Duration(seconds: 30));
+  if (!type.started ||
+      type.exitCode != 0 ||
+      type.stdout.trim() != row.fileSystem) {
+    ctx.log('HATA: Bölüm $n şifreli aygıtında planlanan dosya sistemi yok.');
+    return null;
+  }
+  return mm;
 }

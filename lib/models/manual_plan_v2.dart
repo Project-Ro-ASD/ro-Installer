@@ -251,6 +251,13 @@ abstract final class ManualPlanV2Rules {
   static const standardSubvolumes = StandardStorageLayout.subvolumes;
   static const subvolumesLimit = 16;
   static const subvolumeReserved = ['/boot', '/boot/efi'];
+
+  /// Phase 2a / F: optional `encrypt` on create/format (absent = false; the
+  /// canonical form omits false): LUKS2 under a new Btrfs/ext4/XFS file
+  /// system that is mounted, never at /boot (nor ESP, swap: their file systems
+  /// are not listed). An encrypted `/` needs a separate, unencrypted /boot.
+  static const optionalKeys = {'encrypt'};
+  static const encryptFileSystems = ['btrfs', 'ext4', 'xfs'];
 }
 
 typedef _R = ManualPlanV2Rules;
@@ -483,8 +490,12 @@ final class ManualV2Operation {
     this.flags = const [],
     this.mountOptions = const [],
     this.reservedPercent,
+    this.encrypt = false,
   });
   final ManualV2Kind kind;
+
+  /// Phase 2a / F: LUKS2 under the new file system (create/format only).
+  final bool encrypt;
   final int? number, startMiB, sizeMiB, reservedPercent;
   final String? fileSystem, mountPoint, label, gptName;
   final List<String> flags, mountOptions;
@@ -496,7 +507,11 @@ final class ManualV2Operation {
     if (kind is! String || !_R.keys.containsKey(kind)) {
       throw const ManualPlanV2Error('kind');
     }
-    if (!exactFields(op, _R.keys[kind]!)) {
+    if (!exactFields(op, {
+      ..._R.keys[kind]!,
+      if ((kind == 'create' || kind == 'format') && op.containsKey('encrypt'))
+        'encrypt',
+    })) {
       throw const ManualPlanV2Error('shape');
     }
     final k = ManualV2Kind.values.byName(kind);
@@ -538,6 +553,15 @@ final class ManualV2Operation {
     if (k == ManualV2Kind.keep && mount == null) {
       throw const ManualPlanV2Error('noop');
     }
+    final encrypt = op['encrypt'];
+    if (op.containsKey('encrypt') &&
+        (encrypt is! bool ||
+            encrypt &&
+                (!_R.encryptFileSystems.contains(fs) ||
+                    mount == null ||
+                    mount == '/boot'))) {
+      throw const ManualPlanV2Error('encrypt');
+    }
     return ManualV2Operation._(
       k,
       number: number,
@@ -550,6 +574,7 @@ final class ManualV2Operation {
       flags: List.unmodifiable(flags),
       mountOptions: List.unmodifiable(options),
       reservedPercent: reserved,
+      encrypt: encrypt == true,
     );
   }
 
@@ -570,6 +595,7 @@ final class ManualV2Operation {
     },
     if (kind != ManualV2Kind.delete)
       'mountOptions': List<String>.of(mountOptions),
+    if (encrypt) 'encrypt': true,
   };
 }
 
@@ -675,6 +701,9 @@ final class ManualPlanV2Partition {
   String get fileSystem => source.fileSystem!;
   String? get mountPoint => source.mountPoint;
 
+  /// Phase 2a / F: LUKS2 under the new file system.
+  bool get encrypt => source.encrypt;
+
   Map<String, dynamic> get json => {
     'operation': operation.name,
     'number': number,
@@ -694,6 +723,7 @@ final class ManualPlanV2Partition {
       'flags': List<String>.of(source.flags),
       'reservedPercent': source.reservedPercent,
     },
+    if (source.encrypt) 'encrypt': true,
   };
 }
 
@@ -936,6 +966,12 @@ final class ManualPlanV2 {
     ];
     if (kept.any((k) => mounts.any((m) => m.startsWith('$k/')))) {
       throw const ManualPlanV2Error('below_kept');
+    }
+    // Phase 2a / F: GRUB reads the kernels from an unencrypted /boot; an
+    // encrypted / never holds them.
+    if (rows.any((r) => r.mountPoint == '/' && r.encrypt) &&
+        !mounts.contains('/boot')) {
+      throw const ManualPlanV2Error('encrypt_boot');
     }
     // Phase 2a / E: only a new (created or formatted) Btrfs root has an
     // editable list; no subvolume at or below a partition's mount point.

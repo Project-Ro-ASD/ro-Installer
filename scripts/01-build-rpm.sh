@@ -136,6 +136,10 @@ Ortam degiskenleri:
   RO_INSTALLER_ENABLE_MANUAL_V2=1
                         Yalnizca VM test build'i: elle bolumleme v2 kurulumunu acar
                         (RO_MANUAL_V2 derleme tanimi). Varsayilan 0 = kapali.
+  RO_INSTALLER_ENABLE_MANUAL_V2_LUKS=1
+                        Yalnizca VM test build'i: elle bolumleme v2'de LUKS sifrelemeyi
+                        acar (RO_MANUAL_V2_LUKS + yardimcidaki MANUAL_V2_LUKS). Varsayilan
+                        0 = kapali; RO_INSTALLER_ENABLE_MANUAL_V2=1 ister.
 EOF
 }
 
@@ -145,6 +149,7 @@ SOURCE_MODE="${RO_INSTALLER_RPM_SOURCE_MODE:-worktree}"
 REQUIRE_CLEAN_GIT=0
 ALLOW_NODEPS=0
 ENABLE_MANUAL_V2="${RO_INSTALLER_ENABLE_MANUAL_V2:-0}"
+ENABLE_MANUAL_V2_LUKS="${RO_INSTALLER_ENABLE_MANUAL_V2_LUKS:-0}"
 ORIGINAL_ARGS=("$@")
 
 while [[ $# -gt 0 ]]; do
@@ -191,6 +196,13 @@ case "${ENABLE_MANUAL_V2}" in
   0|1) ;;
   *) die "RO_INSTALLER_ENABLE_MANUAL_V2 sadece 0 veya 1 olabilir. Verilen: ${ENABLE_MANUAL_V2}" ;;
 esac
+case "${ENABLE_MANUAL_V2_LUKS}" in
+  0|1) ;;
+  *) die "RO_INSTALLER_ENABLE_MANUAL_V2_LUKS sadece 0 veya 1 olabilir. Verilen: ${ENABLE_MANUAL_V2_LUKS}" ;;
+esac
+if [[ ${ENABLE_MANUAL_V2_LUKS} -eq 1 && ${ENABLE_MANUAL_V2} -ne 1 ]]; then
+  die "RO_INSTALLER_ENABLE_MANUAL_V2_LUKS=1 requires RO_INSTALLER_ENABLE_MANUAL_V2=1."
+fi
 
 case "${SOURCE_MODE}" in
   worktree|git) ;;
@@ -431,6 +443,10 @@ if [[ ${ENABLE_MANUAL_V2} -eq 1 ]]; then
   log "[WARN] RO_INSTALLER_ENABLE_MANUAL_V2=1: elle bolumleme v2 kurulumu acik; yalnizca VM test build'i, release degil."
   RPMBUILD_ARGS+=(--define "ro_manual_v2 1")
 fi
+if [[ ${ENABLE_MANUAL_V2_LUKS} -eq 1 ]]; then
+  log "[WARN] RO_INSTALLER_ENABLE_MANUAL_V2_LUKS=1: elle bolumleme v2 LUKS sifreleme acik; yalnizca VM test build'i, release degil."
+  RPMBUILD_ARGS+=(--define "ro_manual_v2_luks 1")
+fi
 if [[ ${ALLOW_NODEPS} -eq 1 ]]; then
   log "[WARN] --allow-nodeps kullaniliyor; bu RPM build release kaniti sayilmaz."
   RPMBUILD_ARGS=(-ba --nodeps "${RPMBUILD_TOPDIR}/SPECS/ro-installer.spec" "${RPMBUILD_ARGS[@]:2}")
@@ -463,6 +479,7 @@ printf '%s  %s\n' "${FINAL_RPM_SHA256}" "$(basename "${FINAL_RPM}")" > "${FINAL_
   printf 'require_clean_git=%s\n' "${REQUIRE_CLEAN_GIT}"
   printf 'rpmbuild_nodeps=%s\n' "${ALLOW_NODEPS}"
   printf 'manual_v2_install=%s\n' "${ENABLE_MANUAL_V2}"
+  printf 'manual_v2_luks=%s\n' "${ENABLE_MANUAL_V2_LUKS}"
   printf 'app_version=%s\n' "${APP_VERSION}"
   printf 'app_release=%s\n' "${APP_RELEASE}"
   printf 'spec_file=%s\n' "${SPEC_FILE}"

@@ -325,11 +325,53 @@ final class ManualV2BoundMounts {
     this.layout,
     this.disk,
     this._nodes,
-    this.reusesEspFedora,
-  );
+    this.reusesEspFedora, [
+    Map<int, (String, String)>? partitions,
+  ]) : _partitions = partitions ?? _nodes;
   final ManualV2MountLayout layout;
   final String disk;
   final Map<int, (String, String)> _nodes;
+
+  /// The writer's partition nodes (for an encrypted row: the LUKS
+  /// partition under its mapper).
+  final Map<int, (String, String)> _partitions;
+
+  /// Phase 2a / F: the partition node and MAJ:MIN of slot [number] (equal to
+  /// [node]/[majorMinor] unless the row is encrypted).
+  String partitionNode(int number) => _partitions[number]!.$1;
+  String partitionMajorMinor(int number) => _partitions[number]!.$2;
+
+  /// Phase 2a / F: the same binding with each encrypted slot's mount node
+  /// replaced by its opened mapper (`/dev/mapper/ro-luks-<number>`, its
+  /// MAJ:MIN as `lsblk` proved the mapper sits on exactly that partition).
+  /// Only slots of the layout, each once, distinct MAJ:MIN.
+  ManualV2BoundMounts withMappers(Map<int, String> mappers) {
+    if (!identical(_partitions, _nodes)) {
+      throw const FormatException('Mappers are already bound');
+    }
+    final nodes = Map.of(_nodes);
+    for (final MapEntry(key: number, value: mm) in mappers.entries) {
+      if (!nodes.containsKey(number) || !_majorMinor.hasMatch(mm)) {
+        throw const FormatException('Invalid mapper binding');
+      }
+      nodes[number] = ('/dev/mapper/ro-luks-$number', mm);
+    }
+    if ({for (final v in nodes.values) v.$2}.length != nodes.length ||
+        nodes.values.any(
+          (v) =>
+              _nodes.values.any((o) => o.$2 == v.$2) &&
+              !_nodes.values.contains(v),
+        )) {
+      throw const FormatException('Mapper shares a device');
+    }
+    return ManualV2BoundMounts._(
+      layout,
+      disk,
+      Map.unmodifiable(nodes),
+      reusesEspFedora,
+      _nodes,
+    );
+  }
 
   /// D2 (the approval's `reusesEspFedora`): the protected ESP may take over an
   /// existing plain `EFI/fedora` directory, which the helper proved belongs to

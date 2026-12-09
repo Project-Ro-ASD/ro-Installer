@@ -54,7 +54,34 @@ class V2Graph extends MountGraph {
 
   int get steps => approved.steps.length;
   String majorMinor(String node) =>
-      lsblk[node] ?? '252:${node.substring('/dev/vda'.length)}';
+      lsblk[node] ??
+      (node.startsWith('/dev/mapper/ro-luks-')
+          ? '253:${node.substring('/dev/mapper/ro-luks-'.length)}'
+          : '252:${node.substring('/dev/vda'.length)}');
+
+  /// Phase 2a / F: keyed cryptsetup calls failing; `lsblk -nrs` and the
+  /// mapper's blkid TYPE overrides (default: a healthy chain, the plan's fs).
+  final keyedFailing = <String>{};
+  final chains = <String, String>{};
+  final mapperTypes = <String, String>{};
+  bool forgetFails = false;
+
+  @override
+  Future<CommandResult> runKeyed(
+    String command,
+    List<String> args, {
+    CommandLogCallback? onLog,
+    Duration? timeout,
+  }) async {
+    commandLog.add(RecordedCommand(command: 'KEYED $command', args: args));
+    return _result(command, args, keyedFailing.contains(args.first) ? 1 : 0);
+  }
+
+  @override
+  Future<bool> forgetKey() async {
+    commandLog.add(RecordedCommand(command: 'FORGET', args: const []));
+    return !forgetFails;
+  }
 
   @override
   String text() => rows
@@ -171,6 +198,36 @@ class V2Graph extends MountGraph {
         _ => existingFedora != null,
       };
       return _result(command, args, there ? 0 : 1);
+    }
+    if (command == 'lsblk' && args.first == '-nrs') {
+      commandLog.add(RecordedCommand(command: command, args: args));
+      final n = args.last.substring('/dev/mapper/ro-luks-'.length);
+      return CommandResult(
+        command: command,
+        args: args,
+        started: true,
+        exitCode: 0,
+        stdout:
+            chains[args.last] ??
+            '253:$n crypt\n252:$n part\n${approved.device.majorMinor} disk\n',
+        stderr: '',
+      );
+    }
+    if (command == 'blkid' && args.last.startsWith('/dev/mapper/')) {
+      commandLog.add(RecordedCommand(command: command, args: args));
+      final n = int.parse(args.last.substring('/dev/mapper/ro-luks-'.length));
+      return CommandResult(
+        command: command,
+        args: args,
+        started: true,
+        exitCode: 0,
+        stdout:
+            mapperTypes[args.last] ??
+            approved.plan.partitions
+                .firstWhere((p) => p.number == n)
+                .fileSystem,
+        stderr: '',
+      );
     }
     if (command == 'lsblk' && args.first == '-dnro') {
       commandLog.add(RecordedCommand(command: command, args: args));
@@ -328,6 +385,118 @@ void main() {
     ]);
     expect(result.exitCode, 0, reason: result.stderr.toString());
     oracle = jsonDecode(result.stdout as String) as Map<String, dynamic>;
+  });
+
+  group('LUKS (phase 2a / F)', () {
+    test('each encrypted partition is opened, proven and mounted as its '
+        'mapper; the key is forgotten before the first mount', () async {
+      final g = V2Graph(approvalOf('luks'));
+      final s = await ready(g);
+      final ctx = contextFor(g, s);
+      final result = await const MountingStage().execute(ctx);
+      expect(result.success, isTrue, reason: result.message);
+      final disk = g.approved.device.majorMinor;
+      expect(calls(g).take(9), [
+        'writer --mounts ${g.steps}',
+        'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda6 '
+            'ro-luks-6',
+        'blkid -p -o value -s TYPE /dev/mapper/ro-luks-6',
+        'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda7 '
+            'ro-luks-7',
+        'blkid -p -o value -s TYPE /dev/mapper/ro-luks-7',
+        'FORGET ',
+        'mkdir -p /mnt',
+        'mount -t btrfs -o subvolid=5 /dev/mapper/ro-luks-6 /mnt',
+        'btrfs subvolume create /mnt/root',
+      ]);
+      expect(
+        [
+          for (final c in g.commandLog)
+            if (c.command == 'lsblk' && c.args.first == '-nrs')
+              c.args.join(' '),
+        ],
+        [
+          '-nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-6',
+          '-nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-7',
+        ],
+      );
+      expect(disk, isNotEmpty);
+      final mounts = calls(g).where((c) => c.startsWith('mount -t'));
+      expect(
+        mounts,
+        contains('mount -t xfs -o rw /dev/mapper/ro-luks-7 /mnt/home'),
+      );
+      expect(mounts, contains('mount -t ext4 -o rw /dev/vda5 /mnt/boot'));
+      expect(mounts.where((c) => c.contains('/dev/vda6')), isEmpty);
+      expect(ctx.openLuksMappers, {6, 7});
+      final bound = ctx.manualV2Mounts!;
+      expect(bound.partitionNode(6), '/dev/vda6');
+      expect(
+        bound.majorMinor(
+          bound.layout.mounts.firstWhere((m) => m.mountPoint == '/home'),
+        ),
+        '253:7',
+      );
+      // Stage 9: unmount everything, then close the mappers.
+      expect((await s.cleanup()).success, isTrue);
+      expect(await closeOpenLuksMappers(ctx), isTrue);
+      expect(ctx.openLuksMappers, isEmpty);
+      expect(calls(g).where((c) => c.contains('cryptsetup close')), [
+        '/usr/sbin/cryptsetup close ro-luks-6',
+        '/usr/sbin/cryptsetup close ro-luks-7',
+      ]);
+    });
+
+    final refusals = <String, void Function(V2Graph)>{
+      'open fails': (g) => g.keyedFailing.add('open'),
+      'the mapper sits on another partition': (g) =>
+          g.chains['/dev/mapper/ro-luks-6'] =
+              '253:6 crypt\n252:9 part\n${g.approved.device.majorMinor} disk\n',
+      'the mapper sits on another disk': (g) =>
+          g.chains['/dev/mapper/ro-luks-7'] =
+              '253:7 crypt\n252:7 part\n8:0 disk\n',
+      'not a crypt device': (g) => g.chains['/dev/mapper/ro-luks-6'] =
+          '253:6 lvm\n252:6 part\n${g.approved.device.majorMinor} disk\n',
+      'a stacked device': (g) => g.chains['/dev/mapper/ro-luks-6'] =
+          '253:6 crypt\n253:1 crypt\n252:6 part\n${g.approved.device.majorMinor} disk\n',
+      'another file system inside': (g) =>
+          g.mapperTypes['/dev/mapper/ro-luks-7'] = 'ext4',
+      'the session keeps the key': (g) => g.forgetFails = true,
+      'the mapper shares the device of a partition': (g) =>
+          g.chains['/dev/mapper/ro-luks-6'] =
+              '252:5 crypt\n252:6 part\n${g.approved.device.majorMinor} disk\n',
+    };
+    for (final entry in refusals.entries) {
+      test('refused before any mount: ${entry.key}', () async {
+        final g = V2Graph(approvalOf('luks'));
+        entry.value(g);
+        final s = await ready(g);
+        final ctx = contextFor(g, s);
+        final result = await const MountingStage().execute(ctx);
+        expect(result.success, isFalse);
+        expect(calls(g).where((c) => c.startsWith('mount ')), isEmpty);
+        // Whatever it opened stays listed for the cleanup.
+        expect(
+          ctx.openLuksMappers,
+          entry.key == 'open fails' ? isEmpty : isNotEmpty,
+        );
+      });
+    }
+
+    test('without encrypted rows nothing is opened or forgotten', () async {
+      final g = V2Graph(approvalOf('mixed'));
+      final s = await ready(g);
+      expect(
+        (await const MountingStage().execute(contextFor(g, s))).success,
+        isTrue,
+      );
+      expect(
+        g.commandLog.where(
+          (c) => c.command.startsWith('KEYED') || c.command == 'FORGET',
+        ),
+        isEmpty,
+      );
+    });
   });
 
   group('mounting stage', () {

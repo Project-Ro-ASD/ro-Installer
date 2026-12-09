@@ -1,4 +1,5 @@
 import 'manual_plan_v2.dart';
+import 'manual_v2_luks.dart';
 import 'manual_v2_validation.dart';
 
 /// The manual v2 plan the user built and, once the helper admitted it, the
@@ -21,4 +22,10 @@ final class ManualV2Selection {
 
   /// D2: the helper said the kept ESP's old EFI/fedora is rewritten.
   bool get reusesEspFedora => validation?.reusesEspFedora ?? false;
+
+  /// Phase 2a / F: the LUKS passphrase of a plan with encrypted rows (null
+  /// otherwise). In memory only: never in the plan, the request, a log or
+  /// the Summary; the install hands it to the helper as its own frame and
+  /// disposes (zeroes) it afterwards.
+  LuksPassphrase? passphrase;
 }
