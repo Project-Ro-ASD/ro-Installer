@@ -4,6 +4,7 @@ import '../../models/installer_handoff.dart';
 import '../../models/manual_v2_target.dart';
 import 'bootloader_stage.dart'
     show
+        bootDirectoryInRootCheck,
         grubenvFileCheck,
         grubenvListProblem,
         manualV2XfsDracutConf,
@@ -312,6 +313,48 @@ validate_options() {
   return postInstallBlsValidationScript.replaceFirst(_blsV1Options, v2);
 }();
 
+const _blsV1ResolveHead = r'''
+resolve_boot_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
+  # Paths are relative to the /boot filesystem. A /boot or Btrfs subvolume
+  # prefix means the entry was written for another layout; GRUB would not
+  # find the file.
+  case "$1" in /boot|/boot/*|/root|/root/*) return 1 ;; esac
+  boot_file="/boot$1"
+''';
+
+/// Manual v2 with /boot inside the root (phase 2a / C): [postInstallBlsValidationScriptV2]
+/// with one more argument, `$4`, the prefix GRUB needs in front of every
+/// `linux`/`initrd` path because it reads the root file system from its top
+/// level: `/boot` (ext4 or XFS root) or `/root/boot` (Btrfs root). Fedora's
+/// kernel-install (20-grub.install: `grub2-mkrelpath /boot<path>`) writes the
+/// entries that way, and the rescue entry is a copy of one. Every path must
+/// start with exactly that prefix; what follows is checked like v1's paths
+/// relative to /boot (no second /boot or /root prefix). The rest is v2's.
+final String postInstallBlsValidationScriptV2InRoot = () {
+  const inRoot = r'''
+resolve_boot_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
+  # /boot is a directory of the root: GRUB reads the root file system from
+  # its top level, so each path carries the prefix of /boot there ($4).
+  [ -n "$boot_prefix" ] || return 1
+  case "$1" in "$boot_prefix"/*) ;; *) return 1 ;; esac
+  rel="${1#"$boot_prefix"}"
+  case "$rel" in /boot|/boot/*|/root|/root/*) return 1 ;; esac
+  boot_file="/boot$rel"
+''';
+  const args = 'required_arg="\$3"\n';
+  final v2 = postInstallBlsValidationScriptV2;
+  if (!v2.contains(_blsV1ResolveHead) || !v2.contains(args)) {
+    throw StateError('BLS validation script changed');
+  }
+  return v2
+      .replaceFirst(_blsV1ResolveHead, inRoot)
+      .replaceFirst(args, '${args}boot_prefix="\$4"\n');
+}();
+
 /// Manual v2 with an XFS root: the dracut drop-in is in place and every
 /// prepared kernel's initramfs carries the xfs module. Runs in the target.
 const postInstallXfsInitramfsValidationScript =
@@ -351,6 +394,29 @@ awk -v search="search --no-floppy --root-dev-only --fs-uuid --set=dev $boot_uuid
 ' "$stub"
 test -s /mnt/boot/grub2/grub.cfg
 ''';
+
+/// Manual v2 with /boot inside the root (phase 2a / C): the same four stock
+/// lines as [postInstallGrubStubValidationScript], naming the root's UUID
+/// (`$1`) and the prefix `grub2-mkrelpath /boot/grub2` gives there (`$2`:
+/// `/boot/grub2` or `/root/boot/grub2`, never `/grub2`).
+final String postInstallGrubStubValidationScriptInRoot = () {
+  const from = '  want[2] = "set prefix=(\$dev)/grub2"\n';
+  const head = 'boot_uuid="\$1"\n';
+  const awk = 'awk -v search=';
+  final v1 = postInstallGrubStubValidationScript;
+  if (!v1.contains(from) || !v1.contains(head) || !v1.contains(awk)) {
+    throw StateError('GRUB stub validation script changed');
+  }
+  return v1
+      .replaceFirst(
+        head,
+        '$head'
+        'grub_dir="\$2"\n'
+        '[ -n "\$grub_dir" ]\n',
+      )
+      .replaceFirst(awk, 'awk -v grub_dir="\$grub_dir" -v search=')
+      .replaceFirst(from, '  want[2] = "set prefix=(\$dev)" grub_dir\n');
+}();
 
 /// `wipefs --output TYPE` of a new file system shows nothing but its own
 /// signature. libblkid reports a FAT file system once per magic it checks
@@ -482,12 +548,21 @@ class PostInstallValidationStage {
           if (row.formatted) (ids[row.number]!.node, row.blkidType),
       ]);
       if (failure != null) return failure;
+      // Phase 2a / C: /boot inside the root is a real directory there.
+      if (!target.separateBoot) {
+        failure = await _requireCommand(ctx, 'sh', [
+          '-c',
+          bootDirectoryInRootCheck,
+        ], '/boot kök dosya sisteminin içinde bir dizin değil.');
+        if (failure != null) return failure;
+      }
       blsArguments = [
         'root=${ids[target.root.number]!.spec}',
         target.rootFlags ?? '',
         ManualV2Target.gptAutoOff,
+        if (!target.separateBoot) target.grubBootPrefix,
       ];
-      bootUuid = ids[target.boot.number]!.uuid;
+      bootUuid = ids[target.bootFileSystem.number]!.uuid;
     } else {
       final rootUuid = await _readUuid(ctx, '/mnt');
       if (rootUuid == null) return StageResult.fail('Root UUID okunamadı.');
@@ -529,7 +604,11 @@ class PostInstallValidationStage {
       '/mnt',
       'sh',
       '-c',
-      v2 ? postInstallBlsValidationScriptV2 : postInstallBlsValidationScript,
+      !v2
+          ? postInstallBlsValidationScript
+          : ctx.manualV2Target!.separateBoot
+          ? postInstallBlsValidationScriptV2
+          : postInstallBlsValidationScriptV2InRoot,
       'bls-validation',
       ...blsArguments,
     ], 'Kernel cmdline veya kernel başına BLS referansları tutarsız.');
@@ -562,11 +641,15 @@ class PostInstallValidationStage {
       ], 'EFI boot binary bulunamadı veya boş: $binary');
       if (failure != null) return failure;
     }
+    final inRoot = v2 && !ctx.manualV2Target!.separateBoot;
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
-      postInstallGrubStubValidationScript,
+      inRoot
+          ? postInstallGrubStubValidationScriptInRoot
+          : postInstallGrubStubValidationScript,
       'grub-validation',
       bootUuid,
+      if (inRoot) ctx.manualV2Target!.grubDirectory,
     ], 'GRUB stub UUID/prefix/yönlendirme veya ana grub.cfg tutarsız.');
     if (failure != null) return failure;
     failure = await _validateBootMenu(ctx);
@@ -624,6 +707,7 @@ class PostInstallValidationStage {
     final envProblem = grubenvListProblem(
       list.stdout,
       hidden: ctx.bootMenuHidden,
+      btrfsBlsDir: ctx.manualV2Target?.grubBlsDir,
     );
     if (envProblem != null) return _bootFail(ctx, envProblem);
 

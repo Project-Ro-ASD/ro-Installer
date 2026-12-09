@@ -298,8 +298,6 @@ class Rejections(unittest.TestCase):
             ('duplicate_mount', lambda v: op(v, mount='/home').update(mountPoint='/', mountOptions=[])),
             ('no_root', lambda v: op(v, mount='/').update(mountPoint='/srv')),
             ('no_esp', lambda v: op(v, 'keep').update(mountPoint='/srv')),
-            ('boot_required', lambda v: (op(v, mount='/').update(fileSystem='xfs', label=None, mountOptions=[]),
-                                         op(v, mount='/boot').update(mountPoint='/data'))),
         ]
         for expected, mutate in cases:
             with self.subTest(expected=expected):
@@ -330,6 +328,18 @@ class Rejections(unittest.TestCase):
         v['operations'] = [o for o in v['operations'] if o['kind'] != 'keep'] + [second_esp]
         plan(v)
         self.assertIn('/efi', gpt.V2_RESERVED_PATHS)
+
+    def test_no_separate_boot_is_accepted_for_every_root_file_system(self):
+        """Phase 2a / C: /boot may live inside the root (Btrfs, ext4 or XFS). Fedora 44's signed GRUB has the xfs
+        module built in, so the former boot_required rule (XFS root needs a separate /boot) is gone."""
+        for fs in ('btrfs', 'ext4', 'xfs'):
+            with self.subTest(fs=fs):
+                v = copy.deepcopy(FIXTURE)
+                op(v, mount='/').update(fileSystem=fs, label=None, mountOptions=[], reservedPercent=1 if fs == 'ext4' else None)
+                op(v, mount='/boot').update(mountPoint='/data')
+                result = plan(v)
+                self.assertNotIn('/boot', [r['mountPoint'] for r in result['partitions']])
+                self.assertEqual(next(r for r in result['partitions'] if r['mountPoint'] == '/')['fileSystem'], fs)
 
     def test_slot_exhaustion(self):
         v = copy.deepcopy(FIXTURE)

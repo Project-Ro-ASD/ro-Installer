@@ -250,16 +250,6 @@ final rejections = <(String, void Function(Map<String, dynamic>))>[
   ),
   ('no_root', (v) => op(v, mount: '/')['mountPoint'] = '/srv'),
   ('no_esp', (v) => op(v, kind: 'keep')['mountPoint'] = '/srv'),
-  (
-    'boot_required',
-    (v) {
-      op(v, mount: '/')
-        ..['fileSystem'] = 'xfs'
-        ..['label'] = null
-        ..['mountOptions'] = [];
-      op(v, mount: '/boot')['mountPoint'] = '/data';
-    },
-  ),
   ('snapshot', (v) => v['snapshot']['schemaVersion'] = 2),
   ('mount_point', (v) => op(v, mount: '/home')['mountPoint'] = path129),
   ('mount_point', (v) => op(v, mount: '/home')['mountPoint'] = '/${'b' * 65}'),
@@ -460,6 +450,17 @@ final acceptances = <void Function(Map<String, dynamic>)>[
       ..removeWhere((o) => o['kind'] == 'keep')
       ..add(secondEsp());
   },
+  // Phase 2a / C: no separate /boot (it lives in the root) for every root
+  // file system; an XFS root no longer needs one (boot_required is gone).
+  for (final fs in const ['btrfs', 'ext4', 'xfs'])
+    (v) {
+      op(v, mount: '/')
+        ..['fileSystem'] = fs
+        ..['label'] = null
+        ..['mountOptions'] = []
+        ..['reservedPercent'] = fs == 'ext4' ? 1 : null;
+      op(v, mount: '/boot')['mountPoint'] = '/data';
+    },
 ];
 
 const _pools = <String, List<Object?>>{
@@ -959,6 +960,26 @@ void main() {
       mutate(v);
       expect(codeOf(v), expected, reason: jsonEncode(v['operations']));
     }
+  });
+
+  test('no separate /boot is accepted for Btrfs, ext4 and XFS roots', () {
+    // Phase 2a / C: the last three acceptances (boot_required is gone).
+    for (final mutate in acceptances.sublist(acceptances.length - 3)) {
+      final v = fixtureV2();
+      mutate(v);
+      expect(codeOf(v), isNull, reason: jsonEncode(v['operations']));
+      final plan = ManualPlanV2.fromJson(v);
+      expect(plan.partitions.where((p) => p.mountPoint == '/boot'), isEmpty);
+    }
+    expect(
+      {
+        for (final mutate in acceptances.sublist(acceptances.length - 3))
+          (fixtureV2().also(mutate)['operations'] as List).firstWhere(
+            (o) => o['mountPoint'] == '/',
+          )['fileSystem'],
+      },
+      {'btrfs', 'ext4', 'xfs'},
+    );
   });
 
   test('errors stay FormatExceptions for existing callers', () {

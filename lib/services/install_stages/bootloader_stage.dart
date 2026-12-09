@@ -65,6 +65,16 @@ bool isApprovedBootMount(CommandResult result, String boot) {
       fields[2] == '/';
 }
 
+/// Manual v2 without a separate /boot (phase 2a / C): /mnt/boot must be a
+/// real directory of the mounted root (no link, no mount point; the same
+/// device as /mnt, i.e. inside a Btrfs root's `root` subvolume and not a
+/// nested subvolume). Runs on the live system. Each test is its own command:
+/// `set -e` ignores a failure inside an `&&` list.
+const bootDirectoryInRootCheck =
+    'set -e; [ -d /mnt/boot ]; [ ! -L /mnt/boot ]; '
+    r'[ "$(stat -c %d /mnt/boot)" = "$(stat -c %d /mnt)" ]; '
+    '! findmnt -rn --mountpoint /mnt/boot >/dev/null 2>&1';
+
 const bootMountQuery = [
   '-rn',
   '-o',
@@ -76,20 +86,33 @@ const bootMountQuery = [
 final _savedEntryPattern = RegExp(r'^[A-Za-z0-9._:+-]{1,200}$');
 final _controlChars = RegExp(r'[\x00-\x1f\x7f]');
 
+final _envBlockPattern = RegExp(r'^[0-9]{1,12}\+[0-9]{1,6}$');
+
 /// Checks `grub2-editenv - list` output. Required: `boot_success=1` and, iff
 /// [hidden], `menu_auto_hide=1`. Optional Fedora keys: `saved_entry`,
 /// `boot_indeterminate`, `kernelopts`. `env_block` and `blsdir` belong to a
-/// Btrfs /boot; they and every other key fail.
+/// Btrfs /boot; they and every other key fail, except for a /boot inside a
+/// Btrfs root (manual v2, phase 2a / C), given as [btrfsBlsDir]: Fedora's
+/// grub2-mkconfig then sets `blsdir` to exactly that path (required: GRUB's
+/// blscfg finds no entry without it), and Fedora's grub2-editenv may keep
+/// the boot flags in a raw block of the Btrfs header
+/// (`env_block=SECTOR+COUNT`, optional, digits only).
 /// Returns the failure message, or null when it passes.
-String? grubenvListProblem(String output, {required bool hidden}) {
+String? grubenvListProblem(
+  String output, {
+  required bool hidden,
+  String? btrfsBlsDir,
+}) {
   final lines = output
       .split('\n')
       .map((line) => line.trim())
       .where((line) => line.isNotEmpty)
       .toList();
-  for (final key in ['env_block', 'blsdir']) {
-    if (lines.any((l) => l.startsWith('$key='))) {
-      return 'grubenv $key içeriyor; /boot ayrı ext4 bölümü gibi görünmüyor.';
+  if (btrfsBlsDir == null) {
+    for (final key in ['env_block', 'blsdir']) {
+      if (lines.any((l) => l.startsWith('$key='))) {
+        return 'grubenv $key içeriyor; /boot ayrı ext4 bölümü gibi görünmüyor.';
+      }
     }
   }
   final values = <String, String>{};
@@ -122,12 +145,22 @@ String? grubenvListProblem(String output, {required bool hidden}) {
       (kernelopts.isEmpty || _controlChars.hasMatch(kernelopts))) {
     return 'grubenv kernelopts değeri geçersiz.';
   }
-  const allowed = {
+  if (btrfsBlsDir != null) {
+    if (values['blsdir'] != btrfsBlsDir) {
+      return 'grubenv blsdir $btrfsBlsDir değil; GRUB BLS girdilerini bulamaz.';
+    }
+    final block = values['env_block'];
+    if (block != null && !_envBlockPattern.hasMatch(block)) {
+      return 'grubenv env_block değeri geçersiz.';
+    }
+  }
+  final allowed = {
     'boot_success',
     'menu_auto_hide',
     'saved_entry',
     'boot_indeterminate',
     'kernelopts',
+    if (btrfsBlsDir != null) ...['blsdir', 'env_block'],
   };
   if (values.keys.any((k) => !allowed.contains(k))) {
     return 'grubenv içinde beklenmeyen anahtar var.';
@@ -200,7 +233,8 @@ EOF
 /// - dracut ile initramfs imajlarını yeniden oluşturur (grub'dan ÖNCE)
 /// - kernel-install ile BLS girdilerini üretir
 /// - korunan diğer sistemler için sabit chainload girdileri yazar (41_ro_other_systems)
-/// - ESP üzerindeki grub.cfg stub dosyasını ext4 /boot'taki grub2/grub.cfg'ye yönlendirir
+/// - ESP üzerindeki grub.cfg stub dosyasını /boot'taki grub2/grub.cfg'ye yönlendirir
+///   (ayrı ext4 /boot; elle bölümleme v2'de /boot kökün içinde de olabilir)
 /// - /boot/grub2/grubenv dosyasına menü anahtarlarını yazar (menü gizli/görünür)
 /// - UEFI firmware kaydını shimx64.efi'ye yazar
 /// - grub2-mkconfig ile grub.cfg üretir
@@ -234,12 +268,17 @@ class BootloaderStage {
     }
     final target = ctx.manualV2Target;
     final identities = ctx.manualV2Identities;
-    // Stage 6 read every identity; GRUB finds /boot by its own UUID.
+    // Phase 2a / C: without a separate /boot (v2 only) GRUB reads /boot from
+    // the root file system.
+    final separateBoot = !v2 || target!.separateBoot;
+    // Stage 6 read every identity; GRUB finds /boot by its own UUID (the
+    // /boot row's, or the root's when /boot lives inside it).
+    final bootRow = v2 ? target!.bootFileSystem : null;
     if (v2 &&
         (identities == null ||
             identities[target!.root.number] == null ||
-            identities[target.boot.number] == null ||
-            identities[target.boot.number]!.byPartition)) {
+            identities[bootRow!.number] == null ||
+            identities[bootRow.number]!.byPartition)) {
       return StageResult.fail('Elle bölümleme v2 kimlikleri okunamadı.');
     }
     // The root as mounted: v1 always the Btrfs `root` subvolume; v2 the
@@ -254,14 +293,27 @@ class BootloaderStage {
         '--mountpoint',
         '/mnt',
       ]);
-      final bootMount = await ctx.commandRunner.run('findmnt', bootMountQuery);
+      final bool bootOk;
+      if (separateBoot) {
+        final bootMount = await ctx.commandRunner.run(
+          'findmnt',
+          bootMountQuery,
+        );
+        bootOk = isApprovedBootMount(bootMount, ctx.bootPartition);
+      } else {
+        final bootDir = await ctx.commandRunner.run('sh', [
+          '-c',
+          bootDirectoryInRootCheck,
+        ]);
+        bootOk = bootDir.started && bootDir.exitCode == 0;
+      }
       final rootFields = rootMount.stdout.trim().split(RegExp(r'\s+'));
       if (!rootMount.started ||
           rootMount.exitCode != 0 ||
           (rootFields.length != 2 ||
               rootFields[0] != rootType ||
               rootFields[1] != rootFsRoot) ||
-          !isApprovedBootMount(bootMount, ctx.bootPartition)) {
+          !bootOk) {
         return StageResult.fail(
           'Bootloader requires root subvolume root and the approved ext4 /boot.',
         );
@@ -314,27 +366,33 @@ class BootloaderStage {
         !ctx.isMock) {
       return StageResult.fail('Root bölümü UUID tespiti başarısız.');
     }
-    final bootUuidResult = await ctx.commandRunner.run('findmnt', [
-      '-rn',
-      '-o',
-      'UUID',
-      '--mountpoint',
-      '/mnt/boot',
-    ]);
-    final bootUuid = ctx.isMock ? '5678-ef01' : bootUuidResult.stdout.trim();
-    if (!ctx.isMock &&
-        (!bootUuidResult.started ||
-            bootUuidResult.exitCode != 0 ||
-            !RegExp(
-              r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
-            ).hasMatch(bootUuid))) {
-      return StageResult.fail('/boot bölümü UUID tespiti başarısız.');
+    final String bootUuid;
+    if (separateBoot) {
+      final bootUuidResult = await ctx.commandRunner.run('findmnt', [
+        '-rn',
+        '-o',
+        'UUID',
+        '--mountpoint',
+        '/mnt/boot',
+      ]);
+      bootUuid = ctx.isMock ? '5678-ef01' : bootUuidResult.stdout.trim();
+      if (!ctx.isMock &&
+          (!bootUuidResult.started ||
+              bootUuidResult.exitCode != 0 ||
+              !RegExp(
+                r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+              ).hasMatch(bootUuid))) {
+        return StageResult.fail('/boot bölümü UUID tespiti başarısız.');
+      }
+    } else {
+      // /boot is a directory of the root: GRUB finds the root's UUID.
+      bootUuid = ctx.isMock ? '1234-abcd' : rootUuid;
     }
     final cmdlineUuid = ctx.isMock ? '1234-abcd' : rootUuid;
     if (v2 &&
         !ctx.isMock &&
         (rootUuid != identities![target!.root.number]!.uuid ||
-            bootUuid != identities[target.boot.number]!.uuid)) {
+            bootUuid != identities[bootRow!.number]!.uuid)) {
       return StageResult.fail('Kök veya /boot kimliği değişti.');
     }
     final cmdline = v2
@@ -458,13 +516,17 @@ class BootloaderStage {
     if (ctx.reusesEsp && !await ctx.mountSession!.verifyProtectedEsp()) {
       return StageResult.fail('EFI yazı koruması geçersiz.');
     }
-    // Fedora's stock stub (grub2 gen_grub_cfgstub / Anaconda), unchanged.
+    // Fedora's stock stub (grub2 gen_grub_cfgstub / Anaconda), unchanged:
+    // the UUID of the file system holding /boot and `grub2-mkrelpath
+    // /boot/grub2` (/grub2 on a separate /boot; phase 2a / C: /boot/grub2 or
+    // /root/boot/grub2 inside the root).
+    final grubDirectory = v2 ? target!.grubDirectory : '/grub2';
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       '''
 cat > /mnt/boot/efi/EFI/fedora/grub.cfg << 'EOF'
 search --no-floppy --root-dev-only --fs-uuid --set=dev $bootUuid
-set prefix=(\$dev)/grub2
+set prefix=(\$dev)$grubDirectory
 export \$prefix
 configfile \$prefix/grub.cfg
 EOF
@@ -677,7 +739,11 @@ EOF
     if (!list.started || list.exitCode != 0) {
       return StageResult.fail('grubenv okunamadı.');
     }
-    final problem = grubenvListProblem(list.stdout, hidden: ctx.bootMenuHidden);
+    final problem = grubenvListProblem(
+      list.stdout,
+      hidden: ctx.bootMenuHidden,
+      btrfsBlsDir: ctx.manualV2Target?.grubBlsDir,
+    );
     if (problem != null) {
       ctx.log('HATA: $problem');
       return StageResult.fail(problem);

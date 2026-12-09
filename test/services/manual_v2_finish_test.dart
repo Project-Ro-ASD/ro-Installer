@@ -60,6 +60,17 @@ class Target extends CommandRunner {
   String rootMount = 'btrfs /root';
   String? rootUuid;
 
+  /// `grub2-editenv - list`; by default what Fedora leaves: a /boot inside a
+  /// Btrfs root also has 10_linux's blsdir and editenv's raw env_block.
+  String? envList;
+  String get defaultEnvList =>
+      !hasBoot &&
+          approved.plan.partitions.any(
+            (p) => p.mountPoint == '/' && p.fileSystem == 'btrfs',
+          )
+      ? 'env_block=512+1\nblsdir=/root/boot/loader/entries\nboot_success=1\n'
+      : 'boot_success=1\n';
+
   String node(int n) => '/dev/vda$n';
   ManualPlanV2Partition row(int n) =>
       approved.plan.partitions.firstWhere((p) => p.number == n);
@@ -167,6 +178,8 @@ class Target extends CommandRunner {
         return answer(command, args, rootMount);
       }
       if (args.join(' ') == bootMountQuery.join(' ')) {
+        // No separate /boot: /mnt/boot is no mount point (findmnt exits 1).
+        if (!hasBoot) return answer(command, args, '', 1);
         return answer(command, args, '${node(bootNumber)} ext4 /');
       }
       if (args.join(' ') == '-rn -o SOURCE /mnt/boot/efi') {
@@ -176,11 +189,12 @@ class Target extends CommandRunner {
         return answer(command, args, rootUuid ?? uuid(rootNumber));
       }
       if (args.join(' ') == '-rn -o UUID --mountpoint /mnt/boot') {
+        if (!hasBoot) return answer(command, args, '', 1);
         return answer(command, args, uuid(bootNumber));
       }
     }
     if (command == 'chroot' && args.contains('list')) {
-      return answer(command, args, 'boot_success=1\n');
+      return answer(command, args, envList ?? defaultEnvList);
     }
     if (command == 'chroot' && args.contains('-qa')) {
       return answer(command, args, 'bash\n');
@@ -193,6 +207,8 @@ class Target extends CommandRunner {
       approved.plan.partitions.firstWhere((p) => p.mountPoint == point).number;
   int get rootNumber => numberAt('/');
   int get bootNumber => numberAt('/boot');
+  bool get hasBoot =>
+      approved.plan.partitions.any((p) => p.mountPoint == '/boot');
   int get espNumber => numberAt('/boot/efi');
 }
 
@@ -311,6 +327,25 @@ void main() {
       expect(ids![2]!.byPartition, true);
       expect(ids[2]!.spec, 'PARTUUID=${t.guidOf(2)}');
       expect(ids[6]!.byPartition, false);
+    });
+
+    test('without a separate /boot GRUB finds the root by its UUID: a cloned '
+        'ext4 or XFS root UUID is refused', () async {
+      for (final name in ['ext4NoBoot', 'xfsNoBoot']) {
+        final t = Target(approvalOf(name));
+        final root = t.rootNumber;
+        t.devices['UUID=${uuid(root)}'] = ['/dev/vda$root', '/dev/sdb2'];
+        expect(
+          await readManualV2Identities(contextFor(t)),
+          isNull,
+          reason: name,
+        );
+      }
+      // With a separate /boot such a root is still named by its PARTUUID.
+      final t = Target(approvalOf('ext4Root'));
+      t.devices['UUID=${uuid(6)}'] = ['/dev/vda6', '/dev/sdb2'];
+      final ids = await readManualV2Identities(contextFor(t));
+      expect(ids![6]!.byPartition, true);
     });
 
     final refusals = <String, void Function(Target)>{
@@ -829,6 +864,162 @@ echo "$cmdline"
     });
   });
 
+  group('no separate /boot (phase 2a / C)', () {
+    String line((String, List<String>) c) => '${c.$1} ${c.$2.join(' ')}';
+    for (final (name, fs, prefix) in [
+      ('btrfsNoBoot', 'btrfs', '/root/boot'),
+      ('ext4NoBoot', 'ext4', '/boot'),
+      ('xfsNoBoot', 'xfs', '/boot'),
+    ]) {
+      test('$name: GRUB is pointed at $prefix on the root; stage 8 '
+          'validates', () async {
+        final t = Target(approvalOf(name))
+          ..rootMount = fs == 'btrfs' ? 'btrfs /root' : '$fs /';
+        final ctx = await finished(t);
+        final root = t.rootNumber;
+        final lines = t.calls.map(line).toList();
+        // /mnt/boot is a directory of the root, never a mount.
+        expect(lines, contains('sh -c $bootDirectoryInRootCheck'));
+        expect(lines, isNot(contains('findmnt ${bootMountQuery.join(' ')}')));
+        expect(
+          lines,
+          isNot(contains('findmnt -rn -o UUID --mountpoint /mnt/boot')),
+        );
+        // Fedora's stub: the root's UUID, prefix = grub2-mkrelpath /boot/grub2.
+        final stub = lines.singleWhere(
+          (l) => l.contains('EFI/fedora/grub.cfg'),
+        );
+        expect(
+          stub,
+          contains(
+            'search --no-floppy --root-dev-only --fs-uuid --set=dev '
+            '${uuid(root)}\nset prefix=(\$dev)$prefix/grub2\n',
+          ),
+        );
+        final result = await const PostInstallValidationStage().execute(ctx);
+        expect(result.success, true, reason: result.message);
+        final bls = t.calls.singleWhere(
+          (c) => c.$1 == 'chroot' && c.$2.contains('bls-validation'),
+        );
+        expect(bls.$2, [
+          '/mnt',
+          'sh',
+          '-c',
+          postInstallBlsValidationScriptV2InRoot,
+          'bls-validation',
+          'root=UUID=${uuid(root)}',
+          fs == 'btrfs' ? 'rootflags=subvol=root' : '',
+          'systemd.gpt_auto=0',
+          prefix,
+        ]);
+        final grub = t.calls.singleWhere(
+          (c) => c.$2.contains('grub-validation'),
+        );
+        expect(grub.$2, [
+          '-c',
+          postInstallGrubStubValidationScriptInRoot,
+          'grub-validation',
+          uuid(root),
+          '$prefix/grub2',
+        ]);
+        expect(
+          t.calls.where((c) => line(c) == 'sh -c $bootDirectoryInRootCheck'),
+          hasLength(2),
+          reason: 'stage 7 and stage 8',
+        );
+        expect(t.writes['/mnt/etc/fstab'], isNot(contains(' /boot ')));
+      });
+    }
+
+    test('/mnt/boot that is not a plain directory of the root stops stage 7 '
+        'before anything is written', () async {
+      final t = Target(approvalOf('ext4NoBoot'))..rootMount = 'ext4 /';
+      final ctx = contextFor(t);
+      expect(
+        (await const TargetFinalizationStage().execute(ctx)).success,
+        true,
+      );
+      t.failing.add('sh -c $bootDirectoryInRootCheck');
+      expect((await const BootloaderStage().execute(ctx)).success, false);
+      expect(t.calls.any((c) => c.$1 == 'efibootmgr'), false);
+      expect(t.calls.any((c) => line(c).contains('kernel/cmdline')), false);
+    });
+
+    test(
+      'stage 8 refuses /boot that is no longer a directory of the root',
+      () async {
+        final t = Target(approvalOf('btrfsNoBoot'));
+        final ctx = await finished(t);
+        t.failing.add('sh -c $bootDirectoryInRootCheck');
+        expect(
+          (await const PostInstallValidationStage().execute(ctx)).success,
+          false,
+        );
+      },
+    );
+
+    for (final entry in <String, String>{
+      'no blsdir': 'env_block=512+1\nboot_success=1\n',
+      'blsdir of the top level':
+          'blsdir=/boot/loader/entries\nboot_success=1\n',
+      'env_block not a sector range':
+          'env_block=/x\nblsdir=/root/boot/loader/entries\nboot_success=1\n',
+    }.entries) {
+      test('Btrfs root: grubenv with ${entry.key} fails stage 7', () async {
+        final t = Target(approvalOf('btrfsNoBoot'))..envList = entry.value;
+        final ctx = contextFor(t);
+        expect(
+          (await const TargetFinalizationStage().execute(ctx)).success,
+          true,
+        );
+        t.files['/mnt/etc/default/grub'] = 'GRUB_DISABLE_OS_PROBER=true\n';
+        t.files['/mnt/boot/grub2/grub.cfg'] = 'blscfg\n';
+        expect((await const BootloaderStage().execute(ctx)).success, false);
+      });
+    }
+
+    test('ext4 root: a blsdir or env_block in grubenv fails stage 7', () async {
+      for (final env in [
+        'blsdir=/boot/loader/entries\nboot_success=1\n',
+        'env_block=512+1\nboot_success=1\n',
+      ]) {
+        final t = Target(approvalOf('ext4NoBoot'))
+          ..rootMount = 'ext4 /'
+          ..envList = env;
+        final ctx = contextFor(t);
+        expect(
+          (await const TargetFinalizationStage().execute(ctx)).success,
+          true,
+        );
+        expect((await const BootloaderStage().execute(ctx)).success, false);
+      }
+    });
+
+    test('a separate /boot keeps its stub, mount check and scripts', () async {
+      final t = Target(approvalOf('mixed'));
+      final ctx = await finished(t);
+      final lines = t.calls.map(line).toList();
+      expect(lines, contains('findmnt ${bootMountQuery.join(' ')}'));
+      expect(lines, isNot(contains('sh -c $bootDirectoryInRootCheck')));
+      final stub = lines.singleWhere((l) => l.contains('EFI/fedora/grub.cfg'));
+      expect(
+        stub,
+        contains('--set=dev ${uuid(t.bootNumber)}\nset prefix=(\$dev)/grub2\n'),
+      );
+      expect(
+        (await const PostInstallValidationStage().execute(ctx)).success,
+        true,
+      );
+      final grub = t.calls.singleWhere((c) => c.$2.contains('grub-validation'));
+      expect(grub.$2, [
+        '-c',
+        postInstallGrubStubValidationScript,
+        'grub-validation',
+        uuid(t.bootNumber),
+      ]);
+    });
+  });
+
   group('preflight (Task 7)', () {
     StageContext preflightContext(
       FakeCommandRunner f,
@@ -1070,7 +1261,76 @@ echo "$cmdline"
       },
     );
 
+    // Phase 2a / C: without a separate /boot the root holds the measured
+    // payload (40 GiB floor) and the whole /boot budget (payload, kernels,
+    // rescue, reserve): the two budgets are added.
+    ApprovedManualV2Plan withRootMiB(String name, int mib) {
+      final approved = approvalOf(name);
+      final request = requestFromIntent(
+        jsonDecode(jsonEncode(approved.approval['intent']))
+            as Map<String, dynamic>,
+      );
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == '/') op['sizeMiB'] = mib;
+      }
+      final plan = ManualPlanV2.build(
+        snapshot: approved.plan.snapshot.json,
+        request: request,
+      );
+      return ApprovedManualV2Plan.fromJson({
+        'snapshot': approved.json['snapshot'],
+        'approval': {...approved.approval, 'intent': plan.intentJson},
+      });
+    }
+
+    for (final name in ['btrfsNoBoot', 'ext4NoBoot', 'xfsNoBoot']) {
+      test('$name: the root holds the payload and the /boot budget', () async {
+        // 42 GiB: 40 GiB + about 1.2 GiB of /boot (300 MB payload) fit.
+        final f = withMounts(source(bootStats: null), approvalOf(name));
+        expect(
+          await const InstallPreflight().check(
+            preflightContext(f, approvalOf(name)),
+          ),
+          isTrue,
+        );
+        expect(
+          f.commandLog.where(
+            (c) =>
+                c.command == 'rsync' &&
+                c.args.join(' ') ==
+                    FileCopyStage.bootInventoryArguments.join(' '),
+          ),
+          hasLength(1),
+          reason: 'the /boot payload is still measured',
+        );
+        // 41 GiB holds the 40 GiB root budget alone, not both.
+        final small = withRootMiB(name, 41 * 1024);
+        expect(
+          await const InstallPreflight().check(
+            preflightContext(withMounts(source(bootStats: null), small), small),
+          ),
+          isFalse,
+        );
+      });
+    }
+
+    test(
+      'with a separate /boot a 41 GiB root is enough (budgets apart)',
+      () async {
+        final ok = withRootMiB('xfsRoot', 41 * 1024);
+        expect(
+          await const InstallPreflight().check(
+            preflightContext(withMounts(source(), ok), ok),
+          ),
+          isTrue,
+        );
+      },
+    );
+
     test('a layout phase 1 cannot finish fails', () async {
+      // Phase 2a / C: growIntoDeleted (no /boot) is no longer refused for the
+      // missing /boot; it still fails, now because its 20 GiB root is below
+      // the 40 GiB floor plus the /boot budget.
       expect(
         await const InstallPreflight().check(
           preflightContext(source(), approvalOf('growIntoDeleted')),
@@ -1278,29 +1538,55 @@ echo "$cmdline"
 
   group('install service', () {
     test(
-      'a layout without a separate /boot is refused before any command',
+      // Phase 2a / C: the gate now refuses kept_system only; a plan without
+      // a separate /boot (growIntoDeleted) passes it (it said 'boot' before).
+      'a layout the install cannot finish is refused before any command',
       () async {
-        final runner = _Recorder();
-        final service = InstallService(
-          commandRunner: runner,
-          manualV2Supported: true,
+        Future<(bool, InstallService, _Recorder)> run(Object approval) async {
+          final runner = _Recorder();
+          final service = InstallService(
+            commandRunner: runner,
+            manualV2Supported: true,
+          );
+          final ok = await service.runInstall(
+            {
+              'selectedDisk': '/dev/vda',
+              'partitionMethod': 'manual',
+              'fileSystem': 'btrfs',
+              '_approvedManualV2Plan': jsonDecode(jsonEncode(approval)),
+            },
+            (_, _) {},
+            (_) {},
+            isMock: true,
+          );
+          return (ok, service, runner);
+        }
+
+        final approved = approvalOf('kept');
+        final request = requestFromIntent(
+          jsonDecode(jsonEncode(approved.approval['intent']))
+              as Map<String, dynamic>,
         );
-        final ok = await service.runInstall(
-          {
-            'selectedDisk': '/dev/vda',
-            'partitionMethod': 'manual',
-            'fileSystem': 'btrfs',
-            '_approvedManualV2Plan': jsonDecode(
-              jsonEncode(oracle['growIntoDeleted']),
-            ),
-          },
-          (_, _) {},
-          (_) {},
-          isMock: true,
+        for (final op in request['operations'] as List) {
+          if (op['mountPoint'] == '/') op['mountPoint'] = '/fresh';
+        }
+        for (final op in request['operations'] as List) {
+          if (op['mountPoint'] == '/srv') op['mountPoint'] = '/';
+        }
+        final plan = ManualPlanV2.build(
+          snapshot: approved.plan.snapshot.json,
+          request: request,
         );
+        expect(manualV2TargetProblem(plan), 'kept_system');
+        final (ok, service, runner) = await run({
+          'snapshot': approved.json['snapshot'],
+          'approval': {...approved.approval, 'intent': plan.intentJson},
+        });
         expect(ok, isFalse);
         expect(service.lastOutcome?.primaryFailure, 'UNSUPPORTED_MODE');
         expect(runner.calls, isEmpty);
+        final (_, noBoot, _) = await run(oracle['growIntoDeleted']);
+        expect(noBoot.lastOutcome?.primaryFailure, isNot('UNSUPPORTED_MODE'));
       },
     );
   });

@@ -1101,24 +1101,26 @@ void main() {
   });
 
   testWidgets(
-    'no separate /boot and a small root block, with the honest reason',
+    // Phase 2a / C: no separate /boot warns (it blocked in phase 1); a
+    // small root still blocks.
+    'no separate /boot warns with the honest reason; a small root blocks',
     (tester) async {
       final state = await showManual(tester, V2Probe());
       await fill(tester);
       expect(state.selectedManualV2, isNotNull);
       await selectRow(tester, 4);
       await tapKey(tester, 'm2-delete');
-      expect(state.selectedManualV2, isNull);
+      expect(state.selectedManualV2, isNotNull);
       expect(
-        find.byKey(const ValueKey('m2-req-m2_req_boot_err')),
+        find.byKey(const ValueKey('m2-req-m2_req_boot_warn')),
         findsOneWidget,
       );
-      expect(find.text(state.t('m2_req_boot_err_d')), findsOneWidget);
       expect(
-        find.text(state.t('m2_req_boot_err_d')).evaluate().isNotEmpty,
-        isTrue,
+        find.byKey(const ValueKey('m2-req-m2_req_boot_err')),
+        findsNothing,
       );
-      expect(tester.widget<RoMorphButton>(primary).onPressed, isNull);
+      expect(find.text(state.t('m2_req_boot_warn_d')), findsOneWidget);
+      expect(tester.widget<RoMorphButton>(primary).onPressed, isNotNull);
       // A root below the preflight floor blocks too.
       await tapKey(tester, 'm2-reset');
       await tester.tap(find.byKey(const ValueKey('m2-reset-yes')));

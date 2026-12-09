@@ -6,6 +6,7 @@ not fill its grown partition, an unclean file system)."""
 import importlib.machinery
 import importlib.util
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -209,6 +210,31 @@ class DetectGrading(unittest.TestCase):
             self.assertEqual(grade.detect(str(image), 0), ('swap', None))
             image.write_bytes(bytes(1 << 20))
             self.assertEqual(grade.detect(str(image), 0), (None, None))
+
+
+class NoBootPlans(unittest.TestCase):
+    """u11/u12 (phase 2a / C, campaign m10/m11): the shell's own plans have no /boot and resolve on a blank disk with
+    the driver and the helper's planner (what --prepare-only checks), like u1/u2."""
+
+    def test_u11_u12_plans_resolve_on_a_blank_disk(self):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        start = script.index('\nu_plan() {') + 1
+        defs = '\n'.join([re.search(r"^U_OP_ESP='.*'$", script, re.M).group(0),
+                          re.search(r'^u_op_root\(\) \{.*\}$', script, re.M).group(0),
+                          script[start:script.index('\n}\n', start) + 2]])
+        for scenario, fs in (('u11', 'btrfs'), ('u12', 'ext4')):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                line = re.search(r'^ +%s:\*\) (u_plan .*) ;;$' % scenario, script, re.M).group(1)
+                plan, image = Path(tmp) / 'v2-plan.json', Path(tmp) / 'disk.img'
+                subprocess.run(['bash', '-c', defs + '\nbtrfs_opts=\'["compress=zstd:1","noatime"]\'\nf="$1"\n' + line,
+                                'u-plan', str(plan)], check=True)
+                ops = json.loads(plan.read_text())['operations']
+                self.assertEqual(sorted(o['mountPoint'] for o in ops), ['/', '/boot/efi'])
+                self.assertEqual(next(o for o in ops if o['mountPoint'] == '/')['fileSystem'], fs)
+                subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
+                self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
+        self.assertIn('u11|u12) truncate -s', script)
+        self.assertIn('u[1-79]|u1[0-2]) u_finish', script)
 
 
 if __name__ == '__main__':

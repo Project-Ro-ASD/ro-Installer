@@ -4,19 +4,18 @@ import 'manual_v2_mount_layout.dart';
 /// Why phase 1 cannot finish an installation of [plan], or null. Checked by
 /// InstallService before the first write; the UI may show it earlier.
 ///
-/// - `boot`: no separate /boot. The GRUB stub, the BLS paths and grubenv are
-///   generated and validated for an ext4 /boot partition only; a /boot inside
-///   the root file system (Btrfs subvolume prefixes, grubenv on Btrfs,
-///   grub2-mkrelpath) is not proven by any run yet.
 /// - `kept_system`: `/`, `/boot` or `/var` kept or resized instead of
 ///   formatted. The copy would merge the live system into old content: an old
 ///   system's separate /var has no os-release or boot files, so admission
 ///   cannot recognise it; old BLS entries on a kept /boot name another root
 ///   (stage 8 rejects them, after every write); and the free space of a kept
 ///   root cannot be budgeted before the install. Format them instead.
+///
+/// Phase 2a / C: a plan without a separate /boot is no longer refused (the
+/// former `boot` code); /boot is then a directory of the root file system
+/// ([ManualV2Target.separateBoot]).
 String? manualV2TargetProblem(ManualPlanV2 plan) {
   final rows = plan.partitions;
-  if (!rows.any((p) => p.mountPoint == '/boot')) return 'boot';
   if (rows.any(
     (p) =>
         const {'/', '/boot', '/var'}.contains(p.mountPoint) &&
@@ -69,6 +68,46 @@ final class ManualV2Target {
   ManualV2TargetRow get esp =>
       rows.firstWhere((r) => r.mountPoint == '/boot/efi');
   ManualV2TargetRow get boot => rows.firstWhere((r) => r.mountPoint == '/boot');
+
+  /// Phase 2a / C: the plan has its own /boot partition. Without one, /boot
+  /// is a directory of the root file system (inside the `root` subvolume of
+  /// a Btrfs root): the kernels, initramfs images, BLS entries, grub.cfg and
+  /// grubenv live there, and fstab has no /boot line.
+  bool get separateBoot => rows.any((r) => r.mountPoint == '/boot');
+
+  /// The file system GRUB loads /boot from: the /boot row, else the root.
+  /// The ESP stub finds it by its file-system UUID, so its identity must be
+  /// that UUID, never a PARTUUID.
+  ManualV2TargetRow get bootFileSystem => separateBoot ? boot : root;
+
+  /// /boot as GRUB sees it on [bootFileSystem], which GRUB reads from its
+  /// top level; what Fedora's `grub2-mkrelpath /boot` prints there: '' for a
+  /// separate /boot, `/boot` inside an ext4 or XFS root and
+  /// `/<root subvolume>/boot` inside a Btrfs root. Fedora's kernel-install
+  /// (20-grub.install) writes the BLS `linux`/`initrd` paths with it.
+  String get grubBootPrefix => separateBoot
+      ? ''
+      : rootFlags == null
+      ? '/boot'
+      : '/$_rootSubvolume/boot';
+
+  /// The ESP stub's prefix path: Fedora's gen_grub_cfgstub writes
+  /// `grub2-mkrelpath /boot/grub2`.
+  String get grubDirectory => '$grubBootPrefix/grub2';
+
+  /// The grubenv `blsdir` Fedora's grub2-mkconfig (10_linux) sets when the
+  /// BLS entries are on Btrfs and not at `/loader/entries` or
+  /// `/boot/loader/entries` of that file system: `/root/boot/loader/entries`
+  /// for /boot inside a Btrfs root, which GRUB's blscfg cannot find without
+  /// it. Null for every other layout (blscfg finds `/loader/entries` on a
+  /// separate /boot and `/boot/loader/entries` on an ext4 or XFS root).
+  String? get grubBlsDir => !separateBoot && rootFlags != null
+      ? '$grubBootPrefix/loader/entries'
+      : null;
+
+  String get _rootSubvolume =>
+      layout.subvolumes.entries.firstWhere((e) => e.value == '/').key;
+
   List<ManualV2TargetRow> get swaps => [
     for (final r in rows)
       if (r.mountPoint == 'swap') r,

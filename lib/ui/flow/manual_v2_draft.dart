@@ -898,23 +898,24 @@ class ManualV2Draft {
             'need': '$need',
             'mount': small.mount ?? '',
           });
-    if (root != null && _fsOf(root) == 'xfs' && !byMount.containsKey('/boot')) {
-      add(ReqLevel.err, 'm2_req_boot_xfs_err');
-    }
     if (buildError != null &&
         !const {
           'no_root',
           'no_esp',
           'duplicate_mount',
           'below_minimum',
-          'boot_required',
           'below_kept',
           'esp_mount',
         }.contains(buildError)) {
       add(ReqLevel.err, 'm2_req_build_err', {'code': buildError});
     }
-    // Phase 1: no separate /boot and a root below the preflight floor
-    // block (the install would refuse them after the dialog).
+    // A root below the preflight floor blocks (the install would refuse it
+    // after the dialog). Phase 2a / C: without a separate /boot the kernels
+    // live on the root, which then holds the /boot budget too (the
+    // preflight adds both), and the missing /boot is only a warning.
+    final separateBoot = byMount.containsKey('/boot');
+    final rootFloorMiB =
+        manualV2RootFloorMiB + (separateBoot ? 0 : manualV2BootMiB);
     if (root == null) {
       add(ReqLevel.idle, 'm2_req_btrfs_idle');
       add(ReqLevel.idle, 'm2_req_rootfloor_idle', {
@@ -925,17 +926,17 @@ class ManualV2Draft {
       _fsOf(root) == 'btrfs'
           ? add(ReqLevel.ok, 'm2_req_btrfs_ok')
           : add(ReqLevel.warn, 'm2_req_btrfs_warn');
-      sizeOf(root) < manualV2RootFloorMiB * _mib
+      sizeOf(root) < rootFloorMiB * _mib
           ? add(ReqLevel.err, 'm2_req_rootfloor_err', {
               'bytes': gb(sizeOf(root)),
-              'need': '${manualV2RootFloorMiB ~/ 1024}',
+              'need': '${rootFloorMiB ~/ 1024}',
             })
           : add(ReqLevel.ok, 'm2_req_rootfloor_ok', {
-              'need': '${manualV2RootFloorMiB ~/ 1024}',
+              'need': '${rootFloorMiB ~/ 1024}',
             });
-      byMount.containsKey('/boot')
+      separateBoot
           ? add(ReqLevel.ok, 'm2_req_boot_ok')
-          : add(ReqLevel.err, 'm2_req_boot_err');
+          : add(ReqLevel.warn, 'm2_req_boot_warn');
     }
     if (efi == null) {
       add(ReqLevel.idle, 'm2_req_espfree_idle');

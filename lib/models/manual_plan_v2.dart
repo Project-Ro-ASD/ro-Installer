@@ -809,10 +809,6 @@ final class ManualPlanV2 {
     }
     if (!mounts.contains('/')) throw const ManualPlanV2Error('no_root');
     if (!mounts.contains('/boot/efi')) throw const ManualPlanV2Error('no_esp');
-    if (rows.firstWhere((r) => r.mountPoint == '/').fileSystem == 'xfs' &&
-        !mounts.contains('/boot')) {
-      throw const ManualPlanV2Error('boot_required');
-    }
     // G4: a kept ESP is mounted only as the ESP (another system's loaders
     // never at a writable data path).
     if (rows.any(

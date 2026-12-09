@@ -191,11 +191,22 @@ class InstallPreflight {
         PreparedRootCapacity.fromRsyncStats(bootInventory.stdout),
         const LineSplitter().convert(kernels.stdout.trim()).length,
       );
-      if (!bootBudget.fits(bootBytes)) return false;
+      // Phase 2a / C: a v2 plan without a separate /boot keeps the kernels,
+      // initramfs images and the rescue image on the root, which must then
+      // hold both budgets (bootBytes is the root's size).
+      final bootInRoot = _manualV2BootInRoot(ctx);
+      if (bootInRoot
+          ? bootBudget.kernelCount <= 0
+          : !bootBudget.fits(bootBytes)) {
+        return false;
+      }
       if (!await _manualV2MountsFit(ctx, sourceExcludes, diskBytes)) {
         return false;
       }
-      if (budget.requiredRootBytes > rootBytes ||
+      final rootNeed =
+          budget.requiredRootBytes +
+          (bootInRoot ? bootBudget.requiredFileBytes : 0);
+      if (rootNeed > rootBytes ||
           ctx.state['selectedDisk'] != disk ||
           ctx.state['partitionMethod'] != method ||
           _rootCapacity(ctx, diskBytes) != rootBytes ||
@@ -263,10 +274,21 @@ class InstallPreflight {
     }
   }
 
+  /// A manual v2 plan without a /boot row: /boot is a directory of the root.
+  bool _manualV2BootInRoot(StageContext ctx) {
+    final approved = ctx.approvedManualV2Plan;
+    return approved != null &&
+        !approved.plan.partitions.any((p) => p.mountPoint == '/boot');
+  }
+
   int? _bootCapacity(StageContext ctx, int diskBytes) {
     if (!ctx.approvedStateMatches) return null;
     if (ctx.approvedManualV2Plan != null) {
-      return _manualV2Bytes(ctx, '/boot', diskBytes);
+      return _manualV2Bytes(
+        ctx,
+        _manualV2BootInRoot(ctx) ? '/' : '/boot',
+        diskBytes,
+      );
     }
     switch (ctx.state['partitionMethod']) {
       case 'full':

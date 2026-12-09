@@ -93,13 +93,35 @@ void main() {
     expect(req(d, 'm2_req_small_err')?.level, ReqLevel.err);
   });
 
-  test('without a separate /boot the plan is blocked, as the install says', () {
+  // Phase 2a / C (changed from phase 1, where this blocked with
+  // m2_req_boot_err and manualV2TargetProblem said 'boot').
+  test('without a separate /boot the draft only warns, as the install says; '
+      'the root then holds the /boot budget too', () {
     final d = windowsDraft();
     d.fillRecommended();
     d.delete(d.parts.firstWhere((p) => p.mount == '/boot'));
-    expect(req(d, 'm2_req_boot_err')?.level, ReqLevel.err);
+    expect(req(d, 'm2_req_boot_warn')?.level, ReqLevel.warn);
+    expect(req(d, 'm2_req_boot_ok'), isNull);
+    expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
     // The install's own check agrees (UI and install never disagree).
-    expect(manualV2TargetProblem(d.build().plan!), 'boot');
+    expect(manualV2TargetProblem(d.build().plan!), isNull);
+    final root = d.parts.firstWhere((p) => p.mount == '/');
+    final floor = manualV2RootFloorMiB + manualV2BootMiB;
+    d.setSize(root, floor - 1024);
+    expect(req(d, 'm2_req_rootfloor_err')?.params['need'], '${floor ~/ 1024}');
+    d.setSize(root, floor);
+    expect(req(d, 'm2_req_rootfloor_ok')?.params['need'], '${floor ~/ 1024}');
+    expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
+    // An XFS root without /boot is fine too (Fedora's GRUB reads XFS).
+    root.fs = 'xfs';
+    expect(d.build().error, isNull);
+    expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
+    expect(manualV2TargetProblem(d.build().plan!), isNull);
+    // With a separate /boot the root floor stays 40 GiB.
+    final e = windowsDraft()..fillRecommended();
+    e.setSize(e.parts.firstWhere((p) => p.mount == '/'), manualV2RootFloorMiB);
+    expect(req(e, 'm2_req_rootfloor_ok')?.params['need'], '40');
+    expect(req(e, 'm2_req_boot_ok')?.level, ReqLevel.ok);
   });
 
   test('the suggestion proposes /boot 2 GiB and a root of at least 40 GiB', () {

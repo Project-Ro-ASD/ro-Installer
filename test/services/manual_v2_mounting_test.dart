@@ -473,6 +473,32 @@ void main() {
       expect((await s.cleanup()).success, isTrue);
     });
 
+    // Phase 2a / C: no /boot row: nothing is mounted at /mnt/boot; the
+    // protected ESP's walker makes /mnt/boot inside the root (0755, the copy
+    // then gives it the live /boot's mode) and the ESP below it.
+    for (final name in ['btrfsNoBoot', 'ext4NoBoot', 'xfsNoBoot']) {
+      test(
+        '$name: /boot is a directory of the root, the ESP below it',
+        () async {
+          final g = V2Graph(approvalOf(name));
+          final s = await ready(g);
+          final result = await const MountingStage().execute(contextFor(g, s));
+          expect(result.success, isTrue, reason: result.message);
+          final mounts = mountTargets(g);
+          expect(mounts.first, '/mnt');
+          expect(mounts, isNot(contains('/mnt/boot')));
+          expect(mounts, containsAll([base, owned]));
+          expect(
+            calls(g).where((c) => c == 'writer --mount-point /mnt/boot'),
+            isEmpty,
+          );
+          expect(calls(g), contains('writer --mount-point $base'));
+          expect(await s.verifyProtectedEsp(), isTrue);
+          expect((await s.cleanup()).success, isTrue);
+        },
+      );
+    }
+
     test('an ext4 root beside a Btrfs /home: both plain mounts', () async {
       final g = V2Graph(approvalOf('ext4Root'));
       final s = await ready(g);

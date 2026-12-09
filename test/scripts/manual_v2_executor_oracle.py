@@ -21,6 +21,11 @@ KEPT_OPS = [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mount
 EXT4_ROOT_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 40960, 'ext4', '/', mountOptions=['noatime']),
                  create(206848, 8192, 'btrfs', '/home'), create(215040, 2048, 'swap', 'swap')]
 BELOW_READ_ONLY_OPS = KEPT_OPS + [create(169473, 1024, 'ext4', '/data', mountOptions=['ro']), create(170497, 1024, 'ext4', '/data/linux')]
+# Phase 2a / C: no separate /boot; /boot is a directory of the root file system (Btrfs `root` subvolume, ext4, XFS).
+BTRFS_NO_BOOT_OPS = [ESP_KEEP, create(164864, 43008, 'btrfs', '/', mountOptions=['compress=zstd:1', 'noatime']),
+                     create(207872, 2048, 'swap', 'swap')]
+EXT4_NO_BOOT_OPS = [ESP_KEEP, create(164864, 43008, 'ext4', '/', mountOptions=['noatime'])]
+XFS_NO_BOOT_OPS = [ESP_KEEP, create(164864, 43008, 'xfs', '/')]
 
 
 
@@ -37,7 +42,9 @@ CASES = {'mixed': lambda: Case(fixture_disk(), MIXED_OPS), 'reuse': lambda: Case
          'separate': lambda: Case(fixture_disk(), SEPARATE_OPS), 'xfsRoot': lambda: Case(fixture_disk(), XFS_ROOT_OPS),
          'kept': lambda: Case(multi_disk(), KEPT_OPS), 'ext4Root': lambda: Case(fixture_disk(), EXT4_ROOT_OPS),
          'belowReadOnly': lambda: Case(multi_disk(), BELOW_READ_ONLY_OPS),
-         'reusesFedora': lambda: reusing(Case(fixture_disk(), MIXED_OPS))}
+         'reusesFedora': lambda: reusing(Case(fixture_disk(), MIXED_OPS)),
+         'btrfsNoBoot': lambda: Case(fixture_disk(), BTRFS_NO_BOOT_OPS), 'ext4NoBoot': lambda: Case(fixture_disk(), EXT4_NO_BOOT_OPS),
+         'xfsNoBoot': lambda: Case(fixture_disk(), XFS_NO_BOOT_OPS)}
 
 if __name__ == '__main__':
     print(json.dumps({name: (lambda case: {'snapshot': case.snapshot, 'approval': case.approval()})(build())

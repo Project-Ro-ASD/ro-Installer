@@ -14,8 +14,9 @@ final _uuid = RegExp(r'^[A-Za-z0-9-]{1,64}$');
 /// PARTUUID. The file-system UUID names it when no other block device of the
 /// computer has the same UUID (`blkid -c /dev/null -t UUID=`); otherwise (a
 /// cloned kept file system) its PARTUUID does, if that one is unique, except
-/// for Btrfs, which the kernel cannot tell apart by UUID at all, and /boot,
-/// which GRUB finds by its UUID: both refused.
+/// for Btrfs, which the kernel cannot tell apart by UUID at all, and the file
+/// system holding /boot (the /boot row, or the root when /boot lives inside
+/// it), which GRUB finds by its UUID: both refused.
 Future<Map<int, ManualV2Identity>?> readManualV2Identities(
   StageContext ctx,
 ) async {
@@ -100,8 +101,9 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
           row.partitionGuid,
         );
       } else if (row.fileSystem != 'btrfs' &&
-          // GRUB finds /boot by its file-system UUID (the ESP stub).
-          row.mountPoint != '/boot' &&
+          // GRUB finds /boot by its file-system UUID (the ESP stub): the
+          // /boot row, or the root when /boot is a directory of it.
+          row.mountPoint != target.bootFileSystem.mountPoint &&
           byGuid.length == 1 &&
           byGuid.first == node) {
         ctx.log(

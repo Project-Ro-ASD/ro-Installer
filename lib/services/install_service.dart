@@ -368,8 +368,8 @@ class InstallService {
     }
     // A v2 manual layout cannot be mounted or finished yet (Tasks 5-7): it is
     // refused here, before disk preparation and long before any write.
-    // A layout phase 1 cannot finish (manualV2TargetProblem: no separate
-    // /boot, a kept /var) is refused the same way, before any write.
+    // A layout the install cannot finish (manualV2TargetProblem: a kept /,
+    // /boot or /var) is refused the same way, before any write.
     if (approvedManualV2Plan != null &&
         (!_manualV2Supported ||
             manualV2TargetProblem(approvedManualV2Plan.plan) != null)) {

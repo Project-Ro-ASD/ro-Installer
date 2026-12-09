@@ -1035,8 +1035,6 @@ def manual_plan_v2(snapshot, request):
         raise ManualPlanError('no_root')
     if '/boot/efi' not in mounts:
         raise ManualPlanError('no_esp')
-    if next(r['fileSystem'] for r in rows + created if r['mountPoint'] == '/') == 'xfs' and '/boot' not in mounts:
-        raise ManualPlanError('boot_required')
     # G4: a kept ESP is mounted only as the ESP (another system's loaders never at a writable data path).
     if any(r['operation'] == 'keep' and r['typeGuid'] == ESP_TYPE and r['mountPoint'] not in (None, '/boot/efi') for r in rows):
         raise ManualPlanError('esp_mount')

@@ -48,7 +48,7 @@ set -Eeuo pipefail
 #       (the journal is never replayed), the whole disk byte-identical
 #   l5  as an ext4 data disk like s6: the guest powers off at the partition-table write, right after
 #       the resize succeeded; a second live boot reinstalls: "resumable", resized:false, install ends
-#   u1..u10 manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
+#   u1..u12 manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
 #       the packaged helper admits it and runs the real backend, stages 1-9). The campaign calls them M1..M9
 #       (the old manual-v1 scenarios m1..m3 are gone). RO_U_CASE picks a variant:
 #   u1  blank disk, new table: new ESP, ext4 /boot (2 GiB), Btrfs root, swap, separate /var (ext4) and /tmp (XFS):
@@ -66,6 +66,10 @@ set -Eeuo pipefail
 #   u10 fake old Fedora/Ro-ASD (ESP with EFI/fedora whose stub names the old ext4 /boot's UUID, ext4 /boot,
 #       Btrfs root): format /boot and the root in place, keep the ESP (D2: the helper proves EFI/fedora is the
 #       erased system's and reuses it); EFI/fedora/grub.cfg then names the new /boot, the system boots, no old entry
+#   u11 blank disk, new table: new ESP and a Btrfs root, NO separate /boot (phase 2a / C; campaign label m10): /boot
+#       is a directory of the root's `root` subvolume; BLS paths /root/boot/..., the ESP stub names the root's UUID
+#       with prefix /root/boot/grub2, grubenv has blsdir=/root/boot/loader/entries; boots, stage 8 passed
+#   u12 as u11 with an ext4 root (campaign label m11): BLS paths /boot/..., stub prefix /boot/grub2, no blsdir
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -94,12 +98,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u10 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u12 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u10 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u12 (see header of this script).
   --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
-                         stop (no ISO, RPM or KVM needed; for u1..u10).
+                         stop (no ISO, RPM or KVM needed; for u1..u12).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -157,8 +161,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u10. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u12. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -169,7 +173,7 @@ case "${SCENARIO}:${U_CASE}" in
   u7:crash) ;;
   u8:mbr|u8:lvm|u8:lvmkeep|u8:luks|u8:hiber) ;;
   u9:4k|u9:clone|u9:ntfs) ;;
-  u[1-4]:|u6:|u10:) ;;
+  u[1-4]:|u6:|u10:|u11:|u12:) ;;
   u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
@@ -275,9 +279,11 @@ PHASE=1
 TWO_PHASE=0
 [[ ${SCENARIO} =~ ^(s6|l5)$ || ${SCENARIO}:${U_CASE} == u7:crash ]] && TWO_PHASE=1
 
-# Manual v2 (u1..u10): what the driver plans and what the booted system must show (the plan itself is written
+# Manual v2 (u1..u12): what the driver plans and what the booted system must show (the plan itself is written
 # with the disk, see write_u_plan). FH_SKIP: the pre-existing slots the plan changes (left out of the byte compare).
 U_MENU=hidden; U_ROOT=btrfs; U_SWAPS=0; U_SYSTEMS=none; U_MOUNTS="/:btrfs /boot:ext4 /boot/efi:vfat"
+# U_NOBOOT=1: the plan has no /boot partition (u11, u12); /boot is a directory of the root.
+U_NOBOOT=0
 U_DRIVER_EXTRA="--expect-erased ''"; U_FSTAB_RE=(); U_FSTAB_ABSENT=(); FH_SKIP=""; U_TRAP=""
 case "${SCENARIO}:${U_CASE}" in
   u1:*) U_SWAPS=1; U_MOUNTS="${U_MOUNTS} /var:ext4 /tmp:xfs"; U_FSTAB_RE=('^(UUID|PARTUUID)=[^ ]+ +none +swap ' '^(UUID|PARTUUID)=[^ ]+ +/tmp +xfs ') ;;
@@ -303,7 +309,15 @@ case "${SCENARIO}:${U_CASE}" in
   u9:ntfs) U_MOUNTS="${U_MOUNTS} /windata:ntfs3"; U_FSTAB_RE=(' /windata +ntfs3 [^ ]*\bro\b' ' /windata +ntfs3 [^ ]*\bnofail\b') ;;
   u10:*) U_SYSTEMS=any; FH_SKIP='2|3'
         U_DRIVER_EXTRA="--confirm-erase --expect-erased 2:linux,3:linux --expect-reuses-esp-fedora" ;;
+  u11:*) U_NOBOOT=1; U_MOUNTS="/:btrfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
+  u12:*) U_NOBOOT=1; U_ROOT=ext4; U_MOUNTS="/:ext4 /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
 esac
+
+u_boot_prefix() {
+  # /boot as GRUB sees it on the file system it reads /boot from (what Fedora's grub2-mkrelpath /boot prints there):
+  # '' on a separate /boot; /root/boot inside a Btrfs root's `root` subvolume; /boot inside an ext4 or XFS root.
+  if (( ! U_NOBOOT )); then printf ''; elif [[ ${U_ROOT} == btrfs ]]; then printf '/root/boot'; else printf '/boot'; fi
+}
 
 cleanup() {
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -1219,7 +1233,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
   fi
   if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks
   else live_grubenv "after-install" || true; fi
-  if [[ ${SCENARIO} =~ ^(u[1-79]|u10)$ ]]; then
+  if [[ ${SCENARIO} =~ ^(u[1-79]|u1[0-2])$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
     save_driver_serial "phase${PHASE}"
@@ -1347,10 +1361,11 @@ power_off() {
 
 check_hidden_boot() {
   local label="$1"
-  read_grubenv "before-${label}" || true
+  # u11/u12 have no /boot partition to read offline; live_probe_v2 read the file on the root.
+  (( U_NOBOOT )) || read_grubenv "before-${label}" || true
   boot_installed "${label}"
   wait_booted "${label}" || return 1
-  guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv - list" || true
+  guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo \"### devs \$(stat -c %d /) \$(stat -c %d /boot)\"; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv - list" || true
   BOOTED_ENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-guest-${label}.txt")"
   record INFO "grubenv ${label} (booted guest: file + grub2-editenv list): ${BOOTED_ENV_VALUES}"
   local passes
@@ -1360,12 +1375,27 @@ check_hidden_boot() {
   else
     record FAIL "${label}: ${passes} firmware passes on serial (expected 1)"
   fi
+  if (( U_NOBOOT )); then
+    # u11/u12: /boot is a directory of the root (same device, no mount); a Btrfs root keeps blsdir (and env_block).
+    if [[ ${U_ROOT} == btrfs ]]; then
+      [[ " ${BOOTED_ENV_VALUES} " == *" blsdir=/root/boot/loader/entries "* ]] &&
+        record PASS "${label}: grubenv blsdir=/root/boot/loader/entries" || record FAIL "${label}: grubenv blsdir missing or wrong"
+    else
+      check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
+    fi
+    if ! grep -qE ' /boot$' "${RUN_DIR}/grubenv-guest-${label}.txt" && grep -aqE '^### devs ([0-9]+) \1$' "${RUN_DIR}/grubenv-guest-${label}.txt"; then
+      record PASS "${label}: /boot is a directory of the root file system (no mount, same device)"
+    else
+      record FAIL "${label}: /boot is a mount or another device (grubenv-guest-${label}.txt)"
+    fi
+  else
   check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
   # grep, not a fixed line: grub2-editenv warnings on stderr may come first.
   if grep -qE '^/dev/[sv]da[0-9]+ ext4 /boot$' "${RUN_DIR}/grubenv-guest-${label}.txt"; then
     record PASS "${label}: /boot is the ext4 partition"
   else
     record FAIL "${label}: /boot is not mounted from an ext4 partition"
+  fi
   fi
   sleep 45; shot "screen-${label}"
   if menu_seen "${BOOT_SERIAL}"; then
@@ -1484,7 +1514,7 @@ scenario_t4() {
     record FAIL "boot3: /boot/grub2/grubenv is no longer a regular 1024-byte file"
 }
 
-# ---- Manual partitioning v2 (scenarios u1..u10) ------------------------------------------------------------
+# ---- Manual partitioning v2 (scenarios u1..u12) ------------------------------------------------------------
 # The driver sends a v2 plan exactly like the GUI (probe-manual-v2, validate-manual-plan, install-manual); the
 # packaged helper admits it and runs the real backend (mount, fstab, bootloader, validation = Dart stages 1-9).
 # Verdicts: the disk image offline (scripts/qemu-v2-grade.py), then the installed system's own boot.
@@ -1785,6 +1815,8 @@ write_u_plan() {
     u9:ntfs) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
       '{"kind":"keep","number":2,"fileSystem":"ntfs","mountPoint":"/windata","mountOptions":[]}' \
       "$(u_op_boot '{"after":2}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u11:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u12:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' ext4 '["noatime"]')" ;;
     u10:*) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
       '{"kind":"format","number":2,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot","mountOptions":[]}' \
       '{"kind":"format","number":3,"fileSystem":"btrfs","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":["compress=zstd:1","noatime"]}' ;;
@@ -1850,8 +1882,68 @@ check_u8_log() {
   fi
 }
 
+live_probe_v2_noboot() {
+  # live_probe_v2_noboot LABEL (u11, u12): no /boot partition; /boot is a directory of the root. Mount the root and the
+  # ESP read-only: grubenv, BLS paths (with GRUB's prefix of /boot), the ESP stub (the root's UUID and that prefix).
+  local label="$1" out="${RUN_DIR}/grubenv-file-${label}.txt" ropts=ro prefix bad uuid
+  prefix="$(u_boot_prefix)"
+  [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
+  [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
+  guest_to "${out}" 120 "t=/run/ro-env-probe; e=/run/ro-esp-stub; mkdir -p \$t \$e
+    echo '### layout'; lsblk -nrpo NAME,PARTLABEL,PARTTYPE,FSTYPE,SIZE ${LIVE_TARGET}
+    root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
+    [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] || exit 1
+    echo \"### root uuid \$(blkid -s UUID -o value \"\$root\")\"
+    mount -o ${ropts} \"\$root\" \$t || exit 1
+    echo \"### bootdir \$(stat -c '%F' \$t/boot)\"
+    echo '### stat'; stat -c '%F %s %n' \$t/boot/grub2/grubenv
+    echo '### file'; cat \$t/boot/grub2/grubenv | tr -d '#'
+    echo '### boot'; ls -la \$t/boot \$t/boot/loader/entries
+    echo '### bls'; grep -hE '^(version|linux|initrd) ' \$t/boot/loader/entries/*.conf
+    if [ -e \$t/.autorelabel ]; then echo 'AUTORELABEL present'; else echo 'AUTORELABEL absent'; fi
+    echo '### fstab'; cat \$t/etc/fstab
+    umount \$t
+    esp=\$(lsblk -nrpo NAME,PARTTYPE ${LIVE_TARGET} | awk 'tolower(\$2)==\"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"{print \$1}' | head -n 1)
+    [ -n \"\$esp\" ] && mount -o ro \"\$esp\" \$e || exit 1
+    echo '### stub'; cat \$e/EFI/fedora/grub.cfg
+    umount \$e" || { record FAIL "${label}: the installed root and ESP could not be read in the live guest (see ${out})"; return 1; }
+  GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
+  record INFO "grubenv ${label} (file on the root, from the live guest): ${GRUBENV_FILE_VALUES}"
+  if [[ ${U_ROOT} == btrfs ]]; then
+    # Fedora's grub2-mkconfig (10_linux) points GRUB's blscfg at the entries inside the subvolume.
+    [[ " ${GRUBENV_FILE_VALUES} " == *" blsdir=/root/boot/loader/entries "* ]] &&
+      record PASS "${label}: grubenv blsdir=/root/boot/loader/entries (BLS entries inside the Btrfs root)" ||
+      record FAIL "${label}: grubenv has no blsdir=/root/boot/loader/entries; GRUB would find no BLS entry"
+  else
+    check_plain_env "grubenv ${label} (live)" "${GRUBENV_FILE_VALUES}"
+  fi
+  if grep -aqE '^regular file 1024 ' "${out}"; then record PASS "${label}: grubenv is a regular 1024-byte file"
+  else record FAIL "${label}: grubenv is not a regular 1024-byte file"; fi
+  if grep -aqx '### bootdir directory' "${out}"; then record PASS "${label}: /boot is a directory of the root file system"
+  else record FAIL "${label}: /boot is not a plain directory of the root (see ${out})"; fi
+  if grep -aqE ' RoASD_Boot ' "${out}"; then record FAIL "${label}: the layout has a RoASD_Boot partition although the plan has none"
+  else record PASS "${label}: no /boot partition in the layout"; fi
+  if grep -aqx 'AUTORELABEL absent' "${out}"; then record PASS "${label}: labels were written during the install (no /.autorelabel)"
+  else record FAIL "${label}: /.autorelabel is left; the first boot would restart itself"; fi
+  # Every BLS path: GRUB's prefix of /boot exactly once, then a file of /boot (Fedora's 20-grub.install, grub2-mkrelpath).
+  bad="$({ grep -aE '^(linux|initrd) ' "${out}" || true; } | awk -v p="${prefix}" '{
+    for (i = 2; i <= NF; i++) { t = $i; if (t == "$tuned_initrd") continue
+      if (index(t, p "/") != 1) { print t; continue }
+      if (substr(t, length(p) + 1) ~ /^\/(boot|root)(\/|$)/) print t } }')"
+  if [[ -n "${bad}" ]]; then record FAIL "${label}: BLS paths without exactly the prefix ${prefix}: ${bad//$'\n'/ }"
+  elif grep -aqE "^linux ${prefix}/vmlinuz-" "${out}" && grep -aqE "^initrd ${prefix}/initramfs-" "${out}"; then
+    record PASS "${label}: BLS entries use ${prefix}/vmlinuz- and ${prefix}/initramfs- (GRUB reads the root file system)"
+  else record FAIL "${label}: no BLS entry with ${prefix}/vmlinuz- and ${prefix}/initramfs- paths"; fi
+  uuid="$(sed -n 's/^### root uuid //p' "${out}" | tr -d '\r\0 ')"
+  if [[ -n "${uuid}" ]] && grep -aqxF "search --no-floppy --root-dev-only --fs-uuid --set=dev ${uuid}" "${out}" &&
+      grep -aqxF "set prefix=(\$dev)${prefix}/grub2" "${out}"; then
+    record PASS "${label}: the ESP stub names the root (${uuid}) with prefix ${prefix}/grub2"
+  else record FAIL "${label}: the ESP stub does not name the root ${uuid:-?} with prefix ${prefix}/grub2 (see ${out})"; fi
+}
+
 live_probe_v2() {
   # live_probe_v2 LABEL: in the live guest, mount the installed /boot and root read-only; the v2 counterpart of live_grubenv.
+  if (( U_NOBOOT )); then live_probe_v2_noboot "$@"; return; fi
   local label="$1" out="${RUN_DIR}/grubenv-file-${label}.txt" ropts=ro
   [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
   [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
@@ -1899,6 +1991,12 @@ u_failed_target_dump() {
     boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
     if [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] && mount -o ${ropts} \"\$root\" \$t; then
       show \$t/etc/kernel/cmdline \$t/etc/fstab \$t/etc/default/grub \$t/etc/kernel/install.conf
+      if [ -z \"\$boot\" ]; then
+        # u11, u12: /boot is a directory of the root.
+        for f in \$t/boot/loader/entries/*.conf; do show \"\$f\"; done
+        show \$t/boot/grub2/grub.cfg
+        echo '### grubenv (file)'; tr -d '#' < \$t/boot/grub2/grubenv
+      fi
       var=\$(awk '\$2==\"/var\" && \$1 ~ /^UUID=/ {sub(/^UUID=/,\"\",\$1); print \$1}' \$t/etc/fstab)
       vroot=\$t/var
       if [ -n \"\$var\" ] && dev=\$(blkid -U \"\$var\") &&
@@ -1956,6 +2054,13 @@ v2_inspect() {
   else record PASS "${label}: no resume= on the kernel command line or in a BLS entry"; fi
   grep -aq 'systemd.gpt_auto=0' "${cmd}" && record PASS "${label}: systemd.gpt_auto=0 on the kernel command line" || record FAIL "${label}: systemd.gpt_auto=0 missing"
   grep -aqE 'root=(UUID|PARTUUID)=' "${cmd}" && record PASS "${label}: the root is named by UUID or PARTUUID" || record FAIL "${label}: no root=UUID/PARTUUID on the command line"
+  if (( U_NOBOOT )); then
+    # GRUB passes the BLS linux path it loaded as BOOT_IMAGE: the entry with GRUB's prefix of /boot booted.
+    local prefix; prefix="$(u_boot_prefix)"
+    head -n 1 "${cmd}" | grep -aqE "BOOT_IMAGE=(\([^)]*\))?${prefix}/vmlinuz-" &&
+      record PASS "${label}: GRUB booted the BLS entry ${prefix}/vmlinuz-... (BOOT_IMAGE)" ||
+      record FAIL "${label}: BOOT_IMAGE is not ${prefix}/vmlinuz-... (cmdline-${label}.txt)"
+  fi
   if [[ ${U_ROOT} == btrfs ]]; then
     grep -aq 'rootflags=subvol=root' "${cmd}" && record PASS "${label}: rootflags=subvol=root for the Btrfs root" || record FAIL "${label}: rootflags=subvol=root missing for a Btrfs root"
   else
@@ -2033,10 +2138,11 @@ u_boot_checks() {
 }
 
 u_finish() {
-  # Everything after a finished v2 install, for u1..u7, u9 and u10 (u8 never installs).
+  # Everything after a finished v2 install, for u1..u7, u9..u12 (u8 never installs).
   check_v2_install_log
   u_offline_checks
-  read_grubenv "after-install" || true
+  # u11/u12: no /boot partition to read offline (live_probe_v2 read grubenv on the root).
+  (( U_NOBOOT )) || read_grubenv "after-install" || true
   if [[ ${U_MENU} == hidden ]]; then
     live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" || record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
     u_boot_checks hidden || true
@@ -2100,7 +2206,7 @@ case "${SCENARIO}" in
       fi
     fi ;;
   s3|s4|s6) make_ntfs_data_disk ;;
-  u1|u2|u3) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+  u1|u2|u3|u11|u12) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
   u5) make_u5_disk ;;
   u6) make_u6_disk ;;
   u7) make_u7_disk
@@ -2205,7 +2311,7 @@ if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^l[125]$ ]]; then check_linux_fs done; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
-    u[1-79]|u10) u_finish ;;
+    u[1-79]|u1[0-2]) u_finish ;;
     r3|s2|l3|l4|u8)
       # Refused: not one byte of the disk may differ.
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
