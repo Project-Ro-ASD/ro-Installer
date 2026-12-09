@@ -53,20 +53,9 @@ desktop_id_exists() {
     [ -f "/var/lib/flatpak/exports/share/applications/${desktop_id}" ]
 }
 
-while IFS= read -r file; do
-  while IFS= read -r line || [ -n "$line" ]; do
-    [[ "$line" == launchers=* ]] || continue
-    IFS=',' read -r -a launchers <<< "${line#launchers=}"
-    for item in "${launchers[@]}"; do
-      [[ "$item" == applications:* ]] || continue
-      desktop_id="${item#applications:}"
-      if ! desktop_id_exists "$desktop_id"; then
-        printf 'Missing launcher desktop id in %s: %s\n' "$file" "$desktop_id" >&2
-        bad=1
-      fi
-    done
-  done < "$file"
-done < <(
+# A command substitution, never a process substitution: bash waits for this
+# one, so nothing of the script outlives it (the session counts that a leak).
+launcher_files="$(
   find \
     /etc/xdg \
     /etc/skel \
@@ -74,7 +63,23 @@ done < <(
     /root \
     -path '*/.config/plasma-org.kde.plasma.desktop-appletsrc' \
     -type f 2>/dev/null || true
-)
+)"
+if [ -n "$launcher_files" ]; then
+  while IFS= read -r file; do
+    while IFS= read -r line || [ -n "$line" ]; do
+      [[ "$line" == launchers=* ]] || continue
+      IFS=',' read -r -a launchers <<< "${line#launchers=}"
+      for item in "${launchers[@]}"; do
+        [[ "$item" == applications:* ]] || continue
+        desktop_id="${item#applications:}"
+        if ! desktop_id_exists "$desktop_id"; then
+          printf 'Missing launcher desktop id in %s: %s\n' "$file" "$desktop_id" >&2
+          bad=1
+        fi
+      done
+    done < "$file"
+  done <<< "$launcher_files"
+fi
 exit "$bad"
 ''';
 
@@ -84,8 +89,8 @@ final postInstallPlasmaLauncherValidationScriptV2 =
     keptTreeShellFilter +
     replaceOnceInScript(
       postInstallPlasmaLauncherValidationScript,
-      'while IFS= read -r file; do\n',
-      'while IFS= read -r file; do\n  under_kept "\$file" && continue\n',
+      '  while IFS= read -r file; do\n',
+      '  while IFS= read -r file; do\n    under_kept "\$file" && continue\n',
     );
 
 const postInstallNoGpuDebugArgsValidationScript = r'''

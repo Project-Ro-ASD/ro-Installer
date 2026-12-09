@@ -720,6 +720,24 @@ def kill_owned_children(exclude=(),reap=True):
     return killed
 
 
+# A descendant still exiting when its command returns is no leak: bash does not
+# wait for `< <(...)`, dracut leaves a finished cat (VM run 1208141: stage 8
+# -125 after 141 ms). Up to this long, exited orphans are reaped and looked at
+# again; whatever still runs afterwards is killed and the command fails.
+LEAK_GRACE_SECONDS=1.0
+
+
+def settle_owned_children(exclude=(),grace=None):
+    """Wait up to the grace for owned descendants to exit; returns at once when
+    there are none. Never kills: kill_owned_children decides afterwards."""
+    deadline=time.monotonic()+(LEAK_GRACE_SECONDS if grace is None else grace)
+    while True:
+        reap_exited_orphans(exclude)
+        if not descendants(os.getpid())-set(exclude)-WRITES.protected():return
+        if time.monotonic()>=deadline:return
+        time.sleep(.02)
+
+
 def live_descendants(lock,exclude=()):
     # Descendants other than exited orphans. Without the serial lock a command
     # is running, so descendants exist anyway: skip reaping and fail closed.
@@ -936,6 +954,7 @@ class Supervisor:
                 # A CLI that died early may leave its resize running.
                 if WRITES.protected():status=-125
                 WRITES.wait_processes()
+            settle_owned_children(exclude=(self.engine.pid,))
             if kill_owned_children(exclude=(self.engine.pid,)):
                 status=-125
             for thread in pumps:thread.join()

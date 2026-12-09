@@ -173,6 +173,61 @@ print(json.dumps({'emitted': emitted, 'leftover': leftover}))
         # Killed, so at most an unreaped zombie remains; nothing is running.
         self.assertEqual(set(report['leftover'])-{'Z'},set())
 
+    LOOP_DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, sys, time
+from types import SimpleNamespace
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+fake = SimpleNamespace(lease=os.open('/dev/null', os.O_RDONLY), engine=SimpleNamespace(pid=-1), recorder=None)
+codes = []
+durations = []
+for _ in range(int(sys.argv[4])):
+    emitted = []
+    started = time.monotonic()
+    module.Supervisor.command(fake, {'op': 'command', 'command': sys.argv[2], 'args': ['-c', sys.argv[3]], 'stdin': None, 'timeoutMs': None}, emitted.append)
+    durations.append(time.monotonic() - started)
+    codes.append([e['exitCode'] for e in emitted if 'exitCode' in e])
+time.sleep(.3)
+leftover = []
+for pid in module.descendants(os.getpid()):
+    status = open(f'/proc/{pid}/status').read()
+    leftover.append(status.split('State:')[1].split()[0])
+print(json.dumps({'codes': codes, 'durations': durations, 'leftover': leftover}))
+"""
+
+    def run_loop(self,command,script,count):
+        result=subprocess.run([sys.executable,'-I','-c',self.LOOP_DRIVER,str(ROOT/'linux/ro-installer-session'),command,script,str(count)],
+            capture_output=True,text=True,timeout=120)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_process_substitution_still_exiting_is_no_leak(self):
+        # VM run 1208141, stage 8: bash does not wait for `< <(...)`, so the
+        # substitution may still be exiting when bash returns. Not a leak.
+        report=self.run_loop('bash','while read x; do :; done < <(sleep 0.05; echo hi); exit 0',30)
+        self.assertEqual(report['codes'],[[0]]*30)
+        self.assertEqual(report['leftover'],[])
+
+    def test_orphan_exiting_within_the_grace_is_no_leak(self):
+        # Deterministic: the orphan outlives the command by ~0.15 s.
+        report=self.run_loop('sh','sleep 0.15 >/dev/null 2>&1 & exit 0',3)
+        self.assertEqual(report['codes'],[[0]]*3)
+        self.assertEqual(report['leftover'],[])
+
+    def test_survivor_after_the_grace_is_killed_and_fails(self):
+        report=self.run_loop('sh','sleep 30 >/dev/null 2>&1 & exit 0',2)
+        self.assertEqual(report['codes'],[[-125]]*2)
+        self.assertEqual(set(report['leftover'])-{'Z'},set())
+        # Bounded: the grace never turns into waiting for the survivor.
+        self.assertTrue(all(d<5 for d in report['durations']),report['durations'])
+
+    def test_plain_command_is_not_delayed_by_the_grace(self):
+        report=self.run_loop('sh','exit 0',5)
+        self.assertEqual(report['codes'],[[0]]*5)
+        self.assertTrue(all(d<session.LEAK_GRACE_SECONDS for d in report['durations']),report['durations'])
+
     HELPER_DRIVER=r"""
 import ctypes, importlib.machinery, importlib.util, json, os, subprocess, sys, threading, time
 ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
