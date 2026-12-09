@@ -606,5 +606,7 @@
   "m2_luks_show": "Parolayı göster",
   "m2_luks_hide": "Parolayı gizle",
   "m2_luks_note": "Tüm şifreli bölümler bu parolayı kullanır. Parola hiçbir yere kaydedilmez; unutursan şifreli bölümlerdeki veriler kurtarılamaz.",
-  "m2_sum_luks": "Şifreli (LUKS2): {mounts}; açılışta parola sorulur"
+  "m2_sum_luks": "Şifreli (LUKS2): {mounts}; açılışta parola sorulur",
+  "m2_panel_encrypt_old": "Eski veriler silinmez: şifreleme bölümdeki eski içeriğin üzerine yazmaz. Eski dosyalar önemliyse önce diski güvenle sil.",
+  "m2_luks_layout": "Parolayı şu an kullandığın klavye düzeniyle yaz; açılışta da aynı düzen kullanılır."
 }

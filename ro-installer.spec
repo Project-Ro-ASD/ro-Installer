@@ -132,6 +132,8 @@ install -Dm644 linux/ro-installer-observability.json \
     %{buildroot}%{_libexecdir}/ro-installer-observability.json
 install -Dm755 linux/ro-installer-export \
     %{buildroot}%{_libexecdir}/ro-installer-export
+install -Dm644 linux/90-ro-installer-luks.rules \
+    %{buildroot}%{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules
 
 %files
 %license LICENSE
@@ -154,6 +156,7 @@ install -Dm755 linux/ro-installer-export \
 %attr(0644,root,root) %{_libexecdir}/ro-installer-observability.json
 %attr(0755,root,root) %{_libexecdir}/ro-installer-helper
 %attr(0644,root,root) %{_datadir}/polkit-1/actions/org.roasd.installer.helper.policy
+%attr(0644,root,root) %{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules
 
 %changelog
 * Sun Nov 01 2026 Semih Murat <arslansemihmurat@gmail.com> - 2.5.0-1

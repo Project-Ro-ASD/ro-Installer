@@ -606,5 +606,7 @@
   "m2_luks_show": "Mostrar senha",
   "m2_luks_hide": "Ocultar senha",
   "m2_luks_note": "Todas as partições criptografadas usam esta senha. Ela não é salva em lugar nenhum; se você esquecer, os dados das partições criptografadas não podem ser recuperados.",
-  "m2_sum_luks": "Criptografado (LUKS2): {mounts}; a senha é pedida ao iniciar"
+  "m2_sum_luks": "Criptografado (LUKS2): {mounts}; a senha é pedida ao iniciar",
+  "m2_panel_encrypt_old": "Os dados antigos não são apagados: a criptografia não sobrescreve o conteúdo antigo da partição. Se os arquivos antigos importam, apague o disco com segurança antes.",
+  "m2_luks_layout": "Digite a senha com o layout de teclado que você está usando agora; o mesmo layout é usado ao iniciar."
 }

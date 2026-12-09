@@ -644,6 +644,45 @@ def read_key(value):
         os.close(fd)
 
 
+def leftover_mappers(disk, sysfs='/sys/block', mountinfo='/proc/self/mountinfo', part_of=None):
+    """Phase 2a / F review 4: names of this installer's LUKS mappers (`ro-luks-<n>`) that are still active on a
+    partition of `disk`, are not mounted in this namespace and have no holder: what the engine's cleanup could not
+    close (a crash, or an `open` cut by its timeout). Anything doubtful is left alone."""
+    part_of = part_of or partition_of
+    try:
+        with open(mountinfo, encoding='utf-8', errors='replace') as handle:
+            mounted = {line.split()[2] for line in handle if len(line.split()) > 2}
+        names = []
+        for entry in sorted(os.listdir(sysfs)):
+            base = os.path.join(sysfs, entry)
+            try:
+                with open(os.path.join(base, 'dm', 'name')) as handle:
+                    name = handle.read().strip()
+                with open(os.path.join(base, 'dev')) as handle:
+                    number = handle.read().strip()
+                slaves, holders = os.listdir(os.path.join(base, 'slaves')), os.listdir(os.path.join(base, 'holders'))
+            except OSError:
+                continue
+            if (KEY_MAPPER.fullmatch(name) and len(slaves) == 1 and not holders and number not in mounted
+                    and part_of('/dev/' + slaves[0], disk)):
+                names.append(name)
+        return names
+    except OSError:
+        return []
+
+
+def close_leftover_mappers(disk, runner=subprocess.run):
+    """Closes what leftover_mappers names (no keys needed); failures are only warned."""
+    for name in leftover_mappers(disk):
+        try:
+            done = runner([CRYPTSETUP, 'close', name], env=ROOT_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=60, check=False)
+            if done.returncode != 0:
+                warn('LUKS_MAPPER_LEFT_OPEN')
+        except (OSError, subprocess.TimeoutExpired):
+            warn('LUKS_MAPPER_LEFT_OPEN')
+
+
 def clear_key(key):
     if key is not None:
         key[:] = bytes(len(key))
@@ -1127,7 +1166,23 @@ class Supervisor:
                 except ChildProcessError:break
             if previous is not None:signal.signal(signal.SIGTERM,previous)
             self.forget_key()
+            # Review 4: nothing of the engine runs any more; its mounts are gone with it or still listed (then kept).
+            if self.expected is not None:
+                try:close_leftover_mappers(self.expected.path)
+                except Exception:warn('LUKS_MAPPER_LEFT_OPEN')
         return 9 if leaked else status
+
+
+def harden_process():
+    """Phase 2a / F review 2: no core file ever (it could hold a passphrase) and not dumpable (no ptrace or
+    /proc/<pid>/mem read by another process of the same user). True when both took effect."""
+    try:
+        import ctypes
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        return ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0  # PR_SET_DUMPABLE, 0
+    except Exception:
+        return False
 
 
 def main():
@@ -1148,7 +1203,9 @@ def main():
         except OSError:
             return 9
     key=None
+    hardened=harden_process()
     if mode=='--backend' and KEY_FD_ENV in os.environ:
+        if not hardened:return 9
         try:key=read_key(os.environ[KEY_FD_ENV])
         except (OSError,ValueError):return 9
     gate=helper_module()

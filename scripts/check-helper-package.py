@@ -22,6 +22,9 @@ NTFS = "/usr/libexec/ro_installer_ntfs.py"
 LINUXFS = "/usr/libexec/ro_installer_linuxfs.py"
 PARTITION = "/usr/libexec/ro_installer_partition.py"
 SCHEMA = "/usr/libexec/ro-installer-observability.json"
+# Phase 2a / F review 6: udisks leaves the installer's ro-luks-* mappers alone.
+UDEV = "/usr/lib/udev/rules.d/90-ro-installer-luks.rules"
+UDEV_RULE = b'SUBSYSTEM=="block", ENV{DM_NAME}=="ro-luks-*", ENV{UDISKS_IGNORE}="1"\n'
 POLICY = "/usr/share/polkit-1/actions/org.roasd.installer.helper.policy"
 
 
@@ -76,7 +79,7 @@ def check_package(rpm):
         if (path.startswith("/etc/sudoers") or path.startswith("/etc/polkit-1/rules.d/")
                 or path.startswith("/usr/share/polkit-1/rules.d/")):
             raise ValueError("installer RPM must not ship sudoers or live-only allow rules")
-    for path, permissions in ((HELPER, 0o755), (BACKEND, 0o755), (SESSION, 0o755), (EXPORT, 0o755), (RECORDS, 0o644), (GPT, 0o644), (MANUAL, 0o644), (SYSTEMS, 0o644), (NTFS, 0o644), (LINUXFS, 0o644), (PARTITION, 0o644), (SCHEMA, 0o644), (POLICY, 0o644)):
+    for path, permissions in ((HELPER, 0o755), (BACKEND, 0o755), (SESSION, 0o755), (EXPORT, 0o755), (RECORDS, 0o644), (GPT, 0o644), (MANUAL, 0o644), (SYSTEMS, 0o644), (NTFS, 0o644), (LINUXFS, 0o644), (PARTITION, 0o644), (SCHEMA, 0o644), (POLICY, 0o644), (UDEV, 0o644)):
         if path not in files:
             raise ValueError("required helper payload is missing")
         mode, user, group = files[path]
@@ -106,6 +109,8 @@ def check_package(rpm):
         raise ValueError('ext4/Btrfs worker must use isolated system Python')
     if not extract_member(rpm, PARTITION).startswith(b'#!/usr/bin/python3 -I\n'):
         raise ValueError('Table writer must use isolated system Python')
+    if UDEV_RULE not in extract_member(rpm, UDEV).splitlines(keepends=True):
+        raise ValueError('udev rule must hide the installer LUKS mappers from udisks')
     session = extract_member(rpm, SESSION)
     if not session.startswith(b"#!/usr/bin/python3 -I\n"):
         raise ValueError("session must use isolated system Python")

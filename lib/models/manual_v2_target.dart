@@ -185,6 +185,13 @@ final class ManualV2Target {
           add('shortname=winnt');
         }
         if (row.fileSystem == 'ntfs') add('ro');
+        // Review 8 (phase 2a / F): an encrypted data mount waits for its
+        // passphrase as long as it takes (systemd's 90 s device timeout
+        // would end in emergency mode while the user types). The root is
+        // opened by the initramfs, never through fstab.
+        if (row.encrypt && row.mountPoint != '/') {
+          add('x-systemd.device-timeout=0');
+        }
         if (row.keepsData && !systemMountPoints.contains(row.mountPoint)) {
           add('nofail');
         }

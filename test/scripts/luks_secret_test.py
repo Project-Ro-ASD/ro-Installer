@@ -138,7 +138,7 @@ class Gate(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def run_main(self, raw, handle):
+    def run_main(self, raw, handle, hardened=True):
         frames = []
         record = lambda message, version, fd: frames.append(dict(message, protocolVersion=version)) or True
         with mock.patch.object(helper, 'read_request', return_value=bytearray(raw)), \
@@ -146,6 +146,7 @@ class Main(unittest.TestCase):
                 mock.patch.object(helper, 'emit_message', side_effect=record), mock.patch.object(helper.signal, 'signal'), \
                 mock.patch.object(helper.os, 'chdir'), mock.patch.object(helper.os, 'umask'), mock.patch.dict(helper.os.environ), \
                 mock.patch.object(helper, 'MANUAL_V2_LUKS', True), \
+                mock.patch.object(helper, 'harden_process', return_value=hardened), \
                 mock.patch.object(helper.sys, 'argv', ['ro-installer-helper', '--protocol=2']), \
                 mock.patch.object(helper.sys, 'stdout', mock.Mock(fileno=lambda: 1)), \
                 mock.patch.object(helper.sys, 'stdin', mock.Mock(fileno=lambda: 0)):
@@ -373,6 +374,101 @@ print(json.dumps(out))
                 self.assertTrue(session.partition_of('/dev/vda3', '/dev/vda'))
                 self.assertFalse(session.partition_of('/dev/vdb1', '/dev/vda'))
                 self.assertFalse(session.partition_of('/dev/vda', '/dev/vda'))
+
+
+class Hardening(unittest.TestCase):
+    """Review 2: no core dumps, not dumpable, in a child process (it changes the calling process)."""
+    DRIVER = r"""
+import importlib.machinery, importlib.util, json, resource, sys
+loader = importlib.machinery.SourceFileLoader('m', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+ok = module.harden_process()
+dumpable = [l for l in open('/proc/self/status') if False]
+import ctypes
+print(json.dumps({'ok': ok, 'core': list(resource.getrlimit(resource.RLIMIT_CORE)),
+                  'dumpable': ctypes.CDLL(None).prctl(3, 0, 0, 0, 0)}))
+"""
+
+    def test_helper_and_session_drop_core_dumps_and_dumpability(self):
+        for path in (ROOT / 'linux/ro-installer-helper', ROOT / 'linux/ro-installer-session'):
+            with self.subTest(path=path.name):
+                result = subprocess.run([sys.executable, '-I', '-c', self.DRIVER, str(path)], capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {'ok': True, 'core': [0, 0], 'dumpable': 0})
+
+    def test_a_key_needs_the_hardening(self):
+        handle = mock.Mock(return_value={'installed': True})
+        status, frames = Main.run_main(self, json.dumps(install()).encode() + b'\n' + FRAME, handle, hardened=False)
+        self.assertEqual(frames[-1]['error']['code'], 'SYSTEM_ERROR')
+        handle.assert_not_called()
+        self.assertFalse(leaks(frames))
+        with mock.patch.object(session, 'harden_process', return_value=False), \
+                mock.patch.object(session.os, 'geteuid', return_value=0), \
+                mock.patch.object(session.sys, 'argv', ['ro-installer-session', '--backend']), \
+                mock.patch.dict(session.os.environ, {session.KEY_FD_ENV: '5'}), \
+                mock.patch.object(session, 'read_key', side_effect=AssertionError('read')):
+            self.assertEqual(session.main(), 9)
+
+
+class LeftoverMappers(unittest.TestCase):
+    """Review 4: the session closes this installer's mappers the engine left open, nothing else."""
+
+    def sysfs(self, root):
+        rows = {'dm-0': ('ro-luks-6', '253:0', ['vda6'], []), 'dm-1': ('ro-luks-7', '253:1', ['vda7'], []),
+                'dm-2': ('luks-1234', '253:2', ['vda8'], []), 'dm-3': ('ro-luks-9', '253:3', ['vda9'], ['dm-5']),
+                'dm-4': ('ro-luks-2', '253:4', ['vdb2'], []), 'dm-6': ('ro-luks-3', '253:6', ['vda3', 'vda4'], [])}
+        for entry, (name, dev, slaves, holders) in rows.items():
+            base = Path(root) / entry
+            (base / 'dm').mkdir(parents=True)
+            (base / 'dm' / 'name').write_text(name + '\n')
+            (base / 'dev').write_text(dev + '\n')
+            for sub, items in (('slaves', slaves), ('holders', holders)):
+                (base / sub).mkdir()
+                for item in items:
+                    (base / sub / item).write_text('')
+        (Path(root) / 'loop0').mkdir()
+        info = Path(root) / 'mountinfo'
+        info.write_text('36 25 253:1 / /mnt/home rw - xfs /dev/mapper/ro-luks-7 rw\n')
+        return str(info)
+
+    def test_only_unmounted_unheld_own_mappers_on_the_target_disk(self):
+        with tempfile.TemporaryDirectory() as td:
+            info = self.sysfs(td)
+            names = session.leftover_mappers('/dev/vda', sysfs=td, mountinfo=info,
+                                             part_of=lambda node, disk: node.startswith('/dev/vda'))
+        self.assertEqual(names, ['ro-luks-6'])
+
+    def test_close_uses_the_fixed_argv_and_never_raises(self):
+        calls = []
+        with mock.patch.object(session, 'leftover_mappers', return_value=['ro-luks-6', 'ro-luks-8']):
+            session.close_leftover_mappers('/dev/vda', runner=lambda argv, **kw: calls.append(argv) or
+                                           SimpleNamespace(returncode=1 if argv[-1] == 'ro-luks-8' else 0))
+        self.assertEqual(calls, [['/usr/sbin/cryptsetup', 'close', 'ro-luks-6'], ['/usr/sbin/cryptsetup', 'close', 'ro-luks-8']])
+        with mock.patch.object(session, 'leftover_mappers', return_value=['ro-luks-6']):
+            session.close_leftover_mappers('/dev/vda', runner=mock.Mock(side_effect=subprocess.TimeoutExpired('x', 1)))
+
+    def test_run_closes_them_after_the_engine_and_the_key_are_gone(self):
+        text = (ROOT / 'linux/ro-installer-session').read_text()
+        run = text[text.index('    def run(self, argv, env):'):text.index('def leftover_mappers') if False else None]
+        body = run[:run.index('\ndef ')]
+        self.assertLess(body.index('self.forget_key()'), body.index('close_leftover_mappers(self.expected.path)'))
+        self.assertLess(body.index('kill_owned_children(reap=False)'), body.index('close_leftover_mappers('))
+
+
+class UdisksRule(unittest.TestCase):
+    def test_the_package_ships_the_udisks_ignore_rule(self):
+        package = legacy.load_module('luks_package', ROOT / 'scripts/check-helper-package.py')
+        rule = (ROOT / 'linux/90-ro-installer-luks.rules').read_bytes()
+        self.assertIn(package.UDEV_RULE, rule.splitlines(keepends=True))
+        self.assertEqual(package.UDEV, '/usr/lib/udev/rules.d/90-ro-installer-luks.rules')
+        spec = (ROOT / 'ro-installer.spec').read_text()
+        self.assertIn('%{buildroot}%{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules', spec)
+        self.assertIn('%attr(0644,root,root) %{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules', spec)
+        # The mapper names the rule matches are exactly the ones the session allows.
+        self.assertTrue(session.KEY_MAPPER.fullmatch('ro-luks-6'))
+        self.assertIn(b'"ro-luks-*"', rule)
 
 
 class SessionMain(unittest.TestCase):

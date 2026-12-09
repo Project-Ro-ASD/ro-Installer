@@ -207,6 +207,13 @@ class Target extends CommandRunner {
         dumps[args.last] ?? luksDump(numberOf(args.last)),
       );
     }
+    // Review 1: stage 7 writes the console keyboard.
+    if (command == 'sh' &&
+        args.length == 4 &&
+        args[1] == manualV2LuksVconsoleScript) {
+      writes['/mnt/etc/vconsole.conf'] = args[3];
+      return answer(command, args, '');
+    }
     if (command == 'sh' && args.length == 4 && args[1] == exactFileReadScript) {
       // The markers keep the file's own edges through the runner's trim.
       final path = args.last;
@@ -366,6 +373,8 @@ StageContext contextFor(
     };
     if (encrypted.isNotEmpty) {
       ctx.manualV2Mounts = ctx.manualV2Mounts!.withMappers(encrypted);
+      // Stage 2 mapped the live layout (review 1); a Turkish Q one here.
+      ctx.luksKeyboard = ManualV2Luks.consoleKeyboard('tr', '');
     }
   }
   return ctx;
@@ -2620,13 +2629,68 @@ echo "$cmdline"
       ]);
       expect(
         stage8,
-        contains('chroot /mnt sh -c $postInstallLuksInitramfsValidationScript'),
+        contains(
+          'chroot /mnt sh -c $postInstallLuksInitramfsValidationScript '
+          'luks-initramfs trq',
+        ),
+      );
+      // Review 1: the console keymap the passphrase was typed in, before dracut.
+      expect(t.writes['/mnt/etc/vconsole.conf'], 'KEYMAP=trq\nXKBLAYOUT=tr\n');
+      expect(
+        calls.indexWhere((c) => c.contains(manualV2LuksVconsoleScript)),
+        allOf(greaterThan(-1), lessThan(dracutAt)),
       );
       // The mapper is the mounted source of / and /home.
       expect(
         stage8.where((c) => c.startsWith('findmnt -rn -o FSTYPE,UUID')),
         isNotEmpty,
       );
+    });
+
+    test('review 8: an encrypted non-root mount waits for its passphrase '
+        'without a device timeout; the root and plain rows are unchanged', () {
+      final t = Target(approvalOf('luks'));
+      final target = contextFor(t).manualV2Target!;
+      final fstab = target.fstab(expectedIds(t)).split('\n');
+      expect(
+        fstab.singleWhere((l) => l.contains(' /home ')),
+        'UUID=${uuid(7)} /home xfs defaults,x-systemd.device-timeout=0 0 0',
+      );
+      expect(
+        fstab.singleWhere((l) => l.contains(' / btrfs ')),
+        isNot(contains('device-timeout')),
+      );
+      expect(
+        fstab.singleWhere((l) => l.contains(' /boot ')),
+        isNot(contains('device-timeout')),
+      );
+      final plain = Target(approvalOf('mixed'));
+      expect(
+        contextFor(plain).manualV2Target!.fstab(expectedIds(plain)),
+        isNot(contains('device-timeout')),
+      );
+    });
+
+    test('review 1: stage 7 stops before dracut when the console keyboard '
+        'cannot be written or is unknown', () async {
+      for (final unknown in [false, true]) {
+        final t = Target(approvalOf('luks'));
+        final ctx = contextFor(t);
+        if (unknown) {
+          ctx.luksKeyboard = null;
+        } else {
+          t.failing.add('sh -c $manualV2LuksVconsoleScript');
+        }
+        final finalization = await const TargetFinalizationStage().execute(ctx);
+        expect(finalization.success, true);
+        t.files['/mnt/etc/default/grub'] = 'GRUB_DISABLE_OS_PROBER=true\n';
+        final boot = await const BootloaderStage().execute(ctx);
+        expect(boot.success, false, reason: 'unknown: $unknown');
+        expect(
+          t.calls.where((c) => c.$2.contains(bootloaderDracutScript)),
+          isEmpty,
+        );
+      }
     });
 
     test('an encrypted /home alone: crypttab, no rd.luks.uuid, no crypt '
@@ -2693,6 +2757,10 @@ echo "$cmdline"
           t.signatures['/dev/vda7'] = 'crypto_LUKS\n' * 3,
       'the plain file system on the partition too': (t) =>
           t.signatures['/dev/vda7'] = 'xfs\n',
+      'vconsole.conf not written in stage 7': (t) =>
+          t.writes.remove('/mnt/etc/vconsole.conf'),
+      'vconsole.conf edited after stage 7': (t) =>
+          t.files['/mnt/etc/vconsole.conf'] = 'KEYMAP=us\n',
       'kernel command line without the root': (t) => t.failing.add(
         'chroot /mnt sh -c $postInstallLuksCmdlineValidationScript',
       ),

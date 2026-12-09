@@ -36,6 +36,23 @@ class ManualV2Flow implements MethodFlow {
   String _passphrase = '', _passphraseAgain = '';
   ManualV2Selection? _published;
 
+  /// Review 3: the question view is gone (Summary, install): drop the field
+  /// texts. Dart strings cannot be overwritten, only released; the
+  /// published selection keeps its own zeroable buffer for the install.
+  void forgetPassphraseText() {
+    _passphrase = '';
+    _passphraseAgain = '';
+  }
+
+  /// The question view is shown again after [forgetPassphraseText]: with
+  /// encrypted rows the empty fields block until the passphrase is typed
+  /// again (the requirement box says so).
+  void passphraseShown() {
+    if (_passphrase.isEmpty && (draft?.encryptedMounts.isNotEmpty ?? false)) {
+      edited();
+    }
+  }
+
   /// The passphrase fields changed: requirements and the selection follow.
   void setPassphrase(String value, String again) {
     _passphrase = value;
@@ -181,6 +198,9 @@ class ManualV2Flow implements MethodFlow {
     }
     if (selection == null || !state.selectManualV2(selection)) {
       selection?.passphrase?.dispose();
+      // Review 3: nothing published any more; its buffer goes too.
+      _published?.passphrase?.dispose();
+      _published = null;
       state.clearConfirmation();
       state.notifyListeners();
     } else {

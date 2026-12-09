@@ -59,9 +59,23 @@ void main() {
       tester.widget<Text>(key('m2-encrypt-help')).data,
       state.t('m2_panel_encrypt_help'),
     );
+    expect(key('m2-encrypt-old'), findsNothing);
     await tapKey(tester, 'm2-encrypt');
+    // Review 7: the old content is not wiped by encrypting.
+    expect(
+      tester
+          .widget<Text>(
+            find.descendant(
+              of: key('m2-encrypt-old'),
+              matching: find.byType(Text),
+            ),
+          )
+          .data,
+      state.t('m2_panel_encrypt_old'),
+    );
     await saveSheet(tester);
     expect(key('m2-luks'), findsOneWidget);
+    expect(key('m2-luks-layout'), findsOneWidget);
     expect(key('m2-req-m2_req_luks_ok'), findsOneWidget);
     expect(key('m2-req-m2_req_luks_pass_err'), findsOneWidget);
     expect(
@@ -103,6 +117,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(selection.passphrase!.disposed, isTrue);
     expect(state.selectedManualV2!.passphrase!.disposed, isFalse);
+    // Review 3: a blocked edit publishes nothing and zeroes the last buffer.
+    final last = state.selectedManualV2!;
+    await tester.enterText(key('m2-luks-pass2'), 'different-one');
+    await tester.pumpAndSettle();
+    expect(state.selectedManualV2, isNull);
+    expect(last.passphrase!.disposed, isTrue);
   });
 
   testWidgets('an encrypted root without /boot blocks (both languages refuse '

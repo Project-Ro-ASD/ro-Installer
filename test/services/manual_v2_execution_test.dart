@@ -137,8 +137,36 @@ class FakeDisk {
     if (fail.containsKey(command)) {
       return ok(command, args, fail[command]!.$2, fail[command]!.$1);
     }
+    // Review 1: localed's keyboard file of the live system.
+    if (command == 'sh' &&
+        args.length == 4 &&
+        args[2] == 'ro-installer-keyboard') {
+      final conf = keyboard;
+      return conf == null
+          ? ok(command, args, '', 3)
+          : ok(command, args, '<$conf>');
+    }
+    // Phase 2a / F: the partition's MAJ:MIN and an opened mapper's chain.
+    if (command == 'lsblk' && args.first == '-dnro') {
+      return ok(command, args, '252:${args.last.substring('/dev/vda'.length)}');
+    }
+    if (command == 'lsblk' && args.first == '-nrs') {
+      final n = args.last.substring('/dev/mapper/ro-luks-'.length);
+      return ok(
+        command,
+        args,
+        chains[args.last] ??
+            '253:$n crypt\n252:$n part\n${approved.device.majorMinor} disk\n',
+      );
+    }
     return null;
   }
+
+  /// Phase 2a / F: `lsblk -nrs` overrides per mapper.
+  final chains = <String, String>{};
+
+  /// Review 1: the live 00-keyboard.conf (null: none, US).
+  String? keyboard;
 }
 
 StageContext contextFor(
@@ -619,9 +647,12 @@ void main() {
         'KEYED /usr/sbin/cryptsetup luksFormat --type luks2 --batch-mode '
             '--key-file=- /dev/vda6',
         '--node 2',
+        'lsblk -dnro MAJ:MIN /dev/vda6',
         'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda6 '
             'ro-luks-6',
+        'lsblk -nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-6',
         'mkfs.btrfs -f /dev/mapper/ro-luks-6',
+        'test -e /dev/mapper/ro-luks-6',
         '/usr/sbin/cryptsetup close ro-luks-6',
         '--node 3',
         'wipefs -a /dev/vda7',
@@ -629,9 +660,12 @@ void main() {
         'KEYED /usr/sbin/cryptsetup luksFormat --type luks2 --batch-mode '
             '--key-file=- /dev/vda7',
         '--node 3',
+        'lsblk -dnro MAJ:MIN /dev/vda7',
         'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda7 '
             'ro-luks-7',
+        'lsblk -nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-7',
         'mkfs.xfs -f /dev/mapper/ro-luks-7',
+        'test -e /dev/mapper/ro-luks-7',
         '/usr/sbin/cryptsetup close ro-luks-7',
         '--node 4',
         'wipefs -a /dev/vda8',
@@ -659,7 +693,7 @@ void main() {
           final ctx = contextFor(approved, runner);
           expect((await partitionApprovedManualV2(ctx)).success, isTrue);
           expect((await formatApprovedManualV2(ctx)).success, isFalse);
-          final tail = describe(runner).last;
+          final tail = describe(runner).lastWhere((c) => c.contains('KEYED'));
           expect(tail, contains(last), reason: fail);
           expect(
             describe(
@@ -667,7 +701,36 @@ void main() {
             ).where((c) => c.contains('ro-luks-6') && c.startsWith('mkfs')),
             isEmpty,
           );
+          // Review 4: a failed open stays listed (it may have made the
+          // mapper); the cleanup closes it or finds it absent.
+          expect(ctx.openLuksMappers, fail == 'open' ? {6} : isEmpty);
+          expect(await closeOpenLuksMappers(ctx), isTrue);
           expect(ctx.openLuksMappers, isEmpty);
+        }
+        // Review 5: a mapper on another partition never gets mkfs.
+        {
+          final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+          final disk = FakeDisk(approved)
+            ..chains['/dev/mapper/ro-luks-6'] =
+                '253:6 crypt\n252:9 part\n${approved.device.majorMinor} disk\n';
+          final runner = ScriptedRunner(disk.call);
+          final ctx = contextFor(approved, runner);
+          expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+          expect((await formatApprovedManualV2(ctx)).success, isFalse);
+          expect(
+            describe(runner).where((c) => c.startsWith('mkfs.btrfs')),
+            isEmpty,
+          );
+        }
+        // An absent mapper counts as closed (no cryptsetup close).
+        {
+          final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+          final runner = ScriptedRunner(
+            FakeDisk(approved, fail: {'test': (1, '')}).call,
+          );
+          final ctx = contextFor(approved, runner)..openLuksMappers.add(7);
+          expect(await closeOpenLuksMappers(ctx), isTrue);
+          expect(describe(runner).where((c) => c.contains('close')), isEmpty);
         }
         // mkfs on the opened mapper fails: the mapper stays listed for cleanup.
         final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
@@ -682,6 +745,37 @@ void main() {
         expect(ctx.openLuksMappers, isEmpty);
       },
     );
+
+    test('Phase 2a / F review 1: the live layout becomes the console keymap; '
+        'an unmappable one refuses encryption before any write', () async {
+      final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+      final disk = FakeDisk(approved)
+        ..keyboard =
+            'Section "InputClass"\n  Option "XkbLayout" "tr"\nEndSection\n';
+      final ctx = contextFor(approved, ScriptedRunner(disk.call));
+      expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+      expect(ctx.luksKeyboard!.consoleKeymap, 'trq');
+      for (final layout in ['us,tr', 'cn']) {
+        final bad = FakeDisk(approved)
+          ..keyboard = 'Option "XkbLayout" "$layout"\n';
+        final runner = ScriptedRunner(bad.call);
+        final gate = <String>[];
+        final result = await partitionApprovedManualV2(
+          contextFor(approved, runner, gate: gate),
+        );
+        expect(result.code, 'UNSUPPORTED_MODE', reason: layout);
+        expect(gate, isEmpty);
+        expect(describe(runner).where((c) => c.startsWith('--table')), isEmpty);
+      }
+      // A plan without encrypted rows never reads it.
+      final plain = ApprovedManualV2Plan.fromJson(approvalOf('mixed'));
+      final runner = ScriptedRunner(FakeDisk(plain).call);
+      await partitionApprovedManualV2(contextFor(plain, runner));
+      expect(
+        describe(runner).where((c) => c.contains('ro-installer-keyboard')),
+        isEmpty,
+      );
+    });
 
     test('Phase 2a / F: mkfs only on its own mapper for an encrypted row, '
         'never on a mapper for a plain one', () {

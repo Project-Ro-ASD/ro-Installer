@@ -4,6 +4,7 @@ import '../../models/approved_manual_v2_plan.dart';
 import '../../models/manual_plan_v2.dart';
 import '../../models/manual_v2_luks.dart';
 import '../../models/manual_v2_mount_layout.dart';
+import '../target_system_settings.dart';
 import '../helper_protocol.dart';
 import '../storage_topology_guard.dart';
 import 'stage_context.dart';
@@ -286,6 +287,23 @@ Future<StageResult> partitionApprovedManualV2(StageContext ctx) async {
     if (!available.started || available.exitCode != 0) {
       return StageResult.fail('Bölümleme araçları eksik; disk değiştirilmedi.');
     }
+  }
+  // Phase 2a / F review 1: the passphrase was typed in the live layout; the
+  // target's console (initramfs and the first boot) must type the same.
+  if (approved.plan.partitions.any((p) => p.encrypt)) {
+    final keyboard = await readLuksKeyboard(ctx);
+    if (keyboard == null) {
+      ctx.log(
+        'HATA: Klavye düzeni bir konsol düzenine eşlenemedi; açılışta parola '
+        'aynı tuşlarla yazılamayabilir. Şifreleme reddedildi.',
+      );
+      return StageResult.fail(
+        'Klavye düzeni açılış konsoluna eşlenemedi; şifreleme yapılmadı, '
+        'disk değiştirilmedi.',
+        code: 'UNSUPPORTED_MODE',
+      );
+    }
+    ctx.luksKeyboard = keyboard;
   }
   // LVM, RAID (md, IMSM, DDF), LUKS, multipath or nested devices anywhere on
   // the disk: the lsblk guard of the full-disk and free-space paths (Task 4b
@@ -584,6 +602,20 @@ Future<StageResult?> _encryptAndFormat(
   if (await _verifiedNode(ctx, approved, k) != node) {
     return StageResult.fail('Bölüm $n açılmadan önce doğrulanamadı.');
   }
+  final partition = await ctx.commandRunner.run('lsblk', [
+    '-dnro',
+    'MAJ:MIN',
+    node,
+  ]);
+  final partitionMM = partition.stdout.trim();
+  if (!partition.started ||
+      partition.exitCode != 0 ||
+      !RegExp(r'^[0-9]+:[0-9]+$').hasMatch(partitionMM)) {
+    return StageResult.fail('Bölüm $n açılmadan önce doğrulanamadı.');
+  }
+  // Review 4: listed before the call (a timed-out open may still have made
+  // the mapper; closing an absent one is a no-op).
+  ctx.openLuksMappers.add(n);
   final open = await ctx.commandRunner.runKeyed(
     ManualV2Luks.cryptsetup,
     ManualV2Luks.openArgs(node, n),
@@ -593,7 +625,10 @@ Future<StageResult?> _encryptAndFormat(
     ctx.log('HATA: Bölüm $n LUKS aygıtı açılamadı (çıkış ${open.exitCode}).');
     return StageResult.fail('Bölüm $n şifreli aygıtı açılamadı.');
   }
-  ctx.openLuksMappers.add(n);
+  // Review 5: mkfs only on a mapper proven to sit on exactly this partition.
+  if (await manualV2MapperChain(ctx, n, partitionMM) == null) {
+    return StageResult.fail('Bölüm $n şifreli aygıtı doğrulanamadı.');
+  }
   final result = await ctx.commandRunner.run(
     mkfs.first,
     mkfs.sublist(1),
@@ -614,8 +649,51 @@ Future<StageResult?> _encryptAndFormat(
 /// fresh probe and refused).
 const manualV2LuksTimeout = Duration(minutes: 10);
 
-/// Closes this install's mapper of slot [number] (not keyed).
+/// Phase 2a / F: proves the opened mapper of slot [number] sits on exactly
+/// the partition [partitionMajorMinor] of the target disk: `lsblk -nrs` must
+/// be `<X> crypt`, `<partition> part`, `<disk> disk`. Returns X, or null
+/// after a `HATA:` line.
+Future<String?> manualV2MapperChain(
+  StageContext ctx,
+  int number,
+  String partitionMajorMinor,
+) async {
+  final chain = await ctx.commandRunner.run('lsblk', [
+    '-nrs',
+    '-o',
+    'MAJ:MIN,TYPE',
+    ManualV2Luks.mapperNode(number),
+  ]);
+  final lines = chain.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+  final mm = lines.isEmpty ? '' : lines.first.split(' ').first;
+  if (!chain.started ||
+      chain.exitCode != 0 ||
+      lines.length != 3 ||
+      !RegExp(r'^[0-9]+:[0-9]+$').hasMatch(mm) ||
+      lines[0] != '$mm crypt' ||
+      lines[1] != '$partitionMajorMinor part' ||
+      lines[2] != '${ctx.approvedManualV2Plan!.device.majorMinor} disk') {
+    ctx.log('HATA: Bölüm $number LUKS aygıtı beklenen bölümün üstünde değil.');
+    return null;
+  }
+  return mm;
+}
+
+/// Closes this install's mapper of slot [number] (not keyed). A mapper that
+/// does not exist (an `open` that failed before making it) counts as closed.
 Future<bool> closeManualV2Luks(StageContext ctx, int number) async {
+  final present = await ctx.commandRunner.run('test', [
+    '-e',
+    ManualV2Luks.mapperNode(number),
+  ], isMock: ctx.isMock);
+  if (present.started && present.exitCode == 1) {
+    ctx.openLuksMappers.remove(number);
+    return true;
+  }
   final result = await ctx.commandRunner.run(
     ManualV2Luks.cryptsetup,
     ManualV2Luks.closeArgs(number),
@@ -641,4 +719,23 @@ Future<bool> closeOpenLuksMappers(StageContext ctx) async {
     }
   }
   return ok;
+}
+
+/// Phase 2a / F review 1: the live system's keyboard as a console keymap
+/// ([ManualV2Luks.liveKeyboard]); null when it cannot be read or mapped.
+Future<TargetKeyboardSettings?> readLuksKeyboard(StageContext ctx) async {
+  if (ctx.isMock) return ManualV2Luks.consoleKeyboard('us', '');
+  final result = await ctx.commandRunner.run('sh', [
+    '-c',
+    r'[ -e "$1" ] || exit 3; printf "<" && cat -- "$1" && printf ">"',
+    'ro-installer-keyboard',
+    ManualV2Luks.liveKeyboardConf,
+  ]);
+  if (!result.started) return null;
+  if (result.exitCode == 3) return ManualV2Luks.liveKeyboard(null);
+  final out = result.stdout;
+  if (result.exitCode != 0 || !out.startsWith('<') || !out.endsWith('>')) {
+    return null;
+  }
+  return ManualV2Luks.liveKeyboard(out.substring(1, out.length - 1));
 }

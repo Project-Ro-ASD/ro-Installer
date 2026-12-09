@@ -612,13 +612,17 @@ class HelperClient {
             ManualPlanV2Rules.maxRequestJson) {
       throw const HelperException('INVALID_REQUEST');
     }
+    // Review 3: the frame is the only copy from here on (zeroed by _call);
+    // the selection's buffer is zeroed before the helper even starts.
+    final frame = passphrase?.frame();
+    passphrase?.dispose();
     final result = await _call(
       request,
       onProgress: onProgress,
       onCopyProgress: onCopyProgress,
       onReport: onReport,
       onFailureDetail: onFailureDetail,
-      secret: passphrase?.frame(),
+      secret: frame,
     );
     if (!exactFields(result, {
           'protocolVersion',

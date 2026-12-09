@@ -475,11 +475,9 @@ void main() {
         final result = await const MountingStage().execute(ctx);
         expect(result.success, isFalse);
         expect(calls(g).where((c) => c.startsWith('mount ')), isEmpty);
-        // Whatever it opened stays listed for the cleanup.
-        expect(
-          ctx.openLuksMappers,
-          entry.key == 'open fails' ? isEmpty : isNotEmpty,
-        );
+        // Whatever it opened (or tried to: review 4) stays listed for the
+        // cleanup.
+        expect(ctx.openLuksMappers, isNotEmpty);
       });
     }
 

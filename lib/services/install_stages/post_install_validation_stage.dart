@@ -647,6 +647,7 @@ candidates="$(discover_prepared_kernels)"
 while IFS="$(printf '\t')" read -r kver image; do
   img="/boot/initramfs-$kver.img"
   lsinitrd -m "$img" | grep -qx crypt
+  lsinitrd -f etc/vconsole.conf "$img" | grep -Fxq "KEYMAP=$1"
   listing="$(lsinitrd "$img")"
   printf '%s\n' "$listing" | grep -Eq ' usr/lib/systemd/systemd-cryptsetup$'
   printf '%s\n' "$listing" | grep -Eq '/dm-crypt\.ko(\.(xz|zst|gz))?$' ||
@@ -1109,6 +1110,12 @@ class PostInstallValidationStage {
     }
 
     if (!ctx.isMock) {
+      // Review 1: the console keymap the passphrase was typed in.
+      final keyboard = ctx.luksKeyboard;
+      final vconsole = await _readFileExact(ctx, '/mnt/etc/vconsole.conf');
+      if (keyboard == null || vconsole != ManualV2Luks.vconsole(keyboard)) {
+        return fail('/etc/vconsole.conf açılış klavyesini taşımıyor');
+      }
       final want = target.crypttab(ids)!;
       final read = await _readFileExact(ctx, '/mnt/etc/crypttab');
       if (read != want) {
@@ -1167,7 +1174,9 @@ class PostInstallValidationStage {
         'sh',
         '-c',
         postInstallLuksInitramfsValidationScript,
-      ], 'Initramfs şifreli kökü açamıyor (crypt modülü eksik).');
+        'luks-initramfs',
+        ctx.luksKeyboard?.consoleKeymap ?? '',
+      ], 'Initramfs şifreli kökü açamıyor (crypt modülü veya klavye eksik).');
       if (failure != null) return failure;
     }
     return null;

@@ -606,5 +606,7 @@
   "m2_luks_show": "Afficher le mot de passe",
   "m2_luks_hide": "Masquer le mot de passe",
   "m2_luks_note": "Toutes les partitions chiffrées utilisent ce mot de passe. Il n’est enregistré nulle part ; si tu l’oublies, les données des partitions chiffrées sont irrécupérables.",
-  "m2_sum_luks": "Chiffré (LUKS2) : {mounts} ; le mot de passe est demandé au démarrage"
+  "m2_sum_luks": "Chiffré (LUKS2) : {mounts} ; le mot de passe est demandé au démarrage",
+  "m2_panel_encrypt_old": "Les anciennes données ne sont pas effacées : le chiffrement n’écrase pas l’ancien contenu de la partition. Si les anciens fichiers comptent, efface d’abord le disque de façon sûre.",
+  "m2_luks_layout": "Tape le mot de passe avec la disposition de clavier que tu utilises maintenant ; la même est utilisée au démarrage."
 }

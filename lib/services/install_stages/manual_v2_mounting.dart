@@ -232,6 +232,9 @@ Future<String?> openManualV2Mapper(
 ) async {
   final n = row.number;
   final mapper = ManualV2Luks.mapperNode(n);
+  // Review 4: listed before the call, so a mapper a timed-out `open` still
+  // made is closed by the cleanup too (closing an absent one is a no-op).
+  ctx.openLuksMappers.add(n);
   final open = await ctx.commandRunner.runKeyed(
     ManualV2Luks.cryptsetup,
     ManualV2Luks.openArgs(bound.partitionNode(n), n),
@@ -241,29 +244,8 @@ Future<String?> openManualV2Mapper(
     ctx.log('HATA: Bölüm $n LUKS aygıtı açılamadı (çıkış ${open.exitCode}).');
     return null;
   }
-  ctx.openLuksMappers.add(n);
-  final chain = await ctx.commandRunner.run('lsblk', [
-    '-nrs',
-    '-o',
-    'MAJ:MIN,TYPE',
-    mapper,
-  ]);
-  final lines = chain.stdout
-      .split('\n')
-      .map((l) => l.trim())
-      .where((l) => l.isNotEmpty)
-      .toList();
-  final mm = lines.isEmpty ? '' : lines.first.split(' ').first;
-  if (!chain.started ||
-      chain.exitCode != 0 ||
-      lines.length != 3 ||
-      !RegExp(r'^[0-9]+:[0-9]+$').hasMatch(mm) ||
-      lines[0] != '$mm crypt' ||
-      lines[1] != '${bound.partitionMajorMinor(n)} part' ||
-      lines[2] != '${ctx.approvedManualV2Plan!.device.majorMinor} disk') {
-    ctx.log('HATA: Bölüm $n LUKS aygıtı beklenen bölümün üstünde değil.');
-    return null;
-  }
+  final mm = await manualV2MapperChain(ctx, n, bound.partitionMajorMinor(n));
+  if (mm == null) return null;
   final type = await ctx.commandRunner.run('blkid', [
     '-p',
     '-o',

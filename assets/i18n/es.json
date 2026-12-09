@@ -606,5 +606,7 @@
   "m2_luks_show": "Mostrar contraseña",
   "m2_luks_hide": "Ocultar contraseña",
   "m2_luks_note": "Todas las particiones cifradas usan esta contraseña. No se guarda en ningún sitio; si la olvidas, los datos de las particiones cifradas no se pueden recuperar.",
-  "m2_sum_luks": "Cifrado (LUKS2): {mounts}; se pedirá la contraseña al arrancar"
+  "m2_sum_luks": "Cifrado (LUKS2): {mounts}; se pedirá la contraseña al arrancar",
+  "m2_panel_encrypt_old": "Los datos antiguos no se borran: el cifrado no sobrescribe lo que había en la partición. Si los archivos antiguos importan, borra el disco de forma segura antes.",
+  "m2_luks_layout": "Escribe la contraseña con la distribución de teclado que usas ahora; al arrancar se usa la misma."
 }

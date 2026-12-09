@@ -237,6 +237,9 @@ const manualV2XfsDracutLine = 'add_drivers+=" xfs "';
 const manualV2XfsDracutScript =
     r'mkdir -p "/mnt$(dirname "$1")" && printf "%s\n" "$2" > "/mnt$1"';
 
+/// Phase 2a / F review 1: writes `$1` as the target's /etc/vconsole.conf.
+const manualV2LuksVconsoleScript = r'printf "%s" "$1" > /mnt/etc/vconsole.conf';
+
 /// GRUB_CMDLINE_LINUX of every install but manual v2.
 const standardGrubCmdlineLinux = 'rhgb quiet';
 
@@ -493,6 +496,22 @@ class BootloaderStage {
       if (conf != null) return conf;
     }
 
+    // Phase 2a / F review 1: any encrypted row: the console keymap the
+    // passphrase was typed in (stage 2 mapped the live layout), before dracut
+    // copies vconsole.conf into the initramfs.
+    if (v2 && target!.encryptedRows.isNotEmpty) {
+      final keyboard = ctx.luksKeyboard;
+      if (keyboard == null) {
+        return StageResult.fail('Şifreleme için konsol klavye düzeni yok.');
+      }
+      final vconsole = await _requireCommand(ctx, 'sh', [
+        '-c',
+        manualV2LuksVconsoleScript,
+        'ro-installer-write',
+        ManualV2Luks.vconsole(keyboard),
+      ], '/etc/vconsole.conf yazılamadı.');
+      if (vconsole != null) return vconsole;
+    }
     // Phase 2a / F: an encrypted root needs dracut's crypt module.
     if (v2 && target!.root.encrypt) {
       final conf = await _requireCommand(ctx, 'sh', [

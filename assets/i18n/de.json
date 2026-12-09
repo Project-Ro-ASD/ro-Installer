@@ -606,5 +606,7 @@
   "m2_luks_show": "Passwort zeigen",
   "m2_luks_hide": "Passwort verbergen",
   "m2_luks_note": "Alle verschlüsselten Partitionen nutzen dieses Passwort. Es wird nirgends gespeichert; vergisst du es, lassen sich die Daten darauf nicht wiederherstellen.",
-  "m2_sum_luks": "Verschlüsselt (LUKS2): {mounts}; das Passwort wird beim Start abgefragt"
+  "m2_sum_luks": "Verschlüsselt (LUKS2): {mounts}; das Passwort wird beim Start abgefragt",
+  "m2_panel_encrypt_old": "Alte Daten werden nicht gelöscht: Die Verschlüsselung überschreibt den alten Inhalt der Partition nicht. Sind die alten Dateien heikel, lösch die Platte vorher sicher.",
+  "m2_luks_layout": "Gib das Passwort mit dem Tastaturlayout ein, das du gerade benutzt; beim Start wird dasselbe Layout verwendet."
 }

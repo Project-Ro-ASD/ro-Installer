@@ -606,5 +606,7 @@
   "m2_luks_show": "Show passphrase",
   "m2_luks_hide": "Hide passphrase",
   "m2_luks_note": "Every encrypted partition uses this passphrase. It is saved nowhere; if you forget it, the data on the encrypted partitions cannot be recovered.",
-  "m2_sum_luks": "Encrypted (LUKS2): {mounts}; the passphrase is asked at startup"
+  "m2_sum_luks": "Encrypted (LUKS2): {mounts}; the passphrase is asked at startup",
+  "m2_panel_encrypt_old": "Old data is not erased: encryption does not overwrite what was on the partition before. If the old files matter, wipe the disk securely first.",
+  "m2_luks_layout": "Type the passphrase with the keyboard layout you are using now; the same layout is used at startup."
 }

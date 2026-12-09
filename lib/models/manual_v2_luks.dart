@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import '../services/target_system_settings.dart';
+
 /// Phase 2a / F: LUKS2 encryption of new manual v2 partitions. A build-time
 /// gate like [manualV2MountingImplemented]: off by default; a VM test build
 /// turns it on with `--dart-define=RO_MANUAL_V2_LUKS=true` (app) and
@@ -63,7 +65,76 @@ abstract final class ManualV2Luks {
   /// dracut's crypt module, forced for an encrypted root (hostonly detection
   /// inside the install chroot is not relied on).
   static const dracutConf = '/etc/dracut.conf.d/90-ro-installer-luks.conf';
-  static const dracutLine = 'add_dracutmodules+=" crypt "';
+  static const dracutLine = 'add_dracutmodules+=" crypt i18n "';
+
+  /// Review 1: the live system's X keyboard (localed's file), the layout the
+  /// GUI runs with and the passphrase is typed in.
+  static const liveKeyboardConf = '/etc/X11/xorg.conf.d/00-keyboard.conf';
+
+  /// The installer has no keyboard choice of its own (firstboot sets the
+  /// final one): the console keymap the target gets (vconsole.conf, which
+  /// dracut's i18n module puts into the initramfs) must type what the live
+  /// layout typed. Only layouts of [resolveTargetKeyboardSettings]'s table
+  /// whose console keymap exists in kbd map; several layouts, an unknown
+  /// one or any other variant: null (encryption is refused before writes).
+  static TargetKeyboardSettings? consoleKeyboard(
+    String layout,
+    String variant,
+  ) {
+    const layouts = {
+      'us': 'us',
+      'tr': 'trq',
+      'gb': 'uk',
+      'de': 'de',
+      'es': 'es',
+      'fr': 'fr',
+      'latam': 'la-latin1',
+      'br': 'br-abnt2',
+      'it': 'it',
+      'ru': 'ru',
+      'ara': 'ara',
+      'ir': 'fa',
+      'jp': 'jp106',
+    };
+    final keymap = variant == 'f' && layout == 'tr'
+        ? 'trf'
+        : variant.isEmpty
+        ? layouts[layout]
+        : null;
+    if (keymap == null) return null;
+    final settings = resolveTargetKeyboardSettings(keymap);
+    return settings.x11Layout == layout && settings.x11Variant == variant
+        ? settings
+        : null;
+  }
+
+  /// [conf] is localed's 00-keyboard.conf (null: there is none, Fedora's
+  /// default US layout). Its XkbLayout/XkbVariant through [consoleKeyboard].
+  static TargetKeyboardSettings? liveKeyboard(String? conf) {
+    if (conf == null) return consoleKeyboard('us', '');
+    String? option(String name) {
+      final values = [
+        for (final m in RegExp(
+          '^\\s*Option\\s+"$name"\\s+"([^"]*)"\\s*\$',
+          multiLine: true,
+        ).allMatches(conf))
+          m.group(1)!,
+      ];
+      return values.length <= 1 ? (values.firstOrNull ?? '') : null;
+    }
+
+    final layout = option('XkbLayout'), variant = option('XkbVariant');
+    if (layout == null || variant == null) return null;
+    return consoleKeyboard(layout.isEmpty ? 'us' : layout, variant);
+  }
+
+  /// The target's /etc/vconsole.conf for [keyboard].
+  static String vconsole(TargetKeyboardSettings keyboard) => [
+    'KEYMAP=${keyboard.consoleKeymap}',
+    'XKBLAYOUT=${keyboard.x11Layout}',
+    if (keyboard.hasVariant) 'XKBVARIANT=${keyboard.x11Variant}',
+    '',
+  ].join('\n');
 
   static bool validPassphrase(String text) =>
       text.length >= minimumLength &&

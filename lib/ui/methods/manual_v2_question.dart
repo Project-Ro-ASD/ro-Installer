@@ -117,7 +117,16 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
   bool _passShown = false;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _manual.passphraseShown();
+    });
+  }
+
+  @override
   void dispose() {
+    _manual.forgetPassphraseText();
     _pass
       ..clear()
       ..dispose();
@@ -1200,6 +1209,16 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
               child: Text(_t(_passShown ? 'm2_luks_hide' : 'm2_luks_show')),
             ),
           ),
+          Text(
+            _t('m2_luks_layout'),
+            key: const ValueKey('m2-luks-layout'),
+            style: const TextStyle(
+              fontSize: 12.5,
+              height: 1.4,
+              color: RoColors.warn,
+            ),
+          ),
+          const SizedBox(height: 6),
           Text(
             _t('m2_luks_note'),
             style: const TextStyle(

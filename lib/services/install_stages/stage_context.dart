@@ -1,3 +1,4 @@
+import '../target_system_settings.dart';
 import '../../models/approved_manual_plan.dart';
 import '../../models/approved_manual_v2_plan.dart';
 import '../../models/manual_v2_mount_layout.dart';
@@ -105,6 +106,10 @@ class StageContext {
   /// (GPT numbers); the mount session's cleanup closes them after the
   /// unmounts.
   final Set<int> openLuksMappers = {};
+
+  /// Phase 2a / F review 1: the console keyboard the target gets when a row
+  /// is encrypted (stage 2 maps the live layout, stage 7 writes it).
+  TargetKeyboardSettings? luksKeyboard;
 
   /// The next step of the v2 program to run: set by stage 2 to its first mkfs
   /// step, by stage 3 to the end. Null until stage 2 finished.

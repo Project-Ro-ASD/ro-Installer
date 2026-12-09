@@ -493,6 +493,8 @@ void main() {
     ]);
     expect(process.bytesAfterClose, isFalse);
     expect(process.sentBuffers.single.every((b) => b == 0), isTrue);
+    // Review 3: the selection's own buffer is zeroed before the helper runs.
+    expect(passphrase.disposed, isTrue);
     expect(process.sent, isNot(contains(secret)));
     expect(jsonDecode(process.sent)['manual'], p.request.json);
     expect(passphrase.toString(), isNot(contains(secret)));

@@ -923,6 +923,7 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
             shutil.copy2(ROOT / "linux/ro_installer_records.py", top / "SOURCES/records")
             shutil.copy2(ROOT / "linux/ro-installer-observability.json", top / "SOURCES/schema")
             shutil.copy2(ROOT / "linux/org.roasd.installer.helper.policy", top / "SOURCES/policy")
+            shutil.copy2(ROOT / "linux/90-ro-installer-luks.rules", top / "SOURCES/udev")  # phase 2a / F review 6
             cases = [
                 ("0755", "0644", "0644", "0644", "root", "normal"),
                 ("0777", "0644", "0644", "0644", "root", "normal"),
@@ -987,6 +988,7 @@ install -Dm755 %{{_sourcedir}}/session %{{buildroot}}{package.SESSION}
 install -Dm755 %{{_sourcedir}}/helper %{{buildroot}}{package.HELPER}
 install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
 install -Dm644 %{{_sourcedir}}/policy %{{buildroot}}{package.POLICY}
+install -Dm644 %{{_sourcedir}}/udev %{{buildroot}}{package.UDEV}
 %files
 %attr(0755,root,root) {package.EXPORT}
 %attr(0644,root,root) {package.RECORDS}
@@ -1001,6 +1003,7 @@ install -Dm644 %{{_sourcedir}}/policy %{{buildroot}}{package.POLICY}
 %attr({mode},root,root) {package.HELPER}
 %attr(0755,root,root) {package.BACKEND}
 %attr(0644,root,root) {package.POLICY}
+%attr(0644,root,root) {package.UDEV}
 ''')
                 built = subprocess.run(["rpmbuild", "-bb", "--define", f"_topdir {top}",
                                         "--define", f"_tmppath {top / 'tmp'}", str(spec)],

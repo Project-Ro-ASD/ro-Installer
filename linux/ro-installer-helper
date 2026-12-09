@@ -3023,6 +3023,18 @@ def emit_message(message, version, fd):
         return False
 
 
+def harden_process():
+    """Phase 2a / F review 2: no core file ever (it could hold a passphrase) and not dumpable (no ptrace or
+    /proc/<pid>/mem read by another process of the same user). True when both took effect."""
+    try:
+        import ctypes
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        return ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0  # PR_SET_DUMPABLE, 0
+    except Exception:
+        return False
+
+
 def requested_operation(raw, version):
     """The operation a request names, when it is one this protocol version
     serves (one of the fixed names, never request text); else None."""
@@ -3051,6 +3063,7 @@ def main():
     key = None
     detail_sent = False
     BACKEND_RUN.update(started=False, succeeded=False)
+    hardened = harden_process()
     try:
         os.chdir("/")
         if sys.argv[1:] not in ([], ["--protocol=1"], ["--protocol=2"]):
@@ -3067,6 +3080,8 @@ def main():
         if (key is not None) != (request.operation == 'install-manual' and manual_v2_encrypts(request.manual_v2)):
             fail('INVALID_REQUEST', 'Encryption passphrase frame does not match the request.')
         if key is not None:
+            if not hardened:
+                fail('SYSTEM_ERROR', 'Helper operation failed safely.')
             request = dataclasses.replace(request, key=key)
         def emit(message):
             nonlocal output_available, detail_sent

@@ -528,6 +528,12 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
             t(on ? 'm2_panel_encrypt_help' : 'm2_panel_encrypt_off'),
             key: const ValueKey('m2-encrypt-help'),
           ),
+          // Review 7: encryption is no wipe of what was there before.
+          if (on && p.encrypt)
+            _note(
+              t('m2_panel_encrypt_old'),
+              key: const ValueKey('m2-encrypt-old'),
+            ),
         ],
       ),
     );
