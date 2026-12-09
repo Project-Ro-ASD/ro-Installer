@@ -331,8 +331,11 @@ def check_plan(args):
         plan = gpt.manual_plan_v2(snapshot, request)
     except (driver.DriverError, gpt.ManualPlanError, ValueError) as error:
         return say(False, 'v2 plan: %s: %s' % (type(error).__name__, getattr(error, 'detail', '') or error))
-    return say(True, 'v2 plan: %s table, %d affected partitions, %d removed; the helper planner accepts it' % (
-        snapshot.get('partitionTable'), len(plan['partitions']), len(plan['removed'])))
+    if 'subvolumes' in spec and plan.get('subvolumes') is None:
+        return say(False, 'v2 plan: the subvolume list was lost on the way to the planner')
+    return say(True, 'v2 plan: %s table, %d affected partitions, %d removed%s; the helper planner accepts it' % (
+        snapshot.get('partitionTable'), len(plan['partitions']), len(plan['removed']),
+        '' if 'subvolumes' not in plan else ', %d subvolumes' % len(plan['subvolumes'])))
 
 
 def main(argv=None):

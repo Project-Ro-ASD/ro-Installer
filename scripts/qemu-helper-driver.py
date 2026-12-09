@@ -386,7 +386,8 @@ def resolve_v2_spec(spec, snapshot, keep_floors=None):
                       {"through": N} (grow to the end of partition N) | {"untilStartOf": N}
     startMiB (create): int | "prev" (right after the previous create, or the first usable MiB) | {"after": N}
                        (first MiB after partition N's final end)
-    sizeMiB (create):  int | "fill" (up to the next partition or the end of the usable range; must come last)."""
+    sizeMiB (create):  int | "fill" (up to the next partition or the end of the usable range; must come last).
+    subvolumes (optional, phase 2a / E): passed on unchanged."""
     new_table = bool(spec.get('newTable'))
     sector, spm, first, last = v2_geometry(snapshot, new_table)
     parts = {} if new_table else {p['number']: p for p in snapshot.get('partitions', [])}
@@ -462,7 +463,10 @@ def resolve_v2_spec(spec, snapshot, keep_floors=None):
         if extra:
             raise DriverError('INVALID_REQUEST', 'v2 plan keys %s' % ','.join(sorted(extra)))
         resolved.append(row)
-    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': new_table, 'operations': resolved}
+    request = {'schemaVersion': 2, 'mode': 'manual', 'newTable': new_table, 'operations': resolved}
+    if 'subvolumes' in spec:  # phase 2a / E (u14): the root's own subvolume list, passed on as the GUI sends it
+        request['subvolumes'] = spec['subvolumes']
+    return request
 
 
 def canonical_v2_request(request):
@@ -804,8 +808,10 @@ def run_manual_v2(args, out, helper, fingerprint):
     erased = validated.get('erasedSystems') or []
     if not isinstance(plan, dict) or plan.get('mode') != 'manual':
         raise DriverError('PROTOCOL_ERROR', 'manual v2 plan')
-    out.line('V2_PLAN %s' % json.dumps({'partitions': plan.get('partitions'), 'removed': plan.get('removed'),
-                                         'newTable': plan.get('newTable')}, sort_keys=True, separators=(',', ':')))
+    shown = {'partitions': plan.get('partitions'), 'removed': plan.get('removed'), 'newTable': plan.get('newTable')}
+    if 'subvolumes' in plan:
+        shown['subvolumes'] = plan['subvolumes']
+    out.line('V2_PLAN %s' % json.dumps(shown, sort_keys=True, separators=(',', ':')))
     out.line('V2_ERASED %s' % erased_label(erased))
     if args.expect_erased is not None:
         want = ','.join(sorted(item for item in args.expect_erased.split(',') if item)) or '-'

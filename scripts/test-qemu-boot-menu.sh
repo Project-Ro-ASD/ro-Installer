@@ -48,7 +48,7 @@ set -Eeuo pipefail
 #       (the journal is never replayed), the whole disk byte-identical
 #   l5  as an ext4 data disk like s6: the guest powers off at the partition-table write, right after
 #       the resize succeeded; a second live boot reinstalls: "resumable", resized:false, install ends
-#   u1..u13 manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
+#   u1..u14 manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
 #       the packaged helper admits it and runs the real backend, stages 1-9). The campaign calls them M1..M9
 #       (the old manual-v1 scenarios m1..m3 are gone). RO_U_CASE picks a variant:
 #   u1  blank disk, new table: new ESP, ext4 /boot (2 GiB), Btrfs root, swap, separate /var (ext4) and /tmp (XFS):
@@ -73,6 +73,10 @@ set -Eeuo pipefail
 #   u12 as u11 with an ext4 root (campaign label m11): BLS paths /boot/..., stub prefix /boot/grub2, no blsdir,
 #       hidden menu
 #   u13 as u12 with an XFS root (xfs.ko in every initramfs; GRUB reads /boot on the XFS root)
+#   u14 blank disk, new table: ESP, ext4 /boot, Btrfs root with an edited subvolume list (phase 2a / E; campaign
+#       label m13): home removed, var_cache renamed to cache, an added data at /srv/data with compress=zstd and an
+#       unmounted scratch; the install passes, the top-level subvolumes are exactly the planned ones, data's
+#       compression property is zstd, fstab has exactly the planned subvolume lines (findmnt options recorded)
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -101,12 +105,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u13 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u14 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u13 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u14 (see header of this script).
   --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
-                         stop (no ISO, RPM or KVM needed; for u1..u13).
+                         stop (no ISO, RPM or KVM needed; for u1..u14).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -164,8 +168,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u13. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u14. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -176,7 +180,7 @@ case "${SCENARIO}:${U_CASE}" in
   u7:crash) ;;
   u8:mbr|u8:lvm|u8:lvmkeep|u8:luks|u8:hiber) ;;
   u9:4k|u9:clone|u9:ntfs) ;;
-  u[1-4]:|u6:|u10:|u11:|u12:|u13:) ;;
+  u[1-4]:|u6:|u10:|u11:|u12:|u13:|u14:) ;;
   u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
@@ -282,12 +286,14 @@ PHASE=1
 TWO_PHASE=0
 [[ ${SCENARIO} =~ ^(s6|l5)$ || ${SCENARIO}:${U_CASE} == u7:crash ]] && TWO_PHASE=1
 
-# Manual v2 (u1..u13): what the driver plans and what the booted system must show (the plan itself is written
+# Manual v2 (u1..u14): what the driver plans and what the booted system must show (the plan itself is written
 # with the disk, see write_u_plan). FH_SKIP: the pre-existing slots the plan changes (left out of the byte compare).
 U_MENU=hidden; U_ROOT=btrfs; U_SWAPS=0; U_SYSTEMS=none; U_MOUNTS="/:btrfs /boot:ext4 /boot/efi:vfat"
 # U_NOBOOT=1: the plan has no /boot partition (u11..u13); /boot is a directory of the root.
 U_NOBOOT=0
 U_DRIVER_EXTRA="--expect-erased ''"; U_FSTAB_RE=(); U_FSTAB_ABSENT=(); FH_SKIP=""; U_TRAP=""
+# U_SUBVOLUMES: the plan's own subvolume list (JSON, u14); U_SUBVOLUME_NAMES: the top-level names the booted system must show.
+U_SUBVOLUMES=""; U_SUBVOLUME_NAMES=""
 case "${SCENARIO}:${U_CASE}" in
   u1:*) U_SWAPS=1; U_MOUNTS="${U_MOUNTS} /var:ext4 /tmp:xfs"; U_FSTAB_RE=('^(UUID|PARTUUID)=[^ ]+ +none +swap ' '^(UUID|PARTUUID)=[^ ]+ +/tmp +xfs ') ;;
   u2:*) U_ROOT=ext4; U_MOUNTS="/:ext4 /boot:ext4 /boot/efi:vfat" ;;
@@ -316,6 +322,14 @@ case "${SCENARIO}:${U_CASE}" in
   u11:*) U_NOBOOT=1; U_MENU=visible; U_MOUNTS="/:btrfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
   u12:*) U_NOBOOT=1; U_ROOT=ext4; U_MOUNTS="/:ext4 /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
   u13:*) U_NOBOOT=1; U_ROOT=xfs; U_MOUNTS="/:xfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
+  # u14: exactly the planned subvolume lines; the root row has no compress, data its own (zstd).
+  u14:*) U_MOUNTS="${U_MOUNTS} /srv/data:btrfs /var/log:btrfs /var/cache:btrfs /var/tmp:btrfs"
+        U_FSTAB_RE=('^UUID=[^ ]+ +/srv/data +btrfs +defaults,compress=zstd,noatime,subvol=data +0 0$'
+                    '^UUID=[^ ]+ +/var/cache +btrfs +defaults,noatime,subvol=cache +0 0$'
+                    '^UUID=[^ ]+ +/ +btrfs +defaults,noatime,subvol=root +0 0$')
+        U_FSTAB_ABSENT=(' /home +' 'subvol=home' 'subvol=scratch' 'subvol=var_cache')
+        U_SUBVOLUMES='[{"name":"root","mountPoint":"/","compress":null},{"name":"data","mountPoint":"/srv/data","compress":"zstd"},{"name":"scratch","mountPoint":null,"compress":null},{"name":"var_log","mountPoint":"/var/log","compress":null},{"name":"cache","mountPoint":"/var/cache","compress":null},{"name":"var_tmp","mountPoint":"/var/tmp","compress":null}]'
+        U_SUBVOLUME_NAMES='cache data root scratch var_log var_tmp' ;;
 esac
 
 u_boot_prefix() {
@@ -1242,7 +1256,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
   fi
   if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks
   else live_grubenv "after-install" || true; fi
-  if [[ ${SCENARIO} =~ ^(u[1-79]|u1[0-3])$ ]]; then
+  if [[ ${SCENARIO} =~ ^(u[1-79]|u1[0-4])$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
     save_driver_serial "phase${PHASE}"
@@ -1523,7 +1537,7 @@ scenario_t4() {
     record FAIL "boot3: /boot/grub2/grubenv is no longer a regular 1024-byte file"
 }
 
-# ---- Manual partitioning v2 (scenarios u1..u13) ------------------------------------------------------------
+# ---- Manual partitioning v2 (scenarios u1..u14) ------------------------------------------------------------
 # The driver sends a v2 plan exactly like the GUI (probe-manual-v2, validate-manual-plan, install-manual); the
 # packaged helper admits it and runs the real backend (mount, fstab, bootloader, validation = Dart stages 1-9).
 # Verdicts: the disk image offline (scripts/qemu-v2-grade.py), then the installed system's own boot.
@@ -1764,11 +1778,13 @@ u_op_boot() { printf '{"kind":"create","startMiB":%s,"sizeMiB":2048,"fileSystem"
 u_op_root() { printf '{"kind":"create","startMiB":%s,"sizeMiB":"fill","fileSystem":"%s","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":%s}' "$1" "$2" "${3:-[]}"; }
 U_OP_KEEP_ESP='{"kind":"keep","number":1,"fileSystem":"vfat","mountPoint":"/boot/efi","mountOptions":[]}'
 u_plan() {
-  # u_plan FILE NEWTABLE OP...
+  # u_plan FILE NEWTABLE OP...: with U_SUBVOLUMES set, the plan carries that subvolume list (u14).
   local file="$1" new="$2" first=1 op; shift 2
   { printf '{"newTable":%s,"operations":[' "${new}"
     for op in "$@"; do (( first )) || printf ','; first=0; printf '%s' "${op}"; done
-    printf ']}\n'; } > "${file}"
+    printf ']'
+    [[ -z "${U_SUBVOLUMES}" ]] || printf ',"subvolumes":%s' "${U_SUBVOLUMES}"
+    printf '}\n'; } > "${file}"
 }
 
 write_u_plan() {
@@ -1827,6 +1843,7 @@ write_u_plan() {
     u11:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
     u12:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' ext4 '["noatime"]')" ;;
     u13:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' xfs '["noatime"]')" ;;
+    u14:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' btrfs '["noatime"]')" ;;
     u10:*) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
       '{"kind":"format","number":2,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot","mountOptions":[]}' \
       '{"kind":"format","number":3,"fileSystem":"btrfs","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":["compress=zstd:1","noatime"]}' ;;
@@ -2124,6 +2141,20 @@ v2_inspect() {
           ! grep -aqi "${U10_BOOT_UUID}" "${RUN_DIR}/u10-stub-${label}.txt"; then
         record PASS "u10: EFI/fedora/grub.cfg names the new /boot (${new_boot}), not the old one (D2)"
       else record FAIL "u10: EFI/fedora/grub.cfg does not name the new /boot (u10-stub-${label}.txt)"; fi ;;
+    u14:*)
+      # Top-level subvolumes (top level 5) only: systemd may add nested ones (var/lib/machines) below root.
+      guest_to "${RUN_DIR}/u14-subvolumes-${label}.txt" 60 "btrfs subvolume list /; echo '### property'; btrfs property get -t inode /srv/data compression; echo '### findmnt'; findmnt -rn -o TARGET,FSROOT,OPTIONS -t btrfs" || true
+      local names; names="$(awk '/^### property/ { exit } / top level 5 path / { print $NF }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | sort | tr '\n' ' ' | sed 's/ $//')"
+      [[ ${names} == "${U_SUBVOLUME_NAMES}" ]] && record PASS "u14: the top-level subvolumes are exactly the planned ones (${names})" ||
+        record FAIL "u14: top-level subvolumes '${names}', expected '${U_SUBVOLUME_NAMES}' (u14-subvolumes-${label}.txt)"
+      grep -aqx 'compression=zstd' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /srv/data (subvolume data) has compression=zstd" ||
+        record FAIL "u14: /srv/data has no compression=zstd property (u14-subvolumes-${label}.txt)"
+      grep -aqE '^/srv/data /data ' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /srv/data shows the data subvolume (FSROOT /data)" ||
+        record FAIL "u14: /srv/data is not the data subvolume (u14-subvolumes-${label}.txt)"
+      grep -aqE '^/home ' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record FAIL "u14: something is mounted at /home although home was removed" ||
+        record PASS "u14: nothing mounted at /home (home removed from the list)"
+      # Btrfs applies compress= per file system (the first mount's wins): recorded, not graded (Karar bekliyor, Görev E).
+      record INFO "u14: findmnt options / = $(awk '$1 == "/" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1); /srv/data = $(awk '$1 == "/srv/data" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1)" ;;
     u9:4k)
       [[ "$(tail -n 1 "${RUN_DIR}/lsblk-${label}.txt" | tr -d '\r\0 ')" == 4096 ]] && record PASS "u9 4k: the installed system sees 4096-byte logical sectors" || record FAIL "u9 4k: the guest does not see 4096-byte sectors (lsblk-${label}.txt)" ;;
     u9:ntfs)
@@ -2265,7 +2296,7 @@ case "${SCENARIO}" in
       fi
     fi ;;
   s3|s4|s6) make_ntfs_data_disk ;;
-  u1|u2|u3|u11|u12|u13) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+  u1|u2|u3|u11|u12|u13|u14) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
   u5) make_u5_disk ;;
   u6) make_u6_disk ;;
   u7) make_u7_disk
@@ -2370,7 +2401,7 @@ if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^l[125]$ ]]; then check_linux_fs done; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
-    u[1-79]|u1[0-3]) u_finish ;;
+    u[1-79]|u1[0-4]) u_finish ;;
     r3|s2|l3|l4|u8)
       # Refused: not one byte of the disk may differ.
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"

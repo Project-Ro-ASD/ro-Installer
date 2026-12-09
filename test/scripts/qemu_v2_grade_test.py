@@ -18,6 +18,9 @@ loader = importlib.machinery.SourceFileLoader('qemu_v2_grade', str(ROOT / 'scrip
 spec = importlib.util.spec_from_loader('qemu_v2_grade', loader)
 grade = importlib.util.module_from_spec(spec)
 loader.exec_module(grade)
+driver_loader = importlib.machinery.SourceFileLoader('qemu_v2_grade_driver', str(ROOT / 'scripts/qemu-helper-driver.py'))
+driver = importlib.util.module_from_spec(importlib.util.spec_from_loader('qemu_v2_grade_driver', driver_loader))
+driver_loader.exec_module(driver)
 
 TOOLS = all(shutil.which(tool) for tool in ('sfdisk', 'mkfs.ext4', 'e2fsck', 'debugfs', 'truncate'))
 ESP = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
@@ -233,11 +236,48 @@ class NoBootPlans(unittest.TestCase):
                 self.assertEqual(next(o for o in ops if o['mountPoint'] == '/')['fileSystem'], fs)
                 subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
                 self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
-        self.assertIn('u11|u12|u13) truncate -s', script)
-        self.assertIn('u[1-79]|u1[0-3]) u_finish', script)
+        # Phase 2a / E added u14 to both lists (was 'u11|u12|u13) truncate -s' and 'u1[0-3]) u_finish').
+        self.assertIn('u11|u12|u13|u14) truncate -s', script)
+        self.assertIn('u[1-79]|u1[0-4]) u_finish', script)
         # u11 (Btrfs root without /boot) is the visible-menu lane (decision a); u12/u13 stay hidden.
         self.assertRegex(script, r'(?m)^  u11:\*\) U_NOBOOT=1; U_MENU=visible;')
         self.assertRegex(script, r'(?m)^  u13:\*\) U_NOBOOT=1; U_ROOT=xfs;')
+
+
+class SubvolumePlan(unittest.TestCase):
+    """u14 (phase 2a / E, campaign m13): the shell's plan carries an edited subvolume list; the driver passes it on and
+    the helper's planner accepts it on a blank disk (what --prepare-only checks)."""
+
+    def test_u14_plan_carries_its_subvolume_list(self):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        start = script.index('\nu_plan() {') + 1
+        config = re.search(r"^  u14:\*\) .*?;;$", script, re.M | re.S).group(0)
+        subvolumes = re.search(r"U_SUBVOLUMES='(.*)'", config).group(1)
+        names = re.search(r"U_SUBVOLUME_NAMES='(.*)'", config).group(1)
+        defs = '\n'.join([re.search(r"^U_OP_ESP='.*'$", script, re.M).group(0),
+                          re.search(r'^u_op_boot\(\) \{.*\}$', script, re.M).group(0),
+                          re.search(r'^u_op_root\(\) \{.*\}$', script, re.M).group(0),
+                          script[start:script.index('\n}\n', start) + 2]])
+        line = re.search(r'^ +u14:\*\) (u_plan .*) ;;$', script, re.M).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, image = Path(tmp) / 'v2-plan.json', Path(tmp) / 'disk.img'
+            subprocess.run(['bash', '-c', defs + "\nU_SUBVOLUMES='%s'\nf=\"$1\"\n" % subvolumes + line, 'u-plan', str(plan)],
+                           check=True)
+            spec = json.loads(plan.read_text())
+            self.assertEqual(spec['subvolumes'], json.loads(subvolumes))
+            self.assertEqual(sorted(v['name'] for v in spec['subvolumes']), names.split())
+            self.assertNotIn('home', names.split())
+            self.assertIn({'name': 'data', 'mountPoint': '/srv/data', 'compress': 'zstd'}, spec['subvolumes'])
+            self.assertIn({'name': 'scratch', 'mountPoint': None, 'compress': None}, spec['subvolumes'])
+            subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
+            self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
+            snapshot = {'schemaVersion': 2, 'partitionTable': 'other', 'logicalSectorBytes': 512, 'partitions': [],
+                        'device': {'size': 64 * 1024 ** 3}}
+            request = driver.resolve_v2_spec(spec, snapshot)
+            self.assertEqual(request['subvolumes'], spec['subvolumes'])
+        # Without a list nothing changes for the other scenarios.
+        self.assertNotIn('subvolumes', driver.resolve_v2_spec({'newTable': True, 'operations': []}, snapshot))
+        self.assertIn("U_SUBVOLUMES=\"\"", script)
 
 
 if __name__ == '__main__':
