@@ -839,6 +839,24 @@ install -Dm755 %{{_sourcedir}}/backend %{{buildroot}}{package.BACKEND}
         self.assertFalse((ROOT / "linux/org.roasd.installer.policy").exists())
         self.assertIn("%attr(0755,root,root) %{_libexecdir}/ro-installer-backend", spec)
 
+    def test_package_luks_gate_matches_the_build_define(self):
+        # Phase 2a final review (b): a build without the LUKS define ships the helper's gate off, and nothing
+        # else in the helper may turn it on.
+        helper = (ROOT / "linux/ro-installer-helper").read_bytes()
+        package.check_luks_gate(helper, luks=False)
+        flipped = helper.replace(b"\nMANUAL_V2_LUKS = False\n", b"\nMANUAL_V2_LUKS = True\n")
+        self.assertNotEqual(flipped, helper)
+        package.check_luks_gate(flipped, luks=True)
+        for bad, luks in ((flipped, False), (helper, True),
+                          (helper.replace(b"\nMANUAL_V2_LUKS = False\n", b"\n"), False),
+                          (helper + b"\nMANUAL_V2_LUKS = False\n", False),
+                          (helper + b"\ndef f():\n    global MANUAL_V2_LUKS\n    MANUAL_V2_LUKS = 1\n", False),
+                          (helper + b"\nMANUAL_V2_LUKS |= True\n", False),
+                          (helper + b"\nglobals()['MANUAL_V2_LUKS'] = True\n", False),
+                          (helper + b"\nsetattr(sys.modules[__name__], 'MANUAL_V2_LUKS', True)\n", False)):
+            with self.subTest(luks=luks), self.assertRaises(ValueError):
+                package.check_luks_gate(bad, luks=luks)
+
     def test_policy_rejects_broad_path_and_retained_authorization(self):
         raw = (ROOT / "linux/org.roasd.installer.helper.policy").read_bytes()
         for bad in (raw.replace(b"/usr/libexec/ro-installer-helper", b"/usr/bin/python3"),
@@ -1012,6 +1030,9 @@ install -Dm644 %{{_sourcedir}}/udev %{{buildroot}}{package.UDEV}
                 rpm = next((top / "RPMS").rglob(f"*-1-{release}*.rpm"))
                 if release_number == 1:
                     self.assertTrue(package.check_package(rpm)["ok"])
+                    # The repository helper is gated off: a package claimed to be a LUKS build fails.
+                    with self.assertRaises(ValueError):
+                        package.check_package(rpm, luks=True)
                 else:
                     with self.assertRaises(ValueError):
                         package.check_package(rpm)

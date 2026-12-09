@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the built RPM's helper payload, ownership, modes and polkit binding."""
 
+import ast
 import json
 from pathlib import Path
 import re
@@ -46,6 +47,29 @@ def check_policy(raw):
         raise ValueError("helper policy defaults must deny non-active callers and avoid retained authorization")
 
 
+def check_luks_gate(helper, luks=False):
+    """The helper's LUKS gate is the one module-level line `MANUAL_V2_LUKS = False` (True only in a build
+    with the spec's ro_manual_v2_luks define); nothing else stores, declares global or names it as a string."""
+    expected = f"MANUAL_V2_LUKS = {bool(luks)}".encode()
+    tree = ast.parse(helper)
+    stores, gate = [], None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "MANUAL_V2_LUKS" and not isinstance(node.ctx, ast.Load):
+            stores.append(node)
+        elif isinstance(node, ast.Global) and "MANUAL_V2_LUKS" in node.names:
+            raise ValueError("helper must not rebind its LUKS gate")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "MANUAL_V2_LUKS" in node.value:
+            raise ValueError("helper must not name its LUKS gate indirectly")
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "MANUAL_V2_LUKS"):
+            gate = node
+    if (len(stores) != 1 or gate is None or stores[0] is not gate.targets[0]
+            or not isinstance(gate.value, ast.Constant) or gate.value.value is not bool(luks)
+            or helper.splitlines().count(expected) != 1):
+        raise ValueError("helper LUKS gate does not match the build define")
+
+
 def extract_member(rpm, name):
     with subprocess.Popen(["rpm2cpio", str(rpm)], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as producer:
@@ -64,7 +88,7 @@ def extract_member(rpm, name):
                 producer.wait()
 
 
-def check_package(rpm):
+def check_package(rpm, luks=False):
     result = subprocess.run(
         ["rpm", "-qp", "--qf",
          "[%{FILENAMES}|%{FILEMODES}|%{FILEUSERNAME}|%{FILEGROUPNAME}\n]", str(rpm)],
@@ -121,11 +145,17 @@ def check_package(rpm):
     if re.search(rb"NOPASSWD\s*:", helper + policy):
         raise ValueError("helper payload must not introduce passwordless sudo")
     check_policy(policy)
+    check_luks_gate(helper, luks)
     return {"helper": HELPER, "backend": BACKEND, "session": SESSION, "policy": POLICY,
             "ownership": {"user": "root", "group": "root"}, "ok": True}
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: check-helper-package.py RPM_PATH")
-    print(json.dumps(check_package(Path(sys.argv[1]).resolve())))
+    # --luks: the RPM was built with --define 'ro_manual_v2_luks 1' (VM test builds only).
+    arguments = sys.argv[1:]
+    luks = arguments[:1] == ["--luks"]
+    if luks:
+        arguments = arguments[1:]
+    if len(arguments) != 1:
+        raise SystemExit("usage: check-helper-package.py [--luks] RPM_PATH")
+    print(json.dumps(check_package(Path(arguments[0]).resolve(), luks=luks)))

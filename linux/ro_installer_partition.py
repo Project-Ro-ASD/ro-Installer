@@ -352,9 +352,10 @@ def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PRO
         shrunk_volume_fits(program, k, fd)
     except Exception as error:
         try:
-            held.close()  # exclusive()'s after-body identity check runs here; nothing was written either way
+            held.close()  # exclusive()'s after-body identity check runs here
         except Exception:
-            pass
+            # Nothing was written by us, but the disk's identity no longer holds: it may have changed (exit 2).
+            raise ValueError('Disk identity check failed after a refusal') from None
         raise Unchanged(str(error)) from None
     with held:
         target = '/proc/self/fd/%d' % fd
