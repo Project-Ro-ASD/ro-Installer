@@ -82,7 +82,10 @@ set -Eeuo pipefail
 #       (noatime) beside a new ESP and a new ext4 /boot; the helper proves it empty, the root keeps its old UUID,
 #       fstab names it `UUID=<old> / ext4 defaults,noatime 1 1`, the system boots and is graded like u2.
 #       RO_U_CASE=file: the same ext4 holds one file: validation and install both refuse kept_not_empty 1, the
-#       whole disk byte-identical
+#       whole disk byte-identical; dirty: empty but needs_recovery set (debugfs): refused the same way; xfs / btrfs: the
+#       kept empty root is XFS (fstab 0 0) / Btrfs (the standard subvolumes are made in its top level); boot: the empty
+#       ext4 (3 GiB) is kept as /boot beside a new ESP and a new Btrfs root. Every installing variant: the kept file
+#       system keeps its UUID and its root directory belongs to 0:0 in the booted system
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -187,7 +190,7 @@ case "${SCENARIO}:${U_CASE}" in
   u8:mbr|u8:lvm|u8:lvmkeep|u8:luks|u8:hiber) ;;
   u9:4k|u9:clone|u9:ntfs) ;;
   u15:|u15:empty) U_CASE=empty ;;
-  u15:file) ;;
+  u15:file|u15:dirty|u15:xfs|u15:btrfs|u15:boot) ;;
   u[1-4]:|u6:|u10:|u11:|u12:|u13:|u14:) ;;
   u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
@@ -302,8 +305,11 @@ U_NOBOOT=0
 U_DRIVER_EXTRA="--expect-erased ''"; U_FSTAB_RE=(); U_FSTAB_ABSENT=(); FH_SKIP=""; U_TRAP=""
 # U_SUBVOLUMES: the plan's own subvolume list (JSON, u14); U_SUBVOLUME_NAMES: the top-level names the booted system must show.
 U_SUBVOLUMES=""; U_SUBVOLUME_NAMES=""
-# u15: the UUID of the old empty ext4 kept as the root (phase 2a / D); it must survive the install.
+# u15: the UUID of the old empty file system kept as the root or /boot (phase 2a / D); it must survive the install.
+# U15_FS: its file system, U15_AT: where the plan keeps it.
 U15_ROOT_UUID=6a2f4c1e-15d0-4e2b-9c3a-7b8d9e0f1a2b
+U15_FS=ext4; U15_AT=/
+case "${SCENARIO}:${U_CASE}" in u15:xfs) U15_FS=xfs ;; u15:btrfs) U15_FS=btrfs ;; u15:boot) U15_AT=/boot ;; esac
 case "${SCENARIO}:${U_CASE}" in
   u1:*) U_SWAPS=1; U_MOUNTS="${U_MOUNTS} /var:ext4 /tmp:xfs"; U_FSTAB_RE=('^(UUID|PARTUUID)=[^ ]+ +none +swap ' '^(UUID|PARTUUID)=[^ ]+ +/tmp +xfs ') ;;
   u2:*) U_ROOT=ext4; U_MOUNTS="/:ext4 /boot:ext4 /boot/efi:vfat" ;;
@@ -346,7 +352,16 @@ case "${SCENARIO}:${U_CASE}" in
   u15:empty) U_ROOT=ext4; U_MOUNTS="/:ext4 /boot:ext4 /boot/efi:vfat"; FH_SKIP='1'
         U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +ext4 +defaults,noatime +1 1\$")
         U_FSTAB_ABSENT=(' / +ext4 +[^ ]*nofail') ;;
-  u15:file) U_ROOT=ext4; U_DRIVER_EXTRA="--expect-refusal kept_not_empty:1" ;;
+  u15:xfs) U_ROOT=xfs; U_MOUNTS="/:xfs /boot:ext4 /boot/efi:vfat"; FH_SKIP='1'
+        U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +xfs +defaults,noatime +0 0\$")
+        U_FSTAB_ABSENT=(' / +xfs +[^ ]*nofail') ;;
+  u15:btrfs) FH_SKIP='1'
+        U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +btrfs +defaults,noatime,subvol=root +0 0\$")
+        U_FSTAB_ABSENT=(' / +btrfs +[^ ]*nofail') ;;
+  u15:boot) FH_SKIP='1'
+        U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/boot +ext4 +defaults +1 2\$")
+        U_FSTAB_ABSENT=(' /boot +ext4 +[^ ]*nofail') ;;
+  u15:file|u15:dirty) U_ROOT=ext4; U_DRIVER_EXTRA="--expect-refusal kept_not_empty:1" ;;
 esac
 
 u_boot_prefix() {
@@ -1263,7 +1278,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     return 1
   fi
   record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
-  if [[ ${SCENARIO} =~ ^(r3|s2|l3|l4|u8)$ || ${SCENARIO}:${U_CASE} == u15:file ]]; then
+  if [[ ${SCENARIO} =~ ^(r3|s2|l3|l4|u8)$ || ${SCENARIO}:${U_CASE} =~ ^u15:(file|dirty)$ ]]; then
     # Refused before any write: nothing else to do in the live system (the plan line is not expected either).
     case "${SCENARIO}" in r3) ;; u8|u15) check_u8_log ;; *) check_refusal_log ;; esac
     guest 60 "sync" || true
@@ -1792,15 +1807,31 @@ size=50G, type=${U_LIN_T}, name=\"fedora-root\""
 }
 
 make_u15_disk() {
-  # Phase 2a / D: one old ext4 (56 GiB) as the only partition, made by mkfs.ext4 -d from an empty directory (only
-  # lost+found) or, for RO_U_CASE=file, from a directory holding one file. The rest of the disk is free.
+  # Phase 2a / D: one old file system as the only partition (56 GiB as a root, 3 GiB as /boot), empty: ext4 by
+  # mkfs.ext4 -d from an empty directory (only lost+found), XFS / Btrfs made empty in a scratch volume and copied in.
+  # file: the ext4 holds one file; dirty: empty, needs_recovery set offline (debugfs). The rest of the disk is free.
+  local size=56G src="${RUN_DIR}/u15-src" start psize scratch="${RUN_DIR}/u15-volume.img"
+  [[ ${U15_AT} == / ]] || size=3G
   u_table "label: gpt
-start=2048, size=56G, type=${U_LIN_T}, name=\"old-root\""
-  local src="${RUN_DIR}/u15-src"
+start=2048, size=${size}, type=${U_LIN_T}, name=\"old-${U15_FS}\""
   rm -rf "${src}"; mkdir -p "${src}"
   [[ ${U_CASE} != file ]] || printf 'left behind\n' > "${src}/notes.txt"
-  mkfs_ext4_in "${DISK1}" 1 oldroot "${U15_ROOT_UUID}" "${src}"
-  # The kept root is written by the install (empty case); the refused case is graded byte for byte instead.
+  read -r start psize < <(part_geom "${DISK1}" 1) || fail "slot 1 not in ${DISK1}"
+  case "${U15_FS}" in
+    ext4) mkfs_ext4_in "${DISK1}" 1 oldroot "${U15_ROOT_UUID}" "${src}" ;;
+    xfs|btrfs)
+      truncate -s $((psize * 512)) "${scratch}"
+      if [[ ${U15_FS} == xfs ]]; then mkfs.xfs -q -f -L oldroot -m uuid="${U15_ROOT_UUID}" "${scratch}" || fail "mkfs.xfs failed (u15)."
+      else mkfs.btrfs -q -f -L oldroot -U "${U15_ROOT_UUID}" "${scratch}" >/dev/null || fail "mkfs.btrfs failed (u15)."; fi
+      dd if="${scratch}" of="${DISK1}" bs=4M oflag=seek_bytes seek=$((start * 512)) conv=notrunc,sparse status=none
+      rm -f "${scratch}" ;;
+  esac
+  if [[ ${U_CASE} == dirty ]]; then
+    debugfs -w -R 'feature needs_recovery' "${DISK1}?offset=$((start * 512))" >/dev/null 2>&1 || fail "debugfs could not set needs_recovery (u15)."
+    debugfs -R 'stats -h' "${DISK1}?offset=$((start * 512))" 2>/dev/null | grep -aq 'needs_recovery' ||
+      fail "needs_recovery is not set after debugfs (u15)."
+  fi
+  # The kept file system is written by the install; the refused cases are graded byte for byte instead.
   : > "${U_FILES}"
   rm -rf "${src}"
 }
@@ -1875,7 +1906,10 @@ write_u_plan() {
     u12:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' ext4 '["noatime"]')" ;;
     u13:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' xfs '["noatime"]')" ;;
     u14:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' btrfs '["noatime"]')" ;;
-    u15:*) u_plan "${f}" false '{"kind":"keep","number":1,"fileSystem":"ext4","mountPoint":"/","mountOptions":["noatime"]}' \
+    u15:boot) u_plan "${f}" false '{"kind":"keep","number":1,"fileSystem":"ext4","mountPoint":"/boot","mountOptions":[]}' \
+      '{"kind":"create","startMiB":{"after":1},"sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}' \
+      "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u15:*) u_plan "${f}" false "{\"kind\":\"keep\",\"number\":1,\"fileSystem\":\"${U15_FS}\",\"mountPoint\":\"/\",\"mountOptions\":[\"noatime\"]}" \
       '{"kind":"create","startMiB":{"after":1},"sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}' \
       "$(u_op_boot '"prev"')" ;;
     u10:*) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
@@ -1922,7 +1956,7 @@ check_u8_log() {
     luks) code='unreadable number=2' ;;
     hiber) code='hibernated number=3' ;;
     lvmkeep) code='' ;;
-    file) code='kept_not_empty number=1' ;;
+    file|dirty) code='kept_not_empty number=1' ;;
   esac
   if [[ -n "${code}" ]]; then
     if grep -aq "RO_DRIVER REFUSED code=${code}[[:space:]]*\$" "${log}" && grep -aq "RO_DRIVER REFUSED_INSTALL code=${code}[[:space:]]*\$" "${log}"; then
@@ -2199,13 +2233,16 @@ v2_inspect() {
       # the options are recorded, not graded.
       record INFO "u14: findmnt options / = $(awk '$1 == "/" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1); /srv/data = $(awk '$1 == "/srv/data" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1)" ;;
     u15:*)
-      # Phase 2a / D: the root is the old ext4, never reformatted (same UUID), and labelled like a new one.
-      guest_to "${RUN_DIR}/u15-root-${label}.txt" 60 "findmnt -no UUID,FSTYPE /; ls -Z -d /etc /usr/bin" || true
-      if grep -aqiE "^${U15_ROOT_UUID} +ext4\$" "${RUN_DIR}/u15-root-${label}.txt"; then
-        record PASS "u15: / is the kept ext4 with its old UUID ${U15_ROOT_UUID}"
-      else record FAIL "u15: / is not the kept ext4 ${U15_ROOT_UUID} (u15-root-${label}.txt)"; fi
-      if grep -aq 'unlabeled_t' "${RUN_DIR}/u15-root-${label}.txt"; then record FAIL "u15: the kept root has unlabelled files (u15-root-${label}.txt)"
-      else record PASS "u15: /etc and /usr/bin on the kept root carry SELinux labels"; fi ;;
+      # Phase 2a / D: the kept file system was never reformatted (same UUID), its root belongs to root (review 6) and
+      # it is labelled like a new one.
+      guest_to "${RUN_DIR}/u15-kept-${label}.txt" 60 "findmnt -no UUID,FSTYPE ${U15_AT}; stat -c 'owner %u %g' ${U15_AT}; ls -Z -d /etc /usr/bin" || true
+      if grep -aqiE "^${U15_ROOT_UUID} +${U15_FS}\$" "${RUN_DIR}/u15-kept-${label}.txt"; then
+        record PASS "u15 ${U_CASE}: ${U15_AT} is the kept ${U15_FS} with its old UUID ${U15_ROOT_UUID}"
+      else record FAIL "u15 ${U_CASE}: ${U15_AT} is not the kept ${U15_FS} ${U15_ROOT_UUID} (u15-kept-${label}.txt)"; fi
+      if grep -aqx 'owner 0 0' "${RUN_DIR}/u15-kept-${label}.txt"; then record PASS "u15 ${U_CASE}: ${U15_AT} belongs to 0:0"
+      else record FAIL "u15 ${U_CASE}: ${U15_AT} does not belong to 0:0 (u15-kept-${label}.txt)"; fi
+      if grep -aq 'unlabeled_t' "${RUN_DIR}/u15-kept-${label}.txt"; then record FAIL "u15 ${U_CASE}: unlabelled files (u15-kept-${label}.txt)"
+      else record PASS "u15 ${U_CASE}: /etc and /usr/bin carry SELinux labels"; fi ;;
     u9:4k)
       [[ "$(tail -n 1 "${RUN_DIR}/lsblk-${label}.txt" | tr -d '\r\0 ')" == 4096 ]] && record PASS "u9 4k: the installed system sees 4096-byte logical sectors" || record FAIL "u9 4k: the guest does not see 4096-byte sectors (lsblk-${label}.txt)" ;;
     u9:ntfs)
@@ -2379,7 +2416,7 @@ TRAP
   u9) make_u9_disk ;;
   u10) make_u10_disk ;;
   u15) make_u15_disk
-    [[ ${U_CASE} != file ]] || sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
+    [[ ! ${U_CASE} =~ ^(file|dirty)$ ]] || sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
   l1) make_l1_disk ;;
   l2|l5) make_linux_data_disk "$([[ ${SCENARIO} == l2 ]] && echo btrfs || echo ext4)" ;;
   l3) make_linux_data_disk xfs; sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
@@ -2456,13 +2493,13 @@ if (( install_ok )); then
   case "${SCENARIO}" in
     u[1-79]|u1[0-4]) u_finish ;;
     u15)
-      if [[ ${U_CASE} == empty ]]; then u_finish
+      if [[ ! ${U_CASE} =~ ^(file|dirty)$ ]]; then u_finish
       else
         # Refused (kept_not_empty): not one byte of the disk may differ.
         sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
         cmp -s "${RUN_DIR}/whole-before.txt" "${RUN_DIR}/whole-after.txt" &&
-          record PASS "u15 file: the whole disk is byte-identical after the refusal" ||
-          record FAIL "u15 file: the disk changed although the kept root was refused"
+          record PASS "u15 ${U_CASE}: the whole disk is byte-identical after the refusal" ||
+          record FAIL "u15 ${U_CASE}: the disk changed although the kept file system was refused"
       fi ;;
     r3|s2|l3|l4|u8)
       # Refused: not one byte of the disk may differ.
