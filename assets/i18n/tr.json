@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "{part} üzerindeki şifreli bölüm silinecek; verisi geri getirilemez.",
   "m2_req_boot_warn": "Ayrı /boot yok",
   "m2_req_boot_warn_d": "Çekirdekler ve açılış dosyaları kök bölümünde durur; bu da çalışır. Yine de yaklaşık 2 GB’lık ext4 bir /boot önerilir, en çok denenen düzen bu. Btrfs kökte anlık görüntüler çekirdekleri de içerir.",
+  "m2_req_bootmenu_warn": "Açılış menüsü her açılışta görünecek",
+  "m2_req_bootmenu_warn_d": "Kök Btrfs ve ayrı /boot yokken Fedora’nın araçları menüyü güvenle gizleyemez; bu yüzden menü her açılışta 5 saniye görünür. Gizli kalması için ayrı bir /boot ekle.",
   "m2_req_kept_err": "Eski bir bölüm /, /boot ya da /var olarak korunamaz",
   "m2_req_kept_err_d": "{parts}: eski dosyaları orada tutmak henüz denenmedi, ileride yapılacak. Bu bölümler için \"Biçimlendir\"i aç.",
   "m2_req_rootfloor_err": "Kök {need} GB’tan küçük",

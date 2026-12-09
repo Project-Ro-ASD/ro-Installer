@@ -151,6 +151,14 @@ class StageContext {
   /// Whether the boot menu may stay hidden (no retained or unknown systems).
   final bool bootMenuHidden;
 
+  /// The menu policy stages 7 and 8 write and check: [bootMenuHidden], except
+  /// for a manual v2 Btrfs root without a separate /boot (phase 2a / C,
+  /// review decision a), which always gets a visible menu: GRUB keeps
+  /// boot_success in the Btrfs env_block, but Fedora's grub2-set-bootflag only
+  /// writes the grubenv file, so auto-hide would not work reliably there.
+  bool get bootMenuHiddenApplied =>
+      bootMenuHidden && manualV2Target?.grubBlsDir == null;
+
   /// Set by stage 9; null while nothing was decided.
   SelinuxRelabel? selinuxRelabel;
 

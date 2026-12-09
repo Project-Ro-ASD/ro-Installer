@@ -60,6 +60,12 @@ class Target extends CommandRunner {
   String rootMount = 'btrfs /root';
   String? rootUuid;
 
+  /// `grub2-probe --target=fs_uuid|fs /boot/grub2` overrides.
+  String? grubProbeUuid, grubProbeFs;
+
+  /// Exit code of grub2-probe (its output stays right).
+  int grubProbeExit = 0;
+
   /// `grub2-editenv - list`; by default what Fedora leaves: a /boot inside a
   /// Btrfs root also has 10_linux's blsdir and editenv's raw env_block.
   String? envList;
@@ -193,6 +199,24 @@ class Target extends CommandRunner {
         return answer(command, args, uuid(bootNumber));
       }
     }
+    if (command == 'chroot' && args.contains('grub2-probe')) {
+      final fs = approved.plan.partitions
+          .firstWhere((p) => p.mountPoint == (hasBoot ? '/boot' : '/'))
+          .fileSystem;
+      return args.contains('--target=fs_uuid')
+          ? answer(
+              command,
+              args,
+              '${grubProbeUuid ?? uuid(hasBoot ? bootNumber : rootNumber)}\n',
+              grubProbeExit,
+            )
+          : answer(
+              command,
+              args,
+              '${grubProbeFs ?? (fs == 'ext4' ? 'ext2' : fs)}\n',
+              grubProbeExit,
+            );
+    }
     if (command == 'chroot' && args.contains('list')) {
       return answer(command, args, envList ?? defaultEnvList);
     }
@@ -216,6 +240,7 @@ StageContext contextFor(
   Target target, {
   bool bind = true,
   bool supported = true,
+  bool hidden = false,
 }) {
   final approved = target.approved;
   final ctx = StageContext(
@@ -243,6 +268,7 @@ StageContext contextFor(
     mountSession: ProtectedSession(target),
     approvedManualV2Plan: approved,
     manualV2Supported: supported,
+    bootMenuHidden: hidden,
   );
   if (bind) {
     ctx.manualV2Mounts = ManualV2BoundMounts.bind(
@@ -273,8 +299,8 @@ Map<int, ManualV2Identity> expectedIds(Target t) => {
 };
 
 /// Stage 6 then 7 on a healthy target; returns the context for stage 8.
-Future<StageContext> finished(Target t) async {
-  final ctx = contextFor(t);
+Future<StageContext> finished(Target t, {bool hidden = false}) async {
+  final ctx = contextFor(t, hidden: hidden);
   final finalization = await const TargetFinalizationStage().execute(ctx);
   expect(finalization.success, true, reason: finalization.message);
   t.files['/mnt/etc/default/grub'] = 'GRUB_DISABLE_OS_PROBER=true\n';
@@ -927,6 +953,32 @@ echo "$cmdline"
           hasLength(2),
           reason: 'stage 7 and stage 8',
         );
+        // Review fix 1: GRUB's own reader sees the root at /boot/grub2, in
+        // stage 7 (before the stub) and stage 8.
+        for (final probe in ['fs_uuid', 'fs']) {
+          expect(
+            lines.where(
+              (l) => l == 'chroot /mnt grub2-probe --target=$probe /boot/grub2',
+            ),
+            hasLength(1),
+            reason: 'stage 7',
+          );
+          expect(
+            t.calls
+                .map(line)
+                .where(
+                  (l) =>
+                      l ==
+                      'chroot /mnt grub2-probe --target=$probe /boot/grub2',
+                ),
+            hasLength(2),
+            reason: 'stage 7 and stage 8',
+          );
+        }
+        expect(
+          lines.indexWhere((l) => l.contains('--target=fs /boot/grub2')),
+          lessThan(lines.indexWhere((l) => l.contains('EFI/fedora/grub.cfg'))),
+        );
         expect(t.writes['/mnt/etc/fstab'], isNot(contains(' /boot ')));
       });
     }
@@ -995,12 +1047,93 @@ echo "$cmdline"
       }
     });
 
+    for (final (name, fs) in [
+      ('btrfsNoBoot', 'btrfs'),
+      ('ext4NoBoot', 'ext4'),
+      ('xfsNoBoot', 'xfs'),
+    ]) {
+      for (final entry in <String, void Function(Target)>{
+        'grub2-probe cannot read it': (t) =>
+            t.failing.add('chroot /mnt grub2-probe --target=fs '),
+        'grub2-probe exits non-zero': (t) => t.grubProbeExit = 1,
+        'grub2-probe sees another UUID': (t) => t.grubProbeUuid = uuid(42),
+        'grub2-probe names another file system': (t) =>
+            t.grubProbeFs = fs == 'btrfs' ? 'ext2' : 'btrfs',
+      }.entries) {
+        test('$name: ${entry.key}: stage 7 stops before the stub, stage 8 '
+            'fails too', () async {
+          final t = Target(approvalOf(name))
+            ..rootMount = fs == 'btrfs' ? 'btrfs /root' : '$fs /';
+          final ctx = contextFor(t);
+          expect(
+            (await const TargetFinalizationStage().execute(ctx)).success,
+            true,
+          );
+          t.files['/mnt/etc/default/grub'] = 'GRUB_DISABLE_OS_PROBER=true\n';
+          t.files['/mnt/boot/grub2/grub.cfg'] = 'blscfg\n';
+          entry.value(t);
+          final boot = await const BootloaderStage().execute(ctx);
+          expect(boot.success, false);
+          expect(boot.message, contains('GRUB'));
+          expect(
+            t.calls.map(line).where((l) => l.contains('EFI/fedora/grub.cfg')),
+            isEmpty,
+          );
+          expect(t.calls.any((c) => c.$1 == 'efibootmgr'), false);
+          // Stage 8 checks it on its own.
+          final u = Target(approvalOf(name))
+            ..rootMount = fs == 'btrfs' ? 'btrfs /root' : '$fs /';
+          final ctx8 = await finished(u);
+          entry.value(u);
+          expect(
+            (await const PostInstallValidationStage().execute(ctx8)).success,
+            false,
+          );
+        });
+      }
+    }
+
+    // Review decision (a): a Btrfs root without /boot always gets a visible
+    // menu; ext4/XFS roots without /boot keep the hidden one.
+    for (final (name, fs, hidden) in [
+      ('btrfsNoBoot', 'btrfs', false),
+      ('ext4NoBoot', 'ext4', true),
+      ('xfsNoBoot', 'xfs', true),
+      ('mixed', 'btrfs', true),
+    ]) {
+      test(
+        '$name: a hidden menu request ends ${hidden ? 'hidden' : 'visible'}',
+        () async {
+          final t = Target(approvalOf(name))
+            ..rootMount = fs == 'btrfs' ? 'btrfs /root' : '$fs /'
+            ..envList = name == 'btrfsNoBoot'
+                ? 'env_block=512+1\nblsdir=/root/boot/loader/entries\n'
+                      'boot_success=1\n'
+                : 'boot_success=1\nmenu_auto_hide=1\n';
+          final ctx = await finished(t, hidden: true);
+          expect(ctx.bootMenuHiddenApplied, hidden);
+          final lines = t.calls.map(line).toList();
+          expect(
+            lines.contains('chroot /mnt grub2-editenv - set menu_auto_hide=1'),
+            hidden,
+          );
+          expect(
+            lines.contains('chroot /mnt grub2-editenv - unset menu_auto_hide'),
+            !hidden,
+          );
+          final result = await const PostInstallValidationStage().execute(ctx);
+          expect(result.success, true, reason: result.message);
+        },
+      );
+    }
+
     test('a separate /boot keeps its stub, mount check and scripts', () async {
       final t = Target(approvalOf('mixed'));
       final ctx = await finished(t);
       final lines = t.calls.map(line).toList();
       expect(lines, contains('findmnt ${bootMountQuery.join(' ')}'));
       expect(lines, isNot(contains('sh -c $bootDirectoryInRootCheck')));
+      expect(lines.where((l) => l.contains('grub2-probe')), isEmpty);
       final stub = lines.singleWhere((l) => l.contains('EFI/fedora/grub.cfg'));
       expect(
         stub,

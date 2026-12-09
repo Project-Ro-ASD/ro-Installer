@@ -75,6 +75,41 @@ const bootDirectoryInRootCheck =
     r'[ "$(stat -c %d /mnt/boot)" = "$(stat -c %d /mnt)" ]; '
     '! findmnt -rn --mountpoint /mnt/boot >/dev/null 2>&1';
 
+/// Phase 2a / C, review fix 1: without a separate /boot, GRUB's own reader
+/// (grub2-probe, the same file-system drivers as grubx64.efi of the same
+/// grub2 build) must read the file system holding /boot/grub2: its UUID
+/// must be [uuid] (the one the ESP stub searches) and its GRUB name [fsName]
+/// (`ext2` for ext4). A feature GRUB cannot read (a new XFS or ext4 incompat
+/// flag, say) fails here, before the first boot; grub2-mkconfig hides such
+/// probe errors. Runs in the target; the failure message, or null.
+Future<String?> grubProbeProblem(
+  StageContext ctx,
+  String uuid,
+  String fsName,
+) async {
+  if (ctx.isMock) return null;
+  final seen = <String>[];
+  for (final target in ['fs_uuid', 'fs']) {
+    final result = await ctx.commandRunner.run('chroot', [
+      '/mnt',
+      'grub2-probe',
+      '--target=$target',
+      '/boot/grub2',
+    ]);
+    if (!result.started || result.exitCode != 0) {
+      return 'GRUB /boot/grub2 dosya sistemini okuyamıyor (grub2-probe).';
+    }
+    seen.add(result.stdout.trim());
+  }
+  if (seen[0] != uuid) {
+    return 'GRUB /boot için başka bir dosya sistemi görüyor (UUID).';
+  }
+  if (seen[1] != fsName) {
+    return 'GRUB /boot dosya sistemini $fsName olarak tanımıyor.';
+  }
+  return null;
+}
+
 const bootMountQuery = [
   '-rn',
   '-o',
@@ -315,7 +350,10 @@ class BootloaderStage {
               rootFields[1] != rootFsRoot) ||
           !bootOk) {
         return StageResult.fail(
-          'Bootloader requires root subvolume root and the approved ext4 /boot.',
+          separateBoot
+              ? 'Bootloader requires root subvolume root and the approved ext4 /boot.'
+              : 'Bootloader requires the approved root and /boot as a plain '
+                    'directory of it.',
         );
       }
     }
@@ -493,6 +531,20 @@ class BootloaderStage {
       bootloaderKernelInstallScript,
     ], 'kernel-install başarısız oldu.');
     if (kernelInstallResult != null) return kernelInstallResult;
+
+    // Phase 2a / C: GRUB must read /boot inside the root before the stub
+    // points it there.
+    if (!separateBoot) {
+      final problem = await grubProbeProblem(
+        ctx,
+        bootUuid,
+        target.grubFileSystem,
+      );
+      if (problem != null) {
+        ctx.log('HATA: $problem');
+        return StageResult.fail(problem);
+      }
+    }
 
     // ── 7.5: ESP stub ve EFI binary doğrulaması ──
     ctx.progress(
@@ -710,7 +762,7 @@ EOF
   Future<StageResult?> _writeGrubenv(StageContext ctx) async {
     for (final args in [
       ['set', 'boot_success=1'],
-      if (ctx.bootMenuHidden)
+      if (ctx.bootMenuHiddenApplied)
         ['set', 'menu_auto_hide=1']
       else
         ['unset', 'menu_auto_hide'],
@@ -741,7 +793,7 @@ EOF
     }
     final problem = grubenvListProblem(
       list.stdout,
-      hidden: ctx.bootMenuHidden,
+      hidden: ctx.bootMenuHiddenApplied,
       btrfsBlsDir: ctx.manualV2Target?.grubBlsDir,
     );
     if (problem != null) {
@@ -750,7 +802,7 @@ EOF
     }
     ctx.log(
       '✓ grubenv hazır (menü: '
-      '${ctx.bootMenuHidden ? 'gizli' : 'görünür'}).',
+      '${ctx.bootMenuHiddenApplied ? 'gizli' : 'görünür'}).',
     );
     return null;
   }

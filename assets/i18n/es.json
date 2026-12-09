@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "Se borrará la partición cifrada {part}; sus datos no se podrán recuperar.",
   "m2_req_boot_warn": "Sin /boot aparte",
   "m2_req_boot_warn_d": "Los núcleos y los archivos de arranque quedan en la partición raíz; también funciona. Aun así se recomienda un /boot ext4 aparte de unos 2 GB, es la distribución más probada. Con una raíz Btrfs, las instantáneas de / incluyen también los núcleos.",
+  "m2_req_bootmenu_warn": "El menú de arranque aparecerá en cada inicio",
+  "m2_req_bootmenu_warn_d": "Con una raíz Btrfs sin /boot aparte, las herramientas de Fedora no pueden ocultar el menú de forma fiable, así que se muestra 5 segundos en cada inicio. Añade un /boot aparte para mantenerlo oculto.",
   "m2_req_kept_err": "Una partición antigua no se puede conservar como /, /boot o /var",
   "m2_req_kept_err_d": "{parts}: conservar archivos antiguos ahí aún no se ha probado; está previsto para más adelante. Activa «Formatear» en estas particiones.",
   "m2_req_rootfloor_err": "La raíz es menor de {need} GB",

@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "An encrypted partition ({part}) will be erased; its data cannot be recovered.",
   "m2_req_boot_warn": "No separate /boot",
   "m2_req_boot_warn_d": "The kernels and boot files stay on the root partition; this works too. A separate ext4 /boot of about 2 GB is still recommended, it is the most tested layout. On a Btrfs root, snapshots of / include the kernels.",
+  "m2_req_bootmenu_warn": "The boot menu will show at every startup",
+  "m2_req_bootmenu_warn_d": "With a Btrfs root and no separate /boot, Fedora’s tools cannot hide the menu reliably, so it is shown for 5 seconds at every startup. Add a separate /boot to keep it hidden.",
   "m2_req_kept_err": "An old partition cannot be kept as /, /boot or /var",
   "m2_req_kept_err_d": "{parts}: keeping old files there has not been tested yet; it is planned for later. Turn on Format for these partitions.",
   "m2_req_rootfloor_err": "Root is smaller than {need} GB",

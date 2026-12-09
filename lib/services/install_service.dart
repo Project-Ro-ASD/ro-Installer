@@ -751,7 +751,9 @@ class InstallService {
         cleanup: cleanup.success,
         boot: stage8Passed
             ? BootReport(
-                hidden: bootMenuHidden,
+                // The menu stage 7 wrote (a Btrfs root without a separate
+                // /boot is always visible, phase 2a / C).
+                hidden: stageContext?.bootMenuHiddenApplied ?? bootMenuHidden,
                 otherSystems: retainedSystems.length,
                 selinuxRelabel: stageContext?.selinuxRelabel,
                 leftoverCleanup: stageContext?.leftoverCleanup,

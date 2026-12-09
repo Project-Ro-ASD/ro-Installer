@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "加密分区 {part} 将被擦除，其数据无法恢复。",
   "m2_req_boot_warn": "没有单独的 /boot",
   "m2_req_boot_warn_d": "内核和启动文件会放在根分区上，这样也能工作。不过仍建议单独建一个约 2 GB 的 ext4 /boot，这是测试最多的布局。根为 Btrfs 时，/ 的快照也会包含内核。",
+  "m2_req_bootmenu_warn": "每次启动都会显示启动菜单",
+  "m2_req_bootmenu_warn_d": "根为 Btrfs 且没有单独的 /boot 时，Fedora 的工具无法可靠地隐藏菜单，因此每次启动都会显示 5 秒。若想隐藏，请添加单独的 /boot。",
   "m2_req_kept_err": "旧分区不能保留为 /、/boot 或 /var",
   "m2_req_kept_err_d": "{parts}：保留旧文件尚未测试，计划以后支持。请为这些分区打开“格式化”。",
   "m2_req_rootfloor_err": "根分区小于 {need} GB",

@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "La partizione cifrata {part} verrà cancellata; i suoi dati non saranno recuperabili.",
   "m2_req_boot_warn": "Nessun /boot separato",
   "m2_req_boot_warn_d": "I kernel e i file di avvio restano sulla partizione radice; funziona lo stesso. È comunque consigliato un /boot ext4 separato di circa 2 GB, è la disposizione più provata. Con una radice Btrfs, gli snapshot di / includono anche i kernel.",
+  "m2_req_bootmenu_warn": "Il menu di avvio comparirà a ogni avvio",
+  "m2_req_bootmenu_warn_d": "Con una radice Btrfs senza /boot separato, gli strumenti di Fedora non riescono a nascondere il menu in modo affidabile, quindi viene mostrato per 5 secondi a ogni avvio. Aggiungi un /boot separato per tenerlo nascosto.",
   "m2_req_kept_err": "Una vecchia partizione non può essere mantenuta come /, /boot o /var",
   "m2_req_kept_err_d": "{parts}: mantenere lì i vecchi file non è ancora stato provato; è previsto per dopo. Attiva «Formatta» per queste partizioni.",
   "m2_req_rootfloor_err": "La radice è più piccola di {need} GB",

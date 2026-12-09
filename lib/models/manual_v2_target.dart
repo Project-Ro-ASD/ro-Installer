@@ -105,6 +105,13 @@ final class ManualV2Target {
       ? '$grubBootPrefix/loader/entries'
       : null;
 
+  /// What `grub2-probe --target=fs` names [bootFileSystem]: GRUB's driver
+  /// names (ext2 reads ext4).
+  String get grubFileSystem => switch (bootFileSystem.fileSystem) {
+    'ext4' => 'ext2',
+    final fs => fs,
+  };
+
   String get _rootSubvolume =>
       layout.subvolumes.entries.firstWhere((e) => e.value == '/').key;
 

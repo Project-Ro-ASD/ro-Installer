@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "A partição criptografada {part} será apagada; os dados dela não poderão ser recuperados.",
   "m2_req_boot_warn": "Sem /boot separado",
   "m2_req_boot_warn_d": "Os kernels e os arquivos de inicialização ficam na partição raiz; isso também funciona. Mesmo assim, um /boot ext4 separado de cerca de 2 GB é recomendado, é o layout mais testado. Com uma raiz Btrfs, os instantâneos de / incluem também os kernels.",
+  "m2_req_bootmenu_warn": "O menu de inicialização vai aparecer sempre",
+  "m2_req_bootmenu_warn_d": "Com uma raiz Btrfs sem /boot separado, as ferramentas do Fedora não conseguem esconder o menu de forma confiável, então ele aparece por 5 segundos em toda inicialização. Adicione um /boot separado para mantê-lo escondido.",
   "m2_req_kept_err": "Uma partição antiga não pode ser mantida como /, /boot ou /var",
   "m2_req_kept_err_d": "{parts}: manter arquivos antigos ali ainda não foi testado; está planejado para depois. Ative «Formatar» nessas partições.",
   "m2_req_rootfloor_err": "A raiz é menor que {need} GB",

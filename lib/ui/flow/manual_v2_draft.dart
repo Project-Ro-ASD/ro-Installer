@@ -937,6 +937,11 @@ class ManualV2Draft {
       separateBoot
           ? add(ReqLevel.ok, 'm2_req_boot_ok')
           : add(ReqLevel.warn, 'm2_req_boot_warn');
+      // Review decision (a): the install keeps the boot menu visible for a
+      // Btrfs root without a separate /boot (StageContext.bootMenuHiddenApplied).
+      if (!separateBoot && _fsOf(root) == 'btrfs') {
+        add(ReqLevel.warn, 'm2_req_bootmenu_warn');
+      }
     }
     if (efi == null) {
       add(ReqLevel.idle, 'm2_req_espfree_idle');

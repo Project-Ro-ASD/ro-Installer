@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "Die verschlüsselte Partition {part} wird gelöscht; ihre Daten sind nicht wiederherstellbar.",
   "m2_req_boot_warn": "Kein eigenes /boot",
   "m2_req_boot_warn_d": "Kernel und Startdateien liegen auf der Wurzelpartition; das funktioniert auch. Empfohlen bleibt ein eigenes ext4-/boot von etwa 2 GB, es ist die am meisten getestete Aufteilung. Bei einer Btrfs-Wurzel enthalten Snapshots von / auch die Kernel.",
+  "m2_req_bootmenu_warn": "Das Startmenü erscheint bei jedem Start",
+  "m2_req_bootmenu_warn_d": "Mit einer Btrfs-Wurzel ohne eigenes /boot können Fedoras Werkzeuge das Menü nicht zuverlässig verbergen; es wird bei jedem Start 5 Sekunden angezeigt. Füge ein eigenes /boot hinzu, damit es verborgen bleibt.",
   "m2_req_kept_err": "Eine alte Partition kann nicht als /, /boot oder /var behalten werden",
   "m2_req_kept_err_d": "{parts}: alte Dateien dort zu behalten ist noch nicht getestet und für später geplant. Schalte für diese Partitionen „Formatieren“ ein.",
   "m2_req_rootfloor_err": "Wurzel ist kleiner als {need} GB",

@@ -102,6 +102,8 @@ void main() {
     d.delete(d.parts.firstWhere((p) => p.mount == '/boot'));
     expect(req(d, 'm2_req_boot_warn')?.level, ReqLevel.warn);
     expect(req(d, 'm2_req_boot_ok'), isNull);
+    // Review decision (a): a Btrfs root without /boot gets a visible menu.
+    expect(req(d, 'm2_req_bootmenu_warn')?.level, ReqLevel.warn);
     expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
     // The install's own check agrees (UI and install never disagree).
     expect(manualV2TargetProblem(d.build().plan!), isNull);
@@ -114,6 +116,7 @@ void main() {
     expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
     // An XFS root without /boot is fine too (Fedora's GRUB reads XFS).
     root.fs = 'xfs';
+    expect(req(d, 'm2_req_bootmenu_warn'), isNull);
     expect(d.build().error, isNull);
     expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
     expect(manualV2TargetProblem(d.build().plan!), isNull);
@@ -122,6 +125,7 @@ void main() {
     e.setSize(e.parts.firstWhere((p) => p.mount == '/'), manualV2RootFloorMiB);
     expect(req(e, 'm2_req_rootfloor_ok')?.params['need'], '40');
     expect(req(e, 'm2_req_boot_ok')?.level, ReqLevel.ok);
+    expect(req(e, 'm2_req_bootmenu_warn'), isNull);
   });
 
   test('the suggestion proposes /boot 2 GiB and a root of at least 40 GiB', () {

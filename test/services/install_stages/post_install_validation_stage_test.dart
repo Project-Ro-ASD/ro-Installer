@@ -1928,6 +1928,17 @@ void main() {
         Link(boot.path).createSync('realboot');
         expect(await check(), isNot(0));
       });
+      // Review fix 4: the `stat -c %d` half (a nested Btrfs subvolume or any
+      // other device at /boot), with a fake stat earlier on PATH.
+      test('/boot on another device fails', () async {
+        noBootMount();
+        target.executable('stat', r'''
+case "$3" in */boot) echo 2 ;; *) echo 1 ;; esac
+''');
+        expect(await check(), isNot(0));
+        target.executable('stat', 'echo 1');
+        expect(await check(), 0);
+      });
       test('a missing /boot fails', () async {
         noBootMount();
         Directory('${target.root.path}/boot').deleteSync(recursive: true);

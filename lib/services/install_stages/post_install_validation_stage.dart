@@ -7,6 +7,7 @@ import 'bootloader_stage.dart'
         bootDirectoryInRootCheck,
         grubenvFileCheck,
         grubenvListProblem,
+        grubProbeProblem,
         manualV2XfsDracutConf,
         manualV2XfsDracutLine,
         otherSystemsScriptPath;
@@ -642,6 +643,14 @@ class PostInstallValidationStage {
       if (failure != null) return failure;
     }
     final inRoot = v2 && !ctx.manualV2Target!.separateBoot;
+    if (inRoot) {
+      final problem = await grubProbeProblem(
+        ctx,
+        bootUuid,
+        ctx.manualV2Target!.grubFileSystem,
+      );
+      if (problem != null) return _bootFail(ctx, problem);
+    }
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
       inRoot
@@ -706,7 +715,7 @@ class PostInstallValidationStage {
     }
     final envProblem = grubenvListProblem(
       list.stdout,
-      hidden: ctx.bootMenuHidden,
+      hidden: ctx.bootMenuHiddenApplied,
       btrfsBlsDir: ctx.manualV2Target?.grubBlsDir,
     );
     if (envProblem != null) return _bootFail(ctx, envProblem);

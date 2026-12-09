@@ -528,6 +528,8 @@
   "m2_sum_erased_encrypted": "La partition chiffrée {part} sera effacée ; ses données seront irrécupérables.",
   "m2_req_boot_warn": "Pas de /boot séparé",
   "m2_req_boot_warn_d": "Les noyaux et les fichiers de démarrage restent sur la partition racine ; ça fonctionne aussi. Un /boot ext4 séparé d’environ 2 Go reste recommandé, c’est la disposition la plus testée. Avec une racine Btrfs, les instantanés de / contiennent aussi les noyaux.",
+  "m2_req_bootmenu_warn": "Le menu de démarrage s’affichera à chaque démarrage",
+  "m2_req_bootmenu_warn_d": "Avec une racine Btrfs sans /boot séparé, les outils de Fedora ne peuvent pas masquer le menu de façon fiable ; il s’affiche donc 5 secondes à chaque démarrage. Ajoute un /boot séparé pour le garder masqué.",
   "m2_req_kept_err": "Une ancienne partition ne peut pas être conservée comme /, /boot ou /var",
   "m2_req_kept_err_d": "{parts} : conserver d’anciens fichiers là n’a pas encore été testé ; c’est prévu pour plus tard. Active « Formater » pour ces partitions.",
   "m2_req_rootfloor_err": "La racine fait moins de {need} Go",
