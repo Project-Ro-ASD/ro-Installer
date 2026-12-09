@@ -1,6 +1,8 @@
 import 'dart:convert';
+import '../command_runner.dart';
 import '../copy_progress.dart';
 
+import 'rsync_error_digest.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -222,13 +224,21 @@ class FileCopyStage {
 
     Future<bool> action() async {
       for (var attempt = 0; ; attempt++) {
-        final code = await _rsyncExitCode(ctx, args, sample);
+        final errors = RsyncErrorDigest(maxLines: rsyncErrorLines);
+        final code = await _rsyncExitCode(ctx, args, sample, errors);
         final outcome = code == null
             ? 'rsync başlatılamadı'
             : 'rsync çıkış kodu $code';
         ctx.log('$operation (deneme ${attempt + 1}): $outcome');
         if (code != 24 || attempt >= vanishedRetries) {
           if (code != 0) {
+            // rsync's own error lines (redacted) name the cause of exit 23
+            // etc.; they precede the summary so the reason keeps them.
+            if (code != null) {
+              for (final line in errors.lines()) {
+                ctx.log('HATA: $line');
+              }
+            }
             ctx.log('HATA: $operation başarısız; son durum: $outcome');
           }
           return code == 0;
@@ -244,20 +254,36 @@ class FileCopyStage {
     return observer.span(operation, action, success: (ok) => ok);
   }
 
+  /// At most this many distinct rsync error lines reach the failure reason;
+  /// with the count line, the summary and the stage message that is
+  /// `InstallService.failureReasonLines`.
+  static const rsyncErrorLines = 7;
+
   /// Exit code of one rsync run, or null when it could not be started.
   /// Raw filenames/stderr can contain secrets, so output only reaches the
-  /// anchored progress parser; callers report a fixed operation failure.
+  /// anchored progress parser and the redacting [errors] digest.
   Future<int?> _rsyncExitCode(
     StageContext ctx,
     List<String> args,
     void Function(String) onOutput,
+    RsyncErrorDigest errors,
   ) async {
     try {
       final result = await ctx.commandRunner.run(
         'rsync',
         args,
         isMock: ctx.isMock,
-        onLog: (event) => onOutput(event.displayMessage),
+        onLog: (event) {
+          onOutput(event.displayMessage);
+          if (event.type == CommandLogType.stdout ||
+              event.type == CommandLogType.stderr) {
+            try {
+              errors.add(event.message);
+            } catch (_) {
+              /* Diagnostics cannot alter the copy. */
+            }
+          }
+        },
       );
       return result.started ? result.exitCode : null;
     } catch (_) {

@@ -215,6 +215,114 @@ void main() {
     return fake;
   }
 
+  // VM u3 (XFS root): exit 23 and only the stats tail left the guest.
+  group('rsync error lines reach the failure reason, redacted', () {
+    const xattr =
+        'rsync: [receiver] rsync_xal_set: lsetxattr(""/mnt/usr/lib/secret-name/a"","security.selinux") failed: Operation not supported (95)';
+    const acl =
+        'rsync: [generator] set_acl: sys_acl_set_file(home/alice/secret-name, ACL_TYPE_ACCESS): Operation not supported (95)';
+    const summary =
+        'rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1394) [sender=3.5.0]';
+    test('first distinct lines, in order, before the stage summary', () async {
+      final fake = healthyRunner()
+        ..addResponseForCommand(
+          'rsync',
+          exitCode: 23,
+          stdout: 'Number of files: 3 (reg: 2)\nsent 1 bytes',
+          stderr: [xattr, xattr, acl, summary].join('\n'),
+        );
+      final logs = <String>[];
+      final result = await stage.execute(context(fake, logs: logs));
+      expect(result.success, isFalse);
+      final errors = logs.where((l) => l.startsWith('HATA:')).toList();
+      expect(errors, [
+        'HATA: rsync: [receiver] rsync_xal_set: lsetxattr(/mnt/usr/lib/…, security.selinux) failed: Operation not supported (95) (×2)',
+        'HATA: rsync: [generator] set_acl: sys_acl_set_file(home/…, ACL_TYPE_ACCESS): Operation not supported (95)',
+        'HATA: rsync error: some files/attrs were not transferred (see previous errors) (code 23)',
+        'HATA: copy.main başarısız; son durum: rsync çıkış kodu 23',
+      ]);
+      expect(logs.join('\n'), isNot(contains('secret')));
+      expect(logs.join('\n'), isNot(contains('alice')));
+      expect(logs.join('\n'), isNot(contains('Number of files')));
+    });
+    test(
+      'beyond ${FileCopyStage.rsyncErrorLines} distinct lines: a count',
+      () async {
+        final fake = healthyRunner()
+          ..addResponseForCommand(
+            'rsync',
+            exitCode: 23,
+            stderr: [
+              for (var i = 0; i < 12; i++)
+                'rsync: [receiver] rsync_xal_set: lsetxattr("/mnt/usr/d$i/x","user.a") failed: Operation not permitted (1)',
+            ].join('\n'),
+          );
+        final logs = <String>[];
+        await stage.execute(context(fake, logs: logs));
+        final errors = logs.where((l) => l.startsWith('HATA:')).toList();
+        expect(errors, hasLength(FileCopyStage.rsyncErrorLines + 2));
+        expect(errors.first, contains('/mnt/usr/d0/…'));
+        expect(
+          errors[FileCopyStage.rsyncErrorLines - 1],
+          contains('/mnt/usr/d6/…'),
+        );
+        expect(
+          errors[FileCopyStage.rsyncErrorLines],
+          'HATA: rsync: 5 hata satırı daha gösterilmedi',
+        );
+        // With the stage message the reason is exactly full.
+        expect(errors.length + 1, InstallService.failureReasonLines);
+      },
+    );
+    test('an exit 24 attempt that was retried reports nothing', () async {
+      final fake = healthyRunner()
+        ..addResponseForCommand(
+          'rsync',
+          exitCode: 24,
+          stderr:
+              'rsync: [sender] link_stat "/var/tmp/x" failed: No such file or directory (2)',
+        )
+        ..addResponseForCommand('rsync', exitCode: 23, stderr: acl);
+      final logs = <String>[];
+      expect((await stage.execute(context(fake, logs: logs))).success, isFalse);
+      final errors = logs.where((l) => l.startsWith('HATA:')).toList();
+      expect(errors, hasLength(2));
+      expect(errors.first, contains('set_acl'));
+      expect(logs.join('\n'), isNot(contains('link_stat')));
+    });
+    test('a successful copy logs no rsync line', () async {
+      final fake = healthyRunner()
+        ..addResponseForCommand('rsync', exitCode: 0, stderr: xattr);
+      final logs = <String>[];
+      expect((await stage.execute(context(fake, logs: logs))).success, isTrue);
+      expect(logs.where((l) => l.startsWith('HATA:')), isEmpty);
+    });
+    test('the EFI copy reports its own lines too', () async {
+      final fake = healthyRunner()
+        ..addResponse(
+          'rsync',
+          [
+            '-aA',
+            '--numeric-ids',
+            '--no-xattrs',
+            '--info=progress2,stats2',
+            '--no-human-readable',
+            '/boot/efi/',
+            '/mnt/boot/efi/',
+          ],
+          exitCode: 23,
+          stderr:
+              'rsync: [receiver] mkstemp "/mnt/boot/efi/EFI/fedora/.x.abc" failed: No space left on device (28)',
+        );
+      final logs = <String>[];
+      expect((await stage.execute(context(fake, logs: logs))).success, isFalse);
+      expect(
+        logs.where((l) => l.startsWith('HATA:')).first,
+        'HATA: rsync: [receiver] mkstemp /mnt/boot/efi/… failed: No space left on device (28)',
+      );
+    });
+  });
+
   for (final times in [1, 2]) {
     test('main rsync exit 24 x$times is re-run until exit 0', () async {
       final fake = vanishing(times);
