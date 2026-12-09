@@ -191,6 +191,50 @@ class FilesGrading(unittest.TestCase):
             self.assertIn('FAIL v2 files: slot 2 ext4 /a.txt differs', out.stdout)
 
 
+@unittest.skipUnless(all(shutil.which(t) for t in ('mkntfs', 'ntfsresize', 'ntfsfix', 'truncate')), 'ntfs-3g tools needed')
+class NtfsFsck(unittest.TestCase):
+    """A shrunk NTFS volume is graded on a copy of the whole partition: its backup boot sector is the partition's last sector."""
+
+    def make(self, tmp):
+        part = Path(tmp) / 'part.img'
+        subprocess.run(['truncate', '-s', '64M', str(part)], check=True)
+        subprocess.run(['mkntfs', '-F', '-Q', '-q', str(part)], check=True, capture_output=True)
+        # a size that is not a cluster multiple leaves the volume shorter than the partition
+        subprocess.run(['ntfsresize', '-P', '-f', '--size', '40000000', str(part)], check=True, capture_output=True, input=b'y\n')
+        data = part.read_bytes()
+        # ntfsresize puts the backup boot sector in the last sector of the cluster-rounded volume (not at the
+        # volume size the boot sector records); the partition is cut right behind it, as after a shrink.
+        sectors = max(i // 512 for i in range(0, len(data) - 512, 512) if i and data[i + 3:i + 11] == b'NTFS    ') + 1
+        self.size = sectors * 512
+        disk = Path(tmp) / 'disk.img'
+        subprocess.run(['truncate', '-s', '66M', str(disk)], check=True)
+        with open(disk, 'r+b') as d:
+            d.seek(1 << 20)
+            d.write(data[:self.size])
+        return disk, part
+
+    def test_whole_partition_copy_is_clean_and_short_copy_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disk, part = self.make(tmp)
+            fs, volume = grade.detect(str(disk), 1 << 20)
+            self.assertEqual(fs, 'ntfs')
+            self.assertLess(volume, self.size)
+            ok, text = grade.fsck(str(disk), 1 << 20, 'ntfs', self.size, tmp)
+            self.assertTrue(ok, text)
+            ok, text = grade.fsck(str(disk), 1 << 20, 'ntfs', volume, tmp)
+            self.assertFalse(ok, text)
+
+    def test_missing_backup_boot_sector_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disk, part = self.make(tmp)
+            with open(disk, 'r+b') as d:
+                d.seek((1 << 20) + self.size - 512)
+                d.write(bytes(512))
+            ok, text = grade.fsck(str(disk), 1 << 20, 'ntfs', self.size, tmp)
+            self.assertFalse(ok)
+            self.assertIn('backup boot sector', text)
+
+
 class DetectGrading(unittest.TestCase):
     def test_signatures(self):
         with tempfile.TemporaryDirectory() as tmp:

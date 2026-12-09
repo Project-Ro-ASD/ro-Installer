@@ -1041,7 +1041,7 @@ check_ntfs_data() {
   read -r start size < <(part_geom "${DISK1}" 1) || { record FAIL "${SCENARIO}: slot 1 missing"; return 0; }
   volume="$(head -n 1 "${RUN_DIR}/shrink-volume-done.txt" 2>/dev/null || true)"
   [[ ${volume} =~ ^[0-9]+$ ]] || { record FAIL "${SCENARIO}: no NTFS volume size recorded"; return 0; }
-  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count="${volume}" conv=sparse status=none
+  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
   while read -r hash name; do
     if [[ "$(ntfscat -f "${scratch}" "${name}" 2>/dev/null | sha256sum | cut -d' ' -f1)" == "${hash}" ]]; then
       record PASS "${SCENARIO}: ${name} is unchanged inside the shrunk NTFS volume"

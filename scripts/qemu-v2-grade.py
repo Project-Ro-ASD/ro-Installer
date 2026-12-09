@@ -102,15 +102,24 @@ def scratch_copy(image, base, volume, scratch):
                     'count=%d' % volume, 'conv=sparse', 'status=none'], check=True)
 
 
-def fsck(image, base, fs, volume, run_dir):
-    """(ok, text) of the file system's own read-only checker."""
+def fsck(image, base, fs, copy_bytes, run_dir):
+    """(ok, text) of the file system's own read-only checker. copy_bytes is what goes into the scratch
+    copy: the whole partition, because NTFS keeps its backup boot sector in the partition's last sector,
+    which lies past the volume size the boot sector records (ntfsresize leaves up to one cluster)."""
     scratch = os.path.join(run_dir, 'u-fsck-volume.img')
     try:
         if fs == 'ext4':
             run = subprocess.run(['e2fsck', '-fn', '%s?offset=%d' % (image, base)], capture_output=True, text=True)
             text = run.stdout + run.stderr
             return run.returncode == 0 and 'Pass 5' in text, 'e2fsck -fn exit %d' % run.returncode
-        scratch_copy(image, base, volume, scratch)
+        scratch_copy(image, base, copy_bytes, scratch)
+        if fs == 'ntfs':
+            with open(scratch, 'rb') as f:
+                first = f.read(512)
+                f.seek(copy_bytes - 512)
+                last = f.read(512)
+            if first != last:
+                return False, 'ntfs backup boot sector (last sector of the partition) differs from sector 0'
         tool = {'ntfs': ['ntfsfix', '-n', scratch], 'btrfs': ['btrfs', 'check', '--readonly', scratch],
                 'xfs': ['xfs_repair', '-n', scratch]}[fs]
         run = subprocess.run(tool, capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -216,7 +225,7 @@ def check_table(args):
                     r['number'], fs, volume, part, 'grown' if grew else 'shrunk'))
         if args.no_fsck or fs not in ('ext4', 'ntfs', 'btrfs', 'xfs'):
             continue
-        clean, how = fsck(args.image, got['start'] * sector, fs, volume, args.run)
+        clean, how = fsck(args.image, got['start'] * sector, fs, got['size'] * sector, args.run)
         ok &= say(clean, 'v2 fsck: slot %s %s is clean (%s)' % (r['number'], fs, how)
                   if clean else 'v2 fsck: slot %s %s is NOT clean (%s)' % (r['number'], fs, how))
     return ok
