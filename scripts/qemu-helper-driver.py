@@ -315,6 +315,8 @@ def check_systems(result, expect, allow_unreadable=False):
         raise DriverError('UNEXPECTED_SYSTEMS', 'expected no systems')
     if expect == 'windows' and kinds != ['windows']:
         raise DriverError('UNEXPECTED_SYSTEMS', 'expected exactly one Windows system')
+    if expect == 'linux' and kinds != ['linux']:
+        raise DriverError('UNEXPECTED_SYSTEMS', 'expected exactly one Linux system')
     return result['systemsFingerprint']
 
 
@@ -875,7 +877,7 @@ def main(argv=None):
     parser.add_argument('--expect-install-failure', action='store_true',
                         help='manual-v2 mode: the install must fail before its first write (recorded, exit 0)')
     parser.add_argument('--disk', required=True)
-    parser.add_argument('--expect-systems', choices=('none', 'windows', 'any'), default='any')
+    parser.add_argument('--expect-systems', choices=('none', 'windows', 'linux', 'any'), default='any')
     parser.add_argument('--allow-unreadable', action='store_true',
                         help='live ISO on an internal disk: that disk counts as not fully read')
     parser.add_argument('--ui-language', default='en', choices=UI_LANGUAGES)

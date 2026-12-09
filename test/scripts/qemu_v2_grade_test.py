@@ -473,6 +473,44 @@ def local_self_references(script):
     return found
 
 
+class ScenarioDispatch(unittest.TestCase):
+    """VM fm10: `u?)` matched only u1..u9, so u10.. ran the full-disk driver with "expect no systems"."""
+    def setUp(self):
+        self.script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+
+    def scenarios(self):
+        line = next(l for l in self.script.splitlines() if l.lstrip().startswith('t1|t2|'))
+        return [name for name in line.strip().rstrip(') ;').split('|')]
+
+    def test_every_u_scenario_runs_the_manual_v2_driver(self):
+        line = next(l for l in self.script.splitlines() if 'mode="manual-v2 --v2-plan' in l)
+        pattern = line.strip().split(')', 1)[0]
+        names = self.scenarios()
+        u = [n for n in names if re.fullmatch(r'u\d+', n)]
+        self.assertIn('u10', u)
+        self.assertIn('u17', u)
+        for name in names:
+            out = subprocess.run(['bash', '-c', 'case "$1" in %s) echo v2 ;; *) echo other ;; esac' % pattern, '_', name],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out, 'v2' if name in u else 'other', name)
+
+    def test_u10_expects_the_old_fedora_and_erases_it(self):
+        start = self.script.index('\n  u10:*)')
+        block = self.script[start:self.script.index(';;', start)]
+        self.assertIn('U_SYSTEMS=linux', block)
+        self.assertIn('--confirm-erase --expect-erased 2:linux,3:linux', block)
+        self.assertIn("'linux'", (ROOT / 'scripts/qemu-helper-driver.py').read_text().split("'--expect-systems'", 1)[1].split('\n', 1)[0])
+
+    def test_esp_manifest_before_covers_every_after_scenario(self):
+        before = re.search(r'\$\{SCENARIO\} =~ \^\(([^)]*)\)\$ && \$\{PHASE\} == 1 \]\]; then\n    esp_manifest before', self.script)
+        after = re.search(r'\$\{SCENARIO\} =~ \^\(([^)]*)\)\$ \]\]; then\n    esp_manifest after', self.script)
+        self.assertIsNotNone(before)
+        self.assertIsNotNone(after)
+        for name in self.scenarios():
+            if re.fullmatch('(?:%s)' % after.group(1), name):
+                self.assertRegex(name, '^(?:%s)$' % before.group(1))
+
+
 class FailedInstallProbes(unittest.TestCase):
     """Campaign 2 (87d3ddc): after a failed v2 install live_probe_v2 died on `label: unbound variable` (a `local` that
     used its own earlier word), which ended the harness under set -u, so u_failed_target_dump never ran."""

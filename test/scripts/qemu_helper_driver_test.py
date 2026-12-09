@@ -211,6 +211,18 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(driver.check_systems(internal, 'none', True), FINGERPRINT)
         with self.assertRaises(driver.DriverError):driver.check_systems(windows, 'none', True)
 
+    def test_linux_expectation_is_exactly_one_linux_system(self):
+        # VM fm10: u10's disk holds an old Fedora the scan must find (not "no systems").
+        base = {'protocolVersion': 2, 'type': 'result', 'operation': 'probe-systems', 'ok': True,
+                'unreadable': [], 'systemsFingerprint': FINGERPRINT}
+        fedora = {'kind': 'linux', 'label': 'Fedora', 'disk': '/dev/vda', 'partitionNumber': 1}
+        self.assertEqual(driver.check_systems(dict(base, systems=[fedora]), 'linux'), FINGERPRINT)
+        for systems in ([], [{'kind': 'windows', 'label': 'Windows'}], [fedora, fedora]):
+            with self.subTest(systems=systems), self.assertRaises(driver.DriverError):
+                driver.check_systems(dict(base, systems=systems), 'linux')
+        with self.assertRaises(driver.DriverError):
+            driver.check_systems(dict(base, systems=[fedora]), 'none')
+
 
 class ShrinkFlowTests(unittest.TestCase):
     """run_shrink against a scripted helper: the order of requests and what is graded."""

@@ -343,7 +343,8 @@ case "${SCENARIO}:${U_CASE}" in
         U_FSTAB_RE=('^PARTUUID=[^ ]+ +/home +ext4 ' '^PARTUUID=[^ ]+ +/data +ext4 ')
         U_FSTAB_ABSENT=('^UUID=3b1f0a52-9b7e-4c9a-8d21-9a4c7e5b1f77 ') ;;
   u9:ntfs) U_MOUNTS="${U_MOUNTS} /windata:ntfs3"; U_FSTAB_RE=(' /windata +ntfs3 [^ ]*\bro\b' ' /windata +ntfs3 [^ ]*\bnofail\b') ;;
-  u10:*) U_SYSTEMS=any; FH_SKIP='2|3'
+  # u10: the old Fedora on this disk is what the scan must find (and the plan then erases).
+  u10:*) U_SYSTEMS=linux; FH_SKIP='2|3'
         U_DRIVER_EXTRA="--confirm-erase --expect-erased 2:linux,3:linux --expect-reuses-esp-fedora" ;;
   # u11: a Btrfs root without /boot always gets a visible menu (review decision a).
   u11:*) U_NOBOOT=1; U_MENU=visible; U_MOUNTS="/:btrfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
@@ -1147,7 +1148,7 @@ boot_live_and_install() {
     t3|w1) mode=free-space; expect=windows ;;
     v1) mode='full --allow-unreadable' ;;
     r?) mode="replace ${REPL_DRIVER}"; expect=${REPL_SYSTEMS} ;;
-    u?) mode="manual-v2 --v2-plan ${GUEST_STAGE}/$([[ ${PHASE} == 2 ]] && echo v2-plan2.json || echo v2-plan.json) ${U_DRIVER_EXTRA}"; expect=${U_SYSTEMS} ;;
+    u[0-9]|u[1-9][0-9]) mode="manual-v2 --v2-plan ${GUEST_STAGE}/$([[ ${PHASE} == 2 ]] && echo v2-plan2.json || echo v2-plan.json) ${U_DRIVER_EXTRA}"; expect=${U_SYSTEMS} ;;
     [sl]?) mode="shrink ${REPL_DRIVER}"; expect=${REPL_SYSTEMS}
       # The second live boot of s6 and l5 must find the interrupted shrink and resume it.
       [[ ! ${SCENARIO} =~ ^(s6|l5)$ || ${PHASE} != 2 ]] || mode="${mode} --expect-state resumable" ;;
@@ -1190,7 +1191,7 @@ while :; do
 done
 WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
-  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125]|u[1-79])$ && ${PHASE} == 1 ]]; then
+  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125]|u[1-79]|u1[0-5])$ && ${PHASE} == 1 ]]; then
     esp_manifest before || record FAIL "${SCENARIO}: the ESP could not be listed before the install"
   fi
   if [[ ${SCENARIO} =~ ^(s6|l5)$ && ${PHASE} == 1 ]]; then
