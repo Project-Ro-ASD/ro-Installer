@@ -1622,6 +1622,15 @@ echo "$cmdline"
         await const InstallPreflight().check(preflightContext(full, approved)),
         isFalse,
       );
+      expect(
+        await const InstallPreflight().inspect(
+          preflightContext(
+            withMounts(source(), approved, {'/var': stats(7 << 30)}),
+            approved,
+          ),
+        ),
+        matches(RegExp(r'^mount_too_small /var need=\d+\.\dGiB have=8\.0GiB$')),
+      );
       // An unreadable inventory fails closed.
       final broken = withMounts(source(), approved, {'/tmp': 'garbage'});
       expect(
@@ -1629,6 +1638,15 @@ echo "$cmdline"
           preflightContext(broken, approved),
         ),
         isFalse,
+      );
+      expect(
+        await const InstallPreflight().inspect(
+          preflightContext(
+            withMounts(source(), approved, {'/tmp': 'garbage'}),
+            approved,
+          ),
+        ),
+        'mount_measure_failed /tmp',
       );
     });
 
@@ -1813,6 +1831,12 @@ echo "$cmdline"
         ),
         isFalse,
       );
+      expect(
+        await const InstallPreflight().inspect(
+          preflightContext(withMounts(source(), tiny), tiny),
+        ),
+        matches(RegExp(r'^root_too_small need=\d+\.\dGiB have=15\.0GiB$')),
+      );
       // The resized ext4 /srv as the root: refused (kept_system). Phase 2a /
       // D: was the kept 40 GiB /srv, which is no longer kept_system (an
       // empty proof in the approval admits it).
@@ -1841,6 +1865,12 @@ echo "$cmdline"
           preflightContext(source(), keptRoot),
         ),
         isFalse,
+      );
+      expect(
+        await const InstallPreflight().inspect(
+          preflightContext(source(), keptRoot),
+        ),
+        'target_problem kept_system',
       );
     });
   });

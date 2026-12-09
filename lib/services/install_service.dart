@@ -587,15 +587,19 @@ class InstallService {
       stageContext = ctx;
       _contextObserver?.call(ctx);
 
-      if (!await observation.span(
+      final preflightReason = await observation.span(
         'preflight',
-        () => const InstallPreflight().check(ctx),
-        success: (ok) => ok,
-      )) {
+        () => const InstallPreflight().inspect(ctx),
+        success: (reason) => reason == null,
+      );
+      if (preflightReason != null) {
         primaryFailure = 'PREFLIGHT_FAILED';
         log(
           'Kurulum öncesi güvenlik kontrolleri başarısız; disk değiştirilmedi.',
         );
+        // Before stage 1: the reason rides on stage 1's record (the session
+        // only knows stages 1..9); it never changes the result.
+        await _reportFailureReason(1, ['preflight: $preflightReason'], null);
         return false;
       }
 
