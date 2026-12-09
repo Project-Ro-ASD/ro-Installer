@@ -646,8 +646,11 @@ def validate_grow_test(raw, old_bytes, size, cluster, sector):
         values = re.findall(pattern, text, re.M)
         if len(values) != 1: raise ValueError('Ambiguous NTFS grow test')
         return int(values[0])
+    # ntfsresize counts a volume as whole clusters plus the backup boot sector (vol_size()); a full-size
+    # volume of the old partition is therefore `old_bytes` rounded down that way, not `old_bytes` itself.
     if (field(r'^Current device size\s*: ([0-9]+) bytes \([0-9]+ MB\)$') != size
-            or field(r'^Current volume size\s*: ([0-9]+) bytes \([0-9]+ MB\)$') != old_bytes
+            or field(r'^Current volume size\s*: ([0-9]+) bytes \([0-9]+ MB\)$')
+            != ((old_bytes - sector) // cluster) * cluster + sector
             or field(r'^Cluster size\s*: ([0-9]+) bytes$') != cluster
             or field(r'^New volume size\s*: ([0-9]+) bytes \([0-9]+ MB\)$') != ((size - sector) // cluster) * cluster + sector
             or len(re.findall(r'^The read-only test run ended successfully\.$', text, re.M)) != 1):

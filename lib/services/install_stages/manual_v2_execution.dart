@@ -395,34 +395,39 @@ Future<StageResult?> _resizeStep(
 ) async {
   final shrink = step.kind == 'shrink';
   final ntfs = step.fileSystem == 'ntfs';
-  StageResult unchanged(String detail) {
+  // Phase 2a / u5: the failure reason names its cause by a fixed token (a
+  // CLI refusal is already reduced to [a-z_]{1,32}), so a VM record shows
+  // which check stopped the resize.
+  StageResult unchanged(String detail, String cause) {
     ctx.log(
       'Bölüm ${step.number} ${shrink ? 'küçültülmedi' : 'büyütülmedi'}: $detail',
     );
     return StageResult.fail(
       shrink
-          ? 'Bölüm ${step.number} küçültülmedi; dosya sistemi değiştirilmedi.'
-          : 'Bölüm ${step.number} büyütülmedi; dosya sistemi değiştirilmedi, '
-                'bölüm tablosunda büyümüş durumda.',
+          ? 'Bölüm ${step.number} küçültülmedi ($cause); dosya sistemi '
+                'değiştirilmedi.'
+          : 'Bölüm ${step.number} büyütülmedi ($cause); dosya sistemi '
+                'değiştirilmedi, bölüm tablosunda büyümüş durumda.',
       code: shrink ? 'SHRINK_REFUSED' : null,
     );
   }
 
-  StageResult incomplete(String detail) {
+  StageResult incomplete(String detail, String cause) {
     ctx.log(
       'Bölüm ${step.number} yeniden boyutlandırması tamamlanmadı: $detail',
     );
     return StageResult.fail(
       shrink
-          ? 'Bölüm ${step.number} dosya sistemi küçültülmüş olabilir; tablo '
-                'girdisi değiştirilmedi.'
-          : 'Bölüm ${step.number} dosya sistemi büyütmesi yarım kalmış olabilir.',
+          ? 'Bölüm ${step.number} dosya sistemi küçültülmüş olabilir ($cause); '
+                'tablo girdisi değiştirilmedi.'
+          : 'Bölüm ${step.number} dosya sistemi büyütmesi yarım kalmış olabilir '
+                '($cause).',
       code: shrink ? 'SHRINK_INCOMPLETE' : null,
     );
   }
 
   final node = await _verifiedNode(ctx, approved, k);
-  if (node == null) return unchanged('bölüm aygıtı doğrulanamadı');
+  if (node == null) return unchanged('bölüm aygıtı doğrulanamadı', 'node');
   final args = [
     '-I',
     ntfs ? _ntfsWorker : _linuxfsWorker,
@@ -463,16 +468,16 @@ Future<StageResult?> _resizeStep(
           success: (v) =>
               v != null && v.isNotEmpty && !v.containsKey('refusal'),
         );
-  if (value == null) return unchanged('araç başlatılamadı');
-  if (value.isEmpty) return incomplete('aracın yanıtı alınamadı');
+  if (value == null) return unchanged('araç başlatılamadı', 'not_started');
+  if (value.isEmpty) return incomplete('aracın yanıtı alınamadı', 'no_answer');
   if (exactFields(value, {'refusal'})) {
     final reason = value['refusal'];
     final safe = reason is String && RegExp(r'^[a-z_]{1,32}$').hasMatch(reason)
         ? reason
         : '?';
     return (ntfs ? _ntfsBeforeWrite : _linuxBeforeWrite).contains(reason)
-        ? unchanged('reddedildi ($safe)')
-        : incomplete('reddedildi ($safe)');
+        ? unchanged('reddedildi ($safe)', safe)
+        : incomplete('reddedildi ($safe)', safe);
   }
   final volume = value['volumeBytes'];
   final sector = approved.logicalSectorBytes;
@@ -485,7 +490,7 @@ Future<StageResult?> _resizeStep(
       // The volume fits the partition the step leaves; the CLI's own
       // post-check proved the shrink or the growth.
       volume > partition) {
-    return incomplete('beklenmeyen sonuç');
+    return incomplete('beklenmeyen sonuç', 'unexpected');
   }
   ctx.log(
     'Bölüm ${step.number} dosya sistemi ${shrink ? 'küçültüldü' : 'büyütüldü'}: '

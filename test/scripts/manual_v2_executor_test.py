@@ -8,6 +8,7 @@ import contextlib
 import copy
 import dataclasses
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -631,9 +632,10 @@ class TableWriter(Base):
                     self.assertLess(offset - first, writer.FADVISE_PAGE)
                     self.assertLess(first + length - (offset + size), writer.FADVISE_PAGE)
 
-    def test_a_refusal_stays_unchanged_when_the_held_descriptor_check_fails_too(self):
-        # Phase 2a G2: on a refusal the held descriptor is closed, which runs exclusive()'s after-body identity check;
-        # an error there must not escape as a plain error (reported as 'after a write'): nothing was written.
+    def test_a_refusal_whose_held_descriptor_check_fails_reports_a_changed_disk(self):
+        # Phase 2a G2, final review (c): on a refusal the held descriptor is closed, which runs exclusive()'s
+        # after-body identity check. The refusal alone is Unchanged; a failing identity check (or close) means the
+        # disk may have changed under us, so it is a plain error (writer exit 2), as before G2. Nothing is written.
         case = Case(multi_disk(), MULTI_OPS); device = self.device_for(case); program = case.program()
         k = next(k for k, s in enumerate(case.steps) if s['kind'] == 'entry')
         for j in range(k):
@@ -649,9 +651,35 @@ class TableWriter(Base):
             finally:
                 os.close(fd)
         before = device.digest(); runner = Runner(device)
-        with mock.patch.object(device, 'exclusive', held), self.assertRaisesRegex(writer.Unchanged, 'does not fit'):
+        with mock.patch.object(device, 'exclusive', held), self.assertRaises(Exception) as raised:
             writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+        self.assertNotIsInstance(raised.exception, writer.Unchanged)
         self.assertEqual(([w for t, w, _ in runner.calls if t == 'sfdisk'], device.digest()), (['image'], before))
+        # The same refusal with a passing check stays Unchanged.
+        @contextlib.contextmanager
+        def held_ok():
+            fd = os.open(device.image, os.O_RDWR | os.O_CLOEXEC); device.held.append(fd)
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+        with mock.patch.object(device, 'exclusive', held_ok), self.assertRaisesRegex(writer.Unchanged, 'does not fit'):
+            writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+        self.assertEqual(device.digest(), before)
+        # main: the changed-disk error is exit 2 with no answer; the plain refusal exit 3 'unchanged'.
+        for factory, code in ((held, 2), (held_ok, 3)):
+            out = io.StringIO()
+            # main's root check sees 0; the run directory's owner check afterwards sees the real user.
+            uids = [0] + [os.geteuid()] * 64
+            with mock.patch.object(writer.os, 'geteuid', side_effect=uids), \
+                    mock.patch.object(writer, 'Program', return_value=program), \
+                    mock.patch.object(writer, 'Device', return_value=device), \
+                    mock.patch.object(device, 'exclusive', factory), \
+                    mock.patch.object(writer, 'table_step', functools.partial(writer.table_step, runner=runner,
+                                                                              base=self.base, attempts=1)):
+                self.assertEqual(writer.main(['--table', str(k), '/dev/vda', '{}'], io.BytesIO(b'{}'), out), code)
+            self.assertEqual(out.getvalue(), '' if code == 2 else json.dumps({'step': k, 'refusal': 'unchanged'},
+                                                                              separators=(',', ':')) + '\n')
 
     def test_run_never_kills_a_write_without_timeout(self):
         with mock.patch.object(writer.subprocess, 'Popen') as popen:
@@ -1112,17 +1140,48 @@ class Grow(unittest.TestCase):
         with mock.patch.object(linuxfs, 'run_tool', return_value=(0, dump)), mock.patch.object(linuxfs, 'node', return_value='/dev/vda2'):
             self.assertEqual(linuxfs.btrfs_super(3)['devid'], 1)
 
+    def test_ntfs_grow_test_of_real_ntfsresize(self):
+        # VM u5 (fm5, fm5n): ntfsresize 2026.2.25 on a 4 GiB mkntfs volume whose partition grew to 7 GiB.
+        # It reports the old volume as whole clusters plus one sector (4 GiB - 3584), never the partition.
+        sector, cluster, old, size = 512, 4096, 4 * GIB, 7 * GIB
+        raw = b"""ntfsresize v2026.2.25 (libntfs-3g)
+Device name        : /proc/self/fd/4
+NTFS volume version: 3.1
+Cluster size       : 4096 bytes
+Current volume size: 4294963712 bytes (4295 MB)
+Current device size: 7516192768 bytes (7517 MB)
+New volume size    : 7516189184 bytes (7517 MB)
+Checking filesystem consistency ...
+100.00 percent completed
+Accounting clusters ...
+Space in use       : 23 MB (0.5%)
+Collecting resizing constraints ...
+Schedule chkdsk for NTFS consistency check at Windows boot time ...
+Resetting $LogFile ... (this might take a while)
+Updating $BadClust file ...
+Updating $Bitmap file ...
+Updating Boot record ...
+The read-only test run ended successfully.
+"""
+        ntfs.validate_grow_test(raw, old, size, cluster, sector)
+        # A volume that does not fill the old extent (one cluster short) is still refused.
+        with self.assertRaises(ValueError):
+            ntfs.validate_grow_test(raw.replace(b'4294963712', b'4294959616'), old, size, cluster, sector)
+
     def test_ntfs_grow(self):
         sector, cluster, old, size = 512, 4096, 30 * GIB, 40 * GIB
         boot = bytearray(sector); boot[3:11] = b'NTFS    '; boot[510:512] = b'\x55\xaa'
         struct.pack_into('<H', boot, 11, sector); boot[13] = cluster // sector
         struct.pack_into('<QQQ', boot, 40, old // sector - 1, 4, 8)
-        test = '\n'.join([f'Current device size: {size} bytes ({size // MIB} MB)', f'Current volume size: {old} bytes ({old // MIB} MB)',
+        # ntfsresize's volume: whole clusters plus the backup boot sector (a full-size volume of `old`).
+        current = ((old - sector) // cluster) * cluster + sector
+        test = '\n'.join([f'Current device size: {size} bytes ({size // MIB} MB)', f'Current volume size: {current} bytes ({old // MIB} MB)',
                           f'Cluster size       : {cluster} bytes',
                           f'New volume size    : {((size - sector) // cluster) * cluster + sector} bytes (1 MB)',
                           'The read-only test run ended successfully.']).encode()
         ntfs.validate_grow_test(test, old, size, cluster, sector)
-        for bad in (test.replace(b'successfully', b'badly'), test.replace(str(old).encode(), b'1')):
+        for bad in (test.replace(b'successfully', b'badly'), test.replace(str(current).encode(), b'1'),
+                    test.replace(str(current).encode(), str(old).encode())):
             with self.assertRaises(ValueError):
                 ntfs.validate_grow_test(bad, old, size, cluster, sector)
         grown = bytearray(boot); struct.pack_into('<Q', grown, 40, (size - sector) // cluster * (cluster // sector))

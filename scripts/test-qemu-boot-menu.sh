@@ -2159,13 +2159,15 @@ u_failed_target_dump() {
 u_live_checks() {
   # In the live guest, right after the install: the evidence listing; the XFS volumes' files (XFS cannot be read offline);
   # u8 never gets here.
+  # ro,norecovery: a plain ro XFS mount may still write (log recovery); fm5e saw untouched slot 8 change after this read
+  # while the installer's own mount watch never mounted it. The later byte compare must see the volume as the install left it.
   guest_to "${RUN_DIR}/lsblk-after-install.txt" 60 "lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTTYPE,PARTUUID,UUID ${LIVE_TARGET}; blockdev --getss ${LIVE_TARGET}" || true
   local slot fs hash path
   while read -r slot fs hash path; do
     [[ ${fs} == xfs ]] || continue
     if guest_to "${RUN_DIR}/u-xfs-guest.txt" 120 "t=/run/ro-xfs-probe; mkdir -p \$t
       dev=\$(lsblk -nrpo NAME,PARTN ${LIVE_TARGET} | awk '\$2==${slot}{print \$1}'); [ -n \"\$dev\" ]
-      mount -o ro \"\$dev\" \$t && cd \$t && printf '%s  %s\n' '${hash}' '${path#/}' | sha256sum -c -; rc=\$?; cd /; umount \$t; exit \$rc" < /dev/null; then
+      mount -o ro,norecovery \"\$dev\" \$t && cd \$t && printf '%s  %s\n' '${hash}' '${path#/}' | sha256sum -c -; rc=\$?; cd /; umount \$t; exit \$rc" < /dev/null; then
       record PASS "v2 files: slot ${slot} xfs ${path} is unchanged (read in the live guest)"
     else record FAIL "v2 files: slot ${slot} xfs ${path} differs or the XFS volume cannot be mounted (u-xfs-guest.txt)"; fi
   done < "${U_FILES}" 2>/dev/null || true

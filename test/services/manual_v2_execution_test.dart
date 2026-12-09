@@ -984,6 +984,18 @@ void main() {
         final result = await partitionApprovedManualV2(ctx);
         expect(result.success, isFalse, reason: name);
         expect(result.code, code, reason: name);
+        // Phase 2a / u5: the reason names the cause by a fixed token.
+        final cause = {
+          'node refused': 'küçültülmedi (node)',
+          'shrink refused': 'küçültülmedi (trial_failed)',
+          'shrink failed': 'küçültülmüş olabilir (resize_failed)',
+          'shrink lost': 'küçültülmüş olabilir (no_answer)',
+          'grow refused': 'büyütülmedi (dirty)',
+          'grow too big': 'yarım kalmış olabilir (unexpected)',
+        }[name];
+        if (cause != null) {
+          expect(result.message, contains(cause), reason: name);
+        }
         expect(describe(runner).last, startsWith(last), reason: name);
         expect(ctx.manualV2NextStep, isNull, reason: name);
         expect(
