@@ -124,6 +124,24 @@ void main() {
       );
     },
   );
+  test('manual v2 floor (15 GiB) is explicit; the u3 payload needs 14.7 GiB', () {
+    final u3 = PreparedRootCapacity.fromRsyncStats(stats(8282817188, 223102));
+    // 8 282 817 188 x 1.2 + 223 102 x 16 KiB + 2 GiB = 15 742 167 442 B (14.66 GiB) < 15 GiB.
+    expect(u3.requiredRootBytes, 40 * gib, reason: 'other modes keep 40 GiB');
+    expect(
+      u3.requiredRootBytesAtLeast(
+        StandardStorageLayout.manualV2MinimumRootBytes,
+      ),
+      15 * gib,
+    );
+    expect(
+      PreparedRootCapacity.fromRsyncStats(
+        stats(50 * gib, 65536),
+      ).requiredRootBytesAtLeast(15 * gib),
+      63 * gib,
+      reason: 'a bigger payload is never lowered by the floor',
+    );
+  });
   test(
     'missing duplicate malformed oversized and inconsistent stats fail closed',
     () {

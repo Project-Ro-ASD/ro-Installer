@@ -10,7 +10,12 @@ final class PreparedRootCapacity {
   static const operationalReserveBytes = 2 * 1024 * 1024 * 1024;
   final int sourceBytes, entryCount;
 
-  int get requiredRootBytes {
+  int get requiredRootBytes =>
+      requiredRootBytesAtLeast(StandardStorageLayout.temporaryMinimumRootBytes);
+
+  /// The budget with [floorBytes] as the least a root must offer (manual v2
+  /// uses its own measured floor, [StandardStorageLayout.manualV2MinimumRootBytes]).
+  int requiredRootBytesAtLeast(int floorBytes) {
     final measured =
         sourceBytes +
         (sourceBytes + 4) ~/ 5 +
@@ -18,9 +23,7 @@ final class PreparedRootCapacity {
         operationalReserveBytes;
     const mib = 1048576;
     final rounded = (measured + mib - 1) ~/ mib * mib;
-    return rounded < StandardStorageLayout.temporaryMinimumRootBytes
-        ? StandardStorageLayout.temporaryMinimumRootBytes
-        : rounded;
+    return rounded < floorBytes ? floorBytes : rounded;
   }
 
   factory PreparedRootCapacity.fromRsyncStats(String raw) {

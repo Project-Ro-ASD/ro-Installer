@@ -85,10 +85,10 @@ void main() {
       isEmpty,
       reason: 'warnings never block',
     );
-    // Below the preflight floor (40 GB) blocks, with its own reason.
-    d.setSize(root, 20 * 1024);
+    // Below the preflight floor (15 GB, Phase 2a / H) blocks, with its own reason.
+    d.setSize(root, 12 * 1024);
     expect(req(d, 'm2_req_rootfloor_err')?.level, ReqLevel.err);
-    expect(manualV2RootFloorMiB, 40 * 1024);
+    expect(manualV2RootFloorMiB, 15 * 1024);
     // Root below its 10 GiB floor blocks.
     d.setSize(root, 4096);
     expect(req(d, 'm2_req_small_err')?.level, ReqLevel.err);
@@ -121,32 +121,32 @@ void main() {
     expect(d.build().error, isNull);
     expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
     expect(manualV2TargetProblem(d.build().plan!), isNull);
-    // With a separate /boot the root floor stays 40 GiB.
+    // With a separate /boot the root floor stays 15 GiB.
     final e = windowsDraft()..fillRecommended();
     e.setSize(e.parts.firstWhere((p) => p.mount == '/'), manualV2RootFloorMiB);
-    expect(req(e, 'm2_req_rootfloor_ok')?.params['need'], '40');
+    expect(req(e, 'm2_req_rootfloor_ok')?.params['need'], '15');
     expect(req(e, 'm2_req_boot_ok')?.level, ReqLevel.ok);
     expect(req(e, 'm2_req_bootmenu_warn'), isNull);
   });
 
-  test('the suggestion proposes /boot 2 GiB and a root of at least 40 GiB', () {
+  test('the suggestion proposes /boot 2 GiB and a root of at least 15 GiB', () {
     final d = windowsDraft();
     d.fillRecommended();
     final ops = d.build().plan!.request.operations;
     expect(ops.firstWhere((o) => o.mountPoint == '/boot').sizeMiB, 2048);
     expect(
       ops.firstWhere((o) => o.mountPoint == '/').sizeMiB,
-      greaterThanOrEqualTo(40 * 1024),
+      greaterThanOrEqualTo(15 * 1024),
     );
     expect(d.requirements().where((r) => r.level == ReqLevel.err), isEmpty);
-    // A gap that cannot hold ESP-less /boot 2 GiB + root 40 GiB: no suggestion.
+    // A gap that cannot hold ESP-less /boot 2 GiB + root 15 GiB: no suggestion.
     final tight = ManualV2Draft(
       snapshot: GptDiskSnapshot.fromJson(
-        snapshotV2([(1, 1, 100, espType, 'EFI')], sizeGiB: 40),
+        snapshotV2([(1, 1, 100, espType, 'EFI')], sizeGiB: 16),
       ),
       candidates: candidatesFor(
         GptDiskSnapshot.fromJson(
-          snapshotV2([(1, 1, 100, espType, 'EFI')], sizeGiB: 40),
+          snapshotV2([(1, 1, 100, espType, 'EFI')], sizeGiB: 16),
         ),
         {1: 'vfat'},
       ),
@@ -446,17 +446,17 @@ void main() {
     }
 
     test('G2: a separate mount smaller than what is copied there blocks', () {
-      expect(manualV2CopiedMiB['/var'], 4096);
+      expect(manualV2CopiedMiB['/var'], 512);
       final d = base();
-      final v = d.add(d.gaps.first, sizeMiB: 4095, mount: '/var')!;
+      final v = d.add(d.gaps.first, sizeMiB: 511, mount: '/var')!;
       final r = req(d, 'm2_req_copied_err');
       expect(r?.level, ReqLevel.err);
       expect(r?.params['mount'], '/var');
-      expect(r?.params['need'], '4096');
-      expect(r?.params['bytes'], '${4095 * 1024 * 1024}');
+      expect(r?.params['need'], '512');
+      expect(r?.params['bytes'], '${511 * 1024 * 1024}');
       expect(d.build().error, isNull, reason: 'a preflight size, no plan rule');
       d.delete(v);
-      d.add(d.gaps.first, sizeMiB: 4096, mount: '/var');
+      d.add(d.gaps.first, sizeMiB: 512, mount: '/var');
       expect(req(d, 'm2_req_copied_err'), isNull);
       // Any other copied-into mount needs at least the per-mount reserve.
       final small = d.add(d.gaps.first, sizeMiB: 40, mount: '/data')!;
@@ -644,13 +644,26 @@ void main() {
     });
 
     test('G/E review E2: the sheet offers algorithms only and off', () {
-      expect(manualV2SubvolumeCompressions, [null, 'zstd', 'lzo', 'zlib', 'none']);
+      expect(manualV2SubvolumeCompressions, [
+        null,
+        'zstd',
+        'lzo',
+        'zlib',
+        'none',
+      ]);
       final d = filled();
       final scratch = d.scratchOf(rootOf(d));
-      d.editSubvolumes(scratch).add(DraftSubvolume('cold', '/srv/cold', 'none'));
+      d
+          .editSubvolumes(scratch)
+          .add(DraftSubvolume('cold', '/srv/cold', 'none'));
       d.commit(scratch);
       expect(
-        d.build().plan!.subvolumes!.firstWhere((v) => v.name == 'cold').compress,
+        d
+            .build()
+            .plan!
+            .subvolumes!
+            .firstWhere((v) => v.name == 'cold')
+            .compress,
         'none',
       );
     });

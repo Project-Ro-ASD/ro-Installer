@@ -164,7 +164,8 @@ void main() {
     'Manual plan refused: dirty 3': 'm2_refuse_dirty',
     'Manual plan refused: lvm_raid 2': 'm2_refuse_lvm_raid',
     'Manual plan refused: kept_not_empty 2': 'm2_refuse_kept_not_empty',
-    'Manual plan refused: kept_uuid_duplicate 2': 'm2_refuse_kept_uuid_duplicate',
+    'Manual plan refused: kept_uuid_duplicate 2':
+        'm2_refuse_kept_uuid_duplicate',
     'Manual plan refused: kept_features 2': 'm2_refuse_kept_features',
     'Manual plan refused: kept_in_use 2': 'm2_refuse_kept_in_use',
     'Manual plan refused: kept_resized 2': 'm2_refuse_kept_resized',
@@ -1133,7 +1134,7 @@ void main() {
       await fill(tester);
       await selectRow(tester, 5);
       await openEdit(tester);
-      await typeSize(tester, '30');
+      await typeSize(tester, '12');
       await saveSheet(tester);
       expect(state.selectedManualV2, isNull);
       expect(

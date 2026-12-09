@@ -1645,14 +1645,14 @@ echo "$cmdline"
       );
     });
 
-    test('a root below the measured budget (40 GiB floor) fails', () async {
+    test('a root below the measured budget (15 GiB floor) fails', () async {
       final approved = approvalOf('xfsRoot');
       final request = requestFromIntent(
         jsonDecode(jsonEncode(approved.approval['intent']))
             as Map<String, dynamic>,
       );
       for (final op in request['operations'] as List) {
-        if (op['mountPoint'] == '/') op['sizeMiB'] = 30720;
+        if (op['mountPoint'] == '/') op['sizeMiB'] = 14 * 1024;
       }
       final plan = ManualPlanV2.build(
         snapshot: approved.plan.snapshot.json,
@@ -1683,7 +1683,7 @@ echo "$cmdline"
     );
 
     // Phase 2a / C: without a separate /boot the root holds the measured
-    // payload (40 GiB floor) and the whole /boot budget (payload, kernels,
+    // payload (15 GiB floor, Phase 2a / H) and the whole /boot budget (payload, kernels,
     // rescue, reserve): the two budgets are added.
     ApprovedManualV2Plan withRootMiB(String name, int mib) {
       final approved = approvalOf(name);
@@ -1706,7 +1706,7 @@ echo "$cmdline"
 
     for (final name in ['btrfsNoBoot', 'ext4NoBoot', 'xfsNoBoot']) {
       test('$name: the root holds the payload and the /boot budget', () async {
-        // 42 GiB: 40 GiB + about 1.2 GiB of /boot (300 MB payload) fit.
+        // 15 GiB + about 1.2 GiB of /boot (300 MB payload) fit.
         final f = withMounts(source(bootStats: null), approvalOf(name));
         expect(
           await const InstallPreflight().check(
@@ -1724,8 +1724,8 @@ echo "$cmdline"
           hasLength(1),
           reason: 'the /boot payload is still measured',
         );
-        // 41 GiB holds the 40 GiB root budget alone, not both.
-        final small = withRootMiB(name, 41 * 1024);
+        // 15.5 GiB holds the 15 GiB root budget alone, not both.
+        final small = withRootMiB(name, 15 * 1024 + 512);
         expect(
           await const InstallPreflight().check(
             preflightContext(withMounts(source(bootStats: null), small), small),
@@ -1736,9 +1736,9 @@ echo "$cmdline"
     }
 
     test(
-      'with a separate /boot a 41 GiB root is enough (budgets apart)',
+      'with a separate /boot a 16 GiB root is enough (budgets apart)',
       () async {
-        final ok = withRootMiB('xfsRoot', 41 * 1024);
+        final ok = withRootMiB('xfsRoot', 16 * 1024);
         expect(
           await const InstallPreflight().check(
             preflightContext(withMounts(source(), ok), ok),
@@ -1751,10 +1751,13 @@ echo "$cmdline"
     test('a layout phase 1 cannot finish fails', () async {
       // Phase 2a / C: growIntoDeleted (no /boot) is no longer refused for the
       // missing /boot; it still fails, now because its 20 GiB root is below
-      // the 40 GiB floor plus the /boot budget.
+      // the 15 GiB floor plus the /boot budget (its fixture root is 20 GiB,
+      // which now passes: Phase 2a / H lowered the floor from 40 GiB, so the
+      // too-small root is built at exactly 15 GiB, below 15 GiB + the /boot budget).
+      final tiny = withRootMiB('growIntoDeleted', 15 * 1024);
       expect(
         await const InstallPreflight().check(
-          preflightContext(source(), approvalOf('growIntoDeleted')),
+          preflightContext(withMounts(source(), tiny), tiny),
         ),
         isFalse,
       );
@@ -2157,8 +2160,7 @@ echo "$cmdline"
       final unreadable = Target(ApprovedManualV2Plan.fromJson(value))
         ..grubProbeExit = 1;
       expect(
-        (await const BootloaderStage().execute(contextFor(unreadable)))
-            .success,
+        (await const BootloaderStage().execute(contextFor(unreadable))).success,
         isFalse,
       );
       // A new /boot (every plan before) is never probed.
@@ -2254,14 +2256,15 @@ echo "$cmdline"
       test(
         'the budget is the measured free space, not the partition',
         () async {
-          // The kept root partition is 40 GiB: as a new one it holds the 40 GiB
-          // floor; its file system's 38 GiB free do not.
+          // The kept root partition is 40 GiB: as a new one it would hold the
+          // 15 GiB floor with room to spare; the kept file system's 14 GiB
+          // free (the measured space, not the partition) do not.
           final fits = keptRoot(kept: {'2': 41 * gib, '4': 19 * gib});
           expect(
             await const InstallPreflight().check(preflight(source(fits), fits)),
             isTrue,
           );
-          final small = keptRoot();
+          final small = keptRoot(kept: {'2': 14 * gib, '4': 19 * gib});
           expect(
             await const InstallPreflight().check(
               preflight(source(small), small),

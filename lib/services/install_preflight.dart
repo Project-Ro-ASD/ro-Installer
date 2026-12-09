@@ -137,7 +137,10 @@ class InstallPreflight {
       if (!capacity.started ||
           capacity.exitCode != 0 ||
           diskBytes == null ||
-          diskBytes < StandardStorageLayout.minimumDiskBytes) {
+          diskBytes <
+              (ctx.approvedManualV2Plan != null
+                  ? StandardStorageLayout.manualV2MinimumDiskBytes
+                  : StandardStorageLayout.minimumDiskBytes)) {
         return false;
       }
       final rootBytes = _rootCapacity(ctx, diskBytes);
@@ -205,7 +208,11 @@ class InstallPreflight {
         return false;
       }
       final rootNeed =
-          budget.requiredRootBytes +
+          (ctx.approvedManualV2Plan != null
+              ? budget.requiredRootBytesAtLeast(
+                  StandardStorageLayout.manualV2MinimumRootBytes,
+                )
+              : budget.requiredRootBytes) +
           (bootInRoot ? bootBudget.requiredFileBytes : 0);
       if (rootNeed > rootBytes ||
           ctx.state['selectedDisk'] != disk ||
@@ -241,8 +248,9 @@ class InstallPreflight {
   }
 
   /// Manual v2: the root row must hold the whole measured payload with the
-  /// same temporary 40 GiB floor as every other mode
-  /// ([PreparedRootCapacity.requiredRootBytes]); a separate /home, /var or
+  /// measured 15 GiB floor of Phase 2a / H
+  /// ([PreparedRootCapacity.requiredRootBytesAtLeast]; every other mode keeps
+  /// the temporary 40 GiB floor); a separate /home, /var or
   /// custom mount does not lower it (conservative). The plan's own 10 GiB
   /// root floor only blocks plans that can never work.
   int? _rootCapacity(StageContext ctx, int diskBytes) {

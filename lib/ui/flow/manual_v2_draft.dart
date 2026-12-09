@@ -45,20 +45,24 @@ String sanitizeDiskText(String text, {int max = 36}) {
 
 const _mib = 1024 * 1024;
 
-/// The sizes the install's preflight demands (root >= 40 GiB measured with
-/// the payload, /boot about 2 GiB). The user wants them re-measured on a VM
-/// later: this is the one place to change, "Öneri ile doldur" and the
-/// blocking requirement both read it.
-const manualV2RootFloorMiB = 40 * 1024;
+/// The sizes the install's preflight demands, measured on a VM install
+/// (Phase 2a / H, progress.md): root >= 15 GiB (payload 8.28 GB uncompressed,
+/// +30 % and the preflight's own budget, [StandardStorageLayout]); /boot 2 GiB
+/// is both the default and the floor (the preflight's /boot budget for three
+/// kernels is about 1.5 GiB, rounded up to a whole GiB). "Öneri ile doldur"
+/// and the blocking requirement both read them.
+const manualV2RootFloorMiB =
+    StandardStorageLayout.manualV2MinimumRootBytes ~/ _mib;
 const manualV2BootMiB = 2 * 1024;
 
 /// Final fixes G2: what the copy puts on a separately mounted, newly made
 /// file system, as the preflight budgets it (payload + 20 % + 16 KiB per
-/// entry + [manualV2CopiedReserveMiB]). Estimates for the live image until
-/// the VM re-measure; the preflight measures the real payload per mount
-/// before the first write. Paths not listed receive (almost) nothing and need
-/// the reserve only.
-const manualV2CopiedMiB = {'/var': 4 * 1024, '/opt': 1024};
+/// entry + [manualV2CopiedReserveMiB]). Phase 2a / H: /var measured 131 MB
+/// after an install (+ 20 % + entries + reserve is about 260 MiB), so 512 MiB;
+/// /opt is not measured and keeps its estimate. The preflight measures the
+/// real payload per mount before the first write. Paths not listed receive
+/// (almost) nothing and need the reserve only.
+const manualV2CopiedMiB = {'/var': 512, '/opt': 1024};
 const manualV2CopiedReserveMiB = PreparedMountCapacity.reserveBytes ~/ _mib;
 
 /// Mount points that never receive the main copy's files into a file system
