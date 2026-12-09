@@ -18,6 +18,10 @@ import subprocess
 import sys
 
 HELPER_ARGV = ('/usr/libexec/ro-installer-helper', '--protocol=2')
+# Phase 2a / F (u16, u17): the TEST passphrase of encrypted rows. Lower-case letters without `i` and digits only: the
+# same scan codes give the same characters in the US and Turkish Q console keymaps, so test-qemu-boot-menu.sh can type
+# it at boot with QMP send-key whatever keymap the installed initramfs has. Never a real secret.
+LUKS_TEST_PASSPHRASE = b'rotestluks2026'
 PROTOCOL_VERSION = 2
 MAX_LINE = 65536
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -459,6 +463,8 @@ def resolve_v2_spec(spec, snapshot, keep_floors=None):
             row[key] = op[key] if key in op else V2_DEFAULTS.get(key)
             if key == 'reservedPercent' and key not in op and row['fileSystem'] == 'ext4':
                 row[key] = 5
+        if op['kind'] in ('create', 'format') and 'encrypt' in op:  # phase 2a / F (u16, u17)
+            row['encrypt'] = op['encrypt']
         extra = set(op) - set(row)
         if extra:
             raise DriverError('INVALID_REQUEST', 'v2 plan keys %s' % ','.join(sorted(extra)))
@@ -543,14 +549,17 @@ def decode_line(raw):
     return message
 
 
-def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
-    """One helper process per request, as HelperClient._call."""
+def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen, secret=None):
+    """One helper process per request, as HelperClient._call. secret (phase 2a / F): the passphrase frame after the
+    request line, as the GUI sends it (0x1e, passphrase, newline)."""
     installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual', 'install-replace',
                                       'install-shrink')
     max_line = MAX_LINE_V2 if request['operation'] in V2_MANUAL_OPERATIONS else MAX_LINE
     process = spawn(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}, close_fds=True)
     process.stdin.write((json.dumps(request, separators=(',', ':')) + '\n').encode())
+    if secret is not None:
+        process.stdin.write(b'\x1e' + secret + b'\n')
     process.stdin.close()
     result, total, last_stage, last_copy = None, 0, -1, None
     for raw in process.stdout:
@@ -770,8 +779,12 @@ def run_manual_v2(args, out, helper, fingerprint):
     def validate(erase):
         return helper(validate_manual_v2_request(snapshot, manual, fingerprint, erase), out)
 
+    # Phase 2a / F: an encrypting install carries the test passphrase frame (validation never does).
+    encrypts = any(op.get('encrypt') is True for op in manual['operations'])
+
     def install(erased, reuses=False):
-        return helper(install_manual_v2_request(snapshot, manual, fingerprint, erased, args.ui_language, reuses=reuses), out)
+        request = install_manual_v2_request(snapshot, manual, fingerprint, erased, args.ui_language, reuses=reuses)
+        return helper(request, out, secret=LUKS_TEST_PASSPHRASE) if encrypts else helper(request, out)
 
     expected = parse_expected_refusal(args.expect_refusal) if args.expect_refusal else None
     try:

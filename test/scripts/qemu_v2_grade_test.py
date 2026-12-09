@@ -281,6 +281,96 @@ class SubvolumePlan(unittest.TestCase):
         self.assertIn("U_SUBVOLUMES=\"\"", script)
 
 
+class LuksPlans(unittest.TestCase):
+    """u16/u17 (phase 2a / F, campaign m14/m15): the shell's plans encrypt exactly the root / exactly /home beside a plain
+    /boot and resolve with the driver and the helper's planner; the driver sends the test passphrase as the GUI's frame;
+    the shell types the same passphrase at boot."""
+
+    def plan_of(self, scenario, tmp):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        start = script.index('\nu_plan() {') + 1
+        defs = '\n'.join([re.search(r"^U_OP_ESP='.*'$", script, re.M).group(0),
+                          re.search(r'^u_op_boot\(\) \{.*\}$', script, re.M).group(0),
+                          re.search(r'^u_op_root\(\) \{.*\}$', script, re.M).group(0),
+                          re.search(r'^u_encrypted\(\) \{.*\}$', script, re.M).group(0),
+                          script[start:script.index('\n}\n', start) + 2]])
+        line = re.search(r'^ +%s:\*\) (u_plan .*?) ;;$' % scenario, script, re.M | re.S).group(1)
+        plan = Path(tmp) / 'v2-plan.json'
+        subprocess.run(['bash', '-c', defs + '\nU_SUBVOLUMES=\nbtrfs_opts=\'["compress=zstd:1","noatime"]\'\nf="$1"\n' + line,
+                        'u-plan', str(plan)], check=True)
+        return json.loads(plan.read_text())
+
+    def test_u16_u17_plans_encrypt_root_or_home_and_resolve(self):
+        for scenario, mount in (('u16', '/'), ('u17', '/home')):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                spec = self.plan_of(scenario, tmp)
+                self.assertEqual([o['mountPoint'] for o in spec['operations'] if o.get('encrypt')], [mount])
+                self.assertIn('/boot', [o['mountPoint'] for o in spec['operations']])
+                image = Path(tmp) / 'disk.img'
+                subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
+                self.assertEqual(grade.main(['plan', str(image), '--plan', str(Path(tmp) / 'v2-plan.json')]), 0)
+                snapshot = {'schemaVersion': 2, 'partitionTable': 'other', 'logicalSectorBytes': 512, 'partitions': [],
+                            'device': {'size': 64 * 1024 ** 3}}
+                request = driver.resolve_v2_spec(spec, snapshot)
+                self.assertEqual([o['mountPoint'] for o in request['operations'] if o.get('encrypt')], [mount])
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        self.assertIn('  u16|u17) truncate -s "${DISK_SIZE}" "${DISK1}" ;;', script)
+        self.assertIn('    u16|u17) u_finish_luks ;;', script)
+        # The other scenarios' lines are unchanged.
+        self.assertIn('u11|u12|u13|u14) truncate -s', script)
+        self.assertIn('u[1-79]|u1[0-4]) u_finish', script)
+
+    def test_the_test_passphrase_is_typeable_in_us_and_turkish_q_and_equal_on_both_sides(self):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        typed = re.search(r'^LUKS_TEST_PASSPHRASE=(\S+)$', script, re.M).group(1)
+        self.assertEqual(typed.encode(), driver.LUKS_TEST_PASSPHRASE)
+        self.assertRegex(typed, r'^[a-hj-z0-9]{8,}$')
+        self.assertIn('keys --text "${LUKS_TEST_PASSPHRASE}" --enter', script)
+
+    def test_an_encrypting_install_sends_the_frame_and_validation_does_not(self):
+        sent = []
+
+        class Process:
+            def __init__(self, argv, **kwargs):
+                self.stdin = self; self.stdout = iter([b'{"protocolVersion":2,"type":"result","operation":"x","ok":true}\n'])
+                self.returncode = 0
+
+            def write(self, data):
+                sent.append(data)
+
+            def close(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+        try:
+            driver.call({'operation': 'install-manual'}, None, spawn=Process, secret=driver.LUKS_TEST_PASSPHRASE)
+        except Exception:  # noqa: BLE001 - only what was written matters here
+            pass
+        self.assertEqual(sent[1:], [b'\x1e' + driver.LUKS_TEST_PASSPHRASE + b'\n'])
+        sent.clear()
+        try:
+            driver.call({'operation': 'validate-manual-plan'}, None, spawn=Process)
+        except Exception:  # noqa: BLE001
+            pass
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn(b'\x1e', sent[0])
+
+    def test_grader_sees_a_luks2_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'v.img'
+            data = bytearray(1 << 20)
+            data[0:8] = b'LUKS\xba\xbe\x00\x02'
+            image.write_bytes(bytes(data))
+            self.assertEqual(grade.detect(str(image), 0), ('crypto_LUKS', None))
+            data[6:8] = b'\x00\x01'
+            image.write_bytes(bytes(data))
+            self.assertEqual(grade.detect(str(image), 0), (None, None))
+
+
 class KeptEmptyRootPlan(unittest.TestCase):
     """u15 (phase 2a / D): an existing GPT whose only partition is an empty ext4 kept unformatted as /; the shell's plan
     resolves with the helper's planner (what --prepare-only checks); the file variant is graded as a refusal."""

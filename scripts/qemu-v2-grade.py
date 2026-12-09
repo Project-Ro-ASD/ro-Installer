@@ -92,6 +92,8 @@ def detect(image, base):
         return 'vfat', total * u(head, 11, 2)
     if swap == b'SWAPSPACE2':
         return 'swap', None
+    if head[:6] == b'LUKS\xba\xbe' and u(head, 6, 2, 'big') == 2:  # phase 2a / F: a LUKS2 header (u16, u17)
+        return 'crypto_LUKS', None
     return None, None
 
 
@@ -187,7 +189,8 @@ def check_table(args):
     ok &= say(not overlap, 'v2 table: no two partitions overlap' if not overlap else 'v2 table: overlap %s' % overlap)
     # File systems: created ones carry their signature; kept and resized ones fit their partition and are clean.
     for r in by_op.get('create', []) + by_op.get('format', []):
-        want = r.get('fileSystem')
+        # Phase 2a / F: an encrypted row's partition carries only its LUKS2 header (the file system is inside).
+        want = 'crypto_LUKS' if r.get('encrypt') is True else r.get('fileSystem')
         if want in (None, 'none'):
             continue
         fs, volume = detect(args.image, r['startSector'] * sector)

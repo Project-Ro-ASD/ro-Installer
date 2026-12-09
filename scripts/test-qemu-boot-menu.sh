@@ -86,6 +86,13 @@ set -Eeuo pipefail
 #       kept empty root is XFS (fstab 0 0) / Btrfs (the standard subvolumes are made in its top level); boot: the empty
 #       ext4 (3 GiB) is kept as /boot beside a new ESP and a new Btrfs root. Every installing variant: the kept file
 #       system keeps its UUID and its root directory belongs to 0:0 in the booted system
+#   u16 blank disk, new table: ESP, plain ext4 /boot, ENCRYPTED (LUKS2) Btrfs root (phase 2a / F; campaign label m14;
+#       needs a build with RO_INSTALLER_ENABLE_MANUAL_V2_LUKS=1): the driver sends the test passphrase as the GUI's
+#       frame; the live guest opens the root to read it; at boot the passphrase is typed with QMP send-key (retried
+#       until the guest agent answers); the booted root is a dm-crypt device named luks-<UUID>, crypttab and
+#       rd.luks.uuid name that UUID, the header is LUKS2, the initramfs has systemd-cryptsetup
+#   u17 as u16 with a plain Btrfs root and an ENCRYPTED ext4 /home (campaign label m15): no rd.luks.uuid, crypttab
+#       names /home's LUKS device, the passphrase is asked by the booted system
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -177,8 +184,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14|u15) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u15. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14|u15|u16|u17) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u17. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -191,7 +198,7 @@ case "${SCENARIO}:${U_CASE}" in
   u9:4k|u9:clone|u9:ntfs) ;;
   u15:|u15:empty) U_CASE=empty ;;
   u15:file|u15:dirty|u15:xfs|u15:btrfs|u15:boot) ;;
-  u[1-4]:|u6:|u10:|u11:|u12:|u13:|u14:) ;;
+  u[1-4]:|u6:|u10:|u11:|u12:|u13:|u14:|u16:|u17:) ;;
   u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
@@ -305,6 +312,10 @@ U_NOBOOT=0
 U_DRIVER_EXTRA="--expect-erased ''"; U_FSTAB_RE=(); U_FSTAB_ABSENT=(); FH_SKIP=""; U_TRAP=""
 # U_SUBVOLUMES: the plan's own subvolume list (JSON, u14); U_SUBVOLUME_NAMES: the top-level names the booted system must show.
 U_SUBVOLUMES=""; U_SUBVOLUME_NAMES=""
+# U_LUKS (phase 2a / F): which mount point is encrypted (u16 /, u17 /home); LUKS_TEST_PASSPHRASE must equal the driver's
+# (lower-case letters without i and digits: the same keys in the US and Turkish Q console keymaps).
+U_LUKS=""
+LUKS_TEST_PASSPHRASE=rotestluks2026
 # u15: the UUID of the old empty file system kept as the root or /boot (phase 2a / D); it must survive the install.
 # U15_FS: its file system, U15_AT: where the plan keeps it.
 U15_ROOT_UUID=6a2f4c1e-15d0-4e2b-9c3a-7b8d9e0f1a2b
@@ -348,6 +359,9 @@ case "${SCENARIO}:${U_CASE}" in
         U_FSTAB_ABSENT=(' /home +' 'subvol=home' 'subvol=scratch' 'subvol=var_cache' 'compress')
         U_SUBVOLUMES='[{"name":"root","mountPoint":"/","compress":null},{"name":"data","mountPoint":"/srv/data","compress":"zstd"},{"name":"scratch","mountPoint":null,"compress":null},{"name":"var_log","mountPoint":"/var/log","compress":null},{"name":"cache","mountPoint":"/var/cache","compress":null},{"name":"var_tmp","mountPoint":"/var/tmp","compress":"none"}]'
         U_SUBVOLUME_NAMES='cache data root scratch var_log var_tmp' ;;
+  # u16/u17: the encrypted file system is named by its own UUID in fstab (the mapper's file system).
+  u16:*) U_LUKS=/ ;;
+  u17:*) U_LUKS=/home; U_MOUNTS="${U_MOUNTS} /home:ext4"; U_FSTAB_RE=('^UUID=[^ ]+ +/home +ext4 +defaults +1 2$') ;;
   # u15: the kept empty ext4 root keeps its UUID; no nofail on a system mount.
   u15:empty) U_ROOT=ext4; U_MOUNTS="/:ext4 /boot:ext4 /boot/efi:vfat"; FH_SKIP='1'
         U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +ext4 +defaults,noatime +1 1\$")
@@ -1838,6 +1852,8 @@ start=2048, size=${size}, type=${U_LIN_T}, name=\"old-${U15_FS}\""
 
 u_op_boot() { printf '{"kind":"create","startMiB":%s,"sizeMiB":2048,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot"}' "$1"; }
 u_op_root() { printf '{"kind":"create","startMiB":%s,"sizeMiB":"fill","fileSystem":"%s","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":%s}' "$1" "$2" "${3:-[]}"; }
+# u_encrypted OP: the same create op with "encrypt": true (phase 2a / F).
+u_encrypted() { printf '%s,"encrypt":true}' "${1%\}}"; }
 U_OP_KEEP_ESP='{"kind":"keep","number":1,"fileSystem":"vfat","mountPoint":"/boot/efi","mountOptions":[]}'
 u_plan() {
   # u_plan FILE NEWTABLE OP...: with U_SUBVOLUMES set, the plan carries that subvolume list (u14).
@@ -1906,6 +1922,10 @@ write_u_plan() {
     u12:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' ext4 '["noatime"]')" ;;
     u13:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' xfs '["noatime"]')" ;;
     u14:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' btrfs '["noatime"]')" ;;
+    u16:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_encrypted "$(u_op_root '"prev"' btrfs "${btrfs_opts}")")" ;;
+    u17:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" \
+      "$(u_encrypted '{"kind":"create","startMiB":"prev","sizeMiB":8192,"fileSystem":"ext4","mountPoint":"/home","label":"RoASD_Home","gptName":"RoASD_Home"}')" \
+      "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
     u15:boot) u_plan "${f}" false '{"kind":"keep","number":1,"fileSystem":"ext4","mountPoint":"/boot","mountOptions":[]}' \
       '{"kind":"create","startMiB":{"after":1},"sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}' \
       "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
@@ -2059,10 +2079,13 @@ live_probe_v2() {
     umount \$t
     root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
     [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] || exit 1
+    $( [[ ${U_LUKS:-} != / ]] || printf '%s' "printf '%s' '${LUKS_TEST_PASSPHRASE}' | cryptsetup open --type luks2 --key-file=- \"\$root\" ro-probe-root || exit 1; root=/dev/mapper/ro-probe-root" )
     mount -o ${ropts} \"\$root\" \$t || exit 1
     if [ -e \$t/.autorelabel ]; then echo 'AUTORELABEL present'; else echo 'AUTORELABEL absent'; fi
     echo '### fstab'; cat \$t/etc/fstab
-    umount \$t" || { record FAIL "${label}: the installed /boot and root could not be read in the live guest (see ${out})"; return 1; }
+    echo '### crypttab'; cat \$t/etc/crypttab 2>/dev/null
+    umount \$t
+    $( [[ ${U_LUKS:-} != / ]] || printf '%s' 'cryptsetup close ro-probe-root' )" || { record FAIL "${label}: the installed /boot and root could not be read in the live guest (see ${out})"; return 1; }
   GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
   record INFO "grubenv ${label} (file, from the live guest): ${GRUBENV_FILE_VALUES}"
   check_plain_env "grubenv ${label} (live)" "${GRUBENV_FILE_VALUES}"
@@ -2311,6 +2334,66 @@ u_visible_noboot() {
   done
 }
 
+luks_unlock() {
+  # luks_unlock LABEL (u16, u17): the booted system waits for the LUKS passphrase (the initramfs for an encrypted root,
+  # the system itself for /home). Type the test passphrase with QMP send-key until the guest agent answers; a try that
+  # lands before the prompt is lost, so try up to five times, 40 s apart (the menu is hidden: no key before it).
+  local label="$1" try
+  for try in 1 2 3 4 5; do
+    sleep 40
+    shot "luks-prompt-${label}-${try}"
+    keys --text "${LUKS_TEST_PASSPHRASE}" --enter || true
+    if qga --timeout 60 ready >> "${QGA_LOG}" 2>&1; then
+      record PASS "${label}: the LUKS passphrase typed at boot unlocked the system (try ${try})"
+      return 0
+    fi
+  done
+  record FAIL "${label}: the system did not come up after typing the LUKS passphrase five times (luks-prompt-${label}-*.png)"
+  return 1
+}
+
+luks_inspect() {
+  # luks_inspect LABEL (u16, u17): what the booted system shows of the encrypted file system.
+  local label="$1" out="${RUN_DIR}/luks-$1.txt" uuid
+  guest_to "${out}" 60 "echo '### source'; findmnt -no SOURCE --mountpoint '${U_LUKS}'; echo '### crypttab'; cat /etc/crypttab
+    echo '### cmdline'; cat /proc/cmdline
+    dev=\$(findmnt -no SOURCE --mountpoint '${U_LUKS}'); echo '### status'; cryptsetup status \"\$dev\"
+    back=\$(cryptsetup status \"\$dev\" | awk '\$1==\"device:\"{print \$2}'); echo '### dump'; cryptsetup luksDump \"\$back\" | grep -E '^(Version|UUID):'
+    echo '### initramfs'; lsinitrd -m /boot/initramfs-\$(uname -r).img | grep -x crypt; lsinitrd /boot/initramfs-\$(uname -r).img | grep -c 'usr/lib/systemd/systemd-cryptsetup\$'" || true
+  uuid="$(awk '/^### dump/ { d=1; next } d && $1 == "UUID:" { print $2; exit }' "${out}")"
+  if [[ -n ${uuid} ]] && grep -aqx "/dev/mapper/luks-${uuid}" "${out}"; then record PASS "${label}: ${U_LUKS} is mounted from the dm-crypt device luks-${uuid}"
+  else record FAIL "${label}: ${U_LUKS} is not mounted from its luks-<UUID> mapper (luks-${label}.txt)"; fi
+  awk '/^### dump/ { d=1; next } /^###/ { d=0 } d' "${out}" | grep -aqE '^Version:\s+2$' && record PASS "${label}: the LUKS header is LUKS2" ||
+    record FAIL "${label}: the LUKS header is not LUKS2 (luks-${label}.txt)"
+  [[ -n ${uuid} ]] && grep -aqx "luks-${uuid} UUID=${uuid} none discard" "${out}" && record PASS "${label}: crypttab names the LUKS device (Fedora form)" ||
+    record FAIL "${label}: crypttab lacks 'luks-${uuid} UUID=${uuid} none discard' (luks-${label}.txt)"
+  local cmd; cmd="$(awk '/^### cmdline/ { getline; print; exit }' "${out}")"
+  if [[ ${U_LUKS} == / ]]; then
+    [[ -n ${uuid} && " ${cmd} " == *" rd.luks.uuid=${uuid} "* ]] && record PASS "${label}: rd.luks.uuid names the root's LUKS device" ||
+      record FAIL "${label}: rd.luks.uuid=${uuid} missing from the kernel command line"
+    awk '/^### initramfs/ { d=1; next } d' "${out}" | grep -aqx crypt && record PASS "${label}: the initramfs has dracut's crypt module" ||
+      record FAIL "${label}: the initramfs lacks dracut's crypt module (luks-${label}.txt)"
+  else
+    [[ " ${cmd} " != *" rd.luks.uuid="* ]] && record PASS "${label}: no rd.luks.uuid (the root is not encrypted)" ||
+      record FAIL "${label}: rd.luks.uuid on the command line although only ${U_LUKS} is encrypted"
+  fi
+}
+
+u_finish_luks() {
+  # u16, u17 (phase 2a / F): as u_finish with a hidden menu, but the boot waits for the LUKS passphrase.
+  check_v2_install_log
+  u_offline_checks
+  read_grubenv "after-install" || true
+  live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" || record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
+  boot_installed boot1
+  if luks_unlock boot1 && wait_booted boot1; then
+    sleep 30; shot screen-boot1
+    luks_inspect boot1
+    v2_inspect boot1
+  fi
+  power_off
+}
+
 u_finish() {
   # Everything after a finished v2 install, for u1..u7, u9..u13 (u8 never installs).
   check_v2_install_log
@@ -2384,6 +2467,7 @@ case "${SCENARIO}" in
       fi
     fi ;;
   s3|s4|s6) make_ntfs_data_disk ;;
+  u16|u17) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
   u1|u2|u3|u11|u12|u13|u14) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
   u5) make_u5_disk ;;
   u6) make_u6_disk ;;
@@ -2491,6 +2575,7 @@ if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^l[125]$ ]]; then check_linux_fs done; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
+    u16|u17) u_finish_luks ;;
     u[1-79]|u1[0-4]) u_finish ;;
     u15)
       if [[ ! ${U_CASE} =~ ^(file|dirty)$ ]]; then u_finish
