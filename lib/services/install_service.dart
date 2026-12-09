@@ -17,6 +17,10 @@ import 'install_stages/install_stages.dart';
 import 'install_artifact_collector.dart';
 import 'install_localizer.dart';
 
+/// Receives one `{op: reason, stage, lines}` request (see
+/// [InstallService._reportFailureReason]).
+typedef FailureReasonSink = Future<void> Function(Map<String, dynamic> request);
+
 /// Kurulum Orkestratörü (Install Service)
 ///
 /// Bu sınıf artık doğrudan kurulum mantığı içermez.
@@ -39,12 +43,61 @@ class InstallService {
   final void Function(StageContext)? _contextObserver;
   InstallOutcome? lastOutcome;
   final InstallObservation Function()? _observationFactory;
+  final FailureReasonSink? _failureReasonSink;
+
+  /// At most this many of a failed stage's error lines leave the engine.
+  static const failureReasonLines = 10;
+
+  /// Sends a failed stage's own `HATA:` lines and its result message to the
+  /// session (op `reason`). With the helper's opt-in it relays them, redacted,
+  /// in the failure detail: a verification that fails without a failing
+  /// command (stage 8) names its check. Never changes the result.
+  Future<void> _reportFailureReason(
+    int stage,
+    List<String> errors,
+    String? message,
+  ) async {
+    final runner = _commandRunner;
+    final sink =
+        _failureReasonSink ??
+        (runner is SessionCommandRunner
+            ? (Map<String, dynamic> request) => runner.control(request)
+            : null);
+    if (sink == null) return;
+    final lines = [
+      ...errors,
+      if (message != null &&
+          message.isNotEmpty &&
+          !errors.contains('HATA: $message'))
+        message,
+    ];
+    if (lines.isEmpty) return;
+    try {
+      await sink({
+        'op': 'reason',
+        'stage': stage,
+        'lines': [
+          for (final line in lines.skip(
+            lines.length > failureReasonLines
+                ? lines.length - failureReasonLines
+                : 0,
+          ))
+            line.length > 400 ? line.substring(0, 400) : line,
+        ],
+      }).timeout(const Duration(seconds: 5));
+    } catch (_) {
+      // Diagnostics never alter the result or the cleanup.
+    }
+  }
+
   late final InstallArtifactCollector _artifactCollector;
   final bool _manualV2Supported;
 
   InstallService({
     CommandRunner? commandRunner,
     InstallObservation Function()? observationFactory,
+    // Where a failed stage's own error lines go (default: the session).
+    FailureReasonSink? failureReasonSink,
     Future<MountSession> Function(CommandRunner)? sessionFactory,
     // Test seam: observes the context handed to the stages.
     void Function(StageContext)? contextObserver,
@@ -54,6 +107,7 @@ class InstallService {
   }) : _contextObserver = contextObserver,
        _manualV2Supported = manualV2Supported,
        _observationFactory = observationFactory,
+       _failureReasonSink = failureReasonSink,
        _sessionFactory = sessionFactory,
        _commandRunner = commandRunner ?? CommandRunner.instance {
     _artifactCollector = InstallArtifactCollector(
@@ -174,7 +228,10 @@ class InstallService {
     } catch (_) {
       observation = InstallObservation();
     }
+    // The running stage's own error lines (`HATA: …`), for the failure reason.
+    final stageErrors = <String>[];
     void log(String msg) {
+      if (msg.startsWith('HATA:')) stageErrors.add(msg);
       try {
         onTechnicalLog(msg);
       } catch (_) {
@@ -385,6 +442,7 @@ class InstallService {
     }
 
     void stageBanner(int index, String key, String fallback) {
+      stageErrors.clear();
       onStage?.call(index);
       state['_stage_${index}_startedAt'] = Stopwatch()..start();
       final stageName = t(key, fallback);
@@ -563,8 +621,13 @@ class InstallService {
           result = await execute();
         } catch (_) {
           primaryFailure = 'INSTALL_EXCEPTION';
+          // Only the stage's own lines; never the exception's text.
+          await _reportFailureReason(index, [...stageErrors], null);
           await observation.endStage(index, false, error: primaryFailure);
           rethrow;
+        }
+        if (!result.success) {
+          await _reportFailureReason(index, [...stageErrors], result.message);
         }
         final failure = result.code ?? 'STAGE_${index}_FAILED';
         await observation.endStage(

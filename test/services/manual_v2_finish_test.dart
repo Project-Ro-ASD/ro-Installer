@@ -129,7 +129,12 @@ class Target extends CommandRunner {
       return answer(
         command,
         args,
-        signatures[args.last] ?? '${row(n).fileSystem}\n',
+        signatures[args.last] ??
+            // Real wipefs lists a FAT file system once per magic offset
+            // (0x52, 0x0, 0x1fe); every other type once (VM campaign 1).
+            (row(n).fileSystem == 'vfat'
+                ? 'vfat\nvfat\nvfat\n'
+                : '${row(n).fileSystem}\n'),
       );
     }
     if (command == 'cat') {
@@ -556,6 +561,65 @@ void main() {
       },
     );
 
+    // Fedora's grub2-mkconfig (/etc/grub.d/10_linux, update_bls_cmdline, run
+    // on every call since GRUB_GRUBENV_UPDATE=yes) rewrites every BLS options
+    // line, and /etc/kernel/cmdline when it is older than /etc/default/grub,
+    // to `root=<UUID> ro [rootflags=subvol=<root subvolume>] $GRUB_CMDLINE_LINUX
+    // $GRUB_CMDLINE_LINUX_DEFAULT`. VM campaign 1: the v1 defaults dropped
+    // systemd.gpt_auto=0 and stage 8 failed every v2 install.
+    for (final (name, fs) in [
+      ('mixed', 'btrfs'),
+      ('newTable', 'btrfs'),
+      ('ext4Root', 'ext4'),
+      ('xfsRoot', 'xfs'),
+    ]) {
+      test('grub2-mkconfig regenerates the same cmdline ($name)', () async {
+        final t = Target(approvalOf(name))
+          ..rootMount = fs == 'btrfs' ? 'btrfs /root' : '$fs /';
+        await finished(t);
+        final scripts = [
+          for (final c in t.calls)
+            if (c.$1 == 'sh' && c.$2.length == 2) c.$2[1],
+        ];
+        final defaults = scripts.singleWhere(
+          (s) => s.contains('/mnt/etc/default/grub'),
+        );
+        final written = RegExp(
+          r'^echo "(.*)" > /mnt/etc/kernel/cmdline$',
+        ).firstMatch(scripts.singleWhere((s) => s.contains('kernel/cmdline')))!;
+        final dir = Directory.systemTemp.createTempSync('ro-grub-defaults-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final file = '${dir.path}/grub';
+        final write = await Process.run('sh', [
+          '-c',
+          defaults.replaceAll('/mnt/etc/default/grub', file),
+        ]);
+        expect(write.exitCode, 0, reason: write.stderr.toString());
+        final regenerated = await Process.run('sh', [
+          '-c',
+          // 10_linux, verbatim apart from the inputs.
+          r'''
+. "$1" 2>/dev/null
+LINUX_ROOT_DEVICE=UUID=$2
+if [ "$3" = btrfs ]; then
+  GRUB_CMDLINE_LINUX="rootflags=subvol=root ${GRUB_CMDLINE_LINUX}"
+fi
+cmdline="root=${LINUX_ROOT_DEVICE} ro ${GRUB_CMDLINE_LINUX} ${GRUB_CMDLINE_LINUX_DEFAULT}"
+echo "$cmdline"
+''',
+          'sh',
+          file,
+          uuid(t.rootNumber),
+          fs,
+        ]);
+        expect(regenerated.exitCode, 0);
+        expect(
+          (regenerated.stdout as String).trim().split(RegExp(r'\s+')),
+          written.group(1)!.split(' '),
+        );
+      });
+    }
+
     test('a root whose UUID changed since stage 6 is refused', () async {
       final t = Target(approvalOf('mixed'));
       final ctx = contextFor(t);
@@ -590,7 +654,8 @@ void main() {
   });
 
   group('stage 8', () {
-    for (final name in ['mixed', 'kept', 'separate']) {
+    // newTable: a formatted ESP, as every VM campaign 1 install had.
+    for (final name in ['mixed', 'kept', 'separate', 'newTable']) {
       test('a healthy $name target validates', () async {
         final t = Target(approvalOf(name));
         final ctx = await finished(t);
@@ -655,10 +720,29 @@ void main() {
           'ext4 ${uuid(5)} / /dev/vda5\next4 ${uuid(5)} / /dev/vda5',
       'old signature left': (t, _) =>
           t.signatures['/dev/vda6'] = 'btrfs\nntfs\n',
+      'two signatures of one non-FAT file system': (t, _) =>
+          t.signatures['/dev/vda6'] = 'btrfs\nbtrfs\n',
       'metadata v1': (t, _) => t.files['/mnt$installMetadataPath'] = jsonEncode(
         installMetadata(mode: 'manual'),
       ),
     };
+    // A new table formats the ESP: its FAT signature is checked too.
+    for (final entry in <String, String>{
+      'old signature beside the new FAT': 'vfat\next4\nvfat\n',
+      'FAT signature more often than FAT has magics': 'vfat\n' * 4,
+      'no signature on the new FAT': '',
+      'another type on the ESP': 'ntfs\n',
+    }.entries) {
+      test('refused (new table): ${entry.key}', () async {
+        final t = Target(approvalOf('newTable'));
+        final ctx = await finished(t);
+        t.signatures['/dev/vda1'] = entry.value;
+        expect(
+          (await const PostInstallValidationStage().execute(ctx)).success,
+          false,
+        );
+      });
+    }
     for (final entry in failures.entries) {
       test('refused: ${entry.key}', () async {
         final t = Target(approvalOf('mixed'));

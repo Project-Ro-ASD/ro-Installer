@@ -244,14 +244,34 @@ class Tail:
 BENIGN_FAILURE_TOOLS = frozenset(('test', 'findmnt'))
 
 
+# The engine's own reason for a failed stage (op 'reason'): its error lines,
+# which name the check that failed when no command did (a verification).
+ENGINE_TOOL = 'ro-installer'
+REASON_LINES = 10
+
+
 class FailureRecord:
     """The last command that ended with a non-zero status, per engine stage.
     The reported one belongs to the stage that was running when the engine
-    failed, so cleanup and probes after it never stand in for the cause."""
+    failed, so cleanup and probes after it never stand in for the cause.
+    The engine's reason for that stage follows the command's lines."""
     def __init__(self):
         self.lock = threading.Lock()
         self.last = None
         self.stages = {}
+        self.reasons = {}
+        self.last_reason = None
+
+    def explain(self, stage, lines):
+        """Raises on anything but a stage id and at most REASON_LINES strings."""
+        if (type(stage) is not int or not FAILURE_STAGE_MIN <= stage <= FAILURE_STAGE_MAX
+                or type(lines) is not list or len(lines) > REASON_LINES
+                or any(type(line) is not str for line in lines)):
+            raise RuntimeError('invalid reason')
+        kept = [line for line in (redact_line(cut_raw(raw.replace('\n', ' ')))[:TAIL_CHARS] for raw in lines) if line]
+        with self.lock:
+            self.reasons[stage] = kept
+            self.last_reason = (stage, kept)
 
     def note(self, command, stage, tail):
         tool = os.path.basename(command) if isinstance(command, str) else ''
@@ -266,12 +286,24 @@ class FailureRecord:
         """known: running is the engine's stage at failure (None: no stage
         had started, so the last command before the first stage counts).
         Unknown (no session record): the last failed command."""
-        with self.lock:last, stages = self.last, dict(self.stages)
-        if known and running is not None:last = stages.get(running)
-        elif known and last is not None and last[1] is not None:last = None
-        if last is None:return None
+        with self.lock:
+            last, stages = self.last, dict(self.stages)
+            reasons, last_reason = dict(self.reasons), self.last_reason
+        if known and running is not None:
+            last = stages.get(running)
+            reason = (running, reasons[running]) if running in reasons else None
+        else:
+            if known and last is not None and last[1] is not None:last = None
+            # No stage record: the engine's latest reason still names the cause.
+            reason = last_reason
+        # A command of another stage than the engine's reason is not its cause.
+        if reason is not None and last is not None and last[1] not in (None, reason[0]):last = None
+        if last is None and reason is None:return None
+        if last is None:return {'tool':ENGINE_TOOL,'stage':reason[0],'lines':list(reason[1])}
         tool, stage, tail = last
-        return {'tool':tool,'stage':stage,'lines':tail.lines() if tail is not None else []}
+        lines = tail.lines() if tail is not None else []
+        if reason is not None:lines = (lines + reason[1])[-TAIL_LINES:]
+        return {'tool':tool,'stage':stage,'lines':lines}
 
 
 def running_stage(recorder):
@@ -789,6 +821,12 @@ class Supervisor:
                 op = request.get('op')
                 # The recorder has its own lock. Behind self.serial an event would
                 # wait for a running command (the copy takes minutes) and be lost.
+                if op == 'reason':
+                    if set(request) != {'op', 'stage', 'lines'}:
+                        raise RuntimeError('invalid operation')
+                    self.failures.explain(request['stage'], request['lines'])
+                    emit({'recorded':True})
+                    return
                 if op in ('observe', 'outcome'):
                     field = 'event' if op == 'observe' else 'outcome'
                     if set(request) != {'op', field}:

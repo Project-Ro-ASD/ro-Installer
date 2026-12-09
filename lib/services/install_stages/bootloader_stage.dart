@@ -1,4 +1,5 @@
 import '../command_runner.dart';
+import '../../models/manual_v2_target.dart';
 import 'kernel_install_config.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
@@ -168,6 +169,30 @@ const manualV2XfsDracutLine = 'add_drivers+=" xfs "';
 const manualV2XfsDracutScript =
     r'mkdir -p "/mnt$(dirname "$1")" && printf "%s\n" "$2" > "/mnt$1"';
 
+/// GRUB_CMDLINE_LINUX of every install but manual v2.
+const standardGrubCmdlineLinux = 'rhgb quiet';
+
+/// Writes /mnt/etc/default/grub. Fedora's grub2-mkconfig (10_linux
+/// `update_bls_cmdline`, on every run) rewrites every BLS `options` line, and
+/// /etc/kernel/cmdline when it is older than this file, to
+/// `root=<device> ro [rootflags=subvol=<root subvolume>] <cmdlineLinux>`:
+/// [cmdlineLinux] must hold every argument of the kernel command line after
+/// those.
+String grubDefaultsScript(String cmdlineLinux) =>
+    '''
+cat > /mnt/etc/default/grub << 'EOF'
+GRUB_TIMEOUT=5
+GRUB_DISTRIBUTOR="\$(sed 's, release .*\$,,g' /etc/system-release)"
+GRUB_DEFAULT=saved
+GRUB_DISABLE_SUBMENU=true
+GRUB_TERMINAL_OUTPUT="console"
+GRUB_CMDLINE_LINUX="$cmdlineLinux"
+GRUB_DISABLE_RECOVERY="true"
+GRUB_ENABLE_BLSCFG=true
+GRUB_DISABLE_OS_PROBER=true
+EOF
+      ''';
+
 /// AŞAMA 7: Bootloader (Önyükleyici Kurulumu)
 ///
 /// Fedora UEFI boot zincirini kurar ve yapılandırır:
@@ -331,19 +356,9 @@ class BootloaderStage {
     // LiveCD label hatalarından temizleyerek yaz
     final grubDefaultsWrite = await _requireCommand(ctx, 'sh', [
       '-c',
-      '''
-cat > /mnt/etc/default/grub << 'EOF'
-GRUB_TIMEOUT=5
-GRUB_DISTRIBUTOR="\$(sed 's, release .*\$,,g' /etc/system-release)"
-GRUB_DEFAULT=saved
-GRUB_DISABLE_SUBMENU=true
-GRUB_TERMINAL_OUTPUT="console"
-GRUB_CMDLINE_LINUX="rhgb quiet"
-GRUB_DISABLE_RECOVERY="true"
-GRUB_ENABLE_BLSCFG=true
-GRUB_DISABLE_OS_PROBER=true
-EOF
-      ''',
+      grubDefaultsScript(
+        v2 ? ManualV2Target.grubCmdlineLinux : standardGrubCmdlineLinux,
+      ),
     ], '/etc/default/grub yazılamadı.');
     if (grubDefaultsWrite != null) return grubDefaultsWrite;
 

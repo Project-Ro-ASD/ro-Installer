@@ -352,6 +352,15 @@ awk -v search="search --no-floppy --root-dev-only --fs-uuid --set=dev $boot_uuid
 test -s /mnt/boot/grub2/grub.cfg
 ''';
 
+/// `wipefs --output TYPE` of a new file system shows nothing but its own
+/// signature. libblkid reports a FAT file system once per magic it checks
+/// (boot sector type string, jump byte, 0x55AA: three lines, all `vfat`);
+/// every other type exactly once. Any other type, or more lines, is an old
+/// signature next to the new one.
+bool showsOnlyOwnSignature(List<String> types, String type) => type == 'vfat'
+    ? types.isNotEmpty && types.length <= 3 && types.every((t) => t == 'vfat')
+    : types.length == 1 && types.single == type;
+
 /// Stage 8 verifies deployed storage, boot artifacts, cleanup, identity and
 /// firstboot handoff. It does not enforce Compose product composition policy.
 class PostInstallValidationStage {
@@ -738,8 +747,7 @@ class PostInstallValidationStage {
           .toList();
       if (!result.started ||
           result.exitCode != 0 ||
-          types.length != 1 ||
-          types.single != type) {
+          !showsOnlyOwnSignature(types, type)) {
         ctx.log('HATA: $device üzerinde ${types.length} imza bulundu.');
         return StageResult.fail(
           'Yeni bölümlerde eski dosya sistemi imzası kalmış.',

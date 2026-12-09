@@ -146,6 +146,62 @@ void main() {
       },
     );
   }
+  // VM campaign 1: a failed check (no failing command) left no trace outside
+  // the guest. The stage's own error lines now go to the session.
+  for (final fault in ['success', 'bootloader']) {
+    test('a failed stage reports its own error lines ($fault)', () async {
+      final graph = PipelineGraph()..fault = fault;
+      if (fault == 'bootloader') {
+        graph.addResponse('chroot', [
+          '/mnt',
+          'sh',
+          '-c',
+          bootloaderDracutScript,
+        ], exitCode: 1);
+      }
+      final reasons = <Map<String, dynamic>>[];
+      final service = InstallService(
+        commandRunner: graph,
+        sessionFactory: (_) async => graph.session(),
+        failureReasonSink: (request) async => reasons.add(request),
+      );
+      final result = await service.runInstall(
+        state(),
+        (_, _) {},
+        (_) {},
+        isMock: true,
+      );
+      expect(result, fault == 'success');
+      expect(reasons, [
+        if (fault == 'bootloader')
+          {
+            'op': 'reason',
+            'stage': 7,
+            'lines': ['HATA: Dracut initramfs oluşturma başarısız.'],
+          },
+      ]);
+    });
+  }
+  test('a throwing reason sink never changes the result', () async {
+    final graph = PipelineGraph()..fault = 'bootloader';
+    graph.addResponse('chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      bootloaderDracutScript,
+    ], exitCode: 1);
+    final service = InstallService(
+      commandRunner: graph,
+      sessionFactory: (_) async => graph.session(),
+      failureReasonSink: (_) async => throw StateError('boom'),
+    );
+    expect(
+      await service.runInstall(state(), (_, _) {}, (_) {}, isMock: true),
+      false,
+    );
+    empty(graph);
+    expect(service.lastOutcome!.primaryFailure, 'STAGE_7_FAILED');
+  });
   test('throwing telemetry construction never changes engine result', () async {
     final graph = PipelineGraph();
     final service = InstallService(

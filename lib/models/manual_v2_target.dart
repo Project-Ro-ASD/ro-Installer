@@ -163,16 +163,16 @@ final class ManualV2Target {
   /// be lost); only the plan's swap rows are used, through fstab.
   static const gptAutoOff = 'systemd.gpt_auto=0';
 
+  /// Everything after `root=… ro [rootflags=…]`: GRUB_CMDLINE_LINUX in
+  /// /etc/default/grub, from which grub2-mkconfig regenerates the BLS options
+  /// and /etc/kernel/cmdline (Fedora's 10_linux adds `root=`, `ro` and, for a
+  /// Btrfs root, `rootflags=subvol=` itself).
+  static const grubCmdlineLinux = '$gptAutoOff rhgb quiet';
+
   /// `/etc/kernel/cmdline`. Never a `resume=`: no hibernation image is read
   /// from any swap area, least of all from another system's.
-  String kernelCmdline(ManualV2Identity root) => [
-    'root=${root.spec}',
-    'ro',
-    ?rootFlags,
-    gptAutoOff,
-    'rhgb',
-    'quiet',
-  ].join(' ');
+  String kernelCmdline(ManualV2Identity root) =>
+      ['root=${root.spec}', 'ro', ?rootFlags, grubCmdlineLinux].join(' ');
 
   /// Install provenance: v1's keys (`filesystem` = the root's, `subvolumes`
   /// empty for a non-Btrfs root), `layout_schema_version` 2 and every used

@@ -122,7 +122,12 @@ with g.InstallerLock(directory+'/lease',os.geteuid()) as lease:
                         self.assertEqual(ask({'op':'outcome','outcome':{'b':2}}),{'recorded':True})
                         self.assertEqual(ask({'op':'observe','event':{},'extra':1}),{'error':'SESSION_ERROR'})
                         self.assertEqual(ask({'op':'outcome','event':{}}),{'error':'SESSION_ERROR'})
+                        # The engine's reason for a failed stage, also beside a running command.
+                        self.assertEqual(ask({'op':'reason','stage':8,'lines':['HATA: x']}),{'recorded':True})
+                        self.assertEqual(ask({'op':'reason','stage':8,'lines':['x'],'extra':1}),{'error':'SESSION_ERROR'})
+                        self.assertEqual(ask({'op':'reason','stage':0,'lines':['x']}),{'error':'SESSION_ERROR'})
                     recorder.observe.assert_called_once_with({'a':1});recorder.outcome.assert_called_once_with({'b':2})
+                    self.assertEqual(supervisor.failures.reasons,{8:['HATA: x']})
                 finally:supervisor.socket.close()
     def test_success_native_engine_all_stage_and_copy_timings(self):
         summary=self.run_engine('success')

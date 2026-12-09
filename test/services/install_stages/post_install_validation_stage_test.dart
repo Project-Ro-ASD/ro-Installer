@@ -1640,6 +1640,8 @@ void main() {
     });
   });
 
+  group('new file system signatures', signatureTests);
+
   group('manual v2 BLS options', () {
     late TechnicalTarget target;
     setUp(() {
@@ -1780,4 +1782,53 @@ void main() {
       expect(await run(), isNot(0));
     });
   });
+}
+
+/// VM campaign 1: every manual v2 install with a new ESP failed stage 8 because
+/// real wipefs lists a FAT file system three times. Real mkfs and wipefs on
+/// image files (never a device); skipped where the tools are missing.
+void signatureTests() {
+  String? tool(String name) => [
+    '/usr/sbin/$name',
+    '/sbin/$name',
+    '/usr/bin/$name',
+  ].where((p) => File(p).existsSync()).firstOrNull;
+  final wipefs = tool('wipefs');
+  for (final (type, mkfs, args, mib) in [
+    ('vfat', 'mkfs.vfat', ['-F', '32'], 600),
+    ('ext4', 'mkfs.ext4', ['-q', '-F'], 64),
+    ('btrfs', 'mkfs.btrfs', ['-q', '-f'], 256),
+    ('xfs', 'mkfs.xfs', ['-q', '-f'], 320),
+    ('swap', 'mkswap', <String>[], 64),
+  ]) {
+    final maker = tool(mkfs);
+    test(
+      'a fresh $type shows only its own signature (real wipefs)',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('ro-signature-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final image = File('${dir.path}/image');
+        image.openSync(mode: FileMode.write)
+          ..truncateSync(mib << 20)
+          ..closeSync();
+        final made = await Process.run(maker!, [...args, image.path]);
+        expect(made.exitCode, 0, reason: made.stderr.toString());
+        final listed = await Process.run(wipefs!, [
+          '--noheadings',
+          '--output',
+          'TYPE',
+          image.path,
+        ]);
+        expect(listed.exitCode, 0, reason: listed.stderr.toString());
+        final types = (listed.stdout as String)
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .toList();
+        expect(showsOnlyOwnSignature(types, type), true, reason: '$types');
+        expect(showsOnlyOwnSignature([...types, 'ntfs'], type), false);
+      },
+      skip: maker == null || wipefs == null ? '$mkfs or wipefs missing' : false,
+    );
+  }
 }

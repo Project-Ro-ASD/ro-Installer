@@ -2849,6 +2849,21 @@ def emit_message(message, version, fd):
         return False
 
 
+def requested_operation(raw, version):
+    """The operation a request names, when it is one this protocol version
+    serves (one of the fixed names, never request text); else None."""
+    try:
+        if len(raw) > MAX_V2_MANUAL_REQUEST_BYTES:return None
+        data = json.loads(raw.decode('utf-8'))
+        if not isinstance(data, dict) or type(data.get('protocolVersion')) is not int or data['protocolVersion'] != version:
+            return None
+        name = data.get('operation')
+        allowed = OPERATIONS | V2_READ_OPERATIONS | V2_INSTALL_OPERATIONS if version == 2 else OPERATIONS
+        return name if isinstance(name, str) and name in allowed else None
+    except Exception:
+        return None
+
+
 def main():
     sys.dont_write_bytecode=True
     # The isolated shebang ignores Python import/environment injection before this.
@@ -2866,7 +2881,11 @@ def main():
         if sys.argv[1:] not in ([], ["--protocol=1"], ["--protocol=2"]):
             fail("INVALID_REQUEST", "Unsupported explicit helper protocol.")
         version = 2 if sys.argv[1:] == ['--protocol=2'] else 1
-        request = parse_request(read_request(sys.stdin.fileno()), version=version)
+        raw = read_request(sys.stdin.fileno())
+        # A refused request still names its operation when that is one of this
+        # protocol's fixed names, so the client can match the answer.
+        operation = requested_operation(raw, version)
+        request = parse_request(raw, version=version)
         operation = request.operation
         def emit(message):
             nonlocal output_available, detail_sent

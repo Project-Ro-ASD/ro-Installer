@@ -601,6 +601,24 @@ class FailureDetailTests(legacy.ErrorAssertions,unittest.TestCase):
         status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle('sys.exit(1)\n'))
         self.assertEqual([f['type'] for f in frames],['failure-detail','session-report','result']);self.assertTrue(frames[0]['untouched'])
 
+    # VM campaign 1 (l3): a request refused while it was parsed answered with
+    # operation null; the client could not match it and said PROTOCOL_ERROR.
+    def test_parse_refusal_names_the_requested_operation_when_it_is_one(self):
+        cases=[({**V2,'includeFailureTail':'yes'},V2['operation']),
+               ({'protocolVersion':2,'operation':'validate-shrink-plan','x':1},'validate-shrink-plan'),
+               ({'protocolVersion':2,'operation':'exec'},None),
+               ({'protocolVersion':2,'operation':['install-manual']},None),
+               ({'protocolVersion':1,'operation':'install-manual'},None),   # another protocol version's request
+               ({'protocolVersion':2},None)]
+        for data,operation in cases:
+            with self.subTest(data=data):
+                status,frames=self.run_main(data,lambda *a:self.fail('parsed'))
+                self.assertEqual(frames[-1]['type'],'result');self.assertIs(frames[-1]['ok'],False)
+                self.assertEqual(frames[-1]['error']['code'],'INVALID_REQUEST')
+                self.assertEqual(frames[-1]['operation'],operation)
+        for raw in (b'\xff',b'[]',b'{"operation":"install-manual",'):
+            self.assertIsNone(helper.requested_operation(raw,2))
+
     def test_main_success_has_no_detail(self):
         body=READY+legacy.BackendBridgeTests.success+self.frame(self.report())
         status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle(body))

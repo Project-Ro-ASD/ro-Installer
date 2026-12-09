@@ -916,6 +916,55 @@ class FailingProgramTests(unittest.TestCase):
             self.note(sup,'/usr/bin/lsblk',self.tail('lsblk: bad'));self.note(sup,'findmnt')
             self.assertEqual(sup.failed_tail,{'tool':'lsblk','stage':None,'lines':['lsblk: bad']})
 
+    # VM campaign 1: stage 8 failed on a check, not a command; the reason
+    # never left the guest. The engine now reports it (op 'reason').
+    def test_verification_failure_reports_the_engines_reason(self):
+        with tempfile.TemporaryDirectory(prefix='kampanya1-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',7);self.note(sup,'efibootmgr',self.tail('warn'));self.stage(rec,'stage.end',7,'success')
+            self.stage(rec,'stage.start',8)
+            sup.failures.explain(8,['HATA: /dev/vda1 üzerinde 3 imza bulundu.','Yeni bölümlerde eski dosya sistemi imzası kalmış.'])
+            self.stage(rec,'stage.end',8,'failed')
+            self.note(sup,'umount',self.tail('umount: busy'))
+            self.assertEqual(sup.failed_tail,{'tool':'ro-installer','stage':8,'lines':[
+                'HATA: /dev/vda1 üzerinde 3 imza bulundu.','Yeni bölümlerde eski dosya sistemi imzası kalmış.']})
+
+    def test_reason_follows_the_failed_commands_lines(self):
+        with tempfile.TemporaryDirectory(prefix='kampanya1-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',8)
+            self.note(sup,'chroot',self.tail(*[f'out {i}' for i in range(20)]))
+            sup.failures.explain(8,['HATA: Kernel cmdline tutarsız.'])
+            self.stage(rec,'stage.end',8,'failed')
+            tail=sup.failed_tail
+            self.assertEqual((tail['tool'],tail['stage'],len(tail['lines'])),('chroot',8,20))
+            self.assertEqual(tail['lines'][-2:],['out 19','HATA: Kernel cmdline tutarsız.'])
+
+    def test_reason_of_another_stage_is_not_the_cause(self):
+        with tempfile.TemporaryDirectory(prefix='kampanya1-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',3);sup.failures.explain(3,['HATA: old']);self.stage(rec,'stage.end',3,'success')
+            self.stage(rec,'stage.start',4);self.note(sup,'mount',self.tail('mount: bad'));self.stage(rec,'stage.end',4,'failed')
+            self.assertEqual(sup.failed_tail,{'tool':'mount','stage':4,'lines':['mount: bad']})
+
+    def test_without_a_stage_record_the_latest_reason_still_counts(self):
+        record=session.FailureRecord()
+        record.note('/usr/bin/umount',None,self.tail('umount: busy'))
+        record.explain(8,['HATA: x'])
+        self.assertEqual(record.result(),{'tool':'umount','stage':None,'lines':['umount: busy','HATA: x']})
+        record.note('rsync',5,self.tail('rsync: e'))
+        self.assertEqual(record.result(),{'tool':'ro-installer','stage':8,'lines':['HATA: x']})
+
+    def test_reason_is_bounded_and_redacted(self):
+        record=session.FailureRecord()
+        for stage,lines in ((0,[]),(10,[]),(True,[]),('8',[]),(8,'x'),(8,['a']*11),(8,[1]),(8,None)):
+            with self.assertRaises(RuntimeError):record.explain(stage,lines)
+        self.assertIsNone(record.result())
+        record.explain(8,['password=hunter2 x','a\nb','','y'*5000,'UUID=0f3c8a2e-9b1d-4c7e-a5f6-1234567890ab'])
+        lines=record.result()['lines']
+        self.assertEqual(lines[:3],['password=<redacted> x','a b','y'*200])
+        self.assertNotIn('0f3c8a2e-9b1d',lines[3])
+
     def test_benign_probes_are_one_named_constant_and_never_recorded(self):
         self.assertEqual(session.BENIGN_FAILURE_TOOLS,frozenset(('test','findmnt')))
         record=session.FailureRecord()
