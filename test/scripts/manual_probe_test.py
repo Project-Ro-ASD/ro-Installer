@@ -94,9 +94,10 @@ def candidates_request():
 
 def described():
     """One row per partition of the fixture that a role could use."""
-    rows = [{'number': p['number'], 'state': 'known', 'fileSystem': 'vfat' if p['typeGuid'] == gpt.ESP_TYPE else 'ext4',
-             'label': 'home', 'usable': True} for p in fixture()['snapshot']['partitions']
-            if p['typeGuid'] in (gpt.ESP_TYPE, gpt.LINUX_TYPE) and p['attributesHex'] == '0' * 16]
+    fs = {gpt.ESP_TYPE: 'vfat', gpt.LINUX_TYPE: 'ext4', gpt.BASIC_DATA_TYPE: 'ntfs'}
+    rows = [{'number': p['number'], 'state': 'known', 'fileSystem': fs[p['typeGuid']],
+             'label': 'home', 'usable': p['typeGuid'] != gpt.BASIC_DATA_TYPE} for p in fixture()['snapshot']['partitions']
+            if p['typeGuid'] in (gpt.ESP_TYPE, gpt.LINUX_TYPE, gpt.BASIC_DATA_TYPE) and p['attributesHex'] == '0' * 16]
     return {'tableFingerprint': fixture()['snapshot']['tableFingerprint'], 'candidates': sorted(rows, key=lambda r: r['number'])}
 
 
@@ -169,6 +170,23 @@ class CandidateDescriptionTests(unittest.TestCase):
         # Without the bound table nothing is believed.
         for value in [{**described(), 'snapshot': {}}, {'candidates': []}]:
             self.error('AMBIGUOUS_TOPOLOGY', self.handle, value)
+
+    def test_basic_data_rows_are_described_and_the_type_set_is_one_text(self):
+        # Phase 2a / G: an unsigned Linux data or Basic data row may be plain dm-crypt/VeraCrypt; the UI warns
+        # before erasing it, so Basic data rows are described too. Worker, helper and Dart use one set.
+        self.assertEqual(set(gpt.MANUAL_CANDIDATE_TYPES), {gpt.ESP_TYPE, gpt.LINUX_TYPE, gpt.BASIC_DATA_TYPE})
+        dart = (legacy.ROOT / 'lib/models/manual_candidate.dart').read_text()
+        block = re.search(r'static const candidateTypes = \{([^}]*)\}', dart).group(1)
+        names = {'espTypeGuid': gpt.ESP_TYPE, 'rootTypeGuid': gpt.LINUX_TYPE, 'basicDataTypeGuid': gpt.BASIC_DATA_TYPE}
+        self.assertEqual({names[n] for n in re.findall(r'ManualInstallationPlan\.(\w+)', block)}, set(gpt.MANUAL_CANDIDATE_TYPES))
+        self.assertIn(7, [r['number'] for r in described()['candidates']])  # the fixture's Basic data row
+        good = described()['candidates']; seven = good.index(next(r for r in good if r['number'] == 7))
+        def row(**change):
+            rows = copy.deepcopy(good); rows[seven].update(change); return {**described(), 'candidates': rows}
+        blank = {'number': 7, 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
+        self.assertEqual(self.handle(row())['candidates'][seven], good[seven])
+        self.assertEqual(self.handle(row(**dict(blank, state='unrecognized')))['candidates'][seven], dict(blank, state='unrecognized'))
+        self.assertEqual(self.handle(row(usable=True))['candidates'][seven], blank)  # NTFS is never a usable target
 
     def test_label_allow_list_is_one_text_and_the_worker_stays_inside_it(self):
         dart = (legacy.ROOT / 'lib/models/manual_candidate.dart').read_text()

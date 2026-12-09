@@ -273,7 +273,12 @@ class ManualV2Draft {
 
   String? _guessFs(GptPartitionSnapshot p) {
     final candidate = _candidates[p.number];
-    if (candidate != null) {
+    // Basic data was not probed before phase 2a / G: keep the NTFS guess
+    // unless the probe saw something (or nothing at all).
+    if (candidate != null &&
+        (p.typeGuid != ManualInstallationPlan.basicDataTypeGuid ||
+            candidate.state == ManualCandidateState.known ||
+            candidate.state == ManualCandidateState.unrecognized)) {
       return candidate.state == ManualCandidateState.known
           ? candidate.fileSystem
           : null;
@@ -827,6 +832,37 @@ class ManualV2Draft {
 
   // ---- requirements ----
 
+  /// Existing Linux data / Basic data partitions on which the probe found no
+  /// signature at all (blkid empty): plain dm-crypt and VeraCrypt have no
+  /// header and look exactly like that (phase 2a / G). Unknown or busy rows are
+  /// not "no signature".
+  Set<int> get unsignedNumbers => {
+    if (snapshot is GptDiskSnapshot)
+      for (final p in (snapshot as GptDiskSnapshot).partitions)
+        if ((p.typeGuid == ManualInstallationPlan.rootTypeGuid ||
+                p.typeGuid == ManualInstallationPlan.basicDataTypeGuid) &&
+            _candidates[p.number]?.state == ManualCandidateState.unrecognized)
+          p.number,
+  };
+
+  /// [unsignedNumbers] the draft deletes or formats (a new table erases them
+  /// all), in number order: the non-blocking dm-crypt/VeraCrypt warning.
+  List<int> get unsignedErased {
+    final kept = {
+      for (final p in _final)
+        if (!p.isNew && !p.format) p.number!,
+    };
+    return [
+      for (final n in unsignedNumbers)
+        if (!kept.contains(n)) n,
+    ]..sort();
+  }
+
+  String _partName(int number) {
+    final disk = snapshot.device.path;
+    return '$disk${RegExp(r'[0-9]$').hasMatch(disk) ? 'p' : ''}$number';
+  }
+
   /// Numbers of existing partitions the draft keeps (unformatted, maybe
   /// resized) at a mount point other than /boot/efi: the only rows the helper
   /// refuses for an OS tree or EFI loaders they hold (G1/G4), so its refusal
@@ -1018,6 +1054,12 @@ class ManualV2Draft {
         });
         break;
       }
+    }
+    final unsigned = unsignedErased;
+    if (unsigned.isNotEmpty) {
+      add(ReqLevel.warn, 'm2_req_nosig_warn', {
+        'parts': unsigned.map(_partName).join(', '),
+      });
     }
     warned.isEmpty && blocked.isEmpty
         ? add(ReqLevel.ok, 'm2_req_kept_ok')

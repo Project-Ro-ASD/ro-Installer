@@ -315,7 +315,7 @@ def probe_candidates(path, expected):
     snapshot = probe_device(path, expected)
     rows = []
     for part in sorted(snapshot['partitions'], key=lambda row: row['number']):
-        if part['typeGuid'] in gpt.ROLE_TYPES.values() and part['attributesHex'] == '0' * 16:
+        if part['typeGuid'] in gpt.MANUAL_CANDIDATE_TYPES and part['attributesHex'] == '0' * 16:
             late = time.monotonic() > deadline
             rows.append({'number': part['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
                         if late else describe_candidate(snapshot, part))

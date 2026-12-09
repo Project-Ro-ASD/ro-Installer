@@ -6,8 +6,12 @@ import 'manual_v2_validation.dart';
 /// install repeats) and the systems fingerprint it was validated under. A new
 /// object is made for every edit, so a stale validation can never be reused.
 final class ManualV2Selection {
-  ManualV2Selection(this.plan);
+  ManualV2Selection(this.plan, {this.unsignedErased = const []});
   final ManualPlanV2 plan;
+
+  /// Display only (phase 2a / G): numbers of erased partitions on which no
+  /// file system was recognised (may be plain dm-crypt or VeraCrypt).
+  final List<int> unsignedErased;
   ManualV2Validation? validation;
   String? validatedSystems;
 

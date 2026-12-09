@@ -91,6 +91,46 @@ void main() {
     );
   });
 
+  test('Phase 2a / G: a partition without a recognised file system that '
+      'is erased may hold dm-crypt/VeraCrypt data', () {
+    final d = linuxDraft();
+    d.byNumber(1)!.mount = '/boot/efi';
+    d.normalise(d.byNumber(1)!);
+    d.byNumber(2)!
+      ..mount = '/'
+      ..format = true;
+    d.normalise(d.byNumber(2)!);
+    d.delete(d.byNumber(3)!);
+    final built = d.build();
+    expect(built.error, isNull);
+    for (final lang in v2Locales) {
+      final lines = manualV2Lines(
+        stateOf(lang),
+        ManualV2Selection(built.plan!, unsignedErased: const [3]),
+      );
+      final line = lines.where((l) => l.text.contains('VeraCrypt')).toList();
+      expect(line, hasLength(1), reason: lang);
+      expect(line.single.tone, SummaryTone.erase, reason: lang);
+      expect(line.single.text, contains('/dev/vda3'), reason: lang);
+      expect(line.single.text, isNot(contains('{')), reason: lang);
+    }
+    expect(
+      manualV2Lines(
+        stateOf('tr'),
+        ManualV2Selection(built.plan!, unsignedErased: const [3]),
+      ).singleWhere((l) => l.text.contains('VeraCrypt')).text,
+      '/dev/vda3: Bu bölümde tanınan bir dosya sistemi yok; şifreli '
+      '(dm-crypt/VeraCrypt) veri olabilir. Silmeden önce emin ol.',
+    );
+    expect(
+      manualV2Lines(
+        stateOf('en'),
+        ManualV2Selection(built.plan!),
+      ).where((l) => l.text.contains('VeraCrypt')),
+      isEmpty,
+    );
+  });
+
   test('every operation has its own line and the risky ones are red', () {
     final d = linuxDraft();
     d.delete(d.byNumber(2)!);

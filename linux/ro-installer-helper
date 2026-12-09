@@ -745,12 +745,12 @@ def bind_retained(request, scan, mode, dropped=frozenset()):
 
 
 def normalize_manual_candidates(value, snapshot):
-    """Display rows for exactly the partitions a manual role could use. A row
+    """Display rows for exactly the partitions the candidate probe describes (role types and Basic data). A row
     that is not understood becomes unknown; it never blocks the others."""
     module = gpt_module()
     label_text = re.compile('[' + manual_module().LABEL_CHARACTERS + ']{1,24}')
     types = {p['number']: p['typeGuid'] for p in snapshot['partitions']
-             if p['typeGuid'] in module.ROLE_TYPES.values() and p['attributesHex'] == '0' * 16}
+             if p['typeGuid'] in module.MANUAL_CANDIDATE_TYPES and p['attributesHex'] == '0' * 16}
     rows = value['candidates']
     if (not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get('number')) is not int for row in rows)
             or [row['number'] for row in rows] != sorted(types)):

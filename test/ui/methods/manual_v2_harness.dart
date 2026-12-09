@@ -50,9 +50,13 @@ class V2Probe extends MethodClient {
         {
           'number': p.number,
           'state': 'known',
-          'fileSystem': p.typeGuid == espType ? 'vfat' : 'ext4',
+          'fileSystem': p.typeGuid == espType
+              ? 'vfat'
+              : p.typeGuid == dataType
+              ? 'ntfs'
+              : 'ext4',
           'label': null,
-          'usable': true,
+          'usable': p.typeGuid != dataType,
           ...?content[p.number],
         },
     ], snapshot);

@@ -157,6 +157,12 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
       );
     }
   }
+  // Phase 2a / G: nothing recognised there; may be dm-crypt or VeraCrypt.
+  for (final n in selection.unsignedErased) {
+    lines.add(
+      SummaryLine(SummaryTone.erase, s.t('m2_sum_nosig', {'part': name(n)})),
+    );
+  }
   for (final e in selection.erasedSystems) {
     if (merged.contains(e.number)) continue;
     lines.add(

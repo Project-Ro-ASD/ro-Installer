@@ -484,6 +484,9 @@ def replace_intent_choices(value, expected):
 
 
 BASIC_DATA_TYPE = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+# Rows the manual candidate probe describes (worker, helper and Dart ManualCandidate.candidateTypes): the role types plus
+# Basic data, whose unsigned rows may be plain dm-crypt/VeraCrypt (phase 2a / G).
+MANUAL_CANDIDATE_TYPES = (ESP_TYPE, LINUX_TYPE, BASIC_DATA_TYPE)
 SHRINK_FACT_KEYS = {'deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes', 'state', 'inspectionFingerprint'}
 SHRUNK_KEYS = {'number', 'partitionGuid', 'startSector', 'oldEndSector', 'newEndSector', 'targetBytes', 'resume',
                'roBytes', 'inspectionFingerprint', 'fileSystem'}

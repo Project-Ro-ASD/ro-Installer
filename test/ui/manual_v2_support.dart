@@ -85,7 +85,12 @@ Map<int, ManualCandidate> candidatesFor(
       'state': fileSystems[p.number] == null ? 'unrecognized' : 'known',
       'fileSystem': fileSystems[p.number],
       'label': labels[p.number],
-      'usable': fileSystems[p.number] != null,
+      'usable': const {
+        'vfat',
+        'ext4',
+        'btrfs',
+        'xfs',
+      }.contains(fileSystems[p.number]),
     },
 ], snapshot);
 
@@ -93,7 +98,7 @@ ManualV2Draft windowsDraft({Set<int> foreign = const {}}) {
   final s = windowsDisk();
   return ManualV2Draft(
     snapshot: s,
-    candidates: candidatesFor(s, {1: 'vfat'}),
+    candidates: candidatesFor(s, {1: 'vfat', 3: 'ntfs'}),
     foreignEsps: foreign,
   );
 }

@@ -25,11 +25,19 @@ final class ManualCandidate {
     false,
   );
 
+  /// The partition types the probe describes (ESP, Linux data, Basic data):
+  /// the same set as MANUAL_CANDIDATE_TYPES in ro_installer_gpt.py (a test
+  /// compares). Basic data since phase 2a / G: an unsigned one may be plain
+  /// dm-crypt or VeraCrypt.
+  static const candidateTypes = {
+    ManualInstallationPlan.espTypeGuid,
+    ManualInstallationPlan.rootTypeGuid,
+    ManualInstallationPlan.basicDataTypeGuid,
+  };
+
   static bool possible(GptPartitionSnapshot partition) =>
       partition.attributesHex == '0000000000000000' &&
-      ManualPartitionRole.values
-          .map(ManualInstallationPlan.typeGuidOf)
-          .contains(partition.typeGuid);
+      candidateTypes.contains(partition.typeGuid);
 
   /// One entry per possible partition of [snapshot]. A row that is not
   /// understood is unknown; it never blocks the others.

@@ -4,6 +4,7 @@ import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/flow/manual_v2_errors.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
+import 'package:ro_installer/models/manual_candidate.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
 import 'package:ro_installer/models/manual_v2_target.dart';
 import 'package:ro_installer/ui/flow/manual_v2_draft.dart';
@@ -256,6 +257,91 @@ void main() {
     expect(d.newTable, isFalse);
     expect(d.dirty, isFalse);
     expect(d.rows.length, 4);
+  });
+
+  group('Phase 2a / G: no recognised file system (dm-crypt/VeraCrypt)', () {
+    // Linux data / Basic data with no signature (blkid empty): plain dm-crypt
+    // and VeraCrypt look exactly like that. Deleting or formatting one warns;
+    // it never blocks.
+    ManualV2Draft mixed({Map<int, String?> fs = const {1: 'vfat', 2: 'ext4'}}) {
+      final s = GptDiskSnapshot.fromJson(
+        snapshotV2([
+          (1, 1, 600, espType, 'EFI'),
+          (2, 601, 81920, linuxType, 'root'),
+          (3, 82521, 40960, linuxType, 'secret'),
+          (4, 123481, 40960, dataType, 'vault'),
+          (5, 164441, 8192, swapType, 'swap'),
+        ]),
+      );
+      return ManualV2Draft(snapshot: s, candidates: candidatesFor(s, fs));
+    }
+
+    Req? warning(ManualV2Draft d) => req(d, 'm2_req_nosig_warn');
+
+    test('Basic data rows are described by the probe too', () {
+      final s = windowsDisk();
+      expect(
+        s.partitions.where(ManualCandidate.possible).map((p) => p.number),
+        [1, 3],
+      );
+      // An unsigned Basic data row is no NTFS; a known one is what blkid said.
+      expect(ManualV2Draft(snapshot: s).byNumber(3)!.existingFs, 'ntfs');
+      expect(
+        ManualV2Draft(
+          snapshot: s,
+          candidates: candidatesFor(s, {1: 'vfat'}),
+        ).byNumber(3)!.existingFs,
+        isNull,
+      );
+      expect(
+        ManualV2Draft(
+          snapshot: s,
+          candidates: candidatesFor(s, {1: 'vfat', 3: 'ntfs'}),
+        ).byNumber(3)!.existingFs,
+        'ntfs',
+      );
+    });
+
+    test('kept untouched: no warning', () {
+      final d = mixed();
+      expect(d.unsignedNumbers, {3, 4});
+      expect(d.unsignedErased, isEmpty);
+      expect(warning(d), isNull);
+    });
+
+    test('deleted or formatted: a warning naming the partitions', () {
+      final d = mixed();
+      expect(d.delete(d.byNumber(3)!), isTrue);
+      expect(d.unsignedErased, [3]);
+      expect(warning(d)?.level, ReqLevel.warn);
+      expect(warning(d)?.params['parts'], '/dev/vda3');
+      d.byNumber(4)!
+        ..mount = '/home'
+        ..format = true;
+      d.normalise(d.byNumber(4)!);
+      expect(d.unsignedErased, [3, 4]);
+      expect(warning(d)?.params['parts'], '/dev/vda3, /dev/vda4');
+      // Non-blocking: nothing else changes the level of the box.
+      expect(
+        d.requirements().where((r) => r.key.startsWith('m2_req_nosig')),
+        hasLength(1),
+      );
+    });
+
+    test('a new table erases them too', () {
+      final d = mixed()..wipe();
+      expect(d.unsignedErased, [3, 4]);
+      expect(warning(d)?.level, ReqLevel.warn);
+    });
+
+    test('recognised content, an ESP or swap never warns', () {
+      final d = mixed(fs: {1: null, 2: 'ext4', 3: 'ext4', 4: 'ntfs'})..wipe();
+      expect(d.unsignedNumbers, isEmpty);
+      expect(warning(d), isNull);
+      // Not probed (no candidates): unknown is not "no signature".
+      final bare = ManualV2Draft(snapshot: mixed().snapshot)..wipe();
+      expect(bare.unsignedErased, isEmpty);
+    });
   });
 
   test('protected and foreign EFI partitions cannot be deleted', () {
