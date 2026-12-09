@@ -118,6 +118,7 @@ def full_install_request(identity, systems_fingerprint, ui_language='en', copy_p
         'confirmedSystemsFingerprint': require_fingerprint(systems_fingerprint),
         'uiLanguage': ui_language,
         'confirmedPlan': full_disk_plan(identity),
+        'includeFailureTail': True,
     }
     if copy_progress:
         request['includeCopyProgress'] = True
@@ -195,6 +196,7 @@ def free_space_install_request(intent, systems_fingerprint, ui_language='en', co
         'confirmedPlan': intent,
         'confirmedSystemsFingerprint': require_fingerprint(systems_fingerprint),
         'uiLanguage': ui_language,
+        'includeFailureTail': True,
     }
     if copy_progress:
         request['includeCopyProgress'] = True
@@ -344,7 +346,10 @@ def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_
                'confirmedErasedSystems': sorted(({'number': row['number'], 'kind': row['kind']} for row in erased),
                                                 key=lambda row: (row['number'], row['kind'])),
                'confirmedReusesEspFedora': reuses is True,
-               'uiLanguage': ui_language}
+               'uiLanguage': ui_language,
+               # The failing program's last lines, or the engine's own reason
+               # for a failed check, as one failure-detail frame.
+               'includeFailureTail': True}
     if copy_progress:
         request['includeCopyProgress'] = True
     return request
@@ -565,7 +570,15 @@ def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
                 last_copy = bucket
         elif kind == 'session-report' and installing:
             out.line('session-report status=%s' % message.get('status'))
-        elif kind == 'result' and message.get('operation') == request['operation']:
+        elif kind == 'failure-detail' and installing:
+            lines = message.get('lines') if isinstance(message.get('lines'), list) else []
+            out.line('DETAIL untouched=%s tool=%s stage=%s lines=%d' % (
+                message.get('untouched'), message.get('tool'), message.get('stage'), len(lines)))
+            for text in lines:
+                out.line('DETAIL_LINE %s' % str(text)[:400])
+        elif kind == 'result' and (message.get('operation') == request['operation']
+                                   # Refused while it was parsed: an older helper names no operation.
+                                   or message.get('operation') is None and message.get('ok') is False):
             result = message
         else:
             process.kill()

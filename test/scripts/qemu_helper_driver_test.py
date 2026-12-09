@@ -589,6 +589,58 @@ class TransportTests(unittest.TestCase):
                 self.call(request, frames)
 
 
+class CampaignOneTests(unittest.TestCase):
+    """VM campaign 1: the failing stage-8 check never reached the driver output,
+    and a parse-time refusal (l3) became PROTOCOL_ERROR."""
+    call = TransportTests.call
+
+    def test_every_install_asks_for_the_failure_detail(self):
+        snap = {'device': dict(IDENTITY), 'tableFingerprint': TABLE}
+        intent = {'device': dict(IDENTITY)}
+        for request in (driver.full_install_request(IDENTITY, FINGERPRINT),
+                        driver.free_space_install_request(intent, FINGERPRINT),
+                        driver.replace_install_request(intent, FINGERPRINT),
+                        driver.shrink_install_request(intent, FINGERPRINT),
+                        driver.install_manual_v2_request(snap, {}, FINGERPRINT, [])):
+            with self.subTest(operation=request['operation']):
+                self.assertIs(request['includeFailureTail'], True)
+        self.assertNotIn('includeFailureTail', driver.probe_systems_request())
+
+    def test_failure_detail_is_printed_line_by_line(self):
+        request = driver.full_install_request(IDENTITY, FINGERPRINT)
+        frames = [json.dumps(f) for f in (
+            {'protocolVersion': 2, 'type': 'failure-detail', 'untouched': False, 'tool': 'ro-installer', 'stage': 8,
+             'lines': ['HATA: /dev/vda1 üzerinde 3 imza bulundu.', 'Yeni bölümlerde eski imza kalmış.']},
+            {'protocolVersion': 2, 'type': 'result', 'operation': 'install-full-disk', 'ok': False,
+             'error': {'code': 'INSTALL_FAILED', 'message': 'x'}})]
+        with self.assertRaisesRegex(driver.DriverError, 'INSTALL_FAILED'):
+            self.call(request, frames, status=8)
+        process = FakeProcess(frames, 8)
+        sink = Sink()
+        with self.assertRaises(driver.DriverError):
+            driver.call(request, sink, spawn=lambda *a, **k: process)
+        self.assertEqual(sink.lines, [
+            'DETAIL untouched=False tool=ro-installer stage=8 lines=2',
+            'DETAIL_LINE HATA: /dev/vda1 üzerinde 3 imza bulundu.',
+            'DETAIL_LINE Yeni bölümlerde eski imza kalmış.'])
+        # Only an install may carry one.
+        with self.assertRaisesRegex(driver.DriverError, 'PROTOCOL_ERROR'):
+            self.call(driver.probe_systems_request(), frames[:1])
+
+    def test_parse_refusal_without_operation_is_the_helpers_error(self):
+        request = driver.probe_systems_request()
+        refusal = {'protocolVersion': 2, 'type': 'result', 'operation': None, 'ok': False,
+                   'error': {'code': 'INVALID_REQUEST', 'message': 'Shrink is not offered: FACT_REFUSALS'}}
+        with self.assertRaisesRegex(driver.DriverError, 'INVALID_REQUEST') as raised:
+            self.call(request, [json.dumps(refusal)], status=2)
+        self.assertEqual(raised.exception.code, 'INVALID_REQUEST')
+        # A success always names its operation.
+        with self.assertRaisesRegex(driver.DriverError, 'PROTOCOL_ERROR'):
+            self.call(request, [json.dumps({**refusal, 'ok': True})])
+        with self.assertRaisesRegex(driver.DriverError, 'PROTOCOL_ERROR'):
+            self.call(request, [json.dumps({**refusal, 'operation': 'probe-disk'})], status=2)
+
+
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
     unittest.main(verbosity=2)

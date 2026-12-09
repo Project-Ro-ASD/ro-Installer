@@ -1188,10 +1188,21 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     record INFO "install: continuing to the boot checks; mounts left behind are in mount-watch.log"
   else
     record FAIL "install: $(grep -aE 'FAIL|INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+    # The helper's failure detail: the failing program's last lines and/or the
+    # engine's reason for a failed check (stage 8 verifications run no command).
+    local detail
+    while IFS= read -r detail; do record INFO "failure detail: ${detail}"; done \
+      < <(grep -a '^RO_DRIVER DETAIL' "${RUN_DIR}/driver-qga.log" | sed 's/^RO_DRIVER //')
     # Evidence for a failed install: what is still mounted, then flush and
     # power off cleanly so the installed disk can be inspected offline.
     guest 60 "sync" || true
-    live_grubenv "after-failed-install" || true
+    if [[ ${SCENARIO} =~ ^u ]]; then
+      # The v1 probe expects a 512 MiB ESP and a Btrfs root/subvol=root; v2 layouts differ.
+      live_probe_v2 "after-failed-install" || true
+      u_failed_target_dump || true
+    else
+      live_grubenv "after-failed-install" || true
+    fi
     qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff -f' >> "${QGA_LOG}" 2>&1 || true
     wait_qemu_exit 120 || true
     read_grubenv "after-failed-install" || true
@@ -1872,6 +1883,46 @@ live_probe_v2() {
   else record FAIL "${label}: no BLS entry with /vmlinuz- and /initramfs- paths"; fi
   if grep -aE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" >/dev/null; then record PASS "${label}: /boot is a 2 GiB ext4 partition named RoASD_Boot"
   else record FAIL "${label}: no 2 GiB ext4 RoASD_Boot partition in the layout (see ${out})"; fi
+}
+
+u_failed_target_dump() {
+  # After a failed v2 install: the installed target's boot configuration, read in the live guest with every file
+  # system mounted read-only (an ext4 journal is not replayed), into target-after-failed-install.txt.
+  local out="${RUN_DIR}/target-after-failed-install.txt" ropts=ro,noload
+  [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
+  [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
+  guest_to "${out}" 180 "t=/run/ro-fail-probe; b=/run/ro-fail-boot; v=/run/ro-fail-var; mkdir -p \$t \$b \$v
+    show() { for f in \"\$@\"; do echo \"### \$f\"; if [ -f \"\$f\" ]; then cat \"\$f\"; else echo '(missing)'; fi; done; }
+    echo '### layout'; lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTTYPE,PARTUUID,UUID,MOUNTPOINTS ${LIVE_TARGET}
+    echo '### mounts'; findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS | grep -E '^/mnt|${LIVE_TARGET}' || true
+    root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
+    boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
+    if [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] && mount -o ${ropts} \"\$root\" \$t; then
+      show \$t/etc/kernel/cmdline \$t/etc/fstab \$t/etc/default/grub \$t/etc/kernel/install.conf
+      var=\$(awk '\$2==\"/var\" && \$1 ~ /^UUID=/ {sub(/^UUID=/,\"\",\$1); print \$1}' \$t/etc/fstab)
+      vroot=\$t/var
+      if [ -n \"\$var\" ] && dev=\$(blkid -U \"\$var\") &&
+          { mount -o ro,noload \"\$dev\" \$v || mount -o ro,norecovery \"\$dev\" \$v || mount -o ro \"\$dev\" \$v; } 2>/dev/null; then
+        vroot=\$v
+      fi
+      show \$vroot/lib/ro-asd/install/metadata.json
+      logs=\$vroot/log
+      echo \"### \$logs/ro-installer*\"; ls -laR \$logs/ro-installer* 2>&1 | head -n 200
+      for f in \$(find \$logs/ro-installer* -maxdepth 2 -type f -size -256k 2>/dev/null | head -n 20); do show \"\$f\"; done
+      mountpoint -q \$v && umount \$v
+      umount \$t
+    else echo '(root not mounted)'; fi
+    if [ \$(printf '%s\n' \"\$boot\" | grep -c .) -eq 1 ] && mount -o ro,noload \"\$boot\" \$b; then
+      for f in \$b/loader/entries/*.conf; do show \"\$f\"; done
+      show \$b/grub2/grub.cfg
+      echo '### grub2-editenv list'; grub2-editenv \$b/grub2/grubenv list
+      umount \$b
+    else echo '(/boot not mounted)'; fi
+    esp=\$(lsblk -nrpo NAME,PARTTYPE ${LIVE_TARGET} | awk '\$2==\"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"{print \$1}' | head -n 1)
+    if [ -n \"\$esp\" ] && mount -o ro \"\$esp\" \$b; then show \$b/EFI/fedora/grub.cfg; ls -la \$b/EFI/*; umount \$b; fi
+    true" < /dev/null || { record INFO "failed install: the target could not be read in full (see ${out})"; return 1; }
+  record INFO "failed install: kernel cmdline $(grep -a -A1 '^### .*/etc/kernel/cmdline$' "${out}" | tail -n 1)"
+  record INFO "failed install: target boot configuration in ${out}"
 }
 
 u_live_checks() {
