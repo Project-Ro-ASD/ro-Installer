@@ -12,7 +12,9 @@ that holds the disk's current GPT metadata (a new table: an empty image), in a p
 the helper's run directory, never on a device; the proof there must show the state after step k. Only
 then is the same script written to the disk (a new table first zeroes the disk's first and last MiB and
 wipes its signatures), the kernel re-reads the table and the proof on the disk must show the state after
-step k. The disk writes (zeroing, wipefs, sfdisk) all go through one descriptor opened O_EXCL and checked
+step k. The entry of a slot an earlier shrink step shrank is written only when the file system's own primary super
+block, re-read on the held descriptor (NTFS boot sector, ext4 or Btrfs super block; no tool), ends inside the new entry
+(Task 4b F6: the shrink CLI's answer alone is not trusted). The disk writes (zeroing, wipefs, sfdisk) all go through one descriptor opened O_EXCL and checked
 (identity, size, disk sequence) before and after them; the tools reach it as /proc/self/fd/N (pass_fds),
 never by the /dev name, and they are never killed (the session runs --table as a protected write, like the
 resize CLIs). wipefs gets --force because our own exclusive hold would make its exclusive open fail; sfdisk
@@ -47,6 +49,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -181,6 +184,62 @@ class Device:
         os.fsync(fd)
 
 
+def volume_extent(fs, read, sector):
+    """Bytes from the partition start that the file system's primary super block claims, read by read(offset, length)
+    relative to the partition (Task 4b F6). NTFS: the volume and its backup boot sector; ext4: block count x block size
+    (64bit: both halves); Btrfs (one device): the larger of total_bytes and the device item's total_bytes. Anything
+    else is a ValueError."""
+    def exact(offset, length):
+        raw = read(offset, length)
+        if len(raw) != length:
+            raise ValueError('Short super block read')
+        return raw
+    if fs == 'ntfs':
+        raw = exact(0, sector)
+        if raw[3:11] != b'NTFS    ' or raw[510:512] != b'\x55\xaa' or struct.unpack_from('<H', raw, 11)[0] != sector:
+            raise ValueError('NTFS boot sector required')
+        extent = (struct.unpack_from('<Q', raw, 40)[0] + 1) * sector
+    elif fs == 'ext4':
+        raw = exact(1024, 1024)
+        if struct.unpack_from('<H', raw, 56)[0] != 0xEF53 or struct.unpack_from('<I', raw, 24)[0] > 6:
+            raise ValueError('ext4 super block required')
+        count = struct.unpack_from('<I', raw, 4)[0]
+        if struct.unpack_from('<I', raw, 0x60)[0] & 0x80:  # INCOMPAT_64BIT
+            count |= struct.unpack_from('<I', raw, 0x150)[0] << 32
+        extent = count * (1024 << struct.unpack_from('<I', raw, 24)[0])
+    elif fs == 'btrfs':
+        raw = exact(65536, 4096)
+        if raw[64:72] != b'_BHRfS_M' or struct.unpack_from('<Q', raw, 0x30)[0] != 65536 or struct.unpack_from('<Q', raw, 0x88)[0] != 1:
+            raise ValueError('Single-device Btrfs super block required')
+        extent = max(struct.unpack_from('<Q', raw, 0x70)[0], struct.unpack_from('<Q', raw, 0xd1)[0])
+    else:
+        raise ValueError('Not a shrinkable file system')
+    if extent <= 0:
+        raise ValueError('Empty file system extent')
+    return extent
+
+
+def shrunk_volume_fits(program, k, fd):
+    """Table step k rewrites the entry of a slot an earlier step shrank: the file system there, re-read from the disk
+    (cached pages of the range dropped first), must end inside the new entry. Any other step: nothing to check."""
+    step = program.steps[k]
+    if step['kind'] != 'entry':
+        return
+    shrink = next((s for s in program.steps[:k] if s['kind'] == 'shrink' and s['number'] == step['number']), None)
+    if shrink is None:
+        return
+    before, after = program.tables[k][step['number']], program.tables[k + 1][step['number']]
+    if before['startSector'] != after['startSector']:
+        raise ValueError('A shrunk entry keeps its start')
+    start, size = before['startSector'] * program.sector, (after['endSector'] - after['startSector'] + 1) * program.sector
+
+    def read(offset, length):
+        os.posix_fadvise(fd, start + offset, length, os.POSIX_FADV_DONTNEED)
+        return os.pread(fd, length, start + offset)
+    if volume_extent(shrink['fileSystem'], read, program.sector) > size:
+        raise ValueError('The shrunk file system does not fit the new entry')
+
+
 def run(argv, stdin=None, timeout=SFDISK_TIMEOUT, pass_fds=()):
     """One fixed tool; its output goes to stderr (the answer is ours alone). Exit status, -1 on a timeout;
     timeout None: a disk write, waited for however long it takes and never killed."""
@@ -274,6 +333,7 @@ def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PRO
             raise ValueError('Disk changed during the dry run')
         # Final fixes G5: held before the first write, so a busy disk (EBUSY) is still 'nothing written'.
         fd = held.enter_context(disk.exclusive())
+        shrunk_volume_fits(program, k, fd)
     except Exception as error:
         held.close()
         raise Unchanged(str(error)) from None
