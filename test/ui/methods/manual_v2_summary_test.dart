@@ -131,6 +131,48 @@ void main() {
     );
   });
 
+  test('Phase 2a / D: an old partition kept as / says it is used unformatted '
+      'and empty', () {
+    ManualV2Draft keptRoot() {
+      final f = linuxDraft();
+      f.byNumber(1)!.mount = '/boot/efi';
+      f.normalise(f.byNumber(1)!);
+      f.byNumber(2)!.mount = '/';
+      f.normalise(f.byNumber(2)!);
+      f.byNumber(3)!.mount = '/home';
+      f.normalise(f.byNumber(3)!);
+      return f;
+    }
+
+    for (final lang in v2Locales) {
+      final s = stateOf(lang);
+      final lines = manualV2Lines(s, plan(keptRoot()));
+      final root = lines.where((l) => l.text.contains('/dev/vda2')).toList();
+      expect(root, hasLength(1), reason: lang);
+      expect(root.single.tone, SummaryTone.keep, reason: lang);
+      expect(
+        root.single.text,
+        s.t('m2_sum_keep_empty', {
+          'part': '/dev/vda2',
+          'mount': '/',
+          'fs': 'ext4',
+        }),
+        reason: lang,
+      );
+      // A kept /home keeps the plain keep line.
+      final home = lines.singleWhere((l) => l.text.contains('/dev/vda3'));
+      expect(
+        home.text,
+        s.t('m2_sum_keep', {
+          'part': '/dev/vda3',
+          'mount': '/home',
+          'fs': 'ext4',
+        }),
+        reason: lang,
+      );
+    }
+  });
+
   test('every operation has its own line and the risky ones are red', () {
     final d = linuxDraft();
     d.delete(d.byNumber(2)!);

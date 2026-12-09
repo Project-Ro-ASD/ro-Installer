@@ -138,7 +138,16 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
           ),
         );
       case ManualV2Kind.keep:
-        lines.add(SummaryLine(SummaryTone.keep, s.t('m2_sum_keep', params)));
+        // Phase 2a / D: kept at /, /boot or /var only when proven empty.
+        final empty = ManualPlanV2Rules.emptyProofMountPoints.contains(
+          p.mountPoint,
+        );
+        lines.add(
+          SummaryLine(
+            SummaryTone.keep,
+            s.t(empty ? 'm2_sum_keep_empty' : 'm2_sum_keep', params),
+          ),
+        );
       case ManualV2Kind.delete:
         break;
     }

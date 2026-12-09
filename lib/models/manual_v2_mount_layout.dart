@@ -81,8 +81,13 @@ final class ManualV2Mount {
   };
 
   /// The mode the mounted root gets: fresh Linux file systems only (a new
-  /// one is 0755 or 0700 by mkfs/umask); null = left as it is.
-  String? get rootMode => kept || readOnly || !_unixModes.contains(fileSystem)
+  /// one is 0755 or 0700 by mkfs/umask), and (Phase 2a / D) a kept one at
+  /// /, /boot or /var, which the helper proved empty and the copy fills like
+  /// a new one; null = left as it is.
+  String? get rootMode =>
+      (kept && !ManualPlanV2Rules.emptyProofMountPoints.contains(mountPoint)) ||
+          readOnly ||
+          !_unixModes.contains(fileSystem)
       ? null
       : mountPoint == '/tmp' || mountPoint == '/var/tmp'
       ? '1777'

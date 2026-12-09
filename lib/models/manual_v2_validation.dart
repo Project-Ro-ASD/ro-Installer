@@ -16,6 +16,7 @@ const manualV2Refusals = [
   'fs_mismatch',
   'grow_not_free',
   'hibernated',
+  'kept_not_empty',
   'live',
   'lvm_raid',
   'nothing_to_erase',

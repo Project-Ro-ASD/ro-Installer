@@ -165,30 +165,53 @@ void main() {
     expect(dup?.params['mounts'], '/');
   });
 
-  test(
-    'an old partition kept as / /boot or /var blocks, as the install says',
-    () {
-      final d = linuxDraft();
-      final root = d.byNumber(2)!;
-      root.mount = '/';
-      d.normalise(root);
-      expect(root.format, isFalse);
-      expect(req(d, 'm2_req_kept_err')?.level, ReqLevel.err);
-      // /tmp stays a warning.
-      final tmp = linuxDraft().byNumber(3)!..mount = '/tmp';
-      expect(tmp.format, isFalse);
-      expect(
-        d.build().plan,
-        isNull,
-        reason: 'no EFI mount yet: the model refuses',
-      );
-      final esp = d.byNumber(1)!..mount = '/boot/efi';
-      d.normalise(esp);
-      final plan = d.build().plan!;
-      expect(plan.request.operations.map((o) => o.kind.name), ['keep', 'keep']);
-      expect(manualV2TargetProblem(plan), isNotNull);
-    },
-  );
+  // Phase 2a / D: kept unformatted as /, /boot or /var only warns now (the
+  // helper admits it only when it proves the partition empty); resized there
+  // it still blocks (was: blocks for kept too).
+  test('an old partition kept as / /boot or /var warns; resized it blocks, '
+      'as the install says', () {
+    final d = linuxDraft();
+    final root = d.byNumber(2)!;
+    root.mount = '/';
+    d.normalise(root);
+    expect(root.format, isFalse);
+    expect(req(d, 'm2_req_kept_err'), isNull);
+    final warn = req(d, 'm2_req_keptsys_warn');
+    expect(warn?.level, ReqLevel.warn);
+    expect(warn?.params['parts'], '2 → /');
+    expect(req(d, 'm2_req_kept_ok'), isNull);
+    // /tmp stays the other warning.
+    final tmp = linuxDraft().byNumber(3)!..mount = '/tmp';
+    expect(tmp.format, isFalse);
+    expect(
+      d.build().plan,
+      isNull,
+      reason: 'no EFI mount yet: the model refuses',
+    );
+    final esp = d.byNumber(1)!..mount = '/boot/efi';
+    d.normalise(esp);
+    final plan = d.build().plan!;
+    expect(plan.request.operations.map((o) => o.kind.name), ['keep', 'keep']);
+    expect(manualV2TargetProblem(plan), isNull);
+    // Resized there: blocking, and the install refuses it too.
+    d.setSize(root, 30000);
+    expect(req(d, 'm2_req_keptsys_warn'), isNull);
+    final err = req(d, 'm2_req_kept_err');
+    expect(err?.level, ReqLevel.err);
+    expect(err?.params['parts'], '2 → /');
+    expect(manualV2TargetProblem(d.build().plan!), 'kept_system');
+    // /var and /boot alike; formatted: neither.
+    for (final mount in ['/var', '/boot']) {
+      final v = linuxDraft();
+      final part = v.byNumber(3)!..mount = mount;
+      v.normalise(part);
+      expect(part.format, isFalse, reason: mount);
+      expect(req(v, 'm2_req_keptsys_warn')?.params['parts'], '3 → $mount');
+      part.format = true;
+      expect(req(v, 'm2_req_keptsys_warn'), isNull, reason: mount);
+      expect(req(v, 'm2_req_kept_ok')?.level, ReqLevel.ok, reason: mount);
+    }
+  });
 
   test('an existing NTFS partition used as /home is formatted', () {
     final d = windowsDraft();

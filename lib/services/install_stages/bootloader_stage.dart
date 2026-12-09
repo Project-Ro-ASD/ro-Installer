@@ -533,12 +533,13 @@ class BootloaderStage {
     if (kernelInstallResult != null) return kernelInstallResult;
 
     // Phase 2a / C: GRUB must read /boot inside the root before the stub
-    // points it there.
-    if (!separateBoot) {
+    // points it there. Phase 2a / D: also a kept /boot (an old ext4 whose
+    // features this GRUB may not read), before the stub names it.
+    if (!separateBoot || (bootRow?.keepsData ?? false)) {
       final problem = await grubProbeProblem(
         ctx,
         bootUuid,
-        target.grubFileSystem,
+        target!.grubFileSystem,
       );
       if (problem != null) {
         ctx.log('HATA: $problem');

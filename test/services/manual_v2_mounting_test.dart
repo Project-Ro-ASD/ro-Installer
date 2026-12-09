@@ -528,6 +528,42 @@ void main() {
       expect((await s.cleanup()).success, isTrue);
     });
 
+    test('Phase 2a / D: a kept empty ext4 root and XFS /var are mounted like '
+        'new ones (chmod), /boot is created inside the kept root', () async {
+      final g = V2Graph(approvalOf('keptRoot'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(calls(g).where((c) => c.startsWith('mount -t')).take(3), [
+        'mount -t ext4 -o noatime,rw /dev/vda2 /mnt',
+        'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
+        'mount -t xfs -o rw /dev/vda4 /mnt/var',
+      ]);
+      expect(calls(g), contains('writer --mount-point /mnt/boot'));
+      expect(calls(g), contains('writer --mount-point /mnt/var'));
+      expect(calls(g), contains('chmod 0755 /mnt'));
+      expect(calls(g), contains('chmod 0755 /mnt/var'));
+      expect(calls(g).where((c) => c.startsWith('btrfs')), isEmpty);
+      expect((await s.cleanup()).success, isTrue);
+    });
+
+    test('Phase 2a / D: a kept empty Btrfs root gets the standard subvolumes '
+        'in its top level, /boot inside its root subvolume', () async {
+      final g = V2Graph(approvalOf('keptBtrfsRoot'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(
+        calls(g).where((c) => c.startsWith('btrfs subvolume create')).first,
+        'btrfs subvolume create /mnt/root',
+      );
+      expect(calls(g).where((c) => c.startsWith('mount -t btrfs')).take(2), [
+        'mount -t btrfs -o subvolid=5 /dev/vda2 /mnt',
+        'mount -t btrfs -o rw,subvol=root /dev/vda2 /mnt',
+      ]);
+      expect((await s.cleanup()).success, isTrue);
+    });
+
     test('an ext4 root beside a Btrfs /home: both plain mounts', () async {
       final g = V2Graph(approvalOf('ext4Root'));
       final s = await ready(g);

@@ -75,11 +75,12 @@ class Case:
         self.steps = gpt.executor_steps_v2(self.snapshot, self.plan, self.alloc, shrinks_for(self.plan))
         self.states = gpt.executor_states_v2(self.snapshot, self.plan, self.alloc, self.steps)
         self.reuses = False  # D2: the helper proved the kept ESP's EFI/fedora belongs to an erased system
+        self.kept = {}  # Phase 2a / D: {"<number>": free bytes} of partitions kept empty at /, /boot or /var
 
     def approval(self):
         return {'intent': self.plan, 'allocationGuids': self.alloc, 'proofSpec': self.spec,
                 'preservationFingerprint': self.approved.first.get('preservationFingerprint'), 'steps': self.steps,
-                'reusesEspFedora': self.reuses}
+                'reusesEspFedora': self.reuses, 'keptFreeBytes': self.kept}
 
     def program(self):
         return writer.Program({'snapshot': self.snapshot, 'approval': self.approval()}, '/dev/vda', self.snapshot['device'])
@@ -801,7 +802,11 @@ class Approval(unittest.TestCase):
             'plan': lambda a: a['intent']['partitions'][-1].update(gptName='other name'),
             'extra key': lambda a: a.update(extra=1),
             'no reuse verdict': lambda a: a.pop('reusesEspFedora'),
-            'reuse verdict not a bool': lambda a: a.update(reusesEspFedora=1)}
+            'reuse verdict not a bool': lambda a: a.update(reusesEspFedora=1),
+            # Phase 2a / D: the empty proof belongs to partitions kept at /, /boot or /var only.
+            'no kept proof map': lambda a: a.pop('keptFreeBytes'),
+            'kept proof not a map': lambda a: a.update(keptFreeBytes=[]),
+            'kept proof of a created row': lambda a: a.update(keptFreeBytes={'5': 1})}
         for name, change in tampered.items():
             value = copy.deepcopy(good); change(value['approval'])
             with self.subTest(name), self.assertRaises(ValueError):
@@ -820,6 +825,25 @@ class Approval(unittest.TestCase):
         new = Case(fixture_disk(), NEW_TABLE_OPS, True); new.reuses = True
         with self.assertRaisesRegex(ValueError, 'EFI/fedora'):
             new.program()
+
+    def test_kept_system_partitions_carry_exactly_their_empty_proof(self):
+        # Phase 2a / D: keptFreeBytes names every partition kept unformatted at /, /boot or /var, nothing else.
+        import manual_v2_executor_oracle as oracle
+        case = oracle.CASES['keptRoot'](); program = case.program()
+        self.assertEqual([s['kind'] for s in program.steps], ['create', 'format', 'format'])
+        self.assertNotIn(2, [s.get('number') for s in program.steps])
+        for kept in ({}, {'2': 1}, {'2': 1, '4': 1, '1': 1}, {'2': -1, '4': 1}, {'2': True, '4': 1}, {'2': 1.0, '4': 1},
+                     {'2': gpt.MAX_BYTES + 1, '4': 1}, {2: 1, 4: 1}):
+            case.kept = kept
+            with self.subTest(kept=kept), self.assertRaisesRegex(ValueError, 'kept file system proof'):
+                case.program()
+        case.kept = {'2': 0, '4': gpt.MAX_BYTES}
+        case.program()
+        # A kept /home or data mount needs none (and may not carry one).
+        kept = oracle.CASES['kept'](); kept.program()
+        kept.kept = {'2': 1}
+        with self.assertRaisesRegex(ValueError, 'kept file system proof'):
+            kept.program()
 
     def test_node_step(self):
         case = Case(multi_disk(), MULTI_OPS); program = case.program()

@@ -34,11 +34,24 @@ SUBVOLUMES = [{'name': 'root', 'mountPoint': '/', 'compress': None}, {'name': 'u
               {'name': 'data', 'mountPoint': '/srv/data', 'compress': 'zstd'}, {'name': 'scratch', 'mountPoint': None, 'compress': 'lzo'},
               {'name': 'var_log', 'mountPoint': '/var/log', 'compress': 'none'}]
 
+# Phase 2a / D: partitions kept unformatted (proven empty) as / (ext4) and /var (XFS) beside a new /boot and swap; a kept
+# Btrfs root without a separate /boot.
+KEPT_ROOT_OPS = [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mountPoint': '/', 'mountOptions': ['noatime']},
+                 {'kind': 'keep', 'number': 4, 'fileSystem': 'xfs', 'mountPoint': '/var', 'mountOptions': []},
+                 create(123393, 2048, 'ext4', '/boot'), create(125441, 4096, 'swap', 'swap')]
+KEPT_BTRFS_ROOT_OPS = [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'btrfs', 'mountPoint': '/', 'mountOptions': []}]
+GIB = 1073741824
 
 
 def reusing(case):
     """D2: the helper proved the kept ESP's EFI/fedora belongs to a system the plan erases."""
     case.reuses = True
+    return case
+
+
+def emptied(case, kept):
+    """Phase 2a / D: the helper proved these kept /, /boot, /var partitions empty ({"<number>": free bytes})."""
+    case.kept = kept
     return case
 
 
@@ -52,7 +65,9 @@ CASES = {'mixed': lambda: Case(fixture_disk(), MIXED_OPS), 'reuse': lambda: Case
          'reusesFedora': lambda: reusing(Case(fixture_disk(), MIXED_OPS)),
          'btrfsNoBoot': lambda: Case(fixture_disk(), BTRFS_NO_BOOT_OPS), 'ext4NoBoot': lambda: Case(fixture_disk(), EXT4_NO_BOOT_OPS),
          'xfsNoBoot': lambda: Case(fixture_disk(), XFS_NO_BOOT_OPS),
-         'subvolumes': lambda: Case(fixture_disk(), SUBVOLUME_OPS, subvolumes=SUBVOLUMES)}
+         'subvolumes': lambda: Case(fixture_disk(), SUBVOLUME_OPS, subvolumes=SUBVOLUMES),
+         'keptRoot': lambda: emptied(Case(multi_disk(), KEPT_ROOT_OPS), {'2': 38 * GIB, '4': 19 * GIB}),
+         'keptBtrfsRoot': lambda: emptied(Case(multi_disk(), KEPT_BTRFS_ROOT_OPS), {'2': 39 * GIB})}
 
 if __name__ == '__main__':
     print(json.dumps({name: (lambda case: {'snapshot': case.snapshot, 'approval': case.approval()})(build())

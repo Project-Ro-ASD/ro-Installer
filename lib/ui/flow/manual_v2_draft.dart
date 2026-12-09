@@ -1142,8 +1142,10 @@ class ManualV2Draft {
     } else {
       add(ReqLevel.ok, 'm2_req_espfree_ok');
     }
-    // An existing partition kept unformatted: blocking as /, /boot or /var
-    // (phase 1), a warning elsewhere.
+    // An existing partition kept unformatted as /, /boot or /var: Phase 2a /
+    // D, a warning (the helper admits it only when it proves it empty); a
+    // resized one there stays blocking (manualV2TargetProblem kept_system).
+    // Elsewhere (/tmp, /usr, /etc) a warning as before.
     List<DraftPart> keptAt(Set<String> mounts) => [
       for (final p in parts)
         if (!p.isNew &&
@@ -1154,10 +1156,21 @@ class ManualV2Draft {
     ];
     String listOf(List<DraftPart> l) =>
         [for (final p in l) '${p.number} → ${p.mount}'].join(', ');
-    final blocked = keptAt(const {'/', '/boot', '/var'});
+    final system = keptAt(ManualPlanV2Rules.emptyProofMountPoints);
+    final blocked = [
+      for (final p in system)
+        if (p.sizeMiB != null) p,
+    ];
+    final empty = [
+      for (final p in system)
+        if (p.sizeMiB == null) p,
+    ];
     final warned = keptAt(const {'/tmp', '/usr', '/etc'});
     if (blocked.isNotEmpty) {
       add(ReqLevel.err, 'm2_req_kept_err', {'parts': listOf(blocked)});
+    }
+    if (empty.isNotEmpty) {
+      add(ReqLevel.warn, 'm2_req_keptsys_warn', {'parts': listOf(empty)});
     }
     // G4 (plan rule esp_mount): a kept EFI partition only as /boot/efi.
     final espElsewhere = [
@@ -1217,7 +1230,7 @@ class ManualV2Draft {
         'parts': unsigned.map(_partName).join(', '),
       });
     }
-    warned.isEmpty && blocked.isEmpty
+    warned.isEmpty && system.isEmpty
         ? add(ReqLevel.ok, 'm2_req_kept_ok')
         : warned.isEmpty
         ? null

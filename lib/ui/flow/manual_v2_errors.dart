@@ -34,6 +34,7 @@ String manualV2ErrorText(
     'fs_mismatch' => 'm2_refuse_fs_mismatch',
     'grow_not_free' => 'm2_refuse_grow_not_free',
     'hibernated' => 'm2_refuse_hibernated',
+    'kept_not_empty' => 'm2_refuse_kept_not_empty',
     'occupied_esp' => 'm2_refuse_occupied_esp',
     'other_os' => 'm2_refuse_other_os',
     'resize_tool' => 'm2_refuse_resize_tool',

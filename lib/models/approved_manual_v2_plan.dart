@@ -109,6 +109,17 @@ final class ApprovedManualV2Plan {
     'preservationFingerprint',
     'steps',
     'reusesEspFedora',
+    'keptFreeBytes',
+  };
+
+  /// Phase 2a / D: the free bytes (f_bavail of the read-only mount) of every
+  /// partition kept unformatted at /, /boot or /var, which the helper proved
+  /// empty (nothing but an empty lost+found, clean, no journal or log
+  /// replay, a unique UUID) at admission and again at the ready gate; by
+  /// number. Exactly those rows; empty for every other plan.
+  Map<int, int> get keptFreeBytes => {
+    for (final e in (approval['keptFreeBytes'] as Map<String, dynamic>).entries)
+      int.parse(e.key): e.value as int,
   };
 
   /// D2: the helper proved that the kept ESP's `EFI/fedora` belongs to a
@@ -178,6 +189,20 @@ final class ApprovedManualV2Plan {
                       p.mountPoint == '/boot/efi',
                 ))) {
       throw const FormatException('Invalid EFI/fedora reuse verdict');
+    }
+    final kept = approval['keptFreeBytes'];
+    final keptRows = {
+      for (final p in plan.partitions)
+        if (p.operation == ManualV2Kind.keep &&
+            ManualPlanV2Rules.emptyProofMountPoints.contains(p.mountPoint))
+          '${p.number}',
+    };
+    if (kept is! Map<String, dynamic> ||
+        !exactFields(kept, keptRows) ||
+        kept.values.any(
+          (v) => v is! int || v < 0 || v > maximumSnapshotBytes,
+        )) {
+      throw const FormatException('Invalid kept file system proof');
     }
     final steps = List<ManualV2Step>.unmodifiable(
       rawSteps.map(ManualV2Step.fromJson),

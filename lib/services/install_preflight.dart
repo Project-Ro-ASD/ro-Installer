@@ -2,6 +2,7 @@ import '../models/prepared_boot_capacity.dart';
 import '../models/prepared_root_capacity.dart';
 import 'dart:convert';
 import 'command_runner.dart';
+import '../models/manual_plan_v2.dart';
 import '../models/manual_v2_mount_layout.dart';
 import '../models/manual_v2_target.dart';
 import '../models/prepared_mount_capacity.dart';
@@ -220,7 +221,11 @@ class InstallPreflight {
   }
 
   /// Bytes of a manual v2 plan's [mountPoint] row; the plan (not the
-  /// legacy `fileSystem` state key) decides the root file system.
+  /// legacy `fileSystem` state key) decides the root file system. Phase 2a
+  /// / D: a partition kept at /, /boot or /var offers what its file system
+  /// has free, as the helper measured it on the read-only mount of the
+  /// proven empty file system (`keptFreeBytes`), never its partition size
+  /// (the file system may be smaller, ext4 reserves blocks).
   int? _manualV2Bytes(StageContext ctx, String mountPoint, int diskBytes) {
     final approved = ctx.approvedManualV2Plan!;
     if (manualV2TargetProblem(approved.plan) != null) return null;
@@ -229,9 +234,10 @@ class InstallPreflight {
     );
     if (rows.length != 1) return null;
     final row = rows.single;
-    final bytes =
-        (row.endSector - row.startSector + 1) * approved.logicalSectorBytes;
-    return bytes <= diskBytes ? bytes : null;
+    final bytes = row.operation == ManualV2Kind.keep
+        ? approved.keptFreeBytes[row.number]
+        : (row.endSector - row.startSector + 1) * approved.logicalSectorBytes;
+    return bytes != null && bytes <= diskBytes ? bytes : null;
   }
 
   /// Manual v2: the root row must hold the whole measured payload with the
@@ -346,11 +352,13 @@ class InstallPreflight {
 
   /// Mount points of [layout] that get their own new file system and part of
   /// the copy, in mount order. Root subvolumes live on the root; kept mounts
-  /// are excluded from the copy.
+  /// are excluded from the copy, except (Phase 2a / D) a kept /var, which
+  /// the helper proved empty and the copy fills like a new one.
   static List<String> manualV2CopiedMountPoints(ManualV2MountLayout layout) => [
     for (final m in layout.mounts)
       if (m.subvolume == null &&
-          !m.kept &&
+          (!m.kept ||
+              ManualPlanV2Rules.emptyProofMountPoints.contains(m.mountPoint)) &&
           !_notCopiedInto.contains(m.mountPoint))
         m.mountPoint,
   ];

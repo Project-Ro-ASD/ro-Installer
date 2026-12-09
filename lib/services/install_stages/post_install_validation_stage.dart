@@ -811,7 +811,8 @@ class PostInstallValidationStage {
       if (failure != null) return failure;
     }
     final inRoot = v2 && !ctx.manualV2Target!.separateBoot;
-    if (inRoot) {
+    // Phase 2a / D: a kept /boot is probed like /boot inside the root.
+    if (inRoot || (v2 && ctx.manualV2Target!.bootFileSystem.keepsData)) {
       final problem = await grubProbeProblem(
         ctx,
         bootUuid,

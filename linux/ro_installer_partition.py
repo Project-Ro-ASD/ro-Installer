@@ -62,7 +62,9 @@ _spec.loader.exec_module(gpt)
 
 RUN_DIRECTORY = '/run/ro-installer'
 INPUT_LIMIT = gpt.V2_MAX_BACKEND_BYTES
-APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps', 'reusesEspFedora'}
+APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps', 'reusesEspFedora', 'keptFreeBytes'}
+# Phase 2a / D: partitions kept unformatted here carry the helper's empty proof (keptFreeBytes).
+EMPTY_PROOF_MOUNTS = ('/', '/boot', '/var')
 TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
 SFDISK_TIMEOUT = 60          # the dry run on the image only
 WRITE_TIMEOUT = None         # sfdisk / wipefs on the disk: never killed half way
@@ -117,6 +119,12 @@ class Program:
         if type(self.reuses_esp_fedora) is not bool or self.reuses_esp_fedora and (self.spec['newTable'] or not any(
                 r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi' for r in self.plan['partitions'])):
             raise ValueError('Invalid EFI/fedora reuse verdict')
+        # Phase 2a / D: exactly the partitions kept at /, /boot or /var, each with its measured free bytes.
+        kept = approval['keptFreeBytes']
+        if (not isinstance(kept, dict) or set(kept) != {str(r['number']) for r in self.plan['partitions']
+                                                         if r['operation'] == 'keep' and r['mountPoint'] in EMPTY_PROOF_MOUNTS}
+                or any(type(v) is not int or not 0 <= v <= gpt.MAX_BYTES for v in kept.values())):
+            raise ValueError('Invalid kept file system proof')
         self.states = gpt.executor_states_v2(self.snapshot, self.plan, self.allocation, self.steps)
         self.tables = gpt.executor_tables_v2(self.snapshot, self.plan, self.allocation, self.steps)
         self.sector = self.snapshot['logicalSectorBytes']

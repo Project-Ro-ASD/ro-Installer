@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:ro_installer/models/approved_manual_v2_plan.dart';
+import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/installer_handoff.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
 import 'package:ro_installer/models/manual_v2_mount_layout.dart';
@@ -1757,8 +1758,10 @@ echo "$cmdline"
         ),
         isFalse,
       );
-      // The kept 40 GiB ext4 /srv as the root: large enough, but kept.
-      final approved = approvalOf('kept');
+      // The resized ext4 /srv as the root: refused (kept_system). Phase 2a /
+      // D: was the kept 40 GiB /srv, which is no longer kept_system (an
+      // empty proof in the approval admits it).
+      final approved = approvalOf('multi');
       final request = requestFromIntent(
         jsonDecode(jsonEncode(approved.approval['intent']))
             as Map<String, dynamic>,
@@ -1956,6 +1959,371 @@ echo "$cmdline"
     });
   });
 
+  group('kept empty /, /boot, /var (phase 2a / D)', () {
+    const gib = 1 << 30;
+    Map<String, dynamic> raw(String name) =>
+        jsonDecode(jsonEncode(oracle[name])) as Map<String, dynamic>;
+
+    /// The 'keptRoot' oracle (kept ext4 / 2 and kept XFS /var 4, new /boot,
+    /// swap) with other free bytes.
+    ApprovedManualV2Plan keptRoot({Map<String, Object?>? kept}) {
+      final value = raw('keptRoot');
+      if (kept != null) value['approval']['keptFreeBytes'] = kept;
+      return ApprovedManualV2Plan.fromJson(value);
+    }
+
+    /// [name]'s plan with its row at [from] moved to [to] (another row at
+    /// [to] moves to /fresh), approval otherwise unchanged.
+    Map<String, dynamic> moved(String name, String from, String to) {
+      final approved = raw(name);
+      final plan = approvalOf(name).plan;
+      final request = requestFromIntent(
+        jsonDecode(jsonEncode(approved['approval']['intent']))
+            as Map<String, dynamic>,
+      );
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == to) op['mountPoint'] = '/fresh';
+      }
+      for (final op in request['operations'] as List) {
+        if (op['mountPoint'] == from) op['mountPoint'] = to;
+      }
+      approved['approval']['intent'] = ManualPlanV2.build(
+        snapshot: plan.snapshot.json,
+        request: request,
+      ).intentJson;
+      return approved;
+    }
+
+    test('the approval carries exactly the kept /, /boot, /var free bytes', () {
+      expect(keptRoot().keptFreeBytes, {2: 38 * gib, 4: 19 * gib});
+      expect(raw('kept')['approval']['keptFreeBytes'], isEmpty);
+      for (final kept in <Map<String, Object?>>[
+        {},
+        {'2': 38 * gib},
+        {'2': 38 * gib, '4': 19 * gib, '1': 1},
+        {'2': -1, '4': 1},
+        {'2': 1.5, '4': 1},
+        {'2': '1', '4': 1},
+        {'2': null, '4': 1},
+        {'2': maximumSnapshotBytes + 1, '4': 1},
+      ]) {
+        expect(
+          () => keptRoot(kept: kept),
+          throwsFormatException,
+          reason: '$kept',
+        );
+      }
+      final missing = raw('keptRoot');
+      (missing['approval'] as Map).remove('keptFreeBytes');
+      expect(
+        () => ApprovedManualV2Plan.fromJson(missing),
+        throwsFormatException,
+      );
+      // A kept data mount never carries a proof.
+      final data = raw('kept');
+      data['approval']['keptFreeBytes'] = {'2': gib};
+      expect(() => ApprovedManualV2Plan.fromJson(data), throwsFormatException);
+      // The kept /srv of 'kept' moved to /, /boot or /var needs one.
+      for (final point in ['/', '/var']) {
+        final value = moved('kept', '/srv', point);
+        expect(
+          () => ApprovedManualV2Plan.fromJson(value),
+          throwsFormatException,
+          reason: point,
+        );
+        value['approval']['keptFreeBytes'] = {'2': 39 * gib};
+        expect(
+          manualV2TargetProblem(ApprovedManualV2Plan.fromJson(value).plan),
+          isNull,
+          reason: point,
+        );
+      }
+    });
+
+    test('kept: no target problem; resized: still kept_system', () {
+      expect(manualV2TargetProblem(keptRoot().plan), isNull);
+      expect(manualV2TargetProblem(approvalOf('keptBtrfsRoot').plan), isNull);
+      // multi resizes ext4 2 at /srv: moved to /, /boot or /var it stays
+      // refused (its free space is only known after the resize).
+      for (final point in ['/', '/boot', '/var']) {
+        final value = moved('multi', '/srv', point);
+        expect(
+          manualV2TargetProblem(ApprovedManualV2Plan.fromJson(value).plan),
+          'kept_system',
+          reason: point,
+        );
+      }
+    });
+
+    test('mounts: the kept / and /var get the mode of a new file system', () {
+      final layout = ManualV2MountLayout.fromPlan(keptRoot().plan);
+      final byPoint = {for (final m in layout.mounts) m.mountPoint: m};
+      expect(byPoint['/']!.kept, isTrue);
+      expect(byPoint['/']!.rootMode, '0755');
+      expect(byPoint['/var']!.rootMode, '0755');
+      expect(byPoint['/boot']!.rootMode, '0755');
+      expect(layout.rootKept, isTrue);
+      // A kept data mount stays as it is.
+      final kept = ManualV2MountLayout.fromPlan(approvalOf('kept').plan);
+      expect(
+        kept.mounts.singleWhere((m) => m.mountPoint == '/srv').rootMode,
+        isNull,
+      );
+      // A kept Btrfs root gets the standard subvolumes inside it.
+      final btrfs = ManualV2MountLayout.fromPlan(
+        approvalOf('keptBtrfsRoot').plan,
+      );
+      expect(btrfs.subvolumes.keys.first, 'root');
+      expect(btrfs.rootKept, isTrue);
+    });
+
+    test('target: the copy writes / and /var, fstab without nofail', () {
+      final t = Target(keptRoot());
+      final target = ManualV2Target(
+        t.approved.plan,
+        t.layout,
+        t.approved.approval['allocationGuids']['partitions']
+            as Map<String, dynamic>,
+      );
+      expect(target.copyExcludedMountPoints, isEmpty);
+      final fstab = target.fstab(expectedIds(t));
+      expect(fstab, contains('UUID=${uuid(2)} / ext4 defaults,noatime 1 1\n'));
+      expect(fstab, contains('UUID=${uuid(4)} /var xfs defaults 0 0\n'));
+      expect(fstab, isNot(contains('nofail')));
+    });
+
+    test('identities: a kept / or /var UUID found twice is refused', () async {
+      final t = Target(keptRoot());
+      expect(await readManualV2Identities(contextFor(t)), expectedIds(t));
+      for (final n in [2, 4]) {
+        final cloned = Target(keptRoot());
+        cloned.devices['UUID=${uuid(n)}'] = ['/dev/vda$n', '/dev/sdb1'];
+        expect(
+          await readManualV2Identities(contextFor(cloned)),
+          isNull,
+          reason: '$n',
+        );
+      }
+      // A kept data mount is still named by its PARTUUID (unchanged).
+      final data = Target(approvalOf('kept'));
+      data.devices['UUID=${uuid(2)}'] = ['/dev/vda2', '/dev/sdb1'];
+      expect(
+        (await readManualV2Identities(contextFor(data)))![2]!.byPartition,
+        isTrue,
+      );
+    });
+
+    test('stages 6-8: a healthy kept-root target validates; only formatted '
+        'rows are signature-checked', () async {
+      final t = Target(keptRoot())..rootMount = 'ext4 /';
+      final ctx = await finished(t);
+      final result = await const PostInstallValidationStage().execute(ctx);
+      expect(result.success, true, reason: result.message);
+      expect(
+        [
+          for (final c in t.calls)
+            if (c.$1 == 'wipefs') c.$2.last,
+        ],
+        ['/dev/vda5', '/dev/vda6'],
+      );
+      final bls = t.calls.singleWhere(
+        (c) => c.$1 == 'chroot' && c.$2.contains('bls-validation'),
+      );
+      expect(bls.$2.sublist(5), [
+        'root=UUID=${uuid(2)}',
+        '',
+        'systemd.gpt_auto=0',
+      ]);
+    });
+
+    test('a kept /boot must be readable by GRUB (grub2-probe in stages 7 and '
+        '8); a new /boot is not probed', () async {
+      final value = moved('kept', '/srv', '/boot');
+      value['approval']['keptFreeBytes'] = {'2': 30 * gib};
+      List<String> probes(Target t) => [
+        for (final c in t.calls)
+          if (c.$1 == 'chroot' && c.$2.contains('grub2-probe')) c.$2.join(' '),
+      ];
+      final t = Target(ApprovedManualV2Plan.fromJson(value));
+      final ctx = await finished(t);
+      expect(probes(t), [
+        '/mnt grub2-probe --target=fs_uuid /boot/grub2',
+        '/mnt grub2-probe --target=fs /boot/grub2',
+      ]);
+      final result = await const PostInstallValidationStage().execute(ctx);
+      expect(result.success, true, reason: result.message);
+      expect(probes(t), hasLength(4));
+      // GRUB cannot read it: stage 7 stops.
+      final unreadable = Target(ApprovedManualV2Plan.fromJson(value))
+        ..grubProbeExit = 1;
+      expect(
+        (await const BootloaderStage().execute(contextFor(unreadable)))
+            .success,
+        isFalse,
+      );
+      // A new /boot (every plan before) is never probed.
+      final fresh = Target(approvalOf('kept'));
+      await finished(fresh);
+      expect(probes(fresh), isEmpty);
+    });
+
+    test('SELinux: the kept / and /var are relabelled like new ones', () async {
+      final t = Target(keptRoot());
+      final ctx = contextFor(t);
+      t.files['/mnt/etc/selinux/config'] = 'SELINUXTYPE=targeted\n';
+      final table = [
+        for (final m in t.layout.mounts)
+          '/dev/vda${m.number} ${m.mountPoint} ${m.type} '
+              '${m.type == 'vfat' ? 'ro' : 'rw,seclabel'} 0 0',
+      ].join('\n');
+      final runner = _Relabel(t, table);
+      final relabel = await relabelTarget(
+        StageContext(
+          state: ctx.state,
+          log: (_) {},
+          onProgress: (_, _) {},
+          commandRunner: runner,
+          runCmd: ctx.runCmd,
+          approvedManualV2Plan: t.approved,
+          manualV2Supported: true,
+        )..manualV2Mounts = ctx.manualV2Mounts,
+      );
+      expect(relabel, SelinuxRelabel.done);
+      expect(runner.setfiles, hasLength(2), reason: 'one forced pass');
+      final setfiles = runner.setfiles.first;
+      expect(setfiles, contains('-F'));
+      expect(setfiles.sublist(setfiles.length - 3), ['/', '/boot', '/var']);
+      expect(setfiles.join(' '), isNot(contains('-e / ')));
+      expect(setfiles.join(' '), isNot(contains('-e /var')));
+      expect(setfiles.join(' '), contains('-e /boot/efi'));
+    });
+
+    group('preflight', () {
+      StageContext preflight(FakeCommandRunner f, ApprovedManualV2Plan a) =>
+          StageContext(
+            state: {
+              'selectedDisk': '/dev/vda',
+              'partitionMethod': 'manual',
+              'fileSystem': 'btrfs',
+              '_approvedManualV2Plan': a.json,
+            },
+            commandRunner: f,
+            mountSession: SimulatedMountSession(f),
+            log: (_) {},
+            onProgress: (_, _) {},
+            runCmd: (_, _, _, {isMock = false, allowedExitCodes = const [0]}) =>
+                throw StateError('Preflight must never run mutations'),
+            approvedManualV2Plan: a,
+            manualV2Supported: true,
+          );
+      String stats(int bytes) =>
+          'Number of files: 1001 (reg: 1000, dir: 1)\n'
+          'Total file size: $bytes bytes\nTotal transferred file size: 0 bytes\n';
+      FakeCommandRunner source(ApprovedManualV2Plan a, {int varBytes = 0}) {
+        final f = FakeCommandRunner();
+        configurePreparedSource(
+          f,
+          disk: '/dev/vda',
+          diskBytes: 256 << 30,
+          bootStats:
+              'Number of files: 4 (reg: 3, dir: 1)\n'
+              'Total file size: 1048576 bytes\nTotal transferred file size: 0 bytes\n',
+        );
+        final layout = ManualV2MountLayout.fromPlan(a.plan);
+        for (final mount in InstallPreflight.manualV2CopiedMountPoints(
+          layout,
+        )) {
+          f.addResponse(
+            'rsync',
+            InstallPreflight.manualV2MountInventoryArguments(
+              const ['--exclude=/boot/efi/*', '--exclude=/boot/efi'],
+              layout,
+              mount,
+            ),
+            stdout: stats(varBytes),
+          );
+        }
+        return f;
+      }
+
+      test('the kept /var is measured like a new mount', () {
+        final layout = ManualV2MountLayout.fromPlan(keptRoot().plan);
+        expect(InstallPreflight.manualV2CopiedMountPoints(layout), ['/var']);
+      });
+
+      test(
+        'the budget is the measured free space, not the partition',
+        () async {
+          // The kept root partition is 40 GiB: as a new one it holds the 40 GiB
+          // floor; its file system's 38 GiB free do not.
+          final fits = keptRoot(kept: {'2': 41 * gib, '4': 19 * gib});
+          expect(
+            await const InstallPreflight().check(preflight(source(fits), fits)),
+            isTrue,
+          );
+          final small = keptRoot();
+          expect(
+            await const InstallPreflight().check(
+              preflight(source(small), small),
+            ),
+            isFalse,
+          );
+          // /var: 6 GiB of payload in 19 GiB free fits, in 7 GiB free not.
+          expect(
+            await const InstallPreflight().check(
+              preflight(source(fits, varBytes: 6 * gib), fits),
+            ),
+            isTrue,
+          );
+          final tight = keptRoot(kept: {'2': 41 * gib, '4': 7 * gib});
+          expect(
+            await const InstallPreflight().check(
+              preflight(source(tight, varBytes: 6 * gib), tight),
+            ),
+            isFalse,
+          );
+        },
+      );
+    });
+
+    test('the install gate lets a kept empty root through, never a resized '
+        'one', () async {
+      Future<InstallService> run(Object approval) async {
+        final service = InstallService(
+          commandRunner: _Recorder(),
+          manualV2Supported: true,
+        );
+        await service.runInstall(
+          {
+            'selectedDisk': '/dev/vda',
+            'partitionMethod': 'manual',
+            'fileSystem': 'btrfs',
+            '_approvedManualV2Plan': jsonDecode(jsonEncode(approval)),
+          },
+          (_, _) {},
+          (_) {},
+          isMock: true,
+        );
+        return service;
+      }
+
+      expect(
+        (await run(raw('keptRoot'))).lastOutcome?.primaryFailure,
+        isNot(anyOf('UNSUPPORTED_MODE', 'PREFLIGHT_FAILED')),
+      );
+      expect(
+        (await run(moved('multi', '/srv', '/'))).lastOutcome?.primaryFailure,
+        'UNSUPPORTED_MODE',
+      );
+      final unproven = raw('keptRoot');
+      unproven['approval']['keptFreeBytes'] = <String, Object?>{};
+      expect(
+        (await run(unproven)).lastOutcome?.primaryFailure,
+        'PREFLIGHT_FAILED',
+      );
+    });
+  });
+
   group('install service', () {
     test(
       // Phase 2a / C: the gate now refuses kept_system only; a plan without
@@ -1982,7 +2350,9 @@ echo "$cmdline"
           return (ok, service, runner);
         }
 
-        final approved = approvalOf('kept');
+        // Phase 2a / D: the resized /srv of 'multi' moved to / (was the kept
+        // /srv of 'kept', which an empty proof now admits).
+        final approved = approvalOf('multi');
         final request = requestFromIntent(
           jsonDecode(jsonEncode(approved.approval['intent']))
               as Map<String, dynamic>,

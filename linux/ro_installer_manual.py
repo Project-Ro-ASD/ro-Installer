@@ -1313,7 +1313,8 @@ def probe_layout(path, expected, slots, *, shrunk=None):
 MANUAL_V2_TIMEOUT = 60
 MANUAL_V2_HARD_LIMIT = 120
 MANUAL_V2_OUTPUT_LIMIT = 32768
-V2_ROW_KEYS = ('number', 'role', 'state', 'fileSystem', 'system', 'bootFiles', 'espLoaders', 'swapHibernated', 'swapUnknown')
+V2_ROW_KEYS = ('number', 'role', 'state', 'fileSystem', 'system', 'bootFiles', 'espLoaders', 'swapHibernated', 'swapUnknown',
+               'emptyFreeBytes')
 V2_ROW_STATES = ('ok', 'none', 'busy', 'live', 'swap_active', 'unreadable', 'hibernated')
 V2_ESP_KEYS = ('number', 'usable', 'availableBytes', 'requiredBytes', 'fedora')
 BOOT_DIRECTORIES = ('grub', 'grub2', 'loader')
@@ -1323,6 +1324,10 @@ BOOT_DIRECTORIES = ('grub', 'grub2', 'loader')
 V2_UNSIGNED_EMPTY_TYPES = (gpt.LINUX_TYPE, gpt.SWAP_TYPE, gpt.BASIC_DATA_TYPE, gpt.ESP_TYPE)
 V2_ZERO_SPAN = 1048576
 BOOT_FILE_PREFIXES = ('vmlinuz', 'initrd', 'initramfs')
+# Phase 2a / D: a partition kept unformatted at one of these mount points (the copy's targets) must be proven empty.
+EMPTY_PROOF_MOUNTS = ('/', '/boot', '/var')
+EMPTY_FILE_SYSTEMS = ('ext4', 'xfs', 'btrfs')
+EMPTY_CHECK_TIMEOUT = 20
 
 
 def admission_slots_v2(snapshot, plan):
@@ -1360,9 +1365,67 @@ def boot_files(root):
     return None
 
 
+def empty_clean(kind, fd, path, fields):
+    """Phase 2a / D, on the exclusively opened partition before its read-only mount: the kept file system needs no
+    journal or log replay (a replay at the install's read-write mount could bring back what the read-only view did
+    not show) and its file-system UUID exists on this partition only (fstab, GRUB and stage 8 name it by UUID).
+    ext4: dumpe2fs -h clean (no needs_recovery or orphans, state clean, no errors, journal empty, no external
+    journal); Btrfs: dump-super verifies, one device, no log tree; XFS: the super block and xfs_repair -n (a dirty
+    log fails it). Read only; any doubt is False."""
+    uuid = fields.get('UUID', '')
+    if kind not in EMPTY_FILE_SYSTEMS or not RAW_UUID.fullmatch(uuid) or devices_with('UUID', uuid) != [path]:
+        return False
+    linuxfs = linuxfs_module()
+    try:
+        if kind == 'ext4':
+            linuxfs.ext4_header(fd)
+        elif kind == 'btrfs':
+            linuxfs.btrfs_super(fd)
+        else:
+            linuxfs.xfs_superblock(fd)
+            if linuxfs.xfs_clean(fd, EMPTY_CHECK_TIMEOUT)[0] != 'clean':
+                return False
+    except Exception:
+        return False
+    return True
+
+
+def empty_free_bytes(target, kind):
+    """Phase 2a / D: the free bytes (f_bavail) of a read-only mounted file system whose top level holds nothing but
+    an empty lost+found directory, else None. Btrfs: the mount must show the top level (default subvolume 5;
+    every other subvolume would be an entry there). Hidden names count; a lost+found that is a link or not empty
+    counts as content."""
+    if kind == 'btrfs':
+        rows = mount_rows(target)
+        if not rows or len(rows[-1]) < 4 or rows[-1][3] != '/':
+            return None
+    root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with os.scandir(root) as entries:
+            names = [entry.name for _, entry in zip(range(2), entries)]
+        if names not in ([], ['lost+found']):
+            return None
+        if names:
+            found = open_directory(root, 'lost+found')
+            try:
+                with os.scandir(found) as entries:
+                    if next(iter(entries), None) is not None:
+                        return None
+            finally:
+                os.close(found)
+        fs = os.fstatvfs(root)
+        free = fs.f_bavail * fs.f_frsize
+        return free if 0 <= free <= gpt.MAX_BYTES else None
+    finally:
+        os.close(root)
+
+
 def read_admission_tree(target, kind, row, until=None):
-    """read_tree plus the boot files at the top level and, on FAT, the EFI loaders an ESP scan would find."""
+    """read_tree plus the boot files at the top level and, on FAT, the EFI loaders an ESP scan would find; with an
+    'emptyFreeBytes' key (Phase 2a / D) also the empty proof."""
     read_tree(target, kind, row, until)
+    if 'emptyFreeBytes' in row:
+        row['emptyFreeBytes'] = empty_free_bytes(target, kind)
     root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         row['bootFiles'] = boot_files(root)
@@ -1379,7 +1442,7 @@ def read_admission_tree(target, kind, row, until=None):
 
 def v2_row(number, role):
     return {'number': number, 'role': role, 'state': 'unreadable', 'fileSystem': None, 'system': None, 'bootFiles': None,
-            'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False}
+            'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False, 'emptyFreeBytes': None}
 
 
 def partition_ends_zero(fd, size):
@@ -1395,8 +1458,10 @@ def partition_ends_zero(fd, size):
     return True
 
 
-def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
-    """What one touched partition holds. Never raises for one partition: what cannot be told is 'unreadable'."""
+def inspect_v2_row(snapshot, part, role, deadline, live, swaps, prove_empty=False):
+    """What one touched partition holds. Never raises for one partition: what cannot be told is 'unreadable'.
+    prove_empty (Phase 2a / D, a row kept at /, /boot or /var): emptyFreeBytes is the free space when empty_clean
+    held on the exclusive descriptor and the read-only mount shows an empty top level, else None."""
     row = v2_row(part['number'], role)
     if time.monotonic() > deadline:
         return row
@@ -1406,7 +1471,7 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
             return dict(row, state='live')
         if device in swaps:
             return dict(row, state='swap_active')
-        with opened_partition(snapshot, part) as (_, fd, inherited):
+        with opened_partition(snapshot, part) as (opened, fd, inherited):
             try:
                 fields = blkid_fields(run_probe('signature', fd, inherited)); unsigned = False
             except NoSignature:
@@ -1432,7 +1497,10 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
                 except ValueError:
                     return row
                 return dict(row, state='ok')
+            clean = prove_empty and empty_clean(kind, fd, opened, fields)
         detail = dict(new_detail(), bootFiles=None, espLoaders=[])
+        if clean:
+            detail['emptyFreeBytes'] = None
         reason = mount_and_read(snapshot, part, path, device, kind, detail, deadline, reader=read_admission_tree)
         if reason == 'hibernated':
             return dict(row, state='hibernated')
@@ -1440,7 +1508,8 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
             return row
         return dict(row, state='ok', system=None if detail['system'] is None else detail['system']['kind'],
                     bootFiles=detail['bootFiles'], espLoaders=detail['espLoaders'],
-                    swapHibernated=detail['swapHibernated'], swapUnknown=detail['swapUnknown'])
+                    swapHibernated=detail['swapHibernated'], swapUnknown=detail['swapUnknown'],
+                    emptyFreeBytes=detail.get('emptyFreeBytes') if clean else None)
     except OSError as error:
         return dict(row, state='busy') if error.errno == errno.EBUSY else row
     except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
@@ -1474,7 +1543,9 @@ def probe_manual_v2(path, expected, request):
     snapshot = gpt.probe_device_v2(path, expected)
     plan = gpt.manual_plan_v2(snapshot, request)
     live, swaps = live_devices(), swap_devices()
-    rows = [inspect_v2_row(snapshot, part, role, deadline, live, swaps) for part, role in admission_slots_v2(snapshot, plan)]
+    prove = {r['number'] for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] in EMPTY_PROOF_MOUNTS}
+    rows = [inspect_v2_row(snapshot, part, role, deadline, live, swaps, prove_empty=part['number'] in prove)
+            for part, role in admission_slots_v2(snapshot, plan)]
     esp = next((r for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi'), None)
     if esp is not None:
         esp = kept_esp_v2(snapshot, next(p for p in snapshot['partitions'] if p['number'] == esp['number']), deadline)

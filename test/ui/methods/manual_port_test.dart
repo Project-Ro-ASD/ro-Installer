@@ -163,6 +163,7 @@ void main() {
     'Manual plan refused: shares_boot_dir 1': 'm2_refuse_shares_boot_dir',
     'Manual plan refused: dirty 3': 'm2_refuse_dirty',
     'Manual plan refused: lvm_raid 2': 'm2_refuse_lvm_raid',
+    'Manual plan refused: kept_not_empty 2': 'm2_refuse_kept_not_empty',
     'Manual plan refused: inuse_unknown 2': 'm2_refuse_other',
   }.entries) {
     testWidgets('manual ESP refusal "${entry.value}" is explained', (
@@ -1138,7 +1139,10 @@ void main() {
     },
   );
 
-  testWidgets('an old partition kept unformatted as / blocks', (tester) async {
+  // Phase 2a / D: kept unformatted as / only warns (the helper admits it
+  // only when it proves it empty); resized there it blocks (was: blocks).
+  testWidgets('an old partition kept unformatted as / warns; resized it '
+      'blocks', (tester) async {
     final state = await showManual(tester, V2Probe(value: linuxDisk()));
     await selectRow(tester, 2);
     await openEdit(tester);
@@ -1148,6 +1152,19 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(key('m2-format'));
     await tester.pumpAndSettle();
+    expect(
+      find.text(state.t('m2_panel_kept_empty_note', {'mount': '/'})),
+      findsOneWidget,
+    );
+    await saveSheet(tester);
+    expect(find.byKey(const ValueKey('m2-req-m2_req_kept_err')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('m2-req-m2_req_keptsys_warn')),
+      findsOneWidget,
+    );
+    await selectRow(tester, 2);
+    await openEdit(tester);
+    await typeSize(tester, '30');
     await saveSheet(tester);
     expect(
       find.byKey(const ValueKey('m2-req-m2_req_kept_err')),

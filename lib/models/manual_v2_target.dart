@@ -1,15 +1,20 @@
 import 'manual_plan_v2.dart';
 import 'manual_v2_mount_layout.dart';
 
-/// Why phase 1 cannot finish an installation of [plan], or null. Checked by
-/// InstallService before the first write; the UI may show it earlier.
+/// Why the install cannot finish [plan], or null. Checked by InstallService
+/// before the first write; the UI may show it earlier.
 ///
-/// - `kept_system`: `/`, `/boot` or `/var` kept or resized instead of
-///   formatted. The copy would merge the live system into old content: an old
-///   system's separate /var has no os-release or boot files, so admission
-///   cannot recognise it; old BLS entries on a kept /boot name another root
-///   (stage 8 rejects them, after every write); and the free space of a kept
-///   root cannot be budgeted before the install. Format them instead.
+/// - `kept_system`: `/`, `/boot` or `/var` resized instead of formatted. The
+///   copy would merge the live system into old content, and a resized file
+///   system's free space is only known after the resize.
+///
+/// Phase 2a / D: a partition kept unformatted (not resized) at `/`, `/boot`
+/// or `/var` is no longer refused here: the helper admits it only when it
+/// proved the file system empty (nothing but an empty lost+found, clean, no
+/// journal or log replay, a unique UUID), at admission and again at the
+/// ready gate, and the approval carries its free bytes
+/// (`ApprovedManualV2Plan.keptFreeBytes`; without them the approval does not
+/// parse).
 ///
 /// Phase 2a / C: a plan without a separate /boot is no longer refused (the
 /// former `boot` code); /boot is then a directory of the root file system
@@ -19,8 +24,7 @@ String? manualV2TargetProblem(ManualPlanV2 plan) {
   if (rows.any(
     (p) =>
         const {'/', '/boot', '/var'}.contains(p.mountPoint) &&
-        (p.operation == ManualV2Kind.keep ||
-            p.operation == ManualV2Kind.resize),
+        p.operation == ManualV2Kind.resize,
   )) {
     return 'kept_system';
   }

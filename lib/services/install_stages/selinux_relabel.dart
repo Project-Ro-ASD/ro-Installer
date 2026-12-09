@@ -1,3 +1,4 @@
+import '../../models/manual_plan_v2.dart';
 import '../../models/standard_storage_layout.dart';
 import '../mount_session.dart';
 import 'stage_context.dart';
@@ -118,7 +119,9 @@ Future<String?> _relabel(StageContext ctx) async {
   // unlabeled_t) blocks the login under enforcing mode; on a /home of another
   // Fedora it changes (nearly) nothing. This is what Fedora documents for a
   // reused /home (`restorecon -R /home`). A read-only kept home is excluded
-  // like data (nothing may write it).
+  // like data (nothing may write it). Phase 2a / D: a partition kept at /,
+  // /boot or /var was proven empty and holds only what the copy wrote: it is
+  // relabelled (forced) like a new file system, never excluded.
   final layout = ctx.approvedManualV2Plan == null
       ? null
       : ctx.manualV2Mounts?.layout;
@@ -142,7 +145,11 @@ Future<String?> _relabel(StageContext ctx) async {
       for (final m in layout.mounts)
         if (m.type == 'vfat' ||
             m.type == 'ntfs3' ||
-            (m.kept && !keptHomes.contains(m.mountPoint)))
+            (m.kept &&
+                !keptHomes.contains(m.mountPoint) &&
+                !ManualPlanV2Rules.emptyProofMountPoints.contains(
+                  m.mountPoint,
+                )))
           if (!_excluded.contains(m.mountPoint)) m.mountPoint,
   ];
   final required = layout == null

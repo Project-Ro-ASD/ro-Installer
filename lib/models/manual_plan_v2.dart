@@ -24,6 +24,10 @@ abstract final class ManualPlanV2Rules {
   static const maxMib = maximumSnapshotBytes ~/ mib;
   static const maxOperations = 64;
 
+  /// Phase 2a / D: mount points where a partition kept unformatted must be
+  /// proven empty by the helper (the copy writes the new system there).
+  static const emptyProofMountPoints = {'/', '/boot', '/var'};
+
   /// Final entries of a plan and entries of a v2 snapshot (Task 2 raised it
   /// from 32). The size caps below are the helper's V2_MAX_* constants
   /// (linux/ro_installer_gpt.py); the parity test reads them from Python.

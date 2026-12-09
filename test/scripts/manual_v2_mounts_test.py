@@ -191,6 +191,23 @@ class MountPoint(unittest.TestCase):
             self.make('/mnt/x')
         self.assertFalse(os.path.lexists(self.path('/real/x')))
 
+    def test_nested_mount_points_inside_a_kept_empty_root_or_boot(self):
+        # Phase 2a / D (G3 note): a kept /, /boot or /var holds nothing but an empty lost+found (the helper's empty
+        # proof), so every nested mount point is created inside it like in a new file system; lost+found is untouched.
+        os.mkdir(self.path('/mnt/lost+found'), 0o700)
+        # (0755: the kept /boot's own root once mounted there; the walker's 0555 would keep this test, not root, out.)
+        self.assertEqual(self.make('/mnt/boot', '0755'), {'created': True})
+        os.mkdir(self.path('/mnt/boot/lost+found'), 0o700)   # the kept /boot mounted there
+        self.assertEqual(self.make('/mnt/boot/efi', '0700'), {'created': True})
+        self.assertEqual(self.make('/mnt/var', '0755'), {'created': True})
+        self.assertEqual(sorted(os.listdir(self.path('/mnt'))), ['boot', 'lost+found', 'var'])
+        self.assertEqual(os.listdir(self.path('/mnt/lost+found')), [])
+        self.assertEqual(self.mode('/mnt/boot/efi'), 0o700)
+        # Had the proof been wrong (an old /boot/efi with content), the walker still refuses: nothing is hidden.
+        os.rmdir(self.path('/mnt/boot/efi')); os.mkdir(self.path('/mnt/boot/efi')); open(self.path('/mnt/boot/efi/x'), 'w').close()
+        with self.assertRaises(ValueError):
+            self.make('/mnt/boot/efi', '0700')
+
     def test_only_canonical_targets_under_mnt_and_fixed_modes(self):
         for target in ('/mnt', '/mnt/', '/etc/x', 'mnt/x', '/mnt/../etc', '/mnt/a/../b', '/mnt/./a', '/mnt/a//b', '/mnt/a/',
                        '/mnt/..', '/mnt/.', '/mnt/a b', '/mnt/-a', '/mnt/' + 'a' * 65, '/mnt/a\0b', '/mnt/ä'):

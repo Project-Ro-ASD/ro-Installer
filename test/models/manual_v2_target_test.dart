@@ -365,9 +365,11 @@ UUID=U1 /boot/efi vfat defaults,umask=0077,shortname=winnt 0 2
         ]) {
           expect(manualV2TargetProblem(approvalOf(name).plan), isNull);
         }
-        // The kept ext4 /srv moved to a system path (the fresh row moves away).
+        // Phase 2a / D: the resized ext4 /srv of 'multi' moved to a system
+        // path (the fresh row moves away); was the kept /srv of 'kept', which
+        // is no longer refused here (the approval's empty proof admits it).
         for (final point in ['/', '/boot', '/var']) {
-          final approved = approvalOf('kept');
+          final approved = approvalOf('multi');
           final request = requestFromIntent(
             jsonDecode(jsonEncode(approved.approval['intent']))
                 as Map<String, dynamic>,
@@ -388,7 +390,30 @@ UUID=U1 /boot/efi vfat defaults,umask=0077,shortname=winnt 0 2
             'kept_system',
             reason: point,
           );
+          // The kept (not resized) /srv of 'kept' there: no target problem.
+          final kept = approvalOf('kept');
+          final keptRequest = requestFromIntent(
+            jsonDecode(jsonEncode(kept.approval['intent']))
+                as Map<String, dynamic>,
+          );
+          for (final op in keptRequest['operations'] as List) {
+            if (op['mountPoint'] == point) op['mountPoint'] = '/fresh';
+          }
+          for (final op in keptRequest['operations'] as List) {
+            if (op['mountPoint'] == '/srv') op['mountPoint'] = point;
+          }
+          expect(
+            manualV2TargetProblem(
+              ManualPlanV2.build(
+                snapshot: kept.plan.snapshot.json,
+                request: keptRequest,
+              ),
+            ),
+            isNull,
+            reason: point,
+          );
         }
+        expect(manualV2TargetProblem(approvalOf('keptRoot').plan), isNull);
       },
     );
 
@@ -396,6 +421,8 @@ UUID=U1 /boot/efi vfat defaults,umask=0077,shortname=winnt 0 2
       expect(targetOf('kept').copyExcludedMountPoints, ['/srv', '/win']);
       expect(targetOf('multi').copyExcludedMountPoints, ['/data', '/srv']);
       expect(targetOf('mixed').copyExcludedMountPoints, isEmpty);
+      // Phase 2a / D: a kept (empty) / and /var receive the copy.
+      expect(targetOf('keptRoot').copyExcludedMountPoints, isEmpty);
       expect(targetOf('separate').copyExcludedMountPoints, isEmpty);
     });
   });

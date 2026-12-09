@@ -1,3 +1,4 @@
+import '../../models/manual_plan_v2.dart';
 import '../../models/manual_v2_target.dart';
 import 'stage_context.dart';
 
@@ -16,7 +17,9 @@ final _uuid = RegExp(r'^[A-Za-z0-9-]{1,64}$');
 /// cloned kept file system) its PARTUUID does, if that one is unique, except
 /// for Btrfs, which the kernel cannot tell apart by UUID at all, and the file
 /// system holding /boot (the /boot row, or the root when /boot lives inside
-/// it), which GRUB finds by its UUID: both refused.
+/// it), which GRUB finds by its UUID: both refused. Phase 2a / D: a
+/// partition kept at /, /boot or /var (proven empty, its UUID proven unique
+/// at admission) is refused too.
 Future<Map<int, ManualV2Identity>?> readManualV2Identities(
   StageContext ctx,
 ) async {
@@ -152,6 +155,13 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
           // GRUB finds /boot by its file-system UUID (the ESP stub): the
           // /boot row, or the root when /boot is a directory of it.
           row.mountPoint != target.bootFileSystem.mountPoint &&
+          // Phase 2a / D: a partition kept at /, /boot or /var keeps its old
+          // UUID; admission proved it unique, so a copy elsewhere now is a
+          // change (and 10_linux names the root by UUID anyway).
+          !(row.keepsData &&
+              ManualPlanV2Rules.emptyProofMountPoints.contains(
+                row.mountPoint,
+              )) &&
           byGuid.length == 1 &&
           byGuid.first == node) {
         ctx.log(

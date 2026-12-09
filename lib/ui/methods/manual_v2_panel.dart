@@ -444,7 +444,13 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
               key: const ValueKey('m2-format-note'),
             )
           else if (p.mount != null &&
-              const {'/', '/boot', '/var', '/tmp'}.contains(p.mount))
+              ManualPlanV2Rules.emptyProofMountPoints.contains(p.mount))
+            // Phase 2a / D: only an empty partition is admitted there.
+            _note(
+              t('m2_panel_kept_empty_note', {'mount': p.mount!}),
+              key: const ValueKey('m2-kept-note'),
+            )
+          else if (p.mount == '/tmp')
             _note(
               t('m2_panel_kept_system_note', {'mount': p.mount!}),
               key: const ValueKey('m2-kept-note'),

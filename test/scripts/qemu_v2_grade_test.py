@@ -281,6 +281,36 @@ class SubvolumePlan(unittest.TestCase):
         self.assertIn("U_SUBVOLUMES=\"\"", script)
 
 
+class KeptEmptyRootPlan(unittest.TestCase):
+    """u15 (phase 2a / D): an existing GPT whose only partition is an empty ext4 kept unformatted as /; the shell's plan
+    resolves with the helper's planner (what --prepare-only checks); the file variant is graded as a refusal."""
+
+    @unittest.skipUnless(shutil.which('sfdisk'), 'sfdisk missing')
+    def test_u15_plan_keeps_the_old_ext4_as_root(self):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        start = script.index('\nu_plan() {') + 1
+        defs = '\n'.join([re.search(r'^u_op_boot\(\) \{.*\}$', script, re.M).group(0),
+                          script[start:script.index('\n}\n', start) + 2]])
+        line = re.search(r'^ +u15:\*\) (u_plan .*?) ;;$', script, re.M | re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, image = Path(tmp) / 'v2-plan.json', Path(tmp) / 'disk.img'
+            subprocess.run(['bash', '-c', defs + '\nU_SUBVOLUMES=\nf="$1"\n' + line, 'u-plan', str(plan)], check=True)
+            ops = json.loads(plan.read_text())['operations']
+            self.assertEqual(ops[0], {'kind': 'keep', 'number': 1, 'fileSystem': 'ext4', 'mountPoint': '/', 'mountOptions': ['noatime']})
+            self.assertEqual(sorted(o['mountPoint'] for o in ops), ['/', '/boot', '/boot/efi'])
+            subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
+            subprocess.run(['sfdisk', '--quiet', '--no-reread', '--no-tell-kernel', str(image)], check=True,
+                           input='label: gpt\nstart=2048, size=56G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="old-root"\n', text=True)
+            self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
+        # The variants: empty installs (u_finish, the old UUID in fstab), file is refused (kept_not_empty 1, disk unchanged).
+        self.assertIn('u15:|u15:empty) U_CASE=empty ;;', script)
+        self.assertIn('u15:file) U_ROOT=ext4; U_DRIVER_EXTRA="--expect-refusal kept_not_empty:1" ;;', script)
+        self.assertIn("file) code='kept_not_empty number=1' ;;", script)
+        self.assertRegex(script, r'U_FSTAB_RE=\("\^UUID=\$\{U15_ROOT_UUID\} \+/ \+ext4 \+defaults,noatime \+1 1')
+        self.assertIn('u[1-79]|u1[0-4]) u_finish', script)
+        self.assertIn('if [[ ${U_CASE} == empty ]]; then u_finish', script)
+
+
 def local_self_references(script):
     """`local a=1 b=$a`: bash expands every word of a `local` before it assigns any, so under `set -u` `$a` is the
     caller's (unbound) variable. Returns (line number, name) of each such reference."""
