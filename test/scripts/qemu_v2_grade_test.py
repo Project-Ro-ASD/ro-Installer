@@ -213,16 +213,16 @@ class DetectGrading(unittest.TestCase):
 
 
 class NoBootPlans(unittest.TestCase):
-    """u11/u12 (phase 2a / C, campaign m10/m11): the shell's own plans have no /boot and resolve on a blank disk with
+    """u11..u13 (phase 2a / C, campaign m10/m11 and the XFS root): the shell's own plans have no /boot and resolve on a blank disk with
     the driver and the helper's planner (what --prepare-only checks), like u1/u2."""
 
-    def test_u11_u12_plans_resolve_on_a_blank_disk(self):
+    def test_u11_u12_u13_plans_resolve_on_a_blank_disk(self):
         script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
         start = script.index('\nu_plan() {') + 1
         defs = '\n'.join([re.search(r"^U_OP_ESP='.*'$", script, re.M).group(0),
                           re.search(r'^u_op_root\(\) \{.*\}$', script, re.M).group(0),
                           script[start:script.index('\n}\n', start) + 2]])
-        for scenario, fs in (('u11', 'btrfs'), ('u12', 'ext4')):
+        for scenario, fs in (('u11', 'btrfs'), ('u12', 'ext4'), ('u13', 'xfs')):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 line = re.search(r'^ +%s:\*\) (u_plan .*) ;;$' % scenario, script, re.M).group(1)
                 plan, image = Path(tmp) / 'v2-plan.json', Path(tmp) / 'disk.img'
@@ -233,8 +233,11 @@ class NoBootPlans(unittest.TestCase):
                 self.assertEqual(next(o for o in ops if o['mountPoint'] == '/')['fileSystem'], fs)
                 subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
                 self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
-        self.assertIn('u11|u12) truncate -s', script)
-        self.assertIn('u[1-79]|u1[0-2]) u_finish', script)
+        self.assertIn('u11|u12|u13) truncate -s', script)
+        self.assertIn('u[1-79]|u1[0-3]) u_finish', script)
+        # u11 (Btrfs root without /boot) is the visible-menu lane (decision a); u12/u13 stay hidden.
+        self.assertRegex(script, r'(?m)^  u11:\*\) U_NOBOOT=1; U_MENU=visible;')
+        self.assertRegex(script, r'(?m)^  u13:\*\) U_NOBOOT=1; U_ROOT=xfs;')
 
 
 if __name__ == '__main__':
