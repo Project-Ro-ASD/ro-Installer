@@ -187,6 +187,32 @@ def long_system(index,disk='/dev/nvme15n15'):
             'partitionGuid':'%08x-0000-4000-8000-%012x'%(index,index),'espUuid':'F'*36,'loaderPath':'/EFI/%s/grubx64.efi'%name}
 
 
+class LsblkDeadlineTests(unittest.TestCase):
+    """VM fm7b: lsblk timed out at INSTALL_START right after a systems scan."""
+    def run_lsblk(self,body,timeout=0.5):
+        with tempfile.TemporaryDirectory() as td:
+            script=Path(td)/'lsblk.py';count=Path(td)/'count'
+            script.write_text('import json,sys,time\nfrom pathlib import Path\nc=Path(%r)\nn=int(c.read_text()) if c.exists() else 0\nc.write_text(str(n+1))\n'%str(count)+body)
+            with mock.patch.object(helper,'LSBLK_ARGV',(sys.executable,'-I',str(script))),mock.patch.object(helper,'LSBLK_TIMEOUT',timeout):
+                try:return helper.System().lsblk(),int(count.read_text())
+                except helper.HelperError as error:return error,int(count.read_text())
+    def test_deadline_and_one_retry(self):
+        self.assertEqual((helper.LSBLK_TIMEOUT,helper.LSBLK_ATTEMPTS,helper.TOOL_TIMEOUT),(20,2,5))
+    def test_a_timed_out_query_is_retried_once(self):
+        value,runs=self.run_lsblk('if n==0:time.sleep(5)\nprint(json.dumps({"blockdevices":[]}))\n')
+        self.assertEqual((value,runs),({'blockdevices':[]},2))
+    def test_two_timeouts_fail(self):
+        error,runs=self.run_lsblk('time.sleep(5)\n',timeout=0.3)
+        self.assertIsInstance(error,helper.HelperError)
+        self.assertEqual((error.code,error.message,runs),('SYSTEM_ERROR','Block topology query timed out.',2))
+    def test_other_failures_are_not_retried(self):
+        for body,code in [('sys.exit(2)\n','SYSTEM_ERROR'),('print("{")\n','AMBIGUOUS_TOPOLOGY')]:
+            with self.subTest(body=body):
+                error,runs=self.run_lsblk(body)
+                self.assertIsInstance(error,helper.HelperError)
+                self.assertEqual((error.code,runs),(code,1))
+
+
 class SystemsBindingTests(unittest.TestCase):
     def error(self,code,action,*args,**kwargs):
         with self.assertRaises(helper.HelperError) as raised:action(*args,**kwargs)
