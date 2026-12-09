@@ -12,7 +12,7 @@ const noAutorelabelCheck = '[ ! -e $_marker ] && [ ! -L $_marker ]';
 
 /// Kernel and tmpfs views bound into the target, and the ESP: FAT has no
 /// labels, and a retained ESP must never be walked.
-const _excluded = ['/proc', '/sys', '/dev', '/run', '/tmp', '/boot/efi'];
+const relabelExcluded = ['/proc', '/sys', '/dev', '/run', '/tmp', '/boot/efi'];
 final _policyName = RegExp(r'^[a-z][a-z0-9_-]{0,31}$');
 
 /// Relabels the whole target in its own namespace, like Anaconda does, and
@@ -140,7 +140,7 @@ Future<String?> _relabel(StageContext ctx) async {
           m.mountPoint,
   ];
   final excluded = [
-    ..._excluded,
+    ...relabelExcluded,
     if (layout != null)
       for (final m in layout.mounts)
         if (m.type == 'vfat' ||
@@ -150,7 +150,7 @@ Future<String?> _relabel(StageContext ctx) async {
                 !ManualPlanV2Rules.emptyProofMountPoints.contains(
                   m.mountPoint,
                 )))
-          if (!_excluded.contains(m.mountPoint)) m.mountPoint,
+          if (!relabelExcluded.contains(m.mountPoint)) m.mountPoint,
   ];
   final required = layout == null
       ? {...StandardStorageLayout.subvolumes.values, '/boot'}

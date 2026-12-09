@@ -31,6 +31,20 @@ ApprovedManualV2Plan approvalOf(String name) => ApprovedManualV2Plan.fromJson(
   jsonDecode(jsonEncode(oracle[name])) as Map<String, dynamic>,
 );
 
+/// Oracle cases whose layout can be mounted (not `belowReadOnly`).
+List<String> mountableCases() => [
+  for (final name in oracle.keys)
+    if ((() {
+      try {
+        ManualV2MountLayout.fromPlan(approvalOf(name).plan);
+        return true;
+      } on FormatException {
+        return false;
+      }
+    })())
+      name,
+];
+
 /// A kept ESP is mounted the protected way; this session says it still is.
 class ProtectedSession extends SimulatedMountSession {
   ProtectedSession(super.runner);
@@ -63,6 +77,9 @@ class Target extends CommandRunner {
   /// mount target -> `btrfs property get -t inode <target> compression`.
   final properties = <String, String>{};
   final failing = <String>{};
+
+  /// The live system's mounts as stage 5 reads them (findmnt --json).
+  String sourceMounts = '{"filesystems":[{"target":"/","fstype":"overlay"}]}';
 
   /// `chroot /mnt findmnt --verify` output; when set it exits 1 (VM fm9b).
   String? fstabVerifyFailure;
@@ -228,11 +245,7 @@ class Target extends CommandRunner {
     }
     if (command == 'findmnt') {
       if (args.join(' ') == '--json --list --output TARGET,FSTYPE') {
-        return answer(
-          command,
-          args,
-          '{"filesystems":[{"target":"/","fstype":"overlay"}]}',
-        );
+        return answer(command, args, sourceMounts);
       }
       if (args.length == 5 && args[2] == 'FSTYPE,UUID,FSROOT,SOURCE') {
         final target = args.last;
@@ -536,6 +549,89 @@ void main() {
           mine.isEmpty ? 0 : 2,
         );
       }
+    });
+
+    group('XFS kopya: security.selinux', () {
+      test('the v2 copy never copies or removes security.selinux; the '
+          'directories the relabel cannot reach get the live label', () async {
+        for (final name in mountableCases()) {
+          final t = Target(approvalOf(name));
+          final result = await const FileCopyStage().execute(contextFor(t));
+          expect(result.success, true, reason: '$name: ${result.message}');
+          final rsyncs = [
+            for (final (i, c) in t.calls.indexed)
+              if (c.$1 == 'rsync') i,
+          ];
+          final main = t.calls[rsyncs.first].$2;
+          expect(main.last, '/mnt/');
+          final at = main.indexOf('--no-human-readable');
+          expect(
+            main.sublist(at + 1, at + 3),
+            FileCopyStage.selinuxLabelFilters,
+            reason: name,
+          );
+          expect(main.where((a) => a.startsWith('--filter')), hasLength(2));
+          // Exactly the v1 argv plus the two rules.
+          final v1 = [...main]
+            ..removeWhere(FileCopyStage.selinuxLabelFilters.contains);
+          final extra = v1.sublist(
+            FileCopyStage.mainCopyArguments(const []).length - 2,
+            v1.length - 2,
+          );
+          expect(v1, FileCopyStage.mainCopyArguments(extra), reason: name);
+          expect(
+            main,
+            FileCopyStage.mainCopyArguments(extra, skipSelinuxLabels: true),
+          );
+          // The live root here has no kernel-view mounts: rsync wrote all five
+          // directories, so all five take the live label, between the main
+          // copy and the EFI copy.
+          final chcon = [
+            for (final (i, c) in t.calls.indexed)
+              if (c.$1 == 'chcon') (i, c.$2),
+          ];
+          expect(chcon.map((c) => c.$2), [
+            for (final dir in ['/proc', '/sys', '/dev', '/run', '/tmp'])
+              ['--reference=$dir', '/mnt$dir'],
+          ], reason: name);
+          expect(
+            chcon.every((c) => c.$1 > rsyncs.first && c.$1 < rsyncs.last),
+            true,
+          );
+        }
+      });
+
+      test('live kernel-view mounts are not copied, so nothing is chcon\'d; a '
+          'failed chcon stops the stage', () async {
+        final t = Target(approvalOf('xfsRoot'))
+          ..sourceMounts = jsonEncode({
+            'filesystems': [
+              {'target': '/', 'fstype': 'overlay'},
+              for (final (dir, type) in [
+                ('/dev', 'devtmpfs'),
+                ('/proc', 'proc'),
+                ('/sys', 'sysfs'),
+                ('/run', 'tmpfs'),
+              ])
+                {'target': dir, 'fstype': type},
+            ],
+          });
+        final result = await const FileCopyStage().execute(contextFor(t));
+        expect(result.success, true, reason: result.message);
+        expect(t.calls.where((c) => c.$1 == 'chcon').map((c) => c.$2), [
+          ['--reference=/tmp', '/mnt/tmp'],
+        ]);
+        final failing = Target(approvalOf('xfsRoot'))
+          ..failing.add('chcon --reference=/sys');
+        final failed = await const FileCopyStage().execute(contextFor(failing));
+        expect(failed.success, false);
+        expect(failed.message, contains('/sys'));
+        expect(
+          failing.calls.where((c) => c.$1 == 'rsync'),
+          hasLength(1),
+          reason: 'no EFI copy after a failed label',
+        );
+      });
     });
   });
 
@@ -2123,6 +2219,85 @@ echo "$cmdline"
       expect(setfiles.join(' '), contains('-e /boot/efi'));
       expect(runner.setfiles, hasLength(2), reason: 'no kept home: one pass');
     });
+
+    test(
+      'XFS kopya: everything the v2 copy writes (labels skipped) is '
+      'relabelled by the forced pass or took the live label in stage 5',
+      () async {
+        for (final name in mountableCases()) {
+          final t = Target(approvalOf(name));
+          final copied = await const FileCopyStage().execute(contextFor(t));
+          expect(copied.success, true, reason: '$name: ${copied.message}');
+          final main = t.calls
+              .firstWhere((c) => c.$1 == 'rsync' && c.$2.last == '/mnt/')
+              .$2;
+          expect(main, containsAllInOrder(FileCopyStage.selinuxLabelFilters));
+          final chconed = {
+            for (final c in t.calls)
+              if (c.$1 == 'chcon') c.$2.first.substring('--reference='.length),
+          };
+          bool written(String path) =>
+              !main.contains('--exclude=$path') &&
+              !t.layout.mounts.any(
+                (m) =>
+                    main.contains('--exclude=${m.mountPoint}') &&
+                    VerifiedMountSession.below(path, m.mountPoint),
+              );
+          final (result, runner) = await relabel(t, labelled(t));
+          expect(result, SelinuxRelabel.done, reason: name);
+          final forced = runner.setfiles.first;
+          expect(forced, contains('-F'));
+          expect(forced, isNot(contains('-n')));
+          final contexts = forced.indexWhere(
+            (a) => a.endsWith('/file_contexts'),
+          );
+          final roots = forced.sublist(contexts + 1);
+          final excludes = [
+            for (var i = 0; i < contexts; i++)
+              if (forced[i] == '-e') forced[i + 1],
+          ];
+          expect(roots, contains('/'), reason: name);
+          for (final m in t.layout.mounts) {
+            final path = m.mountPoint;
+            if (!written(path)) {
+              // Not written by the copy: kept data (and the ESP).
+              expect(
+                ManualV2Target.keptDataMountPoints(t.layout).contains(path) ||
+                    path == '/boot/efi',
+                true,
+                reason: '$name $path',
+              );
+              continue;
+            }
+            if (m.type == 'vfat' || m.type == 'ntfs3') {
+              continue; // No SELinux labels on FAT/NTFS at all.
+            }
+            final hidden = excludes.where(
+              (e) => VerifiedMountSession.below(path, e),
+            );
+            if (hidden.isEmpty) {
+              // setfiles does not cross mounts: each one is a root of its own.
+              expect(roots, contains(path), reason: '$name $path');
+            } else {
+              expect(
+                hidden.every(FileCopyStage.relabelUnreachable.contains) &&
+                    chconed.contains(path),
+                true,
+                reason:
+                    '$name $path is copied, but neither relabelled nor '
+                    'labelled in stage 5',
+              );
+            }
+          }
+          // Every relabel exclude the copy writes into is labelled in stage 5.
+          for (final dir in relabelExcluded) {
+            if (written(dir)) {
+              expect(chconed, contains(dir), reason: '$name $dir');
+            }
+          }
+        }
+      },
+    );
 
     test('a plan mount without labels falls back to the first boot', () async {
       final t = Target(approvalOf('kept'));

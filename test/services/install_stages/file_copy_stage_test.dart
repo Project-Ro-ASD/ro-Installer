@@ -185,6 +185,57 @@ void main() {
     },
   );
 
+  test('XFS kopya: the v1 main copy argv is byte-identical (no xattr '
+      'filter) and nothing is chcon\'d', () async {
+    final fake = healthyRunner();
+    final result = await stage.execute(context(fake));
+    expect(result.success, isTrue);
+    expect(fake.commandLog.where((c) => c.command == 'rsync').first.args, [
+      '-aAX',
+      '--numeric-ids',
+      '--info=progress2,stats2',
+      '--no-human-readable',
+      '--exclude=/dev/*',
+      '--exclude=/proc/*',
+      '--exclude=/sys/*',
+      '--exclude=/tmp/*',
+      '--exclude=/run/*',
+      '--exclude=/mnt/*',
+      '--exclude=/media/*',
+      '--exclude=/lost+found',
+      '--exclude=/.cache/*',
+      '--exclude=/etc/machine-id',
+      '--exclude=/var/lib/dbus/machine-id',
+      '--exclude=/etc/hostname',
+      '--exclude=/etc/kernel/cmdline',
+      '--exclude=/home/*/.cache/*',
+      '--exclude=/home/liveuser',
+      '--exclude=/root/.cache/*',
+      '--exclude=/var/cache/dnf/*',
+      '--exclude=/var/cache/PackageKit/*',
+      '--exclude=/var/tmp/*',
+      '--exclude=/var/log/audit/*',
+      '--exclude=/boot/loader/entries/*',
+      '--exclude=/boot/grub2/grubenv',
+      '--exclude=/boot/vmlinuz-0-rescue-*',
+      '--exclude=/boot/initramfs-0-rescue-*',
+      '--exclude=/boot/efi/*',
+      '--exclude=/boot/efi',
+      '--exclude=/run/*',
+      '--exclude=/run',
+      '/',
+      '/mnt/',
+    ]);
+    expect(fake.commandLog.where((c) => c.command == 'chcon'), isEmpty);
+    for (final dryRun in [false, true]) {
+      expect(
+        FileCopyStage.mainCopyArguments(const ['--x'], dryRun: dryRun),
+        isNot(contains(startsWith('--filter'))),
+      );
+    }
+    expect(FileCopyStage.bootInventoryArguments, isNot(contains('--filter')));
+  });
+
   for (final code in [23, 1, 11, 12, 30]) {
     test('main rsync exit $code fails before secondary writes', () async {
       final fake = healthyRunner()
