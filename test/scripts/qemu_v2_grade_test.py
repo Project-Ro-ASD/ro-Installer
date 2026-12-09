@@ -280,5 +280,60 @@ class SubvolumePlan(unittest.TestCase):
         self.assertIn("U_SUBVOLUMES=\"\"", script)
 
 
+def local_self_references(script):
+    """`local a=1 b=$a`: bash expands every word of a `local` before it assigns any, so under `set -u` `$a` is the
+    caller's (unbound) variable. Returns (line number, name) of each such reference."""
+    found = []
+    for number, line in enumerate(script.splitlines(), 1):
+        m = re.match(r'\s*local (.*)$', line)
+        if not m:
+            continue
+        seen = []
+        for part in re.split(r'\s(?=[A-Za-z_][A-Za-z0-9_]*=)', m.group(1)):
+            found += [(number, name) for name in seen if re.search(r'\$\{?%s\b' % name, part)]
+            seen.append(part.split('=')[0])
+    return found
+
+
+class FailedInstallProbes(unittest.TestCase):
+    """Campaign 2 (87d3ddc): after a failed v2 install live_probe_v2 died on `label: unbound variable` (a `local` that
+    used its own earlier word), which ended the harness under set -u, so u_failed_target_dump never ran."""
+
+    def test_no_local_uses_its_own_earlier_assignment(self):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        self.assertEqual(local_self_references(script), [])
+        self.assertEqual(local_self_references('f() {\n  local label="$1" out="x-${label}"\n}\n'), [(2, 'label')])
+
+    def test_failed_install_probes_run_under_set_u(self):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+
+        def function(name):
+            start = script.index('\n%s() {' % name) + 1
+            return script[start:script.index('\n}\n', start) + 2]
+
+        stubs = r'''
+guest_to() { printf '### root uuid 1111\n### bootdir directory\nregular file 1024 x\nAUTORELABEL absent\n' > "$1"; }
+record() { echo "RECORD $*"; }
+parse_env_values() { echo 'boot_success=1'; }
+check_plain_env() { :; }
+u_boot_prefix() { echo /boot; }
+'''
+        body = '\n'.join(function(n) for n in ('live_probe_v2_noboot', 'live_probe_v2', 'u_failed_target_dump'))
+        for noboot, root in ((0, 'btrfs'), (0, 'ext4'), (1, 'xfs')):
+            with self.subTest(noboot=noboot, root=root), tempfile.TemporaryDirectory() as tmp:
+                run = subprocess.run(
+                    ['bash', '-c', 'set -Eeuo pipefail\n' + stubs + body +
+                     '\nRUN_DIR="$1" U_NOBOOT=%d U_ROOT=%s LIVE_TARGET=/dev/vda\n'
+                     'live_probe_v2 after-failed-install || true\nu_failed_target_dump || true\necho DONE\n'
+                     % (noboot, root), 'probe', tmp], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn('unbound', run.stderr)
+                self.assertTrue(run.stdout.rstrip().endswith('DONE'), run.stdout)
+                self.assertTrue((Path(tmp) / 'grubenv-file-after-failed-install.txt').exists())
+                self.assertTrue((Path(tmp) / 'target-after-failed-install.txt').exists())
+                self.assertIn('failed install: target boot configuration in', run.stdout)
+        self.assertIn('### fstab bytes', function('u_failed_target_dump'))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

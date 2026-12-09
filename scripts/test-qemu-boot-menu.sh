@@ -1912,7 +1912,9 @@ check_u8_log() {
 live_probe_v2_noboot() {
   # live_probe_v2_noboot LABEL (u11..u13): no /boot partition; /boot is a directory of the root. Mount the root and the
   # ESP read-only: grubenv, BLS paths (with GRUB's prefix of /boot), the ESP stub (the root's UUID and that prefix).
-  local label="$1" out="${RUN_DIR}/grubenv-file-${label}.txt" ropts=ro prefix bad uuid
+  # Two statements: `local` expands every word before it assigns any (set -u: label unbound).
+  local label="$1" ropts=ro prefix bad uuid
+  local out="${RUN_DIR}/grubenv-file-${label}.txt"
   prefix="$(u_boot_prefix)"
   [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
   [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
@@ -1971,7 +1973,9 @@ live_probe_v2_noboot() {
 live_probe_v2() {
   # live_probe_v2 LABEL: in the live guest, mount the installed /boot and root read-only; the v2 counterpart of live_grubenv.
   if (( U_NOBOOT )); then live_probe_v2_noboot "$@"; return; fi
-  local label="$1" out="${RUN_DIR}/grubenv-file-${label}.txt" ropts=ro
+  # Two statements: `local` expands every word before it assigns any (set -u: label unbound).
+  local label="$1" ropts=ro
+  local out="${RUN_DIR}/grubenv-file-${label}.txt"
   [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
   [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
   guest_to "${out}" 120 "t=/run/ro-env-probe; mkdir -p \$t
@@ -2018,6 +2022,7 @@ u_failed_target_dump() {
     boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
     if [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] && mount -o ${ropts} \"\$root\" \$t; then
       show \$t/etc/kernel/cmdline \$t/etc/fstab \$t/etc/default/grub \$t/etc/kernel/install.conf
+      echo \"### fstab bytes \$(wc -c < \$t/etc/fstab), last byte \$(tail -c 1 \$t/etc/fstab | od -An -c)\"
       if [ -z \"\$boot\" ]; then
         # u11..u13: /boot is a directory of the root.
         for f in \$t/boot/loader/entries/*.conf; do show \"\$f\"; done
