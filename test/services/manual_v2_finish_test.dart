@@ -14,6 +14,7 @@ import 'package:ro_installer/services/install_preflight.dart';
 import 'package:ro_installer/services/install_service.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
 import 'package:ro_installer/services/install_stages/file_copy_stage.dart';
+import 'package:ro_installer/services/install_stages/fstab_verification.dart';
 import 'package:ro_installer/services/install_stages/manual_v2_identities.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
 import 'package:ro_installer/services/install_stages/selinux_relabel.dart';
@@ -62,6 +63,9 @@ class Target extends CommandRunner {
   /// mount target -> `btrfs property get -t inode <target> compression`.
   final properties = <String, String>{};
   final failing = <String>{};
+
+  /// `chroot /mnt findmnt --verify` output; when set it exits 1 (VM fm9b).
+  String? fstabVerifyFailure;
   String rootMount = 'btrfs /root';
   String? rootUuid;
 
@@ -133,6 +137,10 @@ class Target extends CommandRunner {
     calls.add((command, args));
     final line = '$command ${args.join(' ')}';
     if (failing.any(line.startsWith)) return answer(command, args, '', 1);
+    if (fstabVerifyFailure != null &&
+        line == 'chroot /mnt findmnt --verify --tab-file /etc/fstab') {
+      return answer(command, args, fstabVerifyFailure!, 1);
+    }
     if (stdinText != null) {
       writes[args.last] = stdinText;
       return answer(command, args, '');
@@ -544,6 +552,62 @@ void main() {
       },
     );
 
+    test('fstab is verified inside the target, not against the live root '
+        '(VM fm9b: /data exists only under /mnt)', () async {
+      final t = Target(approvalOf('mixed'));
+      final result = await const TargetFinalizationStage().execute(
+        contextFor(t),
+      );
+      expect(result.success, true, reason: result.message);
+      final verify = t.calls.where((c) => c.$2.contains('--verify')).toList();
+      expect(verify, hasLength(1));
+      expect(
+        [verify.single.$1, ...verify.single.$2],
+        ['chroot', '/mnt', 'findmnt', '--verify', '--tab-file', '/etc/fstab'],
+      );
+      expect(fstabVerifyCommand(v2: true), [
+        'chroot',
+        '/mnt',
+        'findmnt',
+        '--verify',
+        '--tab-file',
+        '/etc/fstab',
+      ]);
+      // v1 keeps its argv byte for byte.
+      expect(fstabVerifyCommand(v2: false), [
+        'findmnt',
+        '--verify',
+        '--tab-file',
+        '/mnt/etc/fstab',
+      ]);
+    });
+
+    test('a failed verification names findmnt\'s own [E] lines', () async {
+      final t = Target(approvalOf('mixed'))
+        ..fstabVerifyFailure =
+            '/data\n'
+            '   [E] unreachable on boot required target: No such file or directory\n'
+            '   [ ] userspace options: nofail\n'
+            '   [E] unreachable on boot required source: LABEL=geheim\n'
+            '/\n'
+            '   [W] recommended root FS passno is 1 (current is 0)\n';
+      final logs = <String>[];
+      final result = await const TargetFinalizationStage().execute(
+        contextFor(t, logs: logs),
+      );
+      expect(result.success, false);
+      expect(result.message, '/etc/fstab doğrulanamadı.');
+      expect(logs.where((l) => l.startsWith('HATA:')), [
+        'HATA: findmnt: /data: [E] unreachable on boot required target: '
+            'No such file or directory',
+        'HATA: findmnt: /data: [E] unreachable on boot required source: LABEL=…',
+        'HATA: findmnt --verify çıkış kodu 1',
+        'HATA: /etc/fstab doğrulanamadı.',
+      ]);
+      expect(logs.join('\n'), isNot(contains('geheim')));
+      expect(t.writes.containsKey('/mnt$installMetadataPath'), false);
+    });
+
     test('a plan with its own /tmp gets no scratch tmpfs', () async {
       final t = Target(approvalOf('separate'));
       final result = await const TargetFinalizationStage().execute(
@@ -896,6 +960,38 @@ echo "$cmdline"
       });
     }
     // Phase 2a / E: a subvolume's own compression is its root's property.
+    test('fstab is verified inside the target; a failure names it', () async {
+      final t = Target(approvalOf('mixed'));
+      final ctx = await finished(t);
+      t.calls.clear();
+      expect(
+        (await const PostInstallValidationStage().execute(ctx)).success,
+        true,
+      );
+      final verify = t.calls.where((c) => c.$2.contains('--verify')).toList();
+      expect(verify.map((c) => [c.$1, ...c.$2]), [
+        fstabVerifyCommand(v2: true),
+      ]);
+      final logs = <String>[];
+      final failing = Target(approvalOf('mixed'));
+      final failingCtx = await finished(failing, logs: logs);
+      failing.fstabVerifyFailure =
+          '/windata\n   [E] unreachable on boot required target: '
+          'No such file or directory\n';
+      final result = await const PostInstallValidationStage().execute(
+        failingCtx,
+      );
+      expect(result.success, false);
+      expect(result.message, '/etc/fstab doğrulaması başarısız.');
+      expect(
+        logs,
+        contains(
+          'HATA: findmnt: /windata: [E] unreachable on boot required target: '
+          'No such file or directory',
+        ),
+      );
+    });
+
     test('an edited subvolume list: findmnt per mounted subvolume and the '
         'compression property', () async {
       final t = Target(approvalOf('subvolumes'));

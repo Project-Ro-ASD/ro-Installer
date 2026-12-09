@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../../models/standard_storage_layout.dart';
 import '../../models/installer_handoff.dart';
 import '../command_runner.dart';
+import 'fstab_verification.dart';
 import 'manual_v2_identities.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
@@ -400,12 +401,11 @@ class TargetFinalizationStage {
     }
     failure = await _writeTargetFile(ctx, '/mnt/etc/fstab', fstab);
     if (failure != null) return failure;
-    failure = await _requireCommand(ctx, 'findmnt', [
-      '--verify',
-      '--tab-file',
-      '/mnt/etc/fstab',
-    ], '/etc/fstab doğrulanamadı.');
-    if (failure != null) return failure;
+    if (!await verifyTargetFstab(ctx, v2: v2)) {
+      const message = '/etc/fstab doğrulanamadı.';
+      ctx.log('HATA: $message');
+      return StageResult.fail(message);
+    }
     // Phase 2a / F: the encrypted rows' LUKS devices (only when there are any;
     // otherwise /etc/crypttab stays the copied one).
     if (v2) {

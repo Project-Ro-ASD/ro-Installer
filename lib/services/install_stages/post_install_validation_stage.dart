@@ -13,6 +13,7 @@ import 'bootloader_stage.dart'
         manualV2XfsDracutConf,
         manualV2XfsDracutLine,
         otherSystemsScriptPath;
+import 'fstab_verification.dart';
 import 'kernel_install_config.dart';
 import 'manual_v2_identities.dart';
 import 'other_systems_menu.dart';
@@ -753,12 +754,11 @@ class PostInstallValidationStage {
     ], 'Plasma launcher hedefi bulunamadı.');
     if (failure != null) return failure;
 
-    failure = await _requireCommand(ctx, 'findmnt', [
-      '--verify',
-      '--tab-file',
-      '/mnt/etc/fstab',
-    ], '/etc/fstab doğrulaması başarısız.');
-    if (failure != null) return failure;
+    if (!await verifyTargetFstab(ctx, v2: v2)) {
+      const message = '/etc/fstab doğrulaması başarısız.';
+      ctx.log('HATA: $message');
+      return StageResult.fail(message);
+    }
     final List<String> blsArguments;
     final String bootUuid;
     if (v2) {
