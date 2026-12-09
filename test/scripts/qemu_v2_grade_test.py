@@ -403,6 +403,17 @@ class LuksPlans(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertNotIn(b'\x1e', sent[0])
 
+    def test_review_9_and_1_the_prompt_is_read_on_serial_and_u16_tr_sets_the_live_layout(self):
+        script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
+        self.assertIn("console=tty0 console=ttyS0,115200", script)
+        self.assertIn('[[ -z ${U_LUKS} ]] || u_luks_console', script)
+        self.assertRegex(script, r'(?m)^  u16:tr\) ;;$')
+        self.assertIn('localectl set-x11-keymap tr', script)
+        self.assertIn('local keymap=us; [[ ${U_CASE} != tr ]] || keymap=trq', script)
+        body = script[script.index('luks_unlock() {'):script.index('\n}\n', script.index('luks_unlock() {'))]
+        self.assertIn('LUKS_PROMPT', body)
+        self.assertIn('tries < 5', body)
+
     def test_grader_sees_a_luks2_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp) / 'v.img'

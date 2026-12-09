@@ -93,6 +93,10 @@ set -Eeuo pipefail
 #       rd.luks.uuid name that UUID, the header is LUKS2, the initramfs has systemd-cryptsetup
 #   u17 as u16 with a plain Btrfs root and an ENCRYPTED ext4 /home (campaign label m15): no rd.luks.uuid, crypttab
 #       names /home's LUKS device, the passphrase is asked by the booted system
+#       u16/u17: after the install the live guest appends console=ttyS0 to the BLS entries (test only) so the
+#       passphrase prompt shows on serial; the passphrase is typed once per prompt seen there (a relabel reboot asks
+#       again). RO_U_CASE=tr (u16): the live X layout is Turkish Q (localectl) before the install: the installed
+#       /etc/vconsole.conf and the initramfs must say KEYMAP=trq (review 1)
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -199,6 +203,7 @@ case "${SCENARIO}:${U_CASE}" in
   u15:|u15:empty) U_CASE=empty ;;
   u15:file|u15:dirty|u15:xfs|u15:btrfs|u15:boot) ;;
   u[1-4]:|u6:|u10:|u11:|u12:|u13:|u14:|u16:|u17:) ;;
+  u16:tr) ;;
   u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
@@ -1229,6 +1234,9 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
       kill -9 "${QEMU_PID}"; record INFO "QEMU killed during copy: $(grep -a 'RO_DRIVER copy' "${serial}" | tail -n 1)" ) &
   fi
   local run_driver="python3 -I ${GUEST_STAGE}/qemu-helper-driver.py --mode ${mode} --disk ${disk} --expect-systems ${expect} --log ${GUEST_STAGE}/driver.log"
+  # u16 tr (review 1): the live session's X layout is Turkish Q, as localed keeps it.
+  [[ ${SCENARIO}:${U_CASE} != u16:tr ]] || guest 60 "localectl set-x11-keymap tr && cat /etc/X11/xorg.conf.d/00-keyboard.conf" ||
+    record FAIL "u16 tr: the live X layout could not be set to tr"
   if [[ -n "${RO_ENFORCING:-}" ]]; then
     # Like pkexec from the desktop: unconfined_t while the live system enforces.
     guest "${INSTALL_TIMEOUT}" "printf '%s\n' 'setenforce 1; id -Z; echo before \$(getenforce)' '${run_driver}; rc=\$?' 'echo after \$(getenforce); setenforce 0; echo \$rc > ${GUEST_STAGE}/rc' > ${GUEST_STAGE}/enf.sh
@@ -1301,7 +1309,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     wait_qemu_exit 180 || fail "Live VM did not power off."
     return 0
   fi
-  if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks
+  if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks; [[ -z ${U_LUKS} ]] || u_luks_console
   else live_grubenv "after-install" || true; fi
   if [[ ${SCENARIO} =~ ^(u[1-79]|u1[0-5])$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
@@ -2335,21 +2343,40 @@ u_visible_noboot() {
   done
 }
 
+u_luks_console() {
+  # u16, u17 (review 9; test only): console=ttyS0 on every BLS entry of the installed /boot, so the LUKS prompt is on
+  # serial. Done in the live guest after every install check read the untouched entries.
+  guest 60 "t=/run/ro-console; mkdir -p \$t
+    boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
+    mount \"\$boot\" \$t && sed -i '/^options /s/\$/ console=tty0 console=ttyS0,115200/' \$t/loader/entries/*.conf &&
+    grep -h '^options' \$t/loader/entries/*.conf; rc=\$?; umount \$t; exit \$rc" &&
+    record INFO "u16/u17: console=ttyS0 added to the installed BLS entries (test only)" ||
+    record FAIL "u16/u17: console=ttyS0 could not be added to the installed BLS entries"
+}
+
+LUKS_PROMPT='Please enter passphrase|[Pp]assphrase for'
 luks_unlock() {
-  # luks_unlock LABEL (u16, u17): the booted system waits for the LUKS passphrase (the initramfs for an encrypted root,
-  # the system itself for /home). Type the test passphrase with QMP send-key until the guest agent answers; a try that
-  # lands before the prompt is lost, so try up to five times, 40 s apart (the menu is hidden: no key before it).
-  local label="$1" try
-  for try in 1 2 3 4 5; do
-    sleep 40
-    shot "luks-prompt-${label}-${try}"
-    keys --text "${LUKS_TEST_PASSPHRASE}" --enter || true
-    if qga --timeout 60 ready >> "${QGA_LOG}" 2>&1; then
-      record PASS "${label}: the LUKS passphrase typed at boot unlocked the system (try ${try})"
+  # luks_unlock LABEL (u16, u17; review 9): the booted system waits for the LUKS passphrase (the initramfs for an
+  # encrypted root, the system itself for /home). Type the test passphrase once per prompt seen on serial (a reboot
+  # after a first-boot relabel asks again; so does a lost keystroke) until the guest agent answers. Without any prompt
+  # on serial within 180 s, fall back to typing every 40 s. At most five tries; each one is logged.
+  local label="$1" tries=0 seen=0 count waited=0
+  while (( tries < 5 && waited < 900 )); do
+    count="$(grep -acE "${LUKS_PROMPT}" "${BOOT_SERIAL}" 2>/dev/null || true)"; count="${count:-0}"
+    if (( count > seen )) || (( count == 0 && waited >= 180 && waited % 40 == 0 )); then
+      seen="${count}"; tries=$((tries + 1)); sleep 2
+      shot "luks-prompt-${label}-${tries}"
+      record INFO "${label}: LUKS try ${tries} ($( (( count )) && echo "prompt ${count} on serial" || echo 'no prompt on serial, timed'))"
+      keys --text "${LUKS_TEST_PASSPHRASE}" --enter || true
+    fi
+    if (( tries )) && qga --timeout 5 ready >> "${QGA_LOG}" 2>&1; then
+      record PASS "${label}: the LUKS passphrase typed at boot unlocked the system (${tries} tries, ${seen} prompts on serial)"
       return 0
     fi
+    kill -0 "${QEMU_PID}" 2>/dev/null || break
+    sleep 5; waited=$((waited + 5))
   done
-  record FAIL "${label}: the system did not come up after typing the LUKS passphrase five times (luks-prompt-${label}-*.png)"
+  record FAIL "${label}: the system did not come up after ${tries} LUKS tries (${seen} prompts on serial; luks-prompt-${label}-*.png)"
   return 1
 }
 
@@ -2360,7 +2387,16 @@ luks_inspect() {
     echo '### cmdline'; cat /proc/cmdline
     dev=\$(findmnt -no SOURCE --mountpoint '${U_LUKS}'); echo '### status'; cryptsetup status \"\$dev\"
     back=\$(cryptsetup status \"\$dev\" | awk '\$1==\"device:\"{print \$2}'); echo '### dump'; cryptsetup luksDump \"\$back\" | grep -E '^(Version|UUID):'
-    echo '### initramfs'; lsinitrd -m /boot/initramfs-\$(uname -r).img | grep -x crypt; lsinitrd /boot/initramfs-\$(uname -r).img | grep -c 'usr/lib/systemd/systemd-cryptsetup\$'" || true
+    echo '### initramfs'; lsinitrd -m /boot/initramfs-\$(uname -r).img | grep -x crypt; lsinitrd /boot/initramfs-\$(uname -r).img | grep -c 'usr/lib/systemd/systemd-cryptsetup\$'
+    echo '### vconsole'; cat /etc/vconsole.conf; echo '### initramfs vconsole'; lsinitrd -f etc/vconsole.conf /boot/initramfs-\$(uname -r).img" || true
+  # Review 1: the console keymap the passphrase was typed in (US live layout, or Turkish Q for u16 tr).
+  local keymap=us; [[ ${U_CASE} != tr ]] || keymap=trq
+  awk '/^### vconsole/ { d=1; next } /^###/ { d=0 } d' "${out}" | grep -aqx "KEYMAP=${keymap}" &&
+    record PASS "${label}: /etc/vconsole.conf has KEYMAP=${keymap}" || record FAIL "${label}: /etc/vconsole.conf lacks KEYMAP=${keymap} (luks-${label}.txt)"
+  if [[ ${U_LUKS} == / ]]; then
+    awk '/^### initramfs vconsole/ { d=1; next } d' "${out}" | grep -aqx "KEYMAP=${keymap}" &&
+      record PASS "${label}: the initramfs carries KEYMAP=${keymap}" || record FAIL "${label}: the initramfs lacks KEYMAP=${keymap} (luks-${label}.txt)"
+  fi
   uuid="$(awk '/^### dump/ { d=1; next } d && $1 == "UUID:" { print $2; exit }' "${out}")"
   if [[ -n ${uuid} ]] && grep -aqx "/dev/mapper/luks-${uuid}" "${out}"; then record PASS "${label}: ${U_LUKS} is mounted from the dm-crypt device luks-${uuid}"
   else record FAIL "${label}: ${U_LUKS} is not mounted from its luks-<UUID> mapper (luks-${label}.txt)"; fi
