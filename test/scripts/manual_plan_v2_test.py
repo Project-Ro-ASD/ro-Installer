@@ -298,8 +298,6 @@ class Rejections(unittest.TestCase):
             ('duplicate_mount', lambda v: op(v, mount='/home').update(mountPoint='/', mountOptions=[])),
             ('no_root', lambda v: op(v, mount='/').update(mountPoint='/srv')),
             ('no_esp', lambda v: op(v, 'keep').update(mountPoint='/srv')),
-            ('boot_required', lambda v: (op(v, mount='/').update(fileSystem='xfs', label=None, mountOptions=[]),
-                                         op(v, mount='/boot').update(mountPoint='/data'))),
         ]
         for expected, mutate in cases:
             with self.subTest(expected=expected):
@@ -331,6 +329,18 @@ class Rejections(unittest.TestCase):
         plan(v)
         self.assertIn('/efi', gpt.V2_RESERVED_PATHS)
 
+    def test_no_separate_boot_is_accepted_for_every_root_file_system(self):
+        """Phase 2a / C: /boot may live inside the root (Btrfs, ext4 or XFS). Fedora 44's signed GRUB has the xfs
+        module built in, so the former boot_required rule (XFS root needs a separate /boot) is gone."""
+        for fs in ('btrfs', 'ext4', 'xfs'):
+            with self.subTest(fs=fs):
+                v = copy.deepcopy(FIXTURE)
+                op(v, mount='/').update(fileSystem=fs, label=None, mountOptions=[], reservedPercent=1 if fs == 'ext4' else None)
+                op(v, mount='/boot').update(mountPoint='/data')
+                result = plan(v)
+                self.assertNotIn('/boot', [r['mountPoint'] for r in result['partitions']])
+                self.assertEqual(next(r for r in result['partitions'] if r['mountPoint'] == '/')['fileSystem'], fs)
+
     def test_slot_exhaustion(self):
         v = copy.deepcopy(FIXTURE)
         v['snapshot']['entryCount'] = 8
@@ -360,6 +370,144 @@ class Rejections(unittest.TestCase):
         v['operations'].append(create(261000, 64, 'vfat', '/srv', reservedPercent=None))
         plan(v)
         self.assertEqual(code(with_sector(v, 4096)), 'below_minimum')
+
+
+class Encrypt(unittest.TestCase):
+    """Phase 2a / F: `encrypt` (optional on create/format) = LUKS2 under a new, mounted Btrfs/ext4/XFS; never /boot."""
+    def mutated(self, mutate):
+        value = copy.deepcopy(FIXTURE); mutate(value); return value
+
+    def test_only_true_travels_and_only_on_its_row(self):
+        value = self.mutated(lambda v: (op(v, mount='/').update(encrypt=True), op(v, mount='/home').update(encrypt=False)))
+        result = plan(value)
+        self.assertEqual([r['mountPoint'] for r in result['partitions'] if r.get('encrypt')], ['/'])
+        self.assertEqual([r for r in result['partitions'] if 'encrypt' in r and r['encrypt'] is not True], [])
+        request = gpt.manual_request_v2(split(value)[1])
+        self.assertEqual([o['mountPoint'] for o in request['operations'] if 'encrypt' in o], ['/'])
+        self.assertEqual(gpt.request_from_plan_v2(result), request)  # the proof spec rebuild sees the flag
+        self.assertNotIn('encrypt', json.dumps(plan(FIXTURE)))  # plans without it: byte-identical
+
+    def test_rejections(self):
+        cases = [
+            ('encrypt', lambda v: op(v, mount='/home').update(encrypt=1)),
+            ('encrypt', lambda v: op(v, mount='/home').update(encrypt=None)),
+            ('encrypt', lambda v: op(v, mount='swap').update(encrypt=True)),
+            ('encrypt', lambda v: op(v, mount='/boot').update(encrypt=True)),
+            ('encrypt', lambda v: v['operations'].append(create(260000, 64, 'ext4', None, encrypt=True))),
+            ('shape', lambda v: op(v, kind='keep').update(encrypt=True)),
+            ('shape', lambda v: op(v, kind='resize').update(encrypt=False)),
+            ('encrypt_boot', lambda v: (op(v, mount='/').update(encrypt=True), op(v, mount='/boot').update(mountPoint='/data'))),
+        ]
+        for expected, mutate in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(code(self.mutated(mutate)), expected)
+
+    def test_encrypted_home_without_boot_is_fine(self):
+        value = self.mutated(lambda v: (op(v, mount='/home').update(encrypt=True), op(v, mount='/boot').update(mountPoint='/data')))
+        self.assertIsNone(code(value))
+
+
+def subvolume(name, mount=None, compress=None):
+    return {'name': name, 'mountPoint': mount, 'compress': compress}
+
+
+SUBVOLUMES = [subvolume('var_log', '/var/log'), subvolume('root', '/'), subvolume('data', '/srv/data/', 'zstd'),
+              subvolume('scratch', None, 'lzo')]
+
+
+class Subvolumes(unittest.TestCase):
+    """Phase 2a / E: an optional request-level `subvolumes` list for a new Btrfs root."""
+
+    def with_list(self, value=None):
+        v = copy.deepcopy(FIXTURE)
+        v['subvolumes'] = copy.deepcopy(SUBVOLUMES if value is None else value)
+        return v
+
+    def test_absent_list_keeps_the_resolved_plan_byte_identical(self):
+        self.assertEqual(plan(FIXTURE), RESOLVED)
+        self.assertNotIn('subvolumes', plan(FIXTURE))
+        self.assertNotIn('subvolumes', gpt.manual_request_v2(split(FIXTURE)[1]))
+
+    def test_list_is_canonical_root_first_then_by_name(self):
+        expected = [subvolume('root', '/'), subvolume('data', '/srv/data', 'zstd'), subvolume('scratch', None, 'lzo'),
+                    subvolume('var_log', '/var/log')]
+        v = self.with_list()
+        self.assertEqual(gpt.manual_request_v2(split(v)[1])['subvolumes'], expected)
+        resolved = plan(v)
+        self.assertEqual(resolved['subvolumes'], expected)
+        self.assertEqual({k: x for k, x in resolved.items() if k != 'subvolumes'}, RESOLVED)
+        again = self.with_list(expected)
+        self.assertEqual(plan(again), resolved)
+        self.assertEqual(gpt.request_from_plan_v2(resolved)['subvolumes'], expected)
+        self.assertEqual(gpt.manual_plan_v2(split(v)[0], gpt.request_from_plan_v2(resolved)), resolved)
+
+    def test_every_allowed_compression_and_an_empty_mount_point(self):
+        for compress in [None, 'zstd', 'lzo', 'zlib', 'none']:
+            with self.subTest(compress=compress):
+                v = self.with_list([subvolume('root', '/', compress), subvolume('x', '', compress)])
+                self.assertEqual(plan(v)['subvolumes'], [subvolume('root', '/', compress), subvolume('x', None, compress)])
+
+    def test_format_of_an_existing_slot_is_a_new_root(self):
+        v = self.with_list()
+        v['operations'] = [o for o in v['operations'] if o.get('mountPoint') not in ('/', '/boot') and o.get('number') != 3]
+        v['operations'].append({'kind': 'format', 'number': 3, 'fileSystem': 'btrfs', 'mountPoint': '/', 'label': None,
+                                'mountOptions': [], 'gptName': None, 'flags': [], 'reservedPercent': None})
+        self.assertEqual(len(plan(v)['subvolumes']), 4)
+
+    def test_rejections(self):
+        long_name = 'a' * 33
+        cases = [
+            ('subvolumes', lambda v: v.update(subvolumes=None)),
+            ('subvolumes', lambda v: v.update(subvolumes='root')),
+            ('subvolumes', lambda v: v.update(subvolumes=[])),
+            ('subvolumes', lambda v: v.update(subvolumes=[subvolume('root', '/')] + [subvolume('s%d' % n) for n in range(16)])),
+            ('subvolumes', lambda v: v['subvolumes'].append(['x'])),
+            ('subvolumes', lambda v: v['subvolumes'][0].update(extra=1)),
+            ('subvolumes', lambda v: v['subvolumes'][0].pop('compress')),
+            *[('subvolumes', lambda v, n=n: v['subvolumes'][2].update(name=n))
+              for n in ('', '.', '..', '.hidden', '-x', 'a b', 'a/b', 'ü', long_name, 5, None, 'x\n')],
+            *[('subvolumes', lambda v, c=c: v['subvolumes'][2].update(compress=c))
+              for c in ('', 'zstd:0', 'zstd:1', 'zstd:3', 'zstd:15', 'zstd:16', 'zstd:01', 'zlib:3', 'lzo:1', 'no', 'None',
+                        'off', 'ZSTD', 'zstd ', 5, True)],
+            # G/E review E3: the handoff carries names only, so a standard name lives only at its standard mount point.
+            *[('subvolumes', lambda v, name=name, m=m: v['subvolumes'].append(subvolume(name, m)))
+              for name, m in (('home', '/srv/home'), ('home', None), ('var_cache', '/var/cache2'), ('var_cache', None),
+                              ('var_tmp', '/tmp'), ('var_tmp', '/var/tmp/x'))],
+            ('subvolumes', lambda v: v['subvolumes'][0].update(mountPoint='/var/logs')),
+            ('subvolumes', lambda v: v['subvolumes'][0].update(mountPoint=None)),
+            *[('subvolumes', lambda v, m=m: v['subvolumes'][2].update(mountPoint=m))
+              for m in ('swap', 'srv', '/usr', '/usr/x', '/boot', '/boot/efi', '/', '/srv/../etc', '/.x', 5, False)],
+            ('subvolumes', lambda v: v['subvolumes'].pop(1)),
+            ('subvolumes', lambda v: v['subvolumes'][1].update(mountPoint='/root')),
+            ('subvolumes', lambda v: v['subvolumes'][1].update(mountPoint=None)),
+            ('subvolumes', lambda v: v['subvolumes'][1].update(name='rootfs')),
+            ('subvolumes', lambda v: v['subvolumes'].append(subvolume('data', '/srv/other'))),
+            ('subvolumes', lambda v: v['subvolumes'].append(subvolume('other', '/srv//data'))),
+            ('subvolume_mount', lambda v: v['subvolumes'][2].update(mountPoint='/home')),
+            ('subvolume_mount', lambda v: v['subvolumes'][2].update(mountPoint='/home/data')),
+            ('subvolumes_root', lambda v: op(v, mount='/').update(fileSystem='xfs', label=None, mountOptions=[])),
+            ('subvolumes_root', lambda v: op(v, mount='/').update(fileSystem='ext4', label=None, mountOptions=[], reservedPercent=5)),
+        ]
+        for expected, mutate in cases:
+            v = self.with_list()
+            mutate(v)
+            with self.subTest(expected=expected, subvolumes=v.get('subvolumes')):
+                self.assertEqual(code(v), expected)
+        # the request alone already refuses the shape errors, never the plan-level ones
+        v = self.with_list(); v['subvolumes'][2]['mountPoint'] = '/home'
+        gpt.manual_request_v2(split(v)[1])
+
+    def test_a_kept_root_cannot_carry_a_list(self):
+        v = self.with_list()
+        v['operations'] = [o for o in v['operations'] if o.get('mountPoint') not in ('/', '/boot') and o.get('number') != 3]
+        v['operations'].append({'kind': 'keep', 'number': 3, 'fileSystem': 'btrfs', 'mountPoint': '/', 'mountOptions': []})
+        self.assertEqual(code(v), 'subvolumes_root')
+        del v['subvolumes']
+        self.assertIsNone(code(v))
+
+    def test_request_shape_errors_come_before_the_snapshot(self):
+        v = self.with_list(); v['subvolumes'] = 1; v['snapshot'] = {}
+        self.assertEqual(code(v), 'subvolumes')
 
 
 if __name__ == '__main__':

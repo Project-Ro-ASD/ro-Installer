@@ -111,6 +111,31 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
   String? _note;
   bool _homeShown = false;
 
+  /// Phase 2a / F: the LUKS passphrase, typed twice. Their text goes only to
+  /// the flow (requirements and the selection's zeroable buffer).
+  final _pass = TextEditingController(), _pass2 = TextEditingController();
+  bool _passShown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _manual.passphraseShown();
+    });
+  }
+
+  @override
+  void dispose() {
+    _manual.forgetPassphraseText();
+    _pass
+      ..clear()
+      ..dispose();
+    _pass2
+      ..clear()
+      ..dispose();
+    super.dispose();
+  }
+
   /// The build context of each list row and of the disk header (to scroll
   /// them clear of the pinned toolbar).
   final _rowContexts = <Object, BuildContext>{};
@@ -1122,9 +1147,88 @@ class _ManualV2QuestionViewState extends State<ManualV2QuestionView> {
         for (final row in rows) _row(d, row, identical(row, sel)),
         const SizedBox(height: 6),
         _requirements(_manual.requirements),
+        if (d.encryptedMounts.isNotEmpty) _passphrase(),
         const SizedBox(height: 10),
         _status(),
       ],
+    );
+  }
+
+  /// Phase 2a / F: one passphrase for every encrypted partition, asked at
+  /// every start. Never logged, never in the plan or the Summary.
+  Widget _passphrase() {
+    InputDecoration field(String label) => InputDecoration(
+      labelText: _t(label),
+      isDense: true,
+      border: const OutlineInputBorder(),
+    );
+    void changed(String _) => _manual.setPassphrase(_pass.text, _pass2.text);
+    return Container(
+      key: const ValueKey('m2-luks'),
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: RoColors.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: RoColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            _t('m2_luks_title'),
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const ValueKey('m2-luks-pass'),
+            controller: _pass,
+            obscureText: !_passShown,
+            autocorrect: false,
+            enableSuggestions: false,
+            enabled: _enabled,
+            decoration: field('m2_luks_pass'),
+            onChanged: changed,
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const ValueKey('m2-luks-pass2'),
+            controller: _pass2,
+            obscureText: !_passShown,
+            autocorrect: false,
+            enableSuggestions: false,
+            enabled: _enabled,
+            decoration: field('m2_luks_pass2'),
+            onChanged: changed,
+          ),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton(
+              key: const ValueKey('m2-luks-show'),
+              onPressed: () => setState(() => _passShown = !_passShown),
+              child: Text(_t(_passShown ? 'm2_luks_hide' : 'm2_luks_show')),
+            ),
+          ),
+          Text(
+            _t('m2_luks_layout'),
+            key: const ValueKey('m2-luks-layout'),
+            style: const TextStyle(
+              fontSize: 12.5,
+              height: 1.4,
+              color: RoColors.warn,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            _t('m2_luks_note'),
+            style: const TextStyle(
+              fontSize: 12.5,
+              height: 1.4,
+              color: RoColors.muted,
+            ),
+          ),
+        ],
+      ),
     );
   }
 

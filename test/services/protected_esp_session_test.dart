@@ -43,7 +43,7 @@ class EspGraph extends MountGraph {
       omitNoexec = false,
       wrongRoot = false;
   String? partial;
-  bool insufficient = false, malformedBudget = false;
+  bool insufficient = false, malformedBudget = false, budgetTimesOut = false;
   @override
   String text() => rows
       .map(
@@ -93,7 +93,20 @@ class EspGraph extends MountGraph {
         (const [probe, stage, base, owned].contains(args.last)) &&
         args.length > 2;
     if (command == '/usr/bin/python3') {
-      commandLog.add(RecordedCommand(command: command, args: args));
+      commandLog.add(
+        RecordedCommand(command: command, args: args, timeout: timeout),
+      );
+      // CommandRunner's answer to a timeout: killed, exit -124, no output.
+      if (budgetTimesOut) {
+        return CommandResult(
+          command: command,
+          args: args,
+          started: true,
+          exitCode: -124,
+          stdout: '',
+          stderr: '',
+        );
+      }
       return CommandResult(
         command: command,
         args: args,
@@ -192,6 +205,43 @@ Future<void> cleaned(EspGraph g, VerifiedMountSession s) async {
 }
 
 void main() {
+  // VM triage hr2 (9d82e72): on a cold live image the budget worker took over
+  // the old 10 s and the replace install was refused at preflight.
+  test(
+    'the ESP budget worker gets 60 s; a timeout still fails closed',
+    () async {
+      final g = EspGraph();
+      final s = await rooted(g);
+      expect(await s.mountProtectedEsp(), true);
+      final budget = g.commandLog.where(
+        (c) =>
+            c.command == '/usr/bin/python3' && c.args.contains('--efi-budget'),
+      );
+      expect(budget, isNotEmpty);
+      expect(budget.map((c) => c.timeout).toSet(), {
+        const Duration(seconds: 60),
+      });
+      expect(
+        VerifiedMountSession.espBudgetTimeout,
+        const Duration(seconds: 60),
+      );
+      await cleaned(g, s);
+      // The preflight's reuse inspection (where hr2 was refused) treats a
+      // timeout as no measurement.
+      final slow = EspGraph()..budgetTimesOut = true;
+      final t = await ready(slow);
+      expect(await t.inspectEspReuse(approval()), false);
+      expect(
+        slow.commandLog
+            .where((c) => c.args.contains('--efi-budget'))
+            .map((c) => c.timeout)
+            .toSet(),
+        {const Duration(seconds: 60)},
+      );
+      await cleaned(slow, t);
+    },
+  );
+
   test('full disk and manual layouts exclude each other', () async {
     final full = await ready(EspGraph());
     full.useFullDiskLayout();

@@ -1,6 +1,7 @@
 import '../models/manual_candidate.dart';
 import '../models/manual_installation_plan.dart';
 import '../models/manual_plan_v2.dart';
+import '../models/manual_v2_luks.dart';
 import '../models/manual_v2_validation.dart';
 import '../models/replace_candidate.dart';
 import '../models/replace_installation_plan.dart';
@@ -8,6 +9,7 @@ import '../models/shrink_candidate.dart';
 import '../models/shrink_installation_plan.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:io';
 import 'helper_protocol.dart';
 import 'copy_progress.dart';
@@ -22,6 +24,10 @@ abstract class HelperProcess {
   Stream<List<int>> get diagnostics;
   Future<int> get exitCode;
   void send(String value);
+
+  /// Phase 2a / F: raw bytes (the passphrase frame), handed to the process
+  /// before this completes, so the caller may zero [value] afterwards.
+  Future<void> sendBytes(List<int> value);
   Future<void> closeInput();
   void terminate();
 }
@@ -40,6 +46,12 @@ class _NativeHelperProcess implements HelperProcess {
   Future<int> get exitCode => process.exitCode;
   @override
   void send(String value) => process.stdin.write(value);
+  @override
+  Future<void> sendBytes(List<int> value) async {
+    process.stdin.add(value);
+    await process.stdin.flush();
+  }
+
   @override
   Future<void> closeInput() => process.stdin.close();
   @override
@@ -258,33 +270,6 @@ class HelperClient {
     return proposed;
   }
 
-  Future<ManualInstallationPlan> validateManualPlan(
-    ManualInstallationPlan proposed,
-  ) async {
-    if (protocolVersion != 2) throw const HelperException('INVALID_REQUEST');
-    final result = await _call({
-      'protocolVersion': 2,
-      'operation': 'validate-manual-plan',
-      'disk': proposed.snapshot.device.path,
-      'expectedDevice': proposed.snapshot.device.expected,
-      'tableFingerprint': proposed.snapshot.tableFingerprint,
-      'esp': proposed.esp.choice.json,
-      'boot': proposed.boot.choice.json,
-      'root': proposed.root.choice.json,
-    });
-    if (!exactFields(result, {
-          'protocolVersion',
-          'type',
-          'operation',
-          'ok',
-          'plan',
-        }) ||
-        !samePlanValue(result['plan'], proposed.intentJson)) {
-      throw const HelperException('PROTOCOL_ERROR');
-    }
-    return proposed;
-  }
-
   /// The helper's whole v2 admission (fresh probe, rebuilt plan, every rule)
   /// of [plan] under the lease. [eraseSystems] is the full-disk confirmation,
   /// after the user saw what the plan erases (a new table, or OS partitions an
@@ -326,6 +311,7 @@ class HelperClient {
         'ok',
         'plan',
         'erasedSystems',
+        'reusesEspFedora',
       })) {
         throw const FormatException();
       }
@@ -334,6 +320,7 @@ class HelperClient {
         result['erasedSystems'],
         plan,
         eraseSystems: eraseSystems,
+        reusesEspFedora: result['reusesEspFedora'],
       );
     } on FormatException {
       throw const HelperException('PROTOCOL_ERROR');
@@ -571,50 +558,6 @@ class HelperClient {
     }
   }
 
-  Future<void> installManualPlan(
-    ManualInstallationPlan plan,
-    void Function(double, String) onProgress, {
-    String? uiLanguage,
-    void Function(CopyProgress)? onCopyProgress,
-    void Function(SessionReport?, String)? onReport,
-    void Function(FailureDetail)? onFailureDetail,
-    required String systemsFingerprint,
-  }) async {
-    if (protocolVersion != 2 ||
-        !DetectedSystems.validFingerprint(systemsFingerprint) ||
-        uiLanguage != null && !installerUiLanguages.contains(uiLanguage)) {
-      throw const HelperException('INVALID_REQUEST');
-    }
-    final result = await _call(
-      {
-        'protocolVersion': 2,
-        'operation': 'install-manual',
-        'disk': plan.snapshot.device.path,
-        'expectedDevice': plan.snapshot.device.expected,
-        'confirmDestructive': true,
-        'confirmedPlan': plan.intentJson,
-        'confirmedSystemsFingerprint': systemsFingerprint,
-        'uiLanguage': ?uiLanguage,
-        if (onCopyProgress != null) 'includeCopyProgress': true,
-        if (onFailureDetail != null) 'includeFailureTail': true,
-      },
-      onProgress: onProgress,
-      onCopyProgress: onCopyProgress,
-      onReport: onReport,
-      onFailureDetail: onFailureDetail,
-    );
-    if (!exactFields(result, {
-          'protocolVersion',
-          'type',
-          'operation',
-          'ok',
-          'installed',
-        }) ||
-        result['installed'] != true) {
-      throw const HelperException('PROTOCOL_ERROR');
-    }
-  }
-
   /// A v2 manual install (Task 8 calls it after [validateManualPlanV2]): the
   /// canonical request and the table it was made on; the helper re-admits it,
   /// allocates the identities, builds the executor program and runs the
@@ -622,16 +565,26 @@ class HelperClient {
   /// [ManualV2Validation.erasedSystems] list the user confirmed (empty when
   /// nothing is erased); the helper refuses the install, and again at its
   /// ready gate, unless what the plan erases is still exactly that list.
+  /// [confirmedReusesEspFedora] is the [ManualV2Validation.reusesEspFedora]
+  /// verdict the Summary showed (D2); the helper requires it unchanged.
   Future<void> installManualV2(
     ManualPlanV2 plan,
     void Function(double, String) onProgress, {
     required String systemsFingerprint,
     required List<ManualV2ErasedSystem> confirmedErasedSystems,
+    required bool confirmedReusesEspFedora,
+    LuksPassphrase? passphrase,
     String? uiLanguage,
     void Function(CopyProgress)? onCopyProgress,
     void Function(SessionReport?, String)? onReport,
     void Function(FailureDetail)? onFailureDetail,
   }) async {
+    // Phase 2a / F: a passphrase exactly when a row is encrypted; it goes
+    // only into the frame after the request (never the request itself).
+    final encrypts = plan.partitions.any((p) => p.encrypt);
+    if (encrypts != (passphrase != null) || passphrase?.disposed == true) {
+      throw const HelperException('INVALID_REQUEST');
+    }
     final request = {
       'protocolVersion': 2,
       'operation': 'install-manual',
@@ -644,6 +597,7 @@ class HelperClient {
       'confirmedErasedSystems': [
         for (final row in confirmedErasedSystems) row.json,
       ],
+      'confirmedReusesEspFedora': confirmedReusesEspFedora,
       'uiLanguage': ?uiLanguage,
       if (onCopyProgress != null) 'includeCopyProgress': true,
       if (onFailureDetail != null) 'includeFailureTail': true,
@@ -651,17 +605,24 @@ class HelperClient {
     if (protocolVersion != 2 ||
         !DetectedSystems.validFingerprint(systemsFingerprint) ||
         !ManualV2ErasedSystem.canonicalList(confirmedErasedSystems) ||
+        confirmedReusesEspFedora &&
+            (plan.newTable || confirmedErasedSystems.isEmpty) ||
         uiLanguage != null && !installerUiLanguages.contains(uiLanguage) ||
         utf8.encode(jsonEncode(request)).length >
             ManualPlanV2Rules.maxRequestJson) {
       throw const HelperException('INVALID_REQUEST');
     }
+    // Review 3: the frame is the only copy from here on (zeroed by _call);
+    // the selection's buffer is zeroed before the helper even starts.
+    final frame = passphrase?.frame();
+    passphrase?.dispose();
     final result = await _call(
       request,
       onProgress: onProgress,
       onCopyProgress: onCopyProgress,
       onReport: onReport,
       onFailureDetail: onFailureDetail,
+      secret: frame,
     );
     if (!exactFields(result, {
           'protocolVersion',
@@ -867,6 +828,34 @@ class HelperClient {
     void Function(FailureDetail)? onFailureDetail,
     Duration? readLimit,
     int lineLimit = helperLineLimit,
+    Uint8List? secret,
+  }) async {
+    try {
+      return await _exchange(
+        request,
+        onProgress: onProgress,
+        onReport: onReport,
+        onCopyProgress: onCopyProgress,
+        onFailureDetail: onFailureDetail,
+        readLimit: readLimit,
+        lineLimit: lineLimit,
+        secret: secret,
+      );
+    } finally {
+      // Phase 2a / F: the frame's bytes are zeroed whatever happened.
+      secret?.fillRange(0, secret.length, 0);
+    }
+  }
+
+  Future<Map<String, dynamic>> _exchange(
+    Map<String, dynamic> request, {
+    void Function(double, String)? onProgress,
+    void Function(SessionReport? report, String status)? onReport,
+    void Function(CopyProgress)? onCopyProgress,
+    void Function(FailureDetail)? onFailureDetail,
+    Duration? readLimit,
+    int lineLimit = helperLineLimit,
+    Uint8List? secret,
   }) async {
     if (protocolVersion != 1 && protocolVersion != 2) {
       throw const HelperException('INVALID_REQUEST');
@@ -929,6 +918,9 @@ class HelperClient {
     );
     try {
       process.send('${jsonEncode(request)}\n');
+      // Phase 2a / F: the passphrase frame (0x1e, passphrase, newline)
+      // follows the request on the same stdin; the helper splits it off.
+      if (secret != null) await process.sendBytes(secret);
       await process.closeInput();
       while (await (installing
           ? output.moveNext()

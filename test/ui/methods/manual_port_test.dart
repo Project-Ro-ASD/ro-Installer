@@ -163,6 +163,12 @@ void main() {
     'Manual plan refused: shares_boot_dir 1': 'm2_refuse_shares_boot_dir',
     'Manual plan refused: dirty 3': 'm2_refuse_dirty',
     'Manual plan refused: lvm_raid 2': 'm2_refuse_lvm_raid',
+    'Manual plan refused: kept_not_empty 2': 'm2_refuse_kept_not_empty',
+    'Manual plan refused: kept_uuid_duplicate 2':
+        'm2_refuse_kept_uuid_duplicate',
+    'Manual plan refused: kept_features 2': 'm2_refuse_kept_features',
+    'Manual plan refused: kept_in_use 2': 'm2_refuse_kept_in_use',
+    'Manual plan refused: kept_resized 2': 'm2_refuse_kept_resized',
     'Manual plan refused: inuse_unknown 2': 'm2_refuse_other',
   }.entries) {
     testWidgets('manual ESP refusal "${entry.value}" is explained', (
@@ -400,10 +406,7 @@ void main() {
     expect(probe.erasedFlags, [false, true]);
     // One red line for the partition: it deletes /dev/vda2 and says a Linux
     // system is on it (UI fixes V10; it used to be a second line).
-    expect(
-      find.textContaining(state.t('m2_sum_os_linux')),
-      findsOneWidget,
-    );
+    expect(find.textContaining(state.t('m2_sum_os_linux')), findsOneWidget);
     expect(find.textContaining('/dev/vda2'), findsWidgets);
     expect(find.byKey(const ValueKey('summary-erase-check')), findsOneWidget);
     // The consent is a tick; without it nothing is confirmed.
@@ -867,6 +870,7 @@ void main() {
         expect(request['tableFingerprint'], windowsDisk().tableFingerprint);
         // The confirmed list travels with the install (empty here).
         expect(request['confirmedErasedSystems'], isEmpty);
+        expect(request['confirmedReusesEspFedora'], isFalse);
         expect(request.containsKey('eraseSystems'), false);
         expect(request['confirmedSystemsFingerprint'], 'ab' * 32);
         expect(request.containsKey('confirmedPlan'), false);
@@ -1103,24 +1107,26 @@ void main() {
   });
 
   testWidgets(
-    'no separate /boot and a small root block, with the honest reason',
+    // Phase 2a / C: no separate /boot warns (it blocked in phase 1); a
+    // small root still blocks.
+    'no separate /boot warns with the honest reason; a small root blocks',
     (tester) async {
       final state = await showManual(tester, V2Probe());
       await fill(tester);
       expect(state.selectedManualV2, isNotNull);
       await selectRow(tester, 4);
       await tapKey(tester, 'm2-delete');
-      expect(state.selectedManualV2, isNull);
+      expect(state.selectedManualV2, isNotNull);
       expect(
-        find.byKey(const ValueKey('m2-req-m2_req_boot_err')),
+        find.byKey(const ValueKey('m2-req-m2_req_boot_warn')),
         findsOneWidget,
       );
-      expect(find.text(state.t('m2_req_boot_err_d')), findsOneWidget);
       expect(
-        find.text(state.t('m2_req_boot_err_d')).evaluate().isNotEmpty,
-        isTrue,
+        find.byKey(const ValueKey('m2-req-m2_req_boot_err')),
+        findsNothing,
       );
-      expect(tester.widget<RoMorphButton>(primary).onPressed, isNull);
+      expect(find.text(state.t('m2_req_boot_warn_d')), findsOneWidget);
+      expect(tester.widget<RoMorphButton>(primary).onPressed, isNotNull);
       // A root below the preflight floor blocks too.
       await tapKey(tester, 'm2-reset');
       await tester.tap(find.byKey(const ValueKey('m2-reset-yes')));
@@ -1128,7 +1134,7 @@ void main() {
       await fill(tester);
       await selectRow(tester, 5);
       await openEdit(tester);
-      await typeSize(tester, '30');
+      await typeSize(tester, '12');
       await saveSheet(tester);
       expect(state.selectedManualV2, isNull);
       expect(
@@ -1138,7 +1144,10 @@ void main() {
     },
   );
 
-  testWidgets('an old partition kept unformatted as / blocks', (tester) async {
+  // Phase 2a / D: kept unformatted as / only warns (the helper admits it
+  // only when it proves it empty); resized there it blocks (was: blocks).
+  testWidgets('an old partition kept unformatted as / warns; resized it '
+      'blocks', (tester) async {
     final state = await showManual(tester, V2Probe(value: linuxDisk()));
     await selectRow(tester, 2);
     await openEdit(tester);
@@ -1148,6 +1157,19 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(key('m2-format'));
     await tester.pumpAndSettle();
+    expect(
+      find.text(state.t('m2_panel_kept_empty_note', {'mount': '/'})),
+      findsOneWidget,
+    );
+    await saveSheet(tester);
+    expect(find.byKey(const ValueKey('m2-req-m2_req_kept_err')), findsNothing);
+    expect(
+      find.byKey(const ValueKey('m2-req-m2_req_keptsys_warn')),
+      findsOneWidget,
+    );
+    await selectRow(tester, 2);
+    await openEdit(tester);
+    await typeSize(tester, '30');
     await saveSheet(tester);
     expect(
       find.byKey(const ValueKey('m2-req-m2_req_kept_err')),

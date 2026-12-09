@@ -92,6 +92,8 @@ def detect(image, base):
         return 'vfat', total * u(head, 11, 2)
     if swap == b'SWAPSPACE2':
         return 'swap', None
+    if head[:6] == b'LUKS\xba\xbe' and u(head, 6, 2, 'big') == 2:  # phase 2a / F: a LUKS2 header (u16, u17)
+        return 'crypto_LUKS', None
     return None, None
 
 
@@ -100,15 +102,24 @@ def scratch_copy(image, base, volume, scratch):
                     'count=%d' % volume, 'conv=sparse', 'status=none'], check=True)
 
 
-def fsck(image, base, fs, volume, run_dir):
-    """(ok, text) of the file system's own read-only checker."""
+def fsck(image, base, fs, copy_bytes, run_dir):
+    """(ok, text) of the file system's own read-only checker. copy_bytes is what goes into the scratch
+    copy: the whole partition, because NTFS keeps its backup boot sector in the partition's last sector,
+    which lies past the volume size the boot sector records (ntfsresize leaves up to one cluster)."""
     scratch = os.path.join(run_dir, 'u-fsck-volume.img')
     try:
         if fs == 'ext4':
             run = subprocess.run(['e2fsck', '-fn', '%s?offset=%d' % (image, base)], capture_output=True, text=True)
             text = run.stdout + run.stderr
             return run.returncode == 0 and 'Pass 5' in text, 'e2fsck -fn exit %d' % run.returncode
-        scratch_copy(image, base, volume, scratch)
+        scratch_copy(image, base, copy_bytes, scratch)
+        if fs == 'ntfs':
+            with open(scratch, 'rb') as f:
+                first = f.read(512)
+                f.seek(copy_bytes - 512)
+                last = f.read(512)
+            if first != last:
+                return False, 'ntfs backup boot sector (last sector of the partition) differs from sector 0'
         tool = {'ntfs': ['ntfsfix', '-n', scratch], 'btrfs': ['btrfs', 'check', '--readonly', scratch],
                 'xfs': ['xfs_repair', '-n', scratch]}[fs]
         run = subprocess.run(tool, capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -187,7 +198,8 @@ def check_table(args):
     ok &= say(not overlap, 'v2 table: no two partitions overlap' if not overlap else 'v2 table: overlap %s' % overlap)
     # File systems: created ones carry their signature; kept and resized ones fit their partition and are clean.
     for r in by_op.get('create', []) + by_op.get('format', []):
-        want = r.get('fileSystem')
+        # Phase 2a / F: an encrypted row's partition carries only its LUKS2 header (the file system is inside).
+        want = 'crypto_LUKS' if r.get('encrypt') is True else r.get('fileSystem')
         if want in (None, 'none'):
             continue
         fs, volume = detect(args.image, r['startSector'] * sector)
@@ -213,7 +225,7 @@ def check_table(args):
                     r['number'], fs, volume, part, 'grown' if grew else 'shrunk'))
         if args.no_fsck or fs not in ('ext4', 'ntfs', 'btrfs', 'xfs'):
             continue
-        clean, how = fsck(args.image, got['start'] * sector, fs, volume, args.run)
+        clean, how = fsck(args.image, got['start'] * sector, fs, got['size'] * sector, args.run)
         ok &= say(clean, 'v2 fsck: slot %s %s is clean (%s)' % (r['number'], fs, how)
                   if clean else 'v2 fsck: slot %s %s is NOT clean (%s)' % (r['number'], fs, how))
     return ok
@@ -331,8 +343,11 @@ def check_plan(args):
         plan = gpt.manual_plan_v2(snapshot, request)
     except (driver.DriverError, gpt.ManualPlanError, ValueError) as error:
         return say(False, 'v2 plan: %s: %s' % (type(error).__name__, getattr(error, 'detail', '') or error))
-    return say(True, 'v2 plan: %s table, %d affected partitions, %d removed; the helper planner accepts it' % (
-        snapshot.get('partitionTable'), len(plan['partitions']), len(plan['removed'])))
+    if 'subvolumes' in spec and plan.get('subvolumes') is None:
+        return say(False, 'v2 plan: the subvolume list was lost on the way to the planner')
+    return say(True, 'v2 plan: %s table, %d affected partitions, %d removed%s; the helper planner accepts it' % (
+        snapshot.get('partitionTable'), len(plan['partitions']), len(plan['removed']),
+        '' if 'subvolumes' not in plan else ', %d subvolumes' % len(plan['subvolumes'])))
 
 
 def main(argv=None):

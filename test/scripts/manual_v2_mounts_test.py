@@ -82,6 +82,27 @@ class MountNodes(unittest.TestCase):
                     self.assertTrue(flags & os.O_EXCL and flags & os.O_NOFOLLOW and not flags & (os.O_RDWR | os.O_WRONLY))
         self.assertEqual(mounted_numbers(Case(fixture_disk(), MIXED_OPS).plan), [1, 5, 6, 7])
 
+    def test_an_encrypted_row_carries_only_its_luks_header(self):
+        # Phase 2a / F: the partition of an encrypted row shows crypto_LUKS (its file system is inside, on the mapper
+        # stage 4 opens afterwards); the plain file system there, or LUKS on a plain row, is refused.
+        ops = [dict(o, encrypt=True) if o.get('mountPoint') == '/' else o for o in NEW_TABLE_OPS]
+        case = Case(RawDisk(), ops, True)
+        rows = {r['number']: r for r in case.plan['partitions']}
+        root = next(n for n, r in rows.items() if r['mountPoint'] == '/')
+        self.assertIs(rows[root]['encrypt'], True)
+        descriptor = Descriptor()
+
+        def luks(fd):
+            n = int(descriptor.calls[-1][0])
+            return 'crypto_LUKS' if n == root else rows[n]['fileSystem']
+        answer = self.nodes(case, descriptor=descriptor, signature=luks)
+        self.assertEqual([m['number'] for m in answer['mounts']], mounted_numbers(case.plan))
+        with self.assertRaisesRegex(ValueError, 'not the planned one'):
+            self.nodes(case)  # the plain file system on the encrypted partition
+        plain = Case(RawDisk(), NEW_TABLE_OPS, True)
+        with self.assertRaisesRegex(ValueError, 'not the planned one'):
+            self.nodes(plain, signature=lambda fd: 'crypto_LUKS')
+
     def test_refusals(self):
         case = Case(fixture_disk(), MIXED_OPS); program = case.program()
         before = case.disk.v2(case.spec)
@@ -190,6 +211,23 @@ class MountPoint(unittest.TestCase):
         with self.assertRaises(OSError):
             self.make('/mnt/x')
         self.assertFalse(os.path.lexists(self.path('/real/x')))
+
+    def test_nested_mount_points_inside_a_kept_empty_root_or_boot(self):
+        # Phase 2a / D (G3 note): a kept /, /boot or /var holds nothing but an empty lost+found (the helper's empty
+        # proof), so every nested mount point is created inside it like in a new file system; lost+found is untouched.
+        os.mkdir(self.path('/mnt/lost+found'), 0o700)
+        # (0755: the kept /boot's own root once mounted there; the walker's 0555 would keep this test, not root, out.)
+        self.assertEqual(self.make('/mnt/boot', '0755'), {'created': True})
+        os.mkdir(self.path('/mnt/boot/lost+found'), 0o700)   # the kept /boot mounted there
+        self.assertEqual(self.make('/mnt/boot/efi', '0700'), {'created': True})
+        self.assertEqual(self.make('/mnt/var', '0755'), {'created': True})
+        self.assertEqual(sorted(os.listdir(self.path('/mnt'))), ['boot', 'lost+found', 'var'])
+        self.assertEqual(os.listdir(self.path('/mnt/lost+found')), [])
+        self.assertEqual(self.mode('/mnt/boot/efi'), 0o700)
+        # Had the proof been wrong (an old /boot/efi with content), the walker still refuses: nothing is hidden.
+        os.rmdir(self.path('/mnt/boot/efi')); os.mkdir(self.path('/mnt/boot/efi')); open(self.path('/mnt/boot/efi/x'), 'w').close()
+        with self.assertRaises(ValueError):
+            self.make('/mnt/boot/efi', '0700')
 
     def test_only_canonical_targets_under_mnt_and_fixed_modes(self):
         for target in ('/mnt', '/mnt/', '/etc/x', 'mnt/x', '/mnt/../etc', '/mnt/a/../b', '/mnt/./a', '/mnt/a//b', '/mnt/a/',

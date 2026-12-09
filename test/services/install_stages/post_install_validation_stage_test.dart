@@ -6,7 +6,12 @@ import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/models/installer_handoff.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart'
-    show grubenvFileCheck, manualV2XfsDracutConf, manualV2XfsDracutLine;
+    show
+        bootDirectoryInRootCheck,
+        grubenvFileCheck,
+        grubenvListProblem,
+        manualV2XfsDracutConf,
+        manualV2XfsDracutLine;
 import 'package:ro_installer/services/install_stages/kernel_install_config.dart';
 import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
 import 'package:ro_installer/services/install_stages/post_install_validation_stage.dart';
@@ -1640,6 +1645,8 @@ void main() {
     });
   });
 
+  group('new file system signatures', signatureTests);
+
   group('manual v2 BLS options', () {
     late TechnicalTarget target;
     setUp(() {
@@ -1733,6 +1740,262 @@ void main() {
     });
   });
 
+  // Phase 2a / C: /boot is a directory of the root. What Fedora's tools
+  // write there: kernel-install (20-grub.install) puts `grub2-mkrelpath
+  // /boot<path>` into the BLS entries (/root/boot/... on a Btrfs root with
+  // the `root` subvolume, /boot/... on ext4 or XFS), gen_grub_cfgstub names
+  // the root's UUID and `grub2-mkrelpath /boot/grub2`, grub2-mkconfig sets
+  // blsdir on Btrfs (read from Fedora 44's live image, 2026-12-09).
+  group('manual v2 /boot inside the root', () {
+    late TechnicalTarget target;
+    const version = '6.17.1-300.fc43.x86_64';
+    const entry = 'boot/loader/entries/arbitrary-$version.conf';
+    setUp(() {
+      target = TechnicalTarget();
+      target.kernel(version);
+    });
+    tearDown(() => target.dispose());
+    void layout(String prefix, {bool btrfs = true}) {
+      final options = btrfs
+          ? 'root=UUID=$rootUuid ro rootflags=subvol=root systemd.gpt_auto=0 rhgb quiet'
+          : 'root=UUID=$rootUuid ro systemd.gpt_auto=0 rhgb quiet';
+      target.write('etc/kernel/cmdline', '$options\n');
+      target.write(
+        entry,
+        'title Prepared kernel\nversion $version\n'
+        'linux $prefix/vmlinuz-$version\n'
+        'initrd $prefix/initramfs-$version.img \$tuned_initrd\n'
+        'options $options\n',
+      );
+    }
+
+    Future<int> bls(String prefix, {bool btrfs = true}) async =>
+        (await target.run(
+          postInstallBlsValidationScriptV2InRoot,
+          args: [
+            'root=UUID=$rootUuid',
+            btrfs ? 'rootflags=subvol=root' : '',
+            'systemd.gpt_auto=0',
+            prefix,
+          ],
+        )).exitCode;
+
+    test('the in-root script differs from v2 only in the path rule', () {
+      expect(
+        postInstallBlsValidationScriptV2InRoot
+            .split('resolve_boot_path() {')
+            .first,
+        postInstallBlsValidationScriptV2
+            .split('resolve_boot_path() {')
+            .first
+            .replaceFirst(
+              'required_arg="\$3"\n',
+              'required_arg="\$3"\nboot_prefix="\$4"\n',
+            ),
+      );
+      expect(
+        postInstallBlsValidationScriptV2InRoot.split('  printf ').last,
+        postInstallBlsValidationScriptV2.split('  printf ').last,
+      );
+    });
+    test('Btrfs root: /root/boot paths pass', () async {
+      layout('/root/boot');
+      expect(await bls('/root/boot'), 0);
+    });
+    test('ext4/XFS root: /boot paths pass', () async {
+      layout('/boot', btrfs: false);
+      expect(await bls('/boot', btrfs: false), 0);
+    });
+    test(
+      'the rescue entry (a copy of a kernel entry) is checked too',
+      () async {
+        layout('/root/boot');
+        target.write('boot/vmlinuz-0-rescue-abc', 'rescue');
+        target.write('boot/initramfs-0-rescue-abc.img', 'rescue');
+        target.write(
+          'boot/loader/entries/abc-0-rescue.conf',
+          'title Rescue\nversion $version\n'
+              'linux /root/boot/vmlinuz-0-rescue-abc\n'
+              'initrd /root/boot/initramfs-0-rescue-abc.img\n'
+              'options root=UUID=$rootUuid ro rootflags=subvol=root '
+              'systemd.gpt_auto=0 rhgb quiet\n',
+        );
+        expect(await bls('/root/boot'), 0);
+        target.file('boot/initramfs-0-rescue-abc.img').deleteSync();
+        expect(await bls('/root/boot'), isNot(0));
+      },
+    );
+    for (final (written, expected, why) in [
+      ('', '/root/boot', 'paths relative to a separate /boot'),
+      ('/boot', '/root/boot', 'the ext4 prefix on a Btrfs root'),
+      ('/root/boot', '/boot', 'the Btrfs prefix on an ext4 root'),
+      ('/root/boot/boot', '/root/boot', 'a doubled /boot'),
+      ('/root/boot/root', '/root/boot', 'a doubled subvolume'),
+      ('/root/boot', '', 'no expected prefix'),
+      ('', '', 'no prefix at all'),
+      ('/root/bootx', '/root/boot', 'a prefix that is no directory boundary'),
+    ]) {
+      test('rejects $why', () async {
+        // The files exist below /boot whatever the entry says.
+        for (final dir in ['boot/boot', 'boot/root', 'bootx']) {
+          final d = Directory('${target.root.path}/$dir')
+            ..createSync(recursive: true);
+          target
+              .file('boot/vmlinuz-$version')
+              .copySync('${d.path}/vmlinuz-$version');
+          target
+              .file('boot/initramfs-$version.img')
+              .copySync('${d.path}/initramfs-$version.img');
+        }
+        layout(written, btrfs: expected != '/boot');
+        expect(await bls(expected, btrfs: expected != '/boot'), isNot(0));
+      });
+    }
+
+    Future<int> stub(List<String> args) async => (await target.run(
+      postInstallGrubStubValidationScriptInRoot,
+      args: args,
+    )).exitCode;
+    void writeStub(String uuid, String dir) => target.write(
+      'boot/efi/EFI/fedora/grub.cfg',
+      'search --no-floppy --root-dev-only --fs-uuid --set=dev $uuid\n'
+          'set prefix=(\$dev)$dir\n'
+          'export \$prefix\n'
+          'configfile \$prefix/grub.cfg\n',
+    );
+    test("Fedora's stub for /boot inside the root passes", () async {
+      writeStub(rootUuid, '/root/boot/grub2');
+      expect(await stub([rootUuid, '/root/boot/grub2']), 0);
+      writeStub(rootUuid, '/boot/grub2');
+      expect(await stub([rootUuid, '/boot/grub2']), 0);
+    });
+    for (final (uuid, dir, args, why) in [
+      (
+        bootUuid,
+        '/root/boot/grub2',
+        [rootUuid, '/root/boot/grub2'],
+        'another UUID',
+      ),
+      (
+        rootUuid,
+        '/grub2',
+        [rootUuid, '/root/boot/grub2'],
+        'the separate /boot prefix',
+      ),
+      (
+        rootUuid,
+        '/boot/grub2',
+        [rootUuid, '/root/boot/grub2'],
+        'the ext4 prefix on Btrfs',
+      ),
+      (rootUuid, '/root/boot/grub2', [rootUuid, ''], 'no expected prefix'),
+      (rootUuid, '', [rootUuid, ''], 'an empty prefix'),
+    ]) {
+      test('the in-root stub rejects $why', () async {
+        writeStub(uuid, dir);
+        expect(await stub(args), isNot(0));
+      });
+    }
+    test('the separate /boot stub script is unchanged', () {
+      expect(
+        postInstallGrubStubValidationScript,
+        contains('want[2] = "set prefix=(\$dev)/grub2"'),
+      );
+      expect(
+        postInstallGrubStubValidationScriptInRoot,
+        isNot(contains('want[2] = "set prefix=(\$dev)/grub2"')),
+      );
+    });
+
+    group('/mnt/boot is a directory of the root', () {
+      Future<int> check() async =>
+          (await target.run(bootDirectoryInRootCheck)).exitCode;
+      void noBootMount() => target.write(
+        'mounts',
+        '${target.root.path}\tbtrfs\t$rootUuid\t/root\n',
+      );
+      test('a plain directory passes', () async {
+        noBootMount();
+        expect(await check(), 0);
+      });
+      test('a mount point fails', () async {
+        expect(await check(), isNot(0)); // the default table mounts /boot
+      });
+      test('a link fails', () async {
+        noBootMount();
+        final boot = Directory('${target.root.path}/boot');
+        boot.renameSync('${target.root.path}/realboot');
+        Link(boot.path).createSync('realboot');
+        expect(await check(), isNot(0));
+      });
+      // Review fix 4: the `stat -c %d` half (a nested Btrfs subvolume or any
+      // other device at /boot), with a fake stat earlier on PATH.
+      test('/boot on another device fails', () async {
+        noBootMount();
+        target.executable('stat', r'''
+case "$3" in */boot) echo 2 ;; *) echo 1 ;; esac
+''');
+        expect(await check(), isNot(0));
+        target.executable('stat', 'echo 1');
+        expect(await check(), 0);
+      });
+      test('a missing /boot fails', () async {
+        noBootMount();
+        Directory('${target.root.path}/boot').deleteSync(recursive: true);
+        expect(await check(), isNot(0));
+      });
+    });
+
+    group('grubenv list for a Btrfs /boot', () {
+      const dir = '/root/boot/loader/entries';
+      test("Fedora's keys pass", () {
+        expect(
+          grubenvListProblem(
+            'env_block=512+1\nblsdir=$dir\nboot_success=1\nmenu_auto_hide=1\n',
+            hidden: true,
+            btrfsBlsDir: dir,
+          ),
+          isNull,
+        );
+        expect(
+          grubenvListProblem(
+            'blsdir=$dir\nboot_success=1\n',
+            hidden: false,
+            btrfsBlsDir: dir,
+          ),
+          isNull,
+        );
+      });
+      for (final (env, why) in [
+        ('boot_success=1\n', 'no blsdir'),
+        ('blsdir=/boot/loader/entries\nboot_success=1\n', 'another blsdir'),
+        ('blsdir=$dir\nblsdir=$dir\nboot_success=1\n', 'blsdir twice'),
+        (
+          'env_block=(hd0,gpt2)512+1\nblsdir=$dir\nboot_success=1\n',
+          'a device in env_block',
+        ),
+        ('env_block=\nblsdir=$dir\nboot_success=1\n', 'an empty env_block'),
+        ('blsdir=$dir\n', 'no boot_success'),
+        ('blsdir=$dir\nboot_success=1\nfoo=1\n', 'another key'),
+      ]) {
+        test('fails: $why', () {
+          expect(
+            grubenvListProblem(env, hidden: false, btrfsBlsDir: dir),
+            isNotNull,
+          );
+        });
+      }
+      test('without a Btrfs /boot both keys still fail', () {
+        for (final env in [
+          'env_block=512+1\nboot_success=1\n',
+          'blsdir=$dir\nboot_success=1\n',
+        ]) {
+          expect(grubenvListProblem(env, hidden: false), isNotNull);
+        }
+      });
+    });
+  });
+
   group('manual v2 XFS root initramfs', () {
     late TechnicalTarget target;
     const version = '6.17.1-300.fc43.x86_64';
@@ -1780,4 +2043,53 @@ void main() {
       expect(await run(), isNot(0));
     });
   });
+}
+
+/// VM campaign 1: every manual v2 install with a new ESP failed stage 8 because
+/// real wipefs lists a FAT file system three times. Real mkfs and wipefs on
+/// image files (never a device); skipped where the tools are missing.
+void signatureTests() {
+  String? tool(String name) => [
+    '/usr/sbin/$name',
+    '/sbin/$name',
+    '/usr/bin/$name',
+  ].where((p) => File(p).existsSync()).firstOrNull;
+  final wipefs = tool('wipefs');
+  for (final (type, mkfs, args, mib) in [
+    ('vfat', 'mkfs.vfat', ['-F', '32'], 600),
+    ('ext4', 'mkfs.ext4', ['-q', '-F'], 64),
+    ('btrfs', 'mkfs.btrfs', ['-q', '-f'], 256),
+    ('xfs', 'mkfs.xfs', ['-q', '-f'], 320),
+    ('swap', 'mkswap', <String>[], 64),
+  ]) {
+    final maker = tool(mkfs);
+    test(
+      'a fresh $type shows only its own signature (real wipefs)',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('ro-signature-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final image = File('${dir.path}/image');
+        image.openSync(mode: FileMode.write)
+          ..truncateSync(mib << 20)
+          ..closeSync();
+        final made = await Process.run(maker!, [...args, image.path]);
+        expect(made.exitCode, 0, reason: made.stderr.toString());
+        final listed = await Process.run(wipefs!, [
+          '--noheadings',
+          '--output',
+          'TYPE',
+          image.path,
+        ]);
+        expect(listed.exitCode, 0, reason: listed.stderr.toString());
+        final types = (listed.stdout as String)
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .toList();
+        expect(showsOnlyOwnSignature(types, type), true, reason: '$types');
+        expect(showsOnlyOwnSignature([...types, 'ntfs'], type), false);
+      },
+      skip: maker == null || wipefs == null ? '$mkfs or wipefs missing' : false,
+    );
+  }
 }

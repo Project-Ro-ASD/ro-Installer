@@ -12,7 +12,9 @@ that holds the disk's current GPT metadata (a new table: an empty image), in a p
 the helper's run directory, never on a device; the proof there must show the state after step k. Only
 then is the same script written to the disk (a new table first zeroes the disk's first and last MiB and
 wipes its signatures), the kernel re-reads the table and the proof on the disk must show the state after
-step k. The disk writes (zeroing, wipefs, sfdisk) all go through one descriptor opened O_EXCL and checked
+step k. The entry of a slot an earlier shrink step shrank is written only when the file system's own primary super
+block, re-read on the held descriptor (NTFS boot sector, ext4 or Btrfs super block; no tool), ends inside the new entry
+(Task 4b F6: the shrink CLI's answer alone is not trusted). The disk writes (zeroing, wipefs, sfdisk) all go through one descriptor opened O_EXCL and checked
 (identity, size, disk sequence) before and after them; the tools reach it as /proc/self/fd/N (pass_fds),
 never by the /dev name, and they are never killed (the session runs --table as a protected write, like the
 resize CLIs). wipefs gets --force because our own exclusive hold would make its exclusive open fail; sfdisk
@@ -47,6 +49,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,7 +62,9 @@ _spec.loader.exec_module(gpt)
 
 RUN_DIRECTORY = '/run/ro-installer'
 INPUT_LIMIT = gpt.V2_MAX_BACKEND_BYTES
-APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps'}
+APPROVAL_KEYS = {'intent', 'allocationGuids', 'proofSpec', 'preservationFingerprint', 'steps', 'reusesEspFedora', 'keptFreeBytes'}
+# Phase 2a / D: partitions kept unformatted here carry the helper's empty proof (keptFreeBytes).
+EMPTY_PROOF_MOUNTS = ('/', '/boot', '/var')
 TOOL_ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}
 SFDISK_TIMEOUT = 60          # the dry run on the image only
 WRITE_TIMEOUT = None         # sfdisk / wipefs on the disk: never killed half way
@@ -108,6 +113,18 @@ class Program:
         self.fingerprint = approval['preservationFingerprint']
         if (self.fingerprint is None) != self.spec['newTable'] or self.fingerprint is not None and not gpt._hex64(self.fingerprint):
             raise ValueError('Invalid preservation fingerprint')
+        # D2: the helper proved the kept ESP's EFI/fedora belongs to an erased system (only on an existing table with
+        # a kept ESP at /boot/efi); the mount session may then rewrite that folder in place.
+        self.reuses_esp_fedora = approval['reusesEspFedora']
+        if type(self.reuses_esp_fedora) is not bool or self.reuses_esp_fedora and (self.spec['newTable'] or not any(
+                r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi' for r in self.plan['partitions'])):
+            raise ValueError('Invalid EFI/fedora reuse verdict')
+        # Phase 2a / D: exactly the partitions kept at /, /boot or /var, each with its measured free bytes.
+        kept = approval['keptFreeBytes']
+        if (not isinstance(kept, dict) or set(kept) != {str(r['number']) for r in self.plan['partitions']
+                                                         if r['operation'] == 'keep' and r['mountPoint'] in EMPTY_PROOF_MOUNTS}
+                or any(type(v) is not int or not 0 <= v <= gpt.MAX_BYTES for v in kept.values())):
+            raise ValueError('Invalid kept file system proof')
         self.states = gpt.executor_states_v2(self.snapshot, self.plan, self.allocation, self.steps)
         self.tables = gpt.executor_tables_v2(self.snapshot, self.plan, self.allocation, self.steps)
         self.sector = self.snapshot['logicalSectorBytes']
@@ -173,6 +190,70 @@ class Device:
             if os.pwrite(fd, bytes(span), offset) != span:
                 raise OSError('Short zero write')
         os.fsync(fd)
+
+
+def volume_extent(fs, read, sector):
+    """Bytes from the partition start that the file system's primary super block claims, read by read(offset, length)
+    relative to the partition (Task 4b F6). NTFS: the volume and its backup boot sector; ext4: block count x block size
+    (64bit: both halves); Btrfs (one device): the larger of total_bytes and the device item's total_bytes. Anything
+    else is a ValueError."""
+    def exact(offset, length):
+        raw = read(offset, length)
+        if len(raw) != length:
+            raise ValueError('Short super block read')
+        return raw
+    if fs == 'ntfs':
+        raw = exact(0, sector)
+        if raw[3:11] != b'NTFS    ' or raw[510:512] != b'\x55\xaa' or struct.unpack_from('<H', raw, 11)[0] != sector:
+            raise ValueError('NTFS boot sector required')
+        extent = (struct.unpack_from('<Q', raw, 40)[0] + 1) * sector
+    elif fs == 'ext4':
+        raw = exact(1024, 1024)
+        if struct.unpack_from('<H', raw, 56)[0] != 0xEF53 or struct.unpack_from('<I', raw, 24)[0] > 6:
+            raise ValueError('ext4 super block required')
+        count = struct.unpack_from('<I', raw, 4)[0]
+        if struct.unpack_from('<I', raw, 0x60)[0] & 0x80:  # INCOMPAT_64BIT
+            count |= struct.unpack_from('<I', raw, 0x150)[0] << 32
+        extent = count * (1024 << struct.unpack_from('<I', raw, 24)[0])
+    elif fs == 'btrfs':
+        raw = exact(65536, 4096)
+        if raw[64:72] != b'_BHRfS_M' or struct.unpack_from('<Q', raw, 0x30)[0] != 65536 or struct.unpack_from('<Q', raw, 0x88)[0] != 1:
+            raise ValueError('Single-device Btrfs super block required')
+        extent = max(struct.unpack_from('<Q', raw, 0x70)[0], struct.unpack_from('<Q', raw, 0xd1)[0])
+    else:
+        raise ValueError('Not a shrinkable file system')
+    if extent <= 0:
+        raise ValueError('Empty file system extent')
+    return extent
+
+
+# posix_fadvise(DONTNEED) drops whole pages only (Phase 2a G1); 4 KiB at least, larger where the kernel's page is.
+FADVISE_PAGE = max(4096, os.sysconf('SC_PAGE_SIZE'))
+
+
+def shrunk_volume_fits(program, k, fd):
+    """Table step k rewrites the entry of a slot an earlier step shrank: the file system there, re-read from the disk
+    (cached pages of the range dropped first), must end inside the new entry. Any other step: nothing to check."""
+    step = program.steps[k]
+    if step['kind'] != 'entry':
+        return
+    shrink = next((s for s in program.steps[:k] if s['kind'] == 'shrink' and s['number'] == step['number']), None)
+    if shrink is None:
+        return
+    before, after = program.tables[k][step['number']], program.tables[k + 1][step['number']]
+    if before['startSector'] != after['startSector']:
+        raise ValueError('A shrunk entry keeps its start')
+    start, size = before['startSector'] * program.sector, (after['endSector'] - after['startSector'] + 1) * program.sector
+
+    def read(offset, length):
+        # DONTNEED drops whole pages only: widen the range to page boundaries (a 512-byte NTFS boot sector or the
+        # ext4 super block at 1024 covers no whole page; the bytes around it are clean cache, dropping them is harmless).
+        first = (start + offset) // FADVISE_PAGE * FADVISE_PAGE
+        end = -(-(start + offset + length) // FADVISE_PAGE) * FADVISE_PAGE
+        os.posix_fadvise(fd, first, end - first, os.POSIX_FADV_DONTNEED)
+        return os.pread(fd, length, start + offset)
+    if volume_extent(shrink['fileSystem'], read, program.sector) > size:
+        raise ValueError('The shrunk file system does not fit the new entry')
 
 
 def run(argv, stdin=None, timeout=SFDISK_TIMEOUT, pass_fds=()):
@@ -268,8 +349,13 @@ def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PRO
             raise ValueError('Disk changed during the dry run')
         # Final fixes G5: held before the first write, so a busy disk (EBUSY) is still 'nothing written'.
         fd = held.enter_context(disk.exclusive())
+        shrunk_volume_fits(program, k, fd)
     except Exception as error:
-        held.close()
+        try:
+            held.close()  # exclusive()'s after-body identity check runs here
+        except Exception:
+            # Nothing was written by us, but the disk's identity no longer holds: it may have changed (exit 2).
+            raise ValueError('Disk identity check failed after a refusal') from None
         raise Unchanged(str(error)) from None
     with held:
         target = '/proc/self/fd/%d' % fd
@@ -341,8 +427,10 @@ def mount_nodes(program, k, disk, *, descriptor=None, opener=None, signature=fil
             if descriptor(layout, binding, fd) != (path, number):
                 raise ValueError('Partition node changed')
             # Created/formatted rows hold what mkfs wrote; kept/resized rows what admission probed. Either way
-            # the content is re-read here, on the exclusive descriptor, right before mounting.
-            if signature(fd) != row['fileSystem']:
+            # the content is re-read here, on the exclusive descriptor, right before mounting. Phase 2a / F: an
+            # encrypted row's partition carries only its LUKS header (the file system is inside, on the mapper
+            # stage 4 opens after this answer; nothing may hold the partition now).
+            if signature(fd) != ('crypto_LUKS' if row.get('encrypt') is True else row['fileSystem']):
                 raise ValueError('File system is not the planned one')
             if descriptor(layout, binding, fd) != (path, number):
                 raise ValueError('Partition node changed')

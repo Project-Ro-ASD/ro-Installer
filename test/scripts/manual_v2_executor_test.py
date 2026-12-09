@@ -8,6 +8,7 @@ import contextlib
 import copy
 import dataclasses
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -67,20 +68,53 @@ def shrinks_for(plan, fingerprint='a' * 64):
 class Case:
     """An approved plan on a synthetic disk and its program."""
 
-    def __init__(self, disk, ops, new_table=False):
+    def __init__(self, disk, ops, new_table=False, subvolumes=None):
         self.disk = disk
-        self.approved = proof_test.Approved(disk, ops, new_table, guid_of(1000) if new_table else None)
+        self.approved = proof_test.Approved(disk, ops, new_table, guid_of(1000) if new_table else None, subvolumes)
         self.snapshot, self.plan, self.alloc, self.spec = (self.approved.snapshot, self.approved.plan, self.approved.alloc,
                                                            self.approved.spec)
         self.steps = gpt.executor_steps_v2(self.snapshot, self.plan, self.alloc, shrinks_for(self.plan))
         self.states = gpt.executor_states_v2(self.snapshot, self.plan, self.alloc, self.steps)
+        self.reuses = False  # D2: the helper proved the kept ESP's EFI/fedora belongs to an erased system
+        self.kept = {}  # Phase 2a / D: {"<number>": free bytes} of partitions kept empty at /, /boot or /var
 
     def approval(self):
         return {'intent': self.plan, 'allocationGuids': self.alloc, 'proofSpec': self.spec,
-                'preservationFingerprint': self.approved.first.get('preservationFingerprint'), 'steps': self.steps}
+                'preservationFingerprint': self.approved.first.get('preservationFingerprint'), 'steps': self.steps,
+                'reusesEspFedora': self.reuses, 'keptFreeBytes': self.kept}
 
     def program(self):
         return writer.Program({'snapshot': self.snapshot, 'approval': self.approval()}, '/dev/vda', self.snapshot['device'])
+
+
+def volume_super(fs, volume, sector=512, *, devices=1, big=False):
+    """(offset in the partition, bytes) of a minimal super block whose volume extent is `volume` (F6)."""
+    if fs == 'ntfs':  # the backup boot sector is the volume's last sector
+        raw = bytearray(sector); raw[3:11] = b'NTFS    '; raw[13] = 8; raw[510:512] = b'\x55\xaa'
+        struct.pack_into('<H', raw, 11, sector); struct.pack_into('<Q', raw, 40, volume // sector - 1)
+        return 0, bytes(raw)
+    if fs == 'ext4':
+        raw = bytearray(1024); count = volume // 4096
+        struct.pack_into('<I', raw, 4, count & 0xffffffff); struct.pack_into('<I', raw, 24, 2); struct.pack_into('<H', raw, 56, 0xEF53)
+        if big:
+            struct.pack_into('<I', raw, 0x60, 0x80); struct.pack_into('<I', raw, 0x150, count >> 32)
+        return 1024, bytes(raw)
+    raw = bytearray(4096); raw[64:72] = b'_BHRfS_M'
+    struct.pack_into('<Q', raw, 0x30, 65536); struct.pack_into('<Q', raw, 0x70, volume); struct.pack_into('<Q', raw, 0x88, devices)
+    struct.pack_into('<Q', raw, 0xd1, volume)
+    return 65536, bytes(raw)
+
+
+def write_shrunk_volumes(case, image, volume=None):
+    """Every shrink step's file system as its CLI left it: a super block of targetBytes (or `volume(step)`)
+    at the slot's start, as the table writer re-reads it before the entry is shrunk (Task 4b F6)."""
+    sector = case.snapshot['logicalSectorBytes']
+    with open(image, 'r+b') as stream:
+        for step in case.steps:
+            if step['kind'] == 'shrink':
+                row = next(p for p in case.snapshot['partitions'] if p['number'] == step['number'])
+                offset, raw = volume_super(step['fileSystem'], volume(step) if volume else step['targetBytes'], sector)
+                stream.seek(row['startSector'] * sector + offset); stream.write(raw)
 
 
 def image_of(disk, path):
@@ -179,6 +213,7 @@ class Base(unittest.TestCase):
                     stream.seek(offset); stream.write(raw)
         else:
             image_of(case.disk, image)
+        write_shrunk_volumes(case, image)
         return ImageDevice(image, case.snapshot['device'], case.snapshot['logicalSectorBytes'])
 
     def run_program(self, case, device, runner, upto=None):
@@ -248,6 +283,23 @@ class ProofSpecRebuildsThePlan(unittest.TestCase):
         plan = copy.deepcopy(table.plan); plan['partitions'][0]['startSector'] = 1
         with self.assertRaises(ValueError):
             gpt._proof_spec_v2(table.snapshot, plan, table.alloc)
+
+    def test_an_edited_subvolume_list_travels_with_the_plan(self):
+        # Phase 2a / E: the list is part of the resolved plan; the spec, program and writer ignore it otherwise.
+        ops = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 40960, 'btrfs', '/')]
+        listed = [{'name': 'root', 'mountPoint': '/', 'compress': None}, {'name': 'data', 'mountPoint': '/srv', 'compress': 'zstd'}]
+        edited, plain = Case(fixture_disk(), ops, subvolumes=listed), Case(fixture_disk(), ops)
+        self.assertEqual(edited.plan['subvolumes'], listed)
+        self.assertEqual({k: v for k, v in edited.plan.items() if k != 'subvolumes'}, plain.plan)
+        self.assertEqual((edited.spec, edited.steps), (plain.spec, plain.steps))
+        self.assertEqual(gpt.request_from_plan_v2(edited.plan)['subvolumes'], listed)
+        edited.program()
+        # A non-canonical list is no resolution of any request (another valid list is another plan: the approval binds it).
+        for change in (lambda p: p['subvolumes'].reverse(), lambda p: p.update(subvolumes=[]),
+                       lambda p: p['subvolumes'][1].update(mountPoint='/srv/')):
+            plan = copy.deepcopy(edited.plan); change(plan)
+            with self.subTest(plan['subvolumes']), self.assertRaisesRegex(ValueError, 'Plan does not belong to this snapshot'):
+                gpt.proof_spec_v2(edited.snapshot, plan, edited.alloc)
 
     def test_owned_slot_beyond_the_entry_array_is_refused(self):
         disk = fixture_disk(); spec = {'schemaVersion': 2, 'newTable': False,
@@ -512,6 +564,123 @@ class TableWriter(Base):
             self.assertEqual(rescan, [(['partprobe', '/dev/vda'], writer.RESCAN_TIMEOUT), (['udevadm', 'settle'], writer.RESCAN_TIMEOUT)])
         self.assertIsNone(writer.WRITE_TIMEOUT)
 
+    def test_shrunk_volume_must_fit_the_new_entry_before_it_is_written(self):
+        # Task 4b F6: the entry of a shrunk slot is written only when the file system's own super block, re-read
+        # on the held descriptor, ends inside the new entry; otherwise nothing is written (Unchanged) and the disk
+        # stays 'shrink done, entry not written' (crash table: resumable, refused as dirty by a new admission).
+        btrfs_ops = [ESP_KEEP, resize(2, 20480, 'btrfs', '/srv'), create(20993, 18432, 'btrfs', '/'), create(39425, 1024, 'ext4', '/boot')]
+        for ops, number, fs in ((MULTI_OPS, 2, 'ext4'), (MULTI_OPS, 3, 'ntfs'), (btrfs_ops, 2, 'btrfs')):
+            case = Case(multi_disk(), ops)
+            k = next(k for k, s in enumerate(case.steps) if s['kind'] == 'entry' and s['number'] == number)
+            self.assertEqual(case.steps[k - 1], dict(case.steps[k - 1], kind='shrink', number=number, fileSystem=fs))
+            target = case.steps[k - 1]['targetBytes']
+            for volume, fits in ((target, True), (target - 4 * MIB, True), (target + 4096, False), (2 * target, False)):
+                device = self.device_for(case); runner = Runner(device); program = case.program()
+                for j in range(k):
+                    if case.steps[j]['kind'] in gpt.V2_TABLE_STEPS:
+                        writer.table_step(program, j, device, runner=runner, base=self.base, attempts=1)
+                write_shrunk_volumes(case, device.image, lambda s: volume if s['number'] == number else s['targetBytes'])
+                before = device.digest(); runner = Runner(device)
+                with self.subTest(fs=fs, volume=volume):
+                    if fits:
+                        self.assertEqual(writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1),
+                                         {'step': k, 'state': 'after'})
+                    else:
+                        with self.assertRaisesRegex(writer.Unchanged, 'does not fit'):
+                            writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+                        self.assertEqual(([w for t, w, _ in runner.calls if t == 'sfdisk'], device.digest()), (['image'], before))
+        # No super block of that file system at the slot's start (wiped, another one): refused the same way.
+        case = Case(multi_disk(), MULTI_OPS); device = self.device_for(case); program = case.program()
+        k = next(k for k, s in enumerate(case.steps) if s['kind'] == 'entry')
+        start = case.disk.row(2)['startSector'] * 512
+        with open(device.image, 'r+b') as stream:
+            stream.seek(start); stream.write(bytes(2 * MIB))
+        before = device.digest()
+        with self.assertRaises(writer.Unchanged):
+            writer.table_step(program, k, device, runner=Runner(device), base=self.base, attempts=1)
+        self.assertEqual(device.digest(), before)
+
+    def test_shrunk_volume_reread_drops_whole_pages_around_the_super_block(self):
+        # Phase 2a G1: posix_fadvise(DONTNEED) drops whole pages only; the 512-byte NTFS boot sector at 0 and the ext4
+        # super block at 1024 cover no whole 4 KiB page, so the dropped range is widened to page boundaries.
+        btrfs_ops = [ESP_KEEP, resize(2, 20480, 'btrfs', '/srv'), create(20993, 18432, 'btrfs', '/'), create(39425, 1024, 'ext4', '/boot')]
+        for ops, number, fs in ((MULTI_OPS, 2, 'ext4'), (MULTI_OPS, 3, 'ntfs'), (btrfs_ops, 2, 'btrfs')):
+            case = Case(multi_disk(), ops)
+            k = next(k for k, s in enumerate(case.steps) if s['kind'] == 'entry' and s['number'] == number)
+            device = self.device_for(case); runner = Runner(device); program = case.program()
+            for j in range(k):
+                if case.steps[j]['kind'] in gpt.V2_TABLE_STEPS:
+                    writer.table_step(program, j, device, runner=runner, base=self.base, attempts=1)
+            advised, read = [], []
+            real_pread = os.pread
+            def pread(fd, length, offset):
+                read.append((offset, length)); return real_pread(fd, length, offset)
+            def fadvise(fd, offset, length, advice):
+                self.assertEqual(advice, os.POSIX_FADV_DONTNEED); advised.append((offset, length))
+            fd = os.open(device.image, os.O_RDONLY)
+            try:
+                with mock.patch.object(writer.os, 'posix_fadvise', fadvise), mock.patch.object(writer.os, 'pread', pread):
+                    writer.shrunk_volume_fits(program, k, fd)
+            finally:
+                os.close(fd)
+            with self.subTest(fs=fs):
+                self.assertEqual(len(advised), len(read))
+                self.assertGreaterEqual(writer.FADVISE_PAGE, 4096)
+                for (first, length), (offset, size) in zip(advised, read):
+                    self.assertEqual((first % writer.FADVISE_PAGE, length % writer.FADVISE_PAGE), (0, 0))
+                    self.assertTrue(length > 0 and first <= offset and offset + size <= first + length, (first, length, offset, size))
+                    self.assertLess(offset - first, writer.FADVISE_PAGE)
+                    self.assertLess(first + length - (offset + size), writer.FADVISE_PAGE)
+
+    def test_a_refusal_whose_held_descriptor_check_fails_reports_a_changed_disk(self):
+        # Phase 2a G2, final review (c): on a refusal the held descriptor is closed, which runs exclusive()'s
+        # after-body identity check. The refusal alone is Unchanged; a failing identity check (or close) means the
+        # disk may have changed under us, so it is a plain error (writer exit 2), as before G2. Nothing is written.
+        case = Case(multi_disk(), MULTI_OPS); device = self.device_for(case); program = case.program()
+        k = next(k for k, s in enumerate(case.steps) if s['kind'] == 'entry')
+        for j in range(k):
+            if case.steps[j]['kind'] in gpt.V2_TABLE_STEPS:
+                writer.table_step(program, j, device, runner=Runner(device), base=self.base, attempts=1)
+        write_shrunk_volumes(case, device.image, lambda s: 2 * s['targetBytes'])
+        @contextlib.contextmanager
+        def held():
+            fd = os.open(device.image, os.O_RDWR | os.O_CLOEXEC); device.held.append(fd)
+            try:
+                yield fd
+                raise ValueError('Disk identity changed')
+            finally:
+                os.close(fd)
+        before = device.digest(); runner = Runner(device)
+        with mock.patch.object(device, 'exclusive', held), self.assertRaises(Exception) as raised:
+            writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+        self.assertNotIsInstance(raised.exception, writer.Unchanged)
+        self.assertEqual(([w for t, w, _ in runner.calls if t == 'sfdisk'], device.digest()), (['image'], before))
+        # The same refusal with a passing check stays Unchanged.
+        @contextlib.contextmanager
+        def held_ok():
+            fd = os.open(device.image, os.O_RDWR | os.O_CLOEXEC); device.held.append(fd)
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+        with mock.patch.object(device, 'exclusive', held_ok), self.assertRaisesRegex(writer.Unchanged, 'does not fit'):
+            writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+        self.assertEqual(device.digest(), before)
+        # main: the changed-disk error is exit 2 with no answer; the plain refusal exit 3 'unchanged'.
+        for factory, code in ((held, 2), (held_ok, 3)):
+            out = io.StringIO()
+            # main's root check sees 0; the run directory's owner check afterwards sees the real user.
+            uids = [0] + [os.geteuid()] * 64
+            with mock.patch.object(writer.os, 'geteuid', side_effect=uids), \
+                    mock.patch.object(writer, 'Program', return_value=program), \
+                    mock.patch.object(writer, 'Device', return_value=device), \
+                    mock.patch.object(device, 'exclusive', factory), \
+                    mock.patch.object(writer, 'table_step', functools.partial(writer.table_step, runner=runner,
+                                                                              base=self.base, attempts=1)):
+                self.assertEqual(writer.main(['--table', str(k), '/dev/vda', '{}'], io.BytesIO(b'{}'), out), code)
+            self.assertEqual(out.getvalue(), '' if code == 2 else json.dumps({'step': k, 'refusal': 'unchanged'},
+                                                                              separators=(',', ':')) + '\n')
+
     def test_run_never_kills_a_write_without_timeout(self):
         with mock.patch.object(writer.subprocess, 'Popen') as popen:
             popen.return_value.communicate.return_value = ('', '')
@@ -550,6 +719,101 @@ class TableWriter(Base):
         self.assertEqual(writer.metadata_ranges(RawDisk().v2(kernel={})), [])
 
 
+class ShrunkVolume(unittest.TestCase):
+    """Task 4b F6: the volume extent from a file system's own primary super block."""
+
+    def read_of(self, offset, raw, size=4 * MIB):
+        image = bytearray(size); image[offset:offset + len(raw)] = raw
+        return lambda at, length: bytes(image[at:at + length])
+
+    def test_extent_of_each_file_system(self):
+        for fs, sector in (('ntfs', 512), ('ntfs', 4096), ('ext4', 512), ('btrfs', 512), ('btrfs', 4096)):
+            with self.subTest(fs=fs, sector=sector):
+                self.assertEqual(writer.volume_extent(fs, self.read_of(*volume_super(fs, 3 * MIB, sector)), sector), 3 * MIB)
+        big = 20 * 1024 * GIB  # ext4 64bit: the high half of the block count counts
+        self.assertEqual(writer.volume_extent('ext4', self.read_of(*volume_super('ext4', big, big=True)), 512), big)
+        offset, raw = volume_super('ext4', big, big=True); raw = bytearray(raw); struct.pack_into('<I', raw, 0x60, 0)
+        self.assertEqual(writer.volume_extent('ext4', self.read_of(offset, bytes(raw)), 512), big % (4096 << 32))
+
+    def test_anything_else_is_refused(self):
+        def changed(fs, at, value, fmt='<Q', sector=512):
+            offset, raw = volume_super(fs, 3 * MIB, sector); raw = bytearray(raw)
+            if isinstance(value, bytes):
+                raw[at:at + len(value)] = value
+            else:
+                struct.pack_into(fmt, raw, at, value)
+            return self.read_of(offset, bytes(raw))
+        cases = {'ntfs oem': ('ntfs', changed('ntfs', 3, b'EXFAT   ')), 'ntfs 55aa': ('ntfs', changed('ntfs', 510, b'\0\0')),
+                 'ntfs sector size': ('ntfs', changed('ntfs', 11, 4096, '<H')),
+                 'ext4 magic': ('ext4', changed('ext4', 56, 0, '<H')), 'ext4 block size': ('ext4', changed('ext4', 24, 7, '<I')),
+                 'ext4 empty': ('ext4', changed('ext4', 4, 0, '<I')),
+                 'btrfs magic': ('btrfs', changed('btrfs', 64, b'_BHRfS_X')), 'btrfs bytenr': ('btrfs', changed('btrfs', 0x30, 0)),
+                 'btrfs devices': ('btrfs', changed('btrfs', 0x88, 2)),
+                 'btrfs device larger': ('btrfs', changed('btrfs', 0xd1, 4 * MIB)),
+                 'btrfs total larger': ('btrfs', changed('btrfs', 0x70, 4 * MIB)),
+                 'zeros': ('ext4', self.read_of(0, b'')), 'xfs': ('xfs', self.read_of(0, b''))}
+        for name, (fs, read) in cases.items():
+            with self.subTest(name):
+                try:
+                    extent = writer.volume_extent(fs, read, 512)
+                except ValueError:
+                    continue
+                self.assertGreater(extent, 3 * MIB)  # a larger claim never fits the shrunk entry
+        with self.assertRaises(ValueError):
+            writer.volume_extent('ext4', lambda at, length: b'', 512)  # short read
+
+    @unittest.skipUnless(shutil.which('mkfs.ext4') and shutil.which('resize2fs') and shutil.which('mkfs.btrfs')
+                         and shutil.which('mkntfs'), 'mkfs tools are not installed')
+    def test_real_file_systems_on_image_files(self):
+        # The offsets match what the real tools write (image files only, never a device).
+        with tempfile.TemporaryDirectory() as tmp:
+            image = os.path.join(tmp, 'fs.img')
+            def fresh(size):
+                with open(image, 'wb') as stream:
+                    stream.truncate(size)
+            def extent():
+                fd = os.open(image, os.O_RDONLY)
+                try:
+                    return writer.volume_extent(fs, lambda at, length: os.pread(fd, length, at), 512)
+                finally:
+                    os.close(fd)
+            quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            fs = 'ext4'; fresh(256 * MIB)
+            subprocess.run(['mkfs.ext4', '-q', '-F', '-b', '4096', image], **quiet)
+            self.assertEqual(extent(), 256 * MIB)
+            subprocess.run(['resize2fs', image, '200M'], **quiet)
+            self.assertEqual(extent(), 200 * MIB)
+            fs = 'btrfs'; fresh(256 * MIB)
+            subprocess.run(['mkfs.btrfs', '-q', '-f', image], **quiet)
+            self.assertEqual(extent(), 256 * MIB)
+            fs = 'ntfs'; fresh(64 * MIB)
+            subprocess.run(['mkntfs', '-q', '-F', '-Q', '-s', '512', '-p', '0', '-H', '0', '-S', '0', image], **quiet)
+            self.assertEqual(extent(), 64 * MIB)
+
+
+    @unittest.skipUnless(shutil.which('mkntfs') and os.path.exists(ntfs.NTFSRESIZE), 'ntfs-3g tools are not installed')
+    def test_real_ntfsresize_leaves_a_volume_that_fits_its_target(self):
+        # Phase 2a G3: the shrink CLI's own ntfsresize call (run_resize: -P --size T on /proc/self/fd/N, answered 'y',
+        # no sudo, an image file) leaves a volume whose extent (backup boot sector included) fits T, so the F6 check
+        # cannot refuse every real NTFS shrink.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = os.path.join(tmp, 'ntfs.img')
+            for target in (40 * MIB, 33 * MIB):  # a fresh volume each time (ntfsresize leaves a scheduled check)
+                with open(image, 'wb') as stream:
+                    stream.truncate(64 * MIB)
+                subprocess.run(['mkntfs', '-q', '-F', '-Q', '-s', '512', '-p', '0', '-H', '0', '-S', '0', image],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                fd = os.open(image, os.O_RDONLY); log = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    self.assertEqual(ntfs.run_resize(fd, target, log_fd=log), 0)
+                    extent = writer.volume_extent('ntfs', lambda at, length: os.pread(fd, length, at), 512)
+                finally:
+                    os.close(fd); os.close(log)
+                with self.subTest(target=target):
+                    self.assertLessEqual(extent, target)
+                    self.assertEqual(extent, gpt.fs_volume_bytes('ntfs', target, 512, 4096))
+
+
 class Approval(unittest.TestCase):
     def test_program_must_be_the_approved_one(self):
         case = Case(fixture_disk(), MIXED_OPS)
@@ -564,7 +828,13 @@ class Approval(unittest.TestCase):
             'no fingerprint': lambda a: a.update(preservationFingerprint=None),
             'allocation': lambda a: a.update(allocationGuids={'diskGuid': None, 'partitions': {}}),
             'plan': lambda a: a['intent']['partitions'][-1].update(gptName='other name'),
-            'extra key': lambda a: a.update(extra=1)}
+            'extra key': lambda a: a.update(extra=1),
+            'no reuse verdict': lambda a: a.pop('reusesEspFedora'),
+            'reuse verdict not a bool': lambda a: a.update(reusesEspFedora=1),
+            # Phase 2a / D: the empty proof belongs to partitions kept at /, /boot or /var only.
+            'no kept proof map': lambda a: a.pop('keptFreeBytes'),
+            'kept proof not a map': lambda a: a.update(keptFreeBytes=[]),
+            'kept proof of a created row': lambda a: a.update(keptFreeBytes={'5': 1})}
         for name, change in tampered.items():
             value = copy.deepcopy(good); change(value['approval'])
             with self.subTest(name), self.assertRaises(ValueError):
@@ -576,6 +846,32 @@ class Approval(unittest.TestCase):
         # A different fingerprint in a shrink step is a different (still consistent) program: the shrink CLI checks it.
         value = copy.deepcopy(good); value['approval']['steps'][0]['inspectionFingerprint'] = 'b' * 64
         self.assertEqual(writer.Program(value, '/dev/vda', case.snapshot['device']).steps[0]['inspectionFingerprint'], 'b' * 64)
+        # D2: reusing an existing EFI/fedora needs a kept ESP at /boot/efi on an existing table.
+        value = copy.deepcopy(good); value['approval']['reusesEspFedora'] = True
+        self.assertTrue(writer.Program(value, '/dev/vda', case.snapshot['device']).reuses_esp_fedora)
+        self.assertFalse(case.program().reuses_esp_fedora)
+        new = Case(fixture_disk(), NEW_TABLE_OPS, True); new.reuses = True
+        with self.assertRaisesRegex(ValueError, 'EFI/fedora'):
+            new.program()
+
+    def test_kept_system_partitions_carry_exactly_their_empty_proof(self):
+        # Phase 2a / D: keptFreeBytes names every partition kept unformatted at /, /boot or /var, nothing else.
+        import manual_v2_executor_oracle as oracle
+        case = oracle.CASES['keptRoot'](); program = case.program()
+        self.assertEqual([s['kind'] for s in program.steps], ['create', 'format', 'format'])
+        self.assertNotIn(2, [s.get('number') for s in program.steps])
+        for kept in ({}, {'2': 1}, {'2': 1, '4': 1, '1': 1}, {'2': -1, '4': 1}, {'2': True, '4': 1}, {'2': 1.0, '4': 1},
+                     {'2': gpt.MAX_BYTES + 1, '4': 1}, {2: 1, 4: 1}):
+            case.kept = kept
+            with self.subTest(kept=kept), self.assertRaisesRegex(ValueError, 'kept file system proof'):
+                case.program()
+        case.kept = {'2': 0, '4': gpt.MAX_BYTES}
+        case.program()
+        # A kept /home or data mount needs none (and may not carry one).
+        kept = oracle.CASES['kept'](); kept.program()
+        kept.kept = {'2': 1}
+        with self.assertRaisesRegex(ValueError, 'kept file system proof'):
+            kept.program()
 
     def test_node_step(self):
         case = Case(multi_disk(), MULTI_OPS); program = case.program()
@@ -652,8 +948,8 @@ class Helper(admission.Fixture):
     def test_ready_gate_rebuilds_the_program(self):
         system = self.multi_system(); request = self.parse(install_request(system.disk, MULTI_OPS)); device = system.device()
         shrinks = {}
-        snapshot, plan, _ = helper.manual_v2_admission(request, system, device, admission.scan_with(), shrinks)
-        approval = helper.manual_v2_approval(system, device, snapshot, plan, shrinks)
+        snapshot, plan, _, reuses = helper.manual_v2_admission(request, system, device, admission.scan_with(), shrinks)
+        approval = helper.manual_v2_approval(system, device, snapshot, plan, shrinks, reuses=reuses)
         effective = dataclasses.replace(request, confirmed_plan=approval, source_snapshot=snapshot)
         with mock.patch.object(helper, 'systems_scan', return_value=admission.scan_with()), mock.patch.object(helper, 'refuse_live_target'):
             helper.manual_v2_readmission(effective, system, device)
@@ -844,17 +1140,48 @@ class Grow(unittest.TestCase):
         with mock.patch.object(linuxfs, 'run_tool', return_value=(0, dump)), mock.patch.object(linuxfs, 'node', return_value='/dev/vda2'):
             self.assertEqual(linuxfs.btrfs_super(3)['devid'], 1)
 
+    def test_ntfs_grow_test_of_real_ntfsresize(self):
+        # VM u5 (fm5, fm5n): ntfsresize 2026.2.25 on a 4 GiB mkntfs volume whose partition grew to 7 GiB.
+        # It reports the old volume as whole clusters plus one sector (4 GiB - 3584), never the partition.
+        sector, cluster, old, size = 512, 4096, 4 * GIB, 7 * GIB
+        raw = b"""ntfsresize v2026.2.25 (libntfs-3g)
+Device name        : /proc/self/fd/4
+NTFS volume version: 3.1
+Cluster size       : 4096 bytes
+Current volume size: 4294963712 bytes (4295 MB)
+Current device size: 7516192768 bytes (7517 MB)
+New volume size    : 7516189184 bytes (7517 MB)
+Checking filesystem consistency ...
+100.00 percent completed
+Accounting clusters ...
+Space in use       : 23 MB (0.5%)
+Collecting resizing constraints ...
+Schedule chkdsk for NTFS consistency check at Windows boot time ...
+Resetting $LogFile ... (this might take a while)
+Updating $BadClust file ...
+Updating $Bitmap file ...
+Updating Boot record ...
+The read-only test run ended successfully.
+"""
+        ntfs.validate_grow_test(raw, old, size, cluster, sector)
+        # A volume that does not fill the old extent (one cluster short) is still refused.
+        with self.assertRaises(ValueError):
+            ntfs.validate_grow_test(raw.replace(b'4294963712', b'4294959616'), old, size, cluster, sector)
+
     def test_ntfs_grow(self):
         sector, cluster, old, size = 512, 4096, 30 * GIB, 40 * GIB
         boot = bytearray(sector); boot[3:11] = b'NTFS    '; boot[510:512] = b'\x55\xaa'
         struct.pack_into('<H', boot, 11, sector); boot[13] = cluster // sector
         struct.pack_into('<QQQ', boot, 40, old // sector - 1, 4, 8)
-        test = '\n'.join([f'Current device size: {size} bytes ({size // MIB} MB)', f'Current volume size: {old} bytes ({old // MIB} MB)',
+        # ntfsresize's volume: whole clusters plus the backup boot sector (a full-size volume of `old`).
+        current = ((old - sector) // cluster) * cluster + sector
+        test = '\n'.join([f'Current device size: {size} bytes ({size // MIB} MB)', f'Current volume size: {current} bytes ({old // MIB} MB)',
                           f'Cluster size       : {cluster} bytes',
                           f'New volume size    : {((size - sector) // cluster) * cluster + sector} bytes (1 MB)',
                           'The read-only test run ended successfully.']).encode()
         ntfs.validate_grow_test(test, old, size, cluster, sector)
-        for bad in (test.replace(b'successfully', b'badly'), test.replace(str(old).encode(), b'1')):
+        for bad in (test.replace(b'successfully', b'badly'), test.replace(str(current).encode(), b'1'),
+                    test.replace(str(current).encode(), str(old).encode())):
             with self.assertRaises(ValueError):
                 ntfs.validate_grow_test(bad, old, size, cluster, sector)
         grown = bytearray(boot); struct.pack_into('<Q', grown, 40, (size - sector) // cluster * (cluster // sector))

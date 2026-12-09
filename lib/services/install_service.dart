@@ -1,6 +1,7 @@
 import '../models/approved_manual_plan.dart';
 import '../models/approved_manual_v2_plan.dart';
 import '../models/manual_v2_target.dart';
+import '../models/manual_v2_luks.dart';
 import 'install_stages/manual_v2_execution.dart';
 import 'install_observation.dart';
 import 'copy_progress.dart';
@@ -16,6 +17,10 @@ import 'command_runner.dart';
 import 'install_stages/install_stages.dart';
 import 'install_artifact_collector.dart';
 import 'install_localizer.dart';
+
+/// Receives one `{op: reason, stage, lines}` request (see
+/// [InstallService._reportFailureReason]).
+typedef FailureReasonSink = Future<void> Function(Map<String, dynamic> request);
 
 /// Kurulum Orkestratörü (Install Service)
 ///
@@ -39,21 +44,76 @@ class InstallService {
   final void Function(StageContext)? _contextObserver;
   InstallOutcome? lastOutcome;
   final InstallObservation Function()? _observationFactory;
+  final FailureReasonSink? _failureReasonSink;
+
+  /// At most this many of a failed stage's error lines leave the engine.
+  static const failureReasonLines = 10;
+
+  /// Sends a failed stage's own `HATA:` lines and its result message to the
+  /// session (op `reason`). With the helper's opt-in it relays them, redacted,
+  /// in the failure detail: a verification that fails without a failing
+  /// command (stage 8) names its check. Never changes the result.
+  Future<void> _reportFailureReason(
+    int stage,
+    List<String> errors,
+    String? message,
+  ) async {
+    final runner = _commandRunner;
+    final sink =
+        _failureReasonSink ??
+        (runner is SessionCommandRunner
+            ? (Map<String, dynamic> request) => runner.control(request)
+            : null);
+    if (sink == null) return;
+    final lines = [
+      ...errors,
+      if (message != null &&
+          message.isNotEmpty &&
+          !errors.contains('HATA: $message'))
+        message,
+    ];
+    if (lines.isEmpty) return;
+    try {
+      await sink({
+        'op': 'reason',
+        'stage': stage,
+        'lines': [
+          for (final line in lines.skip(
+            lines.length > failureReasonLines
+                ? lines.length - failureReasonLines
+                : 0,
+          ))
+            line.length > 400 ? line.substring(0, 400) : line,
+        ],
+      }).timeout(const Duration(seconds: 5));
+    } catch (_) {
+      // Diagnostics never alter the result or the cleanup.
+    }
+  }
+
   late final InstallArtifactCollector _artifactCollector;
   final bool _manualV2Supported;
+  final bool _manualV2LuksSupported;
 
   InstallService({
     CommandRunner? commandRunner,
     InstallObservation Function()? observationFactory,
+    // Where a failed stage's own error lines go (default: the session).
+    FailureReasonSink? failureReasonSink,
     Future<MountSession> Function(CommandRunner)? sessionFactory,
     // Test seam: observes the context handed to the stages.
     void Function(StageContext)? contextObserver,
     // Test seam: a manual v2 layout is refused before any write until its
     // mounting, fstab and validation exist (Tasks 5-7).
     bool manualV2Supported = manualV2MountingImplemented,
+    // Test seam (Phase 2a / F): encrypted rows are refused before any write
+    // unless the LUKS build gate is on.
+    bool manualV2LuksSupported = manualV2LuksImplemented,
   }) : _contextObserver = contextObserver,
        _manualV2Supported = manualV2Supported,
+       _manualV2LuksSupported = manualV2LuksSupported,
        _observationFactory = observationFactory,
+       _failureReasonSink = failureReasonSink,
        _sessionFactory = sessionFactory,
        _commandRunner = commandRunner ?? CommandRunner.instance {
     _artifactCollector = InstallArtifactCollector(
@@ -174,7 +234,10 @@ class InstallService {
     } catch (_) {
       observation = InstallObservation();
     }
+    // The running stage's own error lines (`HATA: …`), for the failure reason.
+    final stageErrors = <String>[];
     void log(String msg) {
+      if (msg.startsWith('HATA:')) stageErrors.add(msg);
       try {
         onTechnicalLog(msg);
       } catch (_) {
@@ -261,8 +324,10 @@ class InstallService {
         }
       } else if (state.containsKey('_approvedManualV2Plan')) {
         throw const FormatException('Wrong mode');
-      } else if (state['partitionMethod'] == 'manual' ||
-          state['partitionMethod'] == 'replace' ||
+      } else if (state['partitionMethod'] == 'manual') {
+        // The v1 manual plan is gone; manual needs a v2 approval.
+        throw const FormatException('Manual plan v1 is no longer supported');
+      } else if (state['partitionMethod'] == 'replace' ||
           state['partitionMethod'] == 'shrink') {
         approvedManualPlan = ApprovedManualPlan.fromJson(
           state['_approvedManualPlan'],
@@ -309,11 +374,14 @@ class InstallService {
     }
     // A v2 manual layout cannot be mounted or finished yet (Tasks 5-7): it is
     // refused here, before disk preparation and long before any write.
-    // A layout phase 1 cannot finish (manualV2TargetProblem: no separate
-    // /boot, a kept /var) is refused the same way, before any write.
+    // A layout the install cannot finish (manualV2TargetProblem: a kept /,
+    // /boot or /var) is refused the same way, before any write.
     if (approvedManualV2Plan != null &&
         (!_manualV2Supported ||
-            manualV2TargetProblem(approvedManualV2Plan.plan) != null)) {
+            manualV2TargetProblem(approvedManualV2Plan.plan) != null ||
+            // Phase 2a / F: LUKS stays behind its own build gate.
+            !_manualV2LuksSupported &&
+                approvedManualV2Plan.plan.partitions.any((p) => p.encrypt))) {
       log(
         'Elle bölümleme v2 kurulumu henüz desteklenmiyor (bağlama, fstab ve '
         'doğrulama hazır değil); disk işlemleri başlatılmadı.',
@@ -383,6 +451,7 @@ class InstallService {
     }
 
     void stageBanner(int index, String key, String fallback) {
+      stageErrors.clear();
       onStage?.call(index);
       state['_stage_${index}_startedAt'] = Stopwatch()..start();
       final stageName = t(key, fallback);
@@ -500,6 +569,7 @@ class InstallService {
         approvedManualPlan: approvedManualPlan,
         approvedManualV2Plan: approvedManualV2Plan,
         manualV2Supported: _manualV2Supported,
+        manualV2LuksSupported: _manualV2LuksSupported,
         beforeFirstMutation: () async {
           if (!matchesApprovedPlan(state, expected: approvedPlan) ||
               (approvedFreeSpacePlan != null &&
@@ -517,15 +587,19 @@ class InstallService {
       stageContext = ctx;
       _contextObserver?.call(ctx);
 
-      if (!await observation.span(
+      final preflightReason = await observation.span(
         'preflight',
-        () => const InstallPreflight().check(ctx),
-        success: (ok) => ok,
-      )) {
+        () => const InstallPreflight().inspect(ctx),
+        success: (reason) => reason == null,
+      );
+      if (preflightReason != null) {
         primaryFailure = 'PREFLIGHT_FAILED';
         log(
           'Kurulum öncesi güvenlik kontrolleri başarısız; disk değiştirilmedi.',
         );
+        // Before stage 1: the reason rides on stage 1's record (the session
+        // only knows stages 1..9); it never changes the result.
+        await _reportFailureReason(1, ['preflight: $preflightReason'], null);
         return false;
       }
 
@@ -561,8 +635,13 @@ class InstallService {
           result = await execute();
         } catch (_) {
           primaryFailure = 'INSTALL_EXCEPTION';
+          // Only the stage's own lines; never the exception's text.
+          await _reportFailureReason(index, [...stageErrors], null);
           await observation.endStage(index, false, error: primaryFailure);
           rethrow;
+        }
+        if (!result.success) {
+          await _reportFailureReason(index, [...stageErrors], result.message);
         }
         final failure = result.code ?? 'STAGE_${index}_FAILED';
         await observation.endStage(
@@ -673,6 +752,24 @@ class InstallService {
       } catch (_) {
         cleanup = const CleanupReport(false, reason: 'Cleanup exception');
       }
+      // Phase 2a / F: a LUKS mapper still open (a failed install) is closed
+      // once its file system is unmounted; never while something is mounted.
+      final luks = stageContext;
+      if (cleanup.success && luks != null && luks.openLuksMappers.isNotEmpty) {
+        try {
+          if (!await closeOpenLuksMappers(luks)) {
+            cleanup = const CleanupReport(
+              false,
+              reason: 'LUKS mapper still open',
+            );
+          }
+        } catch (_) {
+          cleanup = const CleanupReport(
+            false,
+            reason: 'LUKS mapper still open',
+          );
+        }
+      }
       lastOutcome = InstallOutcome(
         primaryFailure:
             primaryFailure ?? (stagesSucceeded ? null : 'SESSION_REJECTED'),
@@ -686,7 +783,9 @@ class InstallService {
         cleanup: cleanup.success,
         boot: stage8Passed
             ? BootReport(
-                hidden: bootMenuHidden,
+                // The menu stage 7 wrote (a Btrfs root without a separate
+                // /boot is always visible, phase 2a / C).
+                hidden: stageContext?.bootMenuHiddenApplied ?? bootMenuHidden,
                 otherSystems: retainedSystems.length,
                 selinuxRelabel: stageContext?.selinuxRelabel,
                 leftoverCleanup: stageContext?.leftoverCleanup,

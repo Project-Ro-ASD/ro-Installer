@@ -1,6 +1,9 @@
 import 'dart:convert';
+import '../command_runner.dart';
 import '../copy_progress.dart';
 
+import 'rsync_error_digest.dart';
+import 'selinux_relabel.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
@@ -16,11 +19,13 @@ class FileCopyStage {
   static List<String> mainCopyArguments(
     List<String> dynamicExcludes, {
     bool dryRun = false,
+    bool skipSelinuxLabels = false,
   }) => [
     '-aAX',
     '--numeric-ids',
     if (dryRun) ...['--dry-run', '--stats'] else '--info=progress2,stats2',
     '--no-human-readable',
+    if (skipSelinuxLabels) ...selinuxLabelFilters,
     '--exclude=/dev/*',
     '--exclude=/proc/*',
     '--exclude=/sys/*',
@@ -49,6 +54,27 @@ class FileCopyStage {
     ...dynamicExcludes,
     '/', // Kaynak: Çalışan Live Kök
     '/mnt/', // Hedef
+  ];
+
+  /// Phase 2a / XFS kopya: the manual v2 copy neither copies nor removes
+  /// `security.selinux`. On an XFS root (VM u3) rsync tried to remove the
+  /// label of the target's top directory (the live `/` lists none) and the
+  /// kernel refuses that always (`fremovexattr … Permission denied`, exit 23).
+  /// The forced relabel (stage 9) writes every label the copy would have
+  /// brought; the few directories it cannot reach get the source label from
+  /// [labelUnreachableDirectories]. Any `x` rule replaces rsync's own name
+  /// filter (a root copy skips `system.*`), so that rule is restated.
+  static const selinuxLabelFilters = [
+    '--filter=-x system.*',
+    '--filter=-x security.selinux',
+  ];
+
+  /// The relabel's own excludes the copy can write into ([relabelExcluded]
+  /// minus the ESP, which the main copy never enters): stage 6 mounts kernel
+  /// views and a tmpfs over them, so setfiles never sees these directories.
+  static final relabelUnreachable = [
+    for (final path in relabelExcluded)
+      if (path != '/boot/efi') path,
   ];
 
   /// Read-only inventory of what [mainCopyArguments] puts on /boot.
@@ -112,6 +138,7 @@ class FileCopyStage {
 
     // Manual v2: kept data mounts (/home, custom paths, a read-only kept
     // NTFS) are never written by the copy; their content stays as it was.
+    final manualV2 = ctx.approvedManualV2Plan != null;
     final rsyncArgs = mainCopyArguments([
       ...dynamicExcludes,
       for (final path
@@ -120,7 +147,7 @@ class FileCopyStage {
         '--exclude=${_escapePattern(path)}/*',
         '--exclude=${_escapePattern(path)}',
       ],
-    ]);
+    ], skipSelinuxLabels: manualV2);
 
     // rsync exit 24 = "some source files vanished" (the live session deletes
     // temp files while copying). Re-run the same rsync; only a final exit 0
@@ -129,6 +156,16 @@ class FileCopyStage {
       return StageResult.fail(
         'Ana dosya aktarımı başarısız; eksik veya kısmi kopya kabul edilmedi.',
       );
+    }
+    if (manualV2) {
+      for (final dir in labelUnreachableDirectories(rsyncArgs)) {
+        if (!await _runChecked(ctx, 'chcon', [
+          '--reference=$dir',
+          '/mnt$dir',
+        ])) {
+          return StageResult.fail('SELinux etiketi kopyalanamadı: $dir');
+        }
+      }
     }
     for (final path in requiredFiles.where(
       (p) => !p.startsWith('/boot/efi/'),
@@ -176,6 +213,15 @@ class FileCopyStage {
     );
   }
 
+  /// The [relabelUnreachable] directories the main copy [args] wrote
+  /// (excluded only below, not entirely: not a live mount). Without
+  /// [selinuxLabelFilters] rsync gave them the live label; `chcon --reference`
+  /// does the same, and nothing relabels them later.
+  static List<String> labelUnreachableDirectories(List<String> args) => [
+    for (final dir in relabelUnreachable)
+      if (!args.contains('--exclude=$dir')) dir,
+  ];
+
   static const requiredFiles = [
     '/usr/lib/os-release',
     '/usr/lib/systemd/systemd',
@@ -222,13 +268,21 @@ class FileCopyStage {
 
     Future<bool> action() async {
       for (var attempt = 0; ; attempt++) {
-        final code = await _rsyncExitCode(ctx, args, sample);
+        final errors = RsyncErrorDigest(maxLines: rsyncErrorLines);
+        final code = await _rsyncExitCode(ctx, args, sample, errors);
         final outcome = code == null
             ? 'rsync başlatılamadı'
             : 'rsync çıkış kodu $code';
         ctx.log('$operation (deneme ${attempt + 1}): $outcome');
         if (code != 24 || attempt >= vanishedRetries) {
           if (code != 0) {
+            // rsync's own error lines (redacted) name the cause of exit 23
+            // etc.; they precede the summary so the reason keeps them.
+            if (code != null) {
+              for (final line in errors.lines()) {
+                ctx.log('HATA: $line');
+              }
+            }
             ctx.log('HATA: $operation başarısız; son durum: $outcome');
           }
           return code == 0;
@@ -244,20 +298,36 @@ class FileCopyStage {
     return observer.span(operation, action, success: (ok) => ok);
   }
 
+  /// At most this many distinct rsync error lines reach the failure reason;
+  /// with the count line, the summary and the stage message that is
+  /// `InstallService.failureReasonLines`.
+  static const rsyncErrorLines = 7;
+
   /// Exit code of one rsync run, or null when it could not be started.
   /// Raw filenames/stderr can contain secrets, so output only reaches the
-  /// anchored progress parser; callers report a fixed operation failure.
+  /// anchored progress parser and the redacting [errors] digest.
   Future<int?> _rsyncExitCode(
     StageContext ctx,
     List<String> args,
     void Function(String) onOutput,
+    RsyncErrorDigest errors,
   ) async {
     try {
       final result = await ctx.commandRunner.run(
         'rsync',
         args,
         isMock: ctx.isMock,
-        onLog: (event) => onOutput(event.displayMessage),
+        onLog: (event) {
+          onOutput(event.displayMessage);
+          if (event.type == CommandLogType.stdout ||
+              event.type == CommandLogType.stderr) {
+            try {
+              errors.add(event.message);
+            } catch (_) {
+              /* Diagnostics cannot alter the copy. */
+            }
+          }
+        },
       );
       return result.started ? result.exitCode : null;
     } catch (_) {

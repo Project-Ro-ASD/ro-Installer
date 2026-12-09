@@ -173,6 +173,61 @@ print(json.dumps({'emitted': emitted, 'leftover': leftover}))
         # Killed, so at most an unreaped zombie remains; nothing is running.
         self.assertEqual(set(report['leftover'])-{'Z'},set())
 
+    LOOP_DRIVER=r"""
+import ctypes, importlib.machinery, importlib.util, json, os, sys, time
+from types import SimpleNamespace
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+loader = importlib.machinery.SourceFileLoader('session', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+fake = SimpleNamespace(lease=os.open('/dev/null', os.O_RDONLY), engine=SimpleNamespace(pid=-1), recorder=None)
+codes = []
+durations = []
+for _ in range(int(sys.argv[4])):
+    emitted = []
+    started = time.monotonic()
+    module.Supervisor.command(fake, {'op': 'command', 'command': sys.argv[2], 'args': ['-c', sys.argv[3]], 'stdin': None, 'timeoutMs': None}, emitted.append)
+    durations.append(time.monotonic() - started)
+    codes.append([e['exitCode'] for e in emitted if 'exitCode' in e])
+time.sleep(.3)
+leftover = []
+for pid in module.descendants(os.getpid()):
+    status = open(f'/proc/{pid}/status').read()
+    leftover.append(status.split('State:')[1].split()[0])
+print(json.dumps({'codes': codes, 'durations': durations, 'leftover': leftover}))
+"""
+
+    def run_loop(self,command,script,count):
+        result=subprocess.run([sys.executable,'-I','-c',self.LOOP_DRIVER,str(ROOT/'linux/ro-installer-session'),command,script,str(count)],
+            capture_output=True,text=True,timeout=120)
+        self.assertEqual(result.returncode,0,result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_process_substitution_still_exiting_is_no_leak(self):
+        # VM run 1208141, stage 8: bash does not wait for `< <(...)`, so the
+        # substitution may still be exiting when bash returns. Not a leak.
+        report=self.run_loop('bash','while read x; do :; done < <(sleep 0.05; echo hi); exit 0',30)
+        self.assertEqual(report['codes'],[[0]]*30)
+        self.assertEqual(report['leftover'],[])
+
+    def test_orphan_exiting_within_the_grace_is_no_leak(self):
+        # Deterministic: the orphan outlives the command by ~0.15 s.
+        report=self.run_loop('sh','sleep 0.15 >/dev/null 2>&1 & exit 0',3)
+        self.assertEqual(report['codes'],[[0]]*3)
+        self.assertEqual(report['leftover'],[])
+
+    def test_survivor_after_the_grace_is_killed_and_fails(self):
+        report=self.run_loop('sh','sleep 30 >/dev/null 2>&1 & exit 0',2)
+        self.assertEqual(report['codes'],[[-125]]*2)
+        self.assertEqual(set(report['leftover'])-{'Z'},set())
+        # Bounded: the grace never turns into waiting for the survivor.
+        self.assertTrue(all(d<5 for d in report['durations']),report['durations'])
+
+    def test_plain_command_is_not_delayed_by_the_grace(self):
+        report=self.run_loop('sh','exit 0',5)
+        self.assertEqual(report['codes'],[[0]]*5)
+        self.assertTrue(all(d<session.LEAK_GRACE_SECONDS for d in report['durations']),report['durations'])
+
     HELPER_DRIVER=r"""
 import ctypes, importlib.machinery, importlib.util, json, os, subprocess, sys, threading, time
 ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
@@ -915,6 +970,55 @@ class FailingProgramTests(unittest.TestCase):
             rec=self.recorder(td);sup=self.supervisor(rec)
             self.note(sup,'/usr/bin/lsblk',self.tail('lsblk: bad'));self.note(sup,'findmnt')
             self.assertEqual(sup.failed_tail,{'tool':'lsblk','stage':None,'lines':['lsblk: bad']})
+
+    # VM campaign 1: stage 8 failed on a check, not a command; the reason
+    # never left the guest. The engine now reports it (op 'reason').
+    def test_verification_failure_reports_the_engines_reason(self):
+        with tempfile.TemporaryDirectory(prefix='kampanya1-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',7);self.note(sup,'efibootmgr',self.tail('warn'));self.stage(rec,'stage.end',7,'success')
+            self.stage(rec,'stage.start',8)
+            sup.failures.explain(8,['HATA: /dev/vda1 üzerinde 3 imza bulundu.','Yeni bölümlerde eski dosya sistemi imzası kalmış.'])
+            self.stage(rec,'stage.end',8,'failed')
+            self.note(sup,'umount',self.tail('umount: busy'))
+            self.assertEqual(sup.failed_tail,{'tool':'ro-installer','stage':8,'lines':[
+                'HATA: /dev/vda1 üzerinde 3 imza bulundu.','Yeni bölümlerde eski dosya sistemi imzası kalmış.']})
+
+    def test_reason_follows_the_failed_commands_lines(self):
+        with tempfile.TemporaryDirectory(prefix='kampanya1-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',8)
+            self.note(sup,'chroot',self.tail(*[f'out {i}' for i in range(20)]))
+            sup.failures.explain(8,['HATA: Kernel cmdline tutarsız.'])
+            self.stage(rec,'stage.end',8,'failed')
+            tail=sup.failed_tail
+            self.assertEqual((tail['tool'],tail['stage'],len(tail['lines'])),('chroot',8,20))
+            self.assertEqual(tail['lines'][-2:],['out 19','HATA: Kernel cmdline tutarsız.'])
+
+    def test_reason_of_another_stage_is_not_the_cause(self):
+        with tempfile.TemporaryDirectory(prefix='kampanya1-') as td:
+            rec=self.recorder(td);sup=self.supervisor(rec)
+            self.stage(rec,'stage.start',3);sup.failures.explain(3,['HATA: old']);self.stage(rec,'stage.end',3,'success')
+            self.stage(rec,'stage.start',4);self.note(sup,'mount',self.tail('mount: bad'));self.stage(rec,'stage.end',4,'failed')
+            self.assertEqual(sup.failed_tail,{'tool':'mount','stage':4,'lines':['mount: bad']})
+
+    def test_without_a_stage_record_the_latest_reason_still_counts(self):
+        record=session.FailureRecord()
+        record.note('/usr/bin/umount',None,self.tail('umount: busy'))
+        record.explain(8,['HATA: x'])
+        self.assertEqual(record.result(),{'tool':'umount','stage':None,'lines':['umount: busy','HATA: x']})
+        record.note('rsync',5,self.tail('rsync: e'))
+        self.assertEqual(record.result(),{'tool':'ro-installer','stage':8,'lines':['HATA: x']})
+
+    def test_reason_is_bounded_and_redacted(self):
+        record=session.FailureRecord()
+        for stage,lines in ((0,[]),(10,[]),(True,[]),('8',[]),(8,'x'),(8,['a']*11),(8,[1]),(8,None)):
+            with self.assertRaises(RuntimeError):record.explain(stage,lines)
+        self.assertIsNone(record.result())
+        record.explain(8,['password=hunter2 x','a\nb','','y'*5000,'UUID=0f3c8a2e-9b1d-4c7e-a5f6-1234567890ab'])
+        lines=record.result()['lines']
+        self.assertEqual(lines[:3],['password=<redacted> x','a b','y'*200])
+        self.assertNotIn('0f3c8a2e-9b1d',lines[3])
 
     def test_benign_probes_are_one_named_constant_and_never_recorded(self):
         self.assertEqual(session.BENIGN_FAILURE_TOOLS,frozenset(('test','findmnt')))

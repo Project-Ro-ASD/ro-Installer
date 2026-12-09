@@ -108,7 +108,25 @@ final class ApprovedManualV2Plan {
     'proofSpec',
     'preservationFingerprint',
     'steps',
+    'reusesEspFedora',
+    'keptFreeBytes',
   };
+
+  /// Phase 2a / D: the free bytes (f_bavail of the read-only mount) of every
+  /// partition kept unformatted at /, /boot or /var, which the helper proved
+  /// empty (nothing but an empty lost+found, clean, no journal or log
+  /// replay, a unique UUID) at admission and again at the ready gate; by
+  /// number. Exactly those rows; empty for every other plan.
+  Map<int, int> get keptFreeBytes => {
+    for (final e in (approval['keptFreeBytes'] as Map<String, dynamic>).entries)
+      int.parse(e.key): e.value as int,
+  };
+
+  /// D2: the helper proved that the kept ESP's `EFI/fedora` belongs to a
+  /// system this plan erases (its GRUB stub names that system's unique
+  /// identity), so the mount session may rewrite that folder in place. Only
+  /// ever true on an existing table with a kept ESP at /boot/efi.
+  bool get reusesEspFedora => approval['reusesEspFedora'] as bool;
 
   DeviceIdentity get device => plan.snapshot.device;
   int get logicalSectorBytes => plan.snapshot.logicalSectorBytes;
@@ -160,6 +178,31 @@ final class ApprovedManualV2Plan {
             (fingerprint is! String ||
                 !RegExp(r'^[0-9a-f]{64}$').hasMatch(fingerprint))) {
       throw const FormatException('Invalid preservation fingerprint');
+    }
+    final reuses = approval['reusesEspFedora'];
+    if (reuses is! bool ||
+        reuses &&
+            (plan.newTable ||
+                !plan.partitions.any(
+                  (p) =>
+                      p.operation == ManualV2Kind.keep &&
+                      p.mountPoint == '/boot/efi',
+                ))) {
+      throw const FormatException('Invalid EFI/fedora reuse verdict');
+    }
+    final kept = approval['keptFreeBytes'];
+    final keptRows = {
+      for (final p in plan.partitions)
+        if (p.operation == ManualV2Kind.keep &&
+            ManualPlanV2Rules.emptyProofMountPoints.contains(p.mountPoint))
+          '${p.number}',
+    };
+    if (kept is! Map<String, dynamic> ||
+        !exactFields(kept, keptRows) ||
+        kept.values.any(
+          (v) => v is! int || v < 0 || v > maximumSnapshotBytes,
+        )) {
+      throw const FormatException('Invalid kept file system proof');
     }
     final steps = List<ManualV2Step>.unmodifiable(
       rawSteps.map(ManualV2Step.fromJson),
@@ -347,6 +390,9 @@ Map<String, dynamic> requestFromIntent(Map<String, dynamic> intent) {
       }
       op[key] = raw[key];
     }
+    if ((kind == 'create' || kind == 'format') && raw.containsKey('encrypt')) {
+      op['encrypt'] = raw['encrypt'];
+    }
     operations.add(op);
   }
   return {
@@ -354,5 +400,6 @@ Map<String, dynamic> requestFromIntent(Map<String, dynamic> intent) {
     'mode': 'manual',
     'newTable': newTable,
     'operations': operations,
+    if (intent.containsKey('subvolumes')) 'subvolumes': intent['subvolumes'],
   };
 }

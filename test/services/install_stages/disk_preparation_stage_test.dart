@@ -122,5 +122,32 @@ void main() {
       expect(result.success, isFalse);
       expect(fake.commandNames, ['lsblk']);
     });
+    test('unparsable lsblk output is logged with fixed text only', () async {
+      final fake = FakeCommandRunner(defaultSuccess: false);
+      fake.addResponse(
+        'lsblk',
+        ['-J', '-o', 'NAME,TYPE,MOUNTPOINTS', '/dev/sda'],
+        stdout: '{"blockdevices": [{"name": "secret-label-xyz"',
+      );
+      final lines = <String>[];
+      final ctx = StageContext(
+        state: {'selectedDisk': '/dev/sda'},
+        log: lines.add,
+        onProgress: (p, s) {},
+        commandRunner: fake,
+        runCmd:
+            (
+              cmd,
+              args,
+              onLog, {
+              bool isMock = false,
+              List<int> allowedExitCodes = const [0],
+            }) async => false,
+      );
+      final result = await const DiskPreparationStage().execute(ctx);
+      expect(result.success, isFalse);
+      expect(lines, contains('HATA: lsblk JSON çıktısı çözümlenemedi.'));
+      expect(lines.join('\n'), isNot(contains('secret-label-xyz')));
+    });
   });
 }

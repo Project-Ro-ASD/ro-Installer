@@ -201,7 +201,6 @@ class InstallRunController extends ChangeNotifier {
       final isFree = state.partitionMethod == 'free_space';
       final isManual = state.partitionMethod == 'manual';
       final isReplace = state.partitionMethod == 'replace';
-      final manualPlan = state.confirmedManualPlan;
       final manualV2 = state.confirmedManualV2;
       final replacePlan = state.confirmedReplacePlan;
       final shrinkPlan = state.confirmedShrinkPlan;
@@ -238,13 +237,9 @@ class InstallRunController extends ChangeNotifier {
           throw const HelperException('MISSING_CONFIRMATION');
         }
       } else if (isManual) {
-        if (client.protocolVersion != 2 ||
-            manualPlan == null ||
-            !identical(manualPlan, state.selectedManualPlan) ||
-            !samePlanValue(manualPlan.snapshot.device.json, identity.json) ||
-            state.fileSystem != 'btrfs') {
-          throw const HelperException('MISSING_CONFIRMATION');
-        }
+        // The v1 manual plan is gone: a manual install without a confirmed v2
+        // selection never starts.
+        throw const HelperException('MISSING_CONFIRMATION');
       } else if (isFree) {
         if (client.protocolVersion != 2 ||
             freePlan == null ||
@@ -309,26 +304,23 @@ class InstallRunController extends ChangeNotifier {
           onFailureDetail: failureChanged,
         );
       } else if (isManual && manualV2 != null) {
-        await client.installManualV2(
-          manualV2.plan,
-          progressChanged,
-          systemsFingerprint: systemsFingerprint!,
-          confirmedErasedSystems: manualV2.erasedSystems,
-          uiLanguage: state.selectedLanguage,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-          onFailureDetail: failureChanged,
-        );
-      } else if (isManual) {
-        await client.installManualPlan(
-          manualPlan!,
-          progressChanged,
-          systemsFingerprint: systemsFingerprint!,
-          uiLanguage: state.selectedLanguage,
-          onCopyProgress: copyChanged,
-          onReport: reportChanged,
-          onFailureDetail: failureChanged,
-        );
+        try {
+          await client.installManualV2(
+            manualV2.plan,
+            progressChanged,
+            systemsFingerprint: systemsFingerprint!,
+            confirmedErasedSystems: manualV2.erasedSystems,
+            confirmedReusesEspFedora: manualV2.reusesEspFedora,
+            passphrase: manualV2.passphrase,
+            uiLanguage: state.selectedLanguage,
+            onCopyProgress: copyChanged,
+            onReport: reportChanged,
+            onFailureDetail: failureChanged,
+          );
+        } finally {
+          // Phase 2a / F: one install per passphrase buffer (zeroed now).
+          manualV2.passphrase?.dispose();
+        }
       } else if (isFree) {
         await client.installFreeSpace(
           freePlan!,

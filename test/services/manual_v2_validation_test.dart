@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:test/test.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_luks.dart';
 import 'package:ro_installer/models/manual_v2_validation.dart';
 import 'package:ro_installer/services/helper_client.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
@@ -54,9 +55,11 @@ ManualPlanV2 plan({bool newTable = false, Object? snapshot}) =>
 Map<String, dynamic> answer(
   ManualPlanV2 p, [
   List<Object?> erased = const [],
+  Object? reusesEspFedora = false,
 ]) => h.response('validate-manual-plan', {
   'plan': p.intentJson,
   'erasedSystems': erased,
+  'reusesEspFedora': reusesEspFedora,
 });
 
 Future<ManualV2Validation> validate(
@@ -274,6 +277,85 @@ void main() {
     },
   );
 
+  test('D2: the kept ESP\'s EFI/fedora reuse verdict is read', () async {
+    final ops = fixtureOps();
+    final formatted = ManualPlanV2.build(
+      snapshot: h.v2Snapshot(),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': false,
+        'operations': [
+          ops[0],
+          {...create(0, 1, 'btrfs', '/'), 'kind': 'format', 'number': 3}
+            ..remove('startMiB')
+            ..remove('sizeMiB'),
+        ],
+      },
+    );
+    final erased = [
+      {'number': 3, 'kind': 'linux'},
+    ];
+    final yes = await validate(
+      formatted,
+      answer(formatted, erased, true),
+      erase: true,
+    );
+    expect(yes.reusesEspFedora, isTrue);
+    expect(
+      (await validate(
+        formatted,
+        answer(formatted, erased),
+        erase: true,
+      )).reusesEspFedora,
+      isFalse,
+    );
+    final wipe = plan(newTable: true);
+    final freshEsp = ManualPlanV2.build(
+      snapshot: h.v2Snapshot(),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': false,
+        'operations': [
+          {...create(0, 1, 'vfat', '/boot/efi'), 'kind': 'format', 'number': 1}
+            ..remove('startMiB')
+            ..remove('sizeMiB'),
+          {...create(0, 1, 'btrfs', '/'), 'kind': 'format', 'number': 3}
+            ..remove('startMiB')
+            ..remove('sizeMiB'),
+        ],
+      },
+    );
+    for (final (p, bad, erase, reason) in [
+      (freshEsp, answer(freshEsp, erased, true), true, 'formatted ESP'),
+      (formatted, answer(formatted, erased, 1), true, 'not a bool'),
+      (formatted, answer(formatted, erased, null), true, 'null'),
+      (
+        formatted,
+        answer(formatted, erased)..remove('reusesEspFedora'),
+        true,
+        'missing',
+      ),
+      // Only for a system the plan erases, on an existing table, with a kept ESP.
+      (plan(), answer(plan(), const [], true), false, 'nothing erased'),
+      (
+        wipe,
+        answer(wipe, [
+          {'number': 1, 'kind': 'linux'},
+        ], true),
+        true,
+        'new table',
+      ),
+    ]) {
+      await expectLater(
+        validate(p, bad, erase: erase),
+        throwsA(f.helperError('PROTOCOL_ERROR')),
+        reason: reason,
+      );
+    }
+  });
+
   test('a plan other than the proposed one is a protocol error', () async {
     final p = plan();
     final wrong = Map<String, dynamic>.of(p.intentJson)
@@ -372,6 +454,91 @@ void main() {
     },
   );
 
+  test('Phase 2a / F: the passphrase follows the request as its own frame '
+      'and never appears in the request; the frame is zeroed', () async {
+    const secret = 'Correct-Horse 42';
+    ManualPlanV2 encrypted() => ManualPlanV2.build(
+      snapshot: h.v2Snapshot(),
+      request: {
+        'schemaVersion': 2,
+        'mode': 'manual',
+        'newTable': true,
+        'operations': [
+          for (final o in newTableOps())
+            o['mountPoint'] == '/' ? {...o, 'encrypt': true} : o,
+        ],
+      },
+    );
+    final p = encrypted();
+    final process = f.FakeHelperProcess(
+      f.messages([
+        h.response('install-manual', {'installed': true}),
+      ]),
+    );
+    final passphrase = LuksPassphrase.fromText(secret);
+    final frames = <List<int>>[];
+    await h
+        .client(process)
+        .installManualV2(
+          p,
+          (_, _) {},
+          systemsFingerprint: fingerprint,
+          confirmedErasedSystems: const [],
+          confirmedReusesEspFedora: false,
+          passphrase: passphrase,
+        );
+    frames.addAll(process.sentBytes);
+    expect(frames, [
+      [0x1e, ...secret.codeUnits, 0x0a],
+    ]);
+    expect(process.bytesAfterClose, isFalse);
+    expect(process.sentBuffers.single.every((b) => b == 0), isTrue);
+    // Review 3: the selection's own buffer is zeroed before the helper runs.
+    expect(passphrase.disposed, isTrue);
+    expect(process.sent, isNot(contains(secret)));
+    expect(jsonDecode(process.sent)['manual'], p.request.json);
+    expect(passphrase.toString(), isNot(contains(secret)));
+    // Refused before any process: no passphrase for an encrypted plan, a
+    // passphrase for a plain one, a disposed one.
+    final disposed = LuksPassphrase.fromText(secret)..dispose();
+    for (final (plan, key) in [
+      (encrypted(), null),
+      (plan(newTable: true), LuksPassphrase.fromText(secret)),
+      (encrypted(), disposed),
+    ]) {
+      var started = false;
+      await expectLater(
+        HelperClient(
+          protocolVersion: 2,
+          start: (_, _) async {
+            started = true;
+            throw StateError('never');
+          },
+        ).installManualV2(
+          plan,
+          (_, _) {},
+          systemsFingerprint: fingerprint,
+          confirmedErasedSystems: const [],
+          confirmedReusesEspFedora: false,
+          passphrase: key,
+        ),
+        throwsA(
+          isA<HelperException>().having(
+            (e) => e.code,
+            'code',
+            'INVALID_REQUEST',
+          ),
+        ),
+      );
+      expect(started, isFalse);
+    }
+    expect(() => LuksPassphrase.fromText('short'), throwsFormatException);
+    expect(() => LuksPassphrase.fromText('şifreşifre'), throwsFormatException);
+    expect(() => LuksPassphrase.fromText('tab\there12'), throwsFormatException);
+    final frame = LuksPassphrase.fromText(secret).frame();
+    expect(frame.first, 0x1e);
+  });
+
   test(
     'install-manual v2 sends the canonical request (Task 8 entry)',
     () async {
@@ -395,6 +562,7 @@ void main() {
             (_, _) {},
             systemsFingerprint: fingerprint,
             confirmedErasedSystems: shown,
+            confirmedReusesEspFedora: false,
             uiLanguage: 'tr',
           );
       expect(jsonDecode(process.sent), {
@@ -411,6 +579,7 @@ void main() {
           {'number': 2, 'kind': 'encrypted'},
           {'number': 3, 'kind': 'windows'},
         ],
+        'confirmedReusesEspFedora': false,
         'uiLanguage': 'tr',
       });
       final empty = f.FakeHelperProcess(
@@ -425,8 +594,45 @@ void main() {
             (_, _) {},
             systemsFingerprint: fingerprint,
             confirmedErasedSystems: const [],
+            confirmedReusesEspFedora: false,
           );
       expect(jsonDecode(empty.sent)['confirmedErasedSystems'], isEmpty);
+      // D2 review: the EFI/fedora verdict the Summary showed travels too.
+      final reused = f.FakeHelperProcess(
+        f.messages([
+          h.response('install-manual', {'installed': true}),
+        ]),
+      );
+      await h
+          .client(reused)
+          .installManualV2(
+            plan(),
+            (_, _) {},
+            systemsFingerprint: fingerprint,
+            confirmedErasedSystems: const [ManualV2ErasedSystem(3, 'linux')],
+            confirmedReusesEspFedora: true,
+          );
+      expect(jsonDecode(reused.sent)['confirmedReusesEspFedora'], isTrue);
+      // Never sent: the verdict without an erased system, or on a new table.
+      for (final (p, erased) in [
+        (plan(), const <ManualV2ErasedSystem>[]),
+        (p, shown),
+      ]) {
+        final idle = f.FakeHelperProcess(f.messages([]));
+        await expectLater(
+          h
+              .client(idle)
+              .installManualV2(
+                p,
+                (_, _) {},
+                systemsFingerprint: fingerprint,
+                confirmedErasedSystems: erased,
+                confirmedReusesEspFedora: true,
+              ),
+          throwsA(f.helperError('INVALID_REQUEST')),
+        );
+        expect(idle.sent, isEmpty);
+      }
       // Never sent: a bad fingerprint, or a list the helper could not have
       // answered (unsorted, repeated, unknown kind, out of range, too long).
       for (final (systems, erased) in [
@@ -450,6 +656,7 @@ void main() {
                 (_, _) {},
                 systemsFingerprint: systems,
                 confirmedErasedSystems: erased,
+                confirmedReusesEspFedora: false,
               ),
           throwsA(f.helperError('INVALID_REQUEST')),
           reason: '$systems ${[for (final e in erased) e.json]}',

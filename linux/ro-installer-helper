@@ -28,8 +28,26 @@ MAX_REQUEST_BYTES = 16384
 # A v2 manual request (validate-manual-plan / install-manual carrying `manual`) may be up to gpt
 # V2_MAX_REQUEST_JSON; every other request keeps MAX_REQUEST_BYTES. read_request reads up to this.
 MAX_V2_MANUAL_REQUEST_BYTES = 65536
+# Phase 2a / F (LUKS): off in every build unless the spec is built with --define 'ro_manual_v2_luks 1' (VM test
+# builds only), which rewrites exactly this line in the installed copy. Off: a manual request with an `encrypt`
+# row is refused at parse time (validate and install) and no passphrase frame is accepted.
+MANUAL_V2_LUKS = False
+# The passphrase frame follows the request on stdin: 0x1e, the passphrase (printable ASCII, 8..512 bytes; the
+# console that asks for it at boot may have no other keymap), '\n'. JSON never holds a raw 0x1e, so without one
+# the request is read exactly as before. The passphrase reaches the session only through a pipe named by
+# KEY_FD_ENV, never argv, environment values, frames, logs or records.
+SECRET_SEPARATOR = 0x1e
+LUKS_PASSPHRASE_MIN = 8
+LUKS_PASSPHRASE_MAX = 512
+KEY_FD_ENV = 'RO_INSTALLER_KEY_FD'
 REQUEST_TIMEOUT = 5
 TOOL_TIMEOUT = 5
+# lsblk alone: right after a systems scan (or under heavy I/O) udev and the block layer can keep it busy for
+# longer than the generic tool deadline (VM fm7b: "Block topology query timed out." at INSTALL_START). It is a
+# read-only query, so a timed-out run is retried once with the same deadline.
+LSBLK_TIMEOUT = 20
+LSBLK_ATTEMPTS = 2
+LSBLK_TIMED_OUT = "Block topology query timed out."
 SYSTEMS_TIMEOUT = 30
 MAX_TOPOLOGY_BYTES = 1024 * 1024
 LOCK_DIRECTORY = "/run/ro-installer"
@@ -276,7 +294,7 @@ class Request:
     table_fingerprint: str | None = None
     selected_extent: dict | None = None
     source_snapshot: dict | None = None
-    manual_choices: dict | None = None
+    manual_choices: dict | None = None  # v1 manual role choices: always None now (the v2 tests pin it)
     systems_fingerprint: str | None = None
     retained_systems: list | None = None
     boot_menu: str | None = None
@@ -286,6 +304,62 @@ class Request:
     manual_v2: dict | None = None
     erase_systems: bool = False
     confirmed_erased: list | None = None  # install-manual v2: the erasedSystems list the user confirmed
+    confirmed_reuses: bool | None = None  # install-manual v2: the reusesEspFedora verdict the Summary showed (D2)
+    key: object = dataclasses.field(default=None, repr=False, compare=False)  # Phase 2a / F: Secret or None
+
+
+class Secret:
+    """One LUKS passphrase in one mutable buffer. Never printed, compared, serialised or put in a frame;
+    clear() overwrites it with zeros and drops it (idempotent)."""
+    __slots__ = ('_buffer',)
+
+    def __init__(self, buffer):
+        self._buffer = buffer
+
+    def __repr__(self):
+        return '<secret>'
+
+    __str__ = __repr__
+
+    def __reduce__(self):
+        raise TypeError('A secret is not serialisable.')
+
+    def view(self):
+        if self._buffer is None:
+            raise ValueError('Secret already cleared.')
+        return memoryview(self._buffer)
+
+    def clear(self):
+        buffer, self._buffer = self._buffer, None
+        if buffer is not None:
+            buffer[:] = bytes(len(buffer))  # same length: overwritten in place
+
+
+def valid_passphrase(view):
+    return LUKS_PASSPHRASE_MIN <= len(view) <= LUKS_PASSPHRASE_MAX and all(0x20 <= b <= 0x7e for b in view)
+
+
+def split_secret(raw):
+    """(request bytes, Secret | None). Without a 0x1e byte this is exactly the old request. Otherwise the request
+    ends before the first 0x1e and the frame after it must be `passphrase '\\n'`. A mutable `raw` is zeroed."""
+    at = raw.find(bytes((SECRET_SEPARATOR,)))
+    if at < 0:
+        return bytes(raw), None
+    try:
+        with memoryview(raw) as whole:
+            frame = whole[at + 1:]
+            if len(frame) < 1 or frame[-1] != 0x0a or not valid_passphrase(frame[:-1]):
+                fail('INVALID_REQUEST', 'Invalid encryption passphrase frame.')
+            key = Secret(bytearray(frame[:-1]))
+        return bytes(raw[:at]), key
+    finally:
+        if isinstance(raw, bytearray):
+            raw[:] = bytes(len(raw))
+
+
+def manual_v2_encrypts(manual):
+    """True when a canonical v2 manual request has an encrypted (LUKS) row."""
+    return manual is not None and any(op.get('encrypt') is True for op in manual['operations'])
 
 
 def full_disk_plan(device):
@@ -398,6 +472,9 @@ def parse_request(raw, version=1):
     operation = data.get("operation")
     if not isinstance(operation, str) or operation not in (OPERATIONS | V2_READ_OPERATIONS | V2_INSTALL_OPERATIONS if version == 2 else OPERATIONS):
         fail("INVALID_REQUEST", "Unsupported operation.")
+    # The v1 manual plan (three role choices) is gone: manual partitioning is the v2 schema only.
+    if operation in ('validate-manual-plan', 'install-manual') and not manual_v2:
+        fail("INVALID_REQUEST", "Manual plan v1 is no longer supported.")
     allowed = {"protocolVersion", "operation"}
     if operation not in ("audit-live", "probe-systems"):
         allowed.add("disk")
@@ -406,7 +483,7 @@ def parse_request(raw, version=1):
     if operation == 'describe-manual-candidates':
         allowed.update({'expectedDevice','tableFingerprint'})
     if operation == 'validate-manual-plan':
-        allowed.update({'expectedDevice','tableFingerprint'} | ({'systemsFingerprint','manual','eraseSystems'} if manual_v2 else {'esp','boot','root'}))
+        allowed.update({'expectedDevice','tableFingerprint','systemsFingerprint','manual','eraseSystems'})
     if operation == 'describe-replace-candidates':
         allowed.update({'expectedDevice','tableFingerprint'})
     if operation == 'validate-replace-plan':
@@ -436,7 +513,7 @@ def parse_request(raw, version=1):
                     or data["uiLanguage"] not in INSTALLER_UI_LANGUAGES):
                 fail("INVALID_REQUEST", "Unsupported installer UI language hint.")
         if manual_v2:  # the v2 manual request (and the table it was made on) instead of a plan
-            allowed.discard('confirmedPlan');allowed.update({'tableFingerprint','manual','confirmedErasedSystems'})
+            allowed.discard('confirmedPlan');allowed.update({'tableFingerprint','manual','confirmedErasedSystems','confirmedReusesEspFedora'})
     if set(data) != allowed:
         fail("INVALID_REQUEST", "Missing or unknown request fields.")
     if operation in ("audit-live", "probe-systems"):
@@ -468,7 +545,6 @@ def parse_request(raw, version=1):
             fail("INVALID_REQUEST", "Invalid expected device identity.")
         expected = dict(expected, majorMinor=number)
     plan = None
-    choices = None
     replace_choices = None
     shrink_choices = None
     if operation=='install-shrink':
@@ -502,11 +578,6 @@ def parse_request(raw, version=1):
         except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Invalid compact free-space plan.')
     elif operation=='install-manual' and manual_v2:
         if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit manual confirmation required.')
-    elif operation=='install-manual':
-        if data['confirmDestructive'] is not True:fail('INVALID_REQUEST','Explicit manual confirmation required.')
-        plan=data['confirmedPlan']
-        try:choices=gpt_module().manual_intent_choices(plan,{'path':disk,**expected})
-        except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Invalid compact manual plan.')
     elif 'confirmedPlan' in data:
         plan=full_disk_plan({'path':disk,**expected})
         if not same_plan_value(data['confirmedPlan'],plan):
@@ -519,7 +590,7 @@ def parse_request(raw, version=1):
                 or type(extent['startSector']) is not int or type(extent['endSector']) is not int
                 or not 0<=extent['startSector']<=extent['endSector']<=9007199254740991):
             fail('INVALID_REQUEST','Invalid free-space intent.')
-    manual = None; confirmed_erased = None
+    manual = None; confirmed_erased = None; confirmed_reuses = None
     if manual_v2:
         fingerprint = data['tableFingerprint']
         if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
@@ -531,6 +602,8 @@ def parse_request(raw, version=1):
         if operation == 'install-manual':
             try:confirmed_erased = confirmed_erased_systems(data['confirmedErasedSystems'])
             except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid erase confirmation.')
+            confirmed_reuses = data['confirmedReusesEspFedora']
+            if type(confirmed_reuses) is not bool:fail('INVALID_REQUEST', 'Invalid EFI/fedora confirmation.')
         elif type(data['eraseSystems']) is not bool:fail('INVALID_REQUEST', 'Invalid erase confirmation.')
         try:manual = gpt_module().manual_request_v2(data['manual'])
         except ValueError as error:
@@ -538,19 +611,11 @@ def parse_request(raw, version=1):
             fail('INVALID_REQUEST', 'Manual plan invalid: ' + code if isinstance(code, str) and re.fullmatch('[a-z_]{1,32}', code)
                  else 'Invalid manual request.')
         except (TypeError, KeyError, RecursionError):fail('INVALID_REQUEST', 'Invalid manual request.')
+        if manual_v2_encrypts(manual) and not MANUAL_V2_LUKS:
+            fail('INVALID_REQUEST', 'Encrypted partitions are not enabled in this build.')
         # eraseSystems (validate) is the full-disk confirmation of what the plan erases (a new table, or an OS
         # partition an existing-table plan deletes or formats); admission refuses it when nothing would be erased.
         # An install carries confirmedErasedSystems instead: the exact list validation answered and the user saw.
-    elif operation == 'validate-manual-plan':
-        fingerprint = data['tableFingerprint']
-        if not isinstance(fingerprint, str) or not re.fullmatch('[0-9a-f]{64}', fingerprint):
-            fail('INVALID_REQUEST', 'Invalid source fingerprint.')
-        try:
-            choices = {role: gpt_module().manual_choice(data[role]) for role in gpt_module().ROLES}
-            if any(choices[role].get('formatOnInstall', True) is not True for role in ('boot', 'root')):
-                raise ValueError()
-        except (ValueError, TypeError, KeyError):
-            fail('INVALID_REQUEST', 'Invalid manual role choices.')
     if operation in ('describe-manual-candidates','describe-replace-candidates','validate-replace-plan',
                      'describe-shrink-candidates','validate-shrink-plan'):
         fingerprint = data['tableFingerprint']
@@ -566,9 +631,9 @@ def parse_request(raw, version=1):
     if operation == 'validate-shrink-plan':
         try:shrink_choices = shrink_identity(data['shrink'])
         except (ValueError, TypeError, KeyError):fail('INVALID_REQUEST', 'Invalid shrunk partition.')
-    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, manual_choices=choices, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices, shrink_choices=shrink_choices, include_failure_tail=data.get("includeFailureTail", False), manual_v2=manual,
+    return Request(operation, disk, expected, version, data.get("uiLanguage"), data.get("includeCopyProgress", False), plan, fingerprint, extent, systems_fingerprint=systems_fingerprint, replace_choices=replace_choices, shrink_choices=shrink_choices, include_failure_tail=data.get("includeFailureTail", False), manual_v2=manual,
                    erase_systems=bool(confirmed_erased if confirmed_erased is not None else manual_v2 and data['eraseSystems']),
-                   confirmed_erased=confirmed_erased)
+                   confirmed_erased=confirmed_erased, confirmed_reuses=confirmed_reuses)
 
 
 def confirmed_erased_systems(value):
@@ -586,7 +651,7 @@ def confirmed_erased_systems(value):
 
 
 def v1_snapshot(value, expected):
-    """normalize_snapshot for the v1 paths (free space, v1 manual, replace, shrink): a v2 or 'other'
+    """normalize_snapshot for the v1 paths (free space, replace, shrink): a v2 or 'other'
     snapshot is never one of theirs."""
     snapshot = gpt_module().normalize_snapshot(value, expected)
     if snapshot['schemaVersion'] != 1:raise ValueError('A v1 GPT snapshot is required')
@@ -754,21 +819,13 @@ def bind_retained(request, scan, mode, dropped=frozenset()):
                                boot_menu='hidden' if not retained and not unknown else 'visible')
 
 
-def refuse_occupied_esp(scan, disk, number, guid):
-    if any(row['disk'] == disk and row['partitionNumber'] == number or guid is not None and row['partitionGuid'] == guid
-           for row in scan['systems']):
-        fail('INVALID_REQUEST', 'ESP contains another operating system.')
-    if any(row['disk'] == disk and row['partitionNumber'] == number for row in scan['unreadable']):
-        fail('INVALID_REQUEST', 'ESP could not be inspected and cannot be formatted.')
-
-
 def normalize_manual_candidates(value, snapshot):
-    """Display rows for exactly the partitions a manual role could use. A row
+    """Display rows for exactly the partitions the candidate probe describes (role types and Basic data). A row
     that is not understood becomes unknown; it never blocks the others."""
     module = gpt_module()
     label_text = re.compile('[' + manual_module().LABEL_CHARACTERS + ']{1,24}')
     types = {p['number']: p['typeGuid'] for p in snapshot['partitions']
-             if p['typeGuid'] in module.ROLE_TYPES.values() and p['attributesHex'] == '0' * 16}
+             if p['typeGuid'] in module.MANUAL_CANDIDATE_TYPES and p['attributesHex'] == '0' * 16}
     rows = value['candidates']
     if (not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get('number')) is not int for row in rows)
             or [row['number'] for row in rows] != sorted(types)):
@@ -1292,7 +1349,11 @@ def normalize_manual_v2_evidence(value, snapshot, slots):
                 or not isinstance(row['espLoaders'], list) or row['espLoaders'] != sorted(set(row['espLoaders']))
                 or any(item not in ('windows','linux') for item in row['espLoaders'])
                 or type(row['swapHibernated']) is not bool or type(row['swapUnknown']) is not bool
-                or row['state'] != 'ok' and (row['system'] or row['bootFiles'] or row['espLoaders'] or row['swapUnknown'])):
+                or row['state'] != 'ok' and (row['system'] or row['bootFiles'] or row['espLoaders'] or row['swapUnknown'])
+                or row['emptyFreeBytes'] is not None and (type(row['emptyFreeBytes']) is not int or row['state'] != 'ok'
+                                                          or role != 'keep' or not 0 <= row['emptyFreeBytes'] <= gpt_module().MAX_BYTES)
+                or row['keptProblem'] is not None and (row['keptProblem'] not in worker.KEPT_PROBLEMS or row['state'] != 'ok'
+                                                       or role != 'keep' or row['emptyFreeBytes'] is not None)):
             raise ValueError('Invalid manual evidence row')
     esp = value['esp']
     if esp is not None:
@@ -1330,14 +1391,18 @@ def resize_facts(system, snapshot, part, fs):
 MANUAL_V2_COPY_TARGETS = ('/', '/boot', '/var')
 
 
+# Görev D review 3/4: why a kept /, /boot or /var was not proven (worker KEPT_PROBLEMS) -> refusal code.
+MANUAL_V2_KEPT_REFUSALS = {'uuid': 'kept_uuid_duplicate', 'features': 'kept_features'}
+
+
 def manual_v2_read_only(row):
     """Whether a plan row is mounted read-only at install and in the new system (Task 5: NTFS always, else the plan's ro)."""
     return row['fileSystem'] == 'ntfs' or 'ro' in row['mountOptions']
 
 
-def manual_v2_admission(request, system, device, scan, shrinks=None):
+def manual_v2_admission(request, system, device, scan, shrinks=None, empty=None):
     """Admission of a v2 manual request under the lease: a fresh v2 probe, the plan rebuilt from it, then
-    every rule below. Returns (snapshot, plan, erasedSystems); erasedSystems ([{number, kind}], number 0 =
+    every rule below. Returns (snapshot, plan, erasedSystems, reusesEspFedora); erasedSystems ([{number, kind}], number 0 =
     the whole disk) is what the plan erases (a new table; on an existing table a deleted or formatted
     partition holding an operating system or its boot files), which needs eraseSystems (the full-disk
     confirmation); eraseSystems with nothing erased is refused (nothing_to_erase). An install (and so its
@@ -1353,8 +1418,12 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     (the prototype's old-Linux root, Windows C:); everything else listed here stays a refusal.
     Every touched partition: not mounted / held open, not live, not active swap. Kept or resized: the
     probed file system equals the claim; at /, /boot or /var (the copy's targets) no OS tree or boot files, at any other
-    mount point only read-only (G1); EFI loaders on a kept FAT only at /boot/efi (G4). Linux file systems (any role): no hibernation image anywhere.
-    A kept ESP: v1 reuse checks, the Ro-ASD budget, and no EFI/fedora already there. Resized: Faz 3
+    mount point only read-only (G1); EFI loaders on a kept FAT only at /boot/efi (G4). Phase 2a / D: a partition kept
+    unformatted (not resized) at /, /boot or /var must be proven empty by the worker (clean, no replay, unique UUID,
+    nothing but an empty lost+found), else kept_not_empty; `empty`, when a dict, receives {number: free bytes} of
+    those rows (the approval's keptFreeBytes, the preflight's capacity). Linux file systems (any role): no hibernation image anywhere.
+    A kept ESP: v1 reuse checks, the Ro-ASD budget, and no EFI/fedora already there unless D2 proves it belongs
+    to a system this plan erases (manual_v2_fedora_reusable; reusesEspFedora True: the install rewrites it). Resized: Faz 3
     shrink rules (clean facts, keep floor, file-system minimum) or grow rules (into free space only,
     clean, tool present). `shrinks`, when a dict, receives {number: {targetBytes, inspectionFingerprint}} of every
     shrinking resize (the executor program's shrink steps)."""
@@ -1391,7 +1460,7 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
         if int(part['attributesHex'], 16) & 1:erase(n, 'unknown', 'other_os')
     # 2. What the touched partitions hold (read-only worker).
     evidence = manual_v2_evidence(system, device, snapshot, request.manual_v2, slots)
-    linux = []; unknown_swap = False
+    linux = []; unknown_swap = False; emptied = []
     for (part, role), row in zip(slots, evidence['rows']):
         n = part['number']; state = row['state']
         if state in ('busy','live','swap_active'):refuse_manual(state, n)
@@ -1408,6 +1477,13 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
             mount = rows_by[n]['mountPoint']
             if mount is not None and (row['system'] or row['bootFiles']) and (
                     mount in MANUAL_V2_COPY_TARGETS or not manual_v2_read_only(rows_by[n])):refuse_manual('other_os', n)
+            # Phase 2a / D: the copy writes the new system into a kept /, /boot or /var: only into a proven empty one,
+            # never a resized one (review 2: Dart's kept_system refuses it too).
+            if mount in MANUAL_V2_COPY_TARGETS and rows_by[n]['operation'] == 'resize':refuse_manual('kept_resized', n)
+            if mount in MANUAL_V2_COPY_TARGETS and rows_by[n]['operation'] == 'keep':
+                if row['emptyFreeBytes'] is None:refuse_manual(MANUAL_V2_KEPT_REFUSALS.get(row['keptProblem'], 'kept_not_empty'), n)
+                emptied.append(n)
+                if empty is not None:empty[n] = row['emptyFreeBytes']
             # G4: another system's EFI loaders on a kept FAT only as the (protected) ESP.
             if mount not in (None, '/boot/efi') and row['espLoaders']:refuse_manual('occupied_esp', n)
             continue
@@ -1421,10 +1497,16 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
     if linux and (evidence['hibernation'] is None or unknown_swap):refuse_manual('unreadable', linux[0])
     if linux and (evidence['hibernation'] or any(row['swapHibernated'] for row in evidence['rows'] if row['fileSystem'] in MANUAL_V2_LINUX)):
         refuse_manual('hibernated', linux[0])
+    # Görev D review 5: another system's GRUB stub still naming a kept-empty partition (its unique UUID or PARTUUID):
+    # that system would load from the new Ro-ASD's file system. Refused; unknown counts as named.
+    if emptied:
+        named = manual_v2_kept_in_use(system, device, snapshot, emptied, scan, disk)
+        if named is not None:refuse_manual('kept_in_use', named)
     # 3. A kept ESP.
     kept = next((r for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi'), None)
     if (kept is None) != (evidence['esp'] is None) or kept is not None and evidence['esp']['number'] != kept['number']:
         fail('AMBIGUOUS_TOPOLOGY', 'Invalid manual inspection.')
+    reuses = False
     if kept is not None:
         esp = evidence['esp']; n = kept['number']
         if not esp['usable']:refuse_manual('esp_unusable', n)
@@ -1433,7 +1515,10 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
             detected = any(row['disk'] == disk and row['partitionNumber'] == n
                            and systems_module().system_directory(row).lower() == systems_module().RO_ASD_DIR for row in scan['systems'])
         except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected system.')
-        if esp['fedora'] or detected:refuse_manual('shares_boot_dir', n)
+        # D2: an EFI/fedora already there is rewritten in place only when its stub proves it is an erased system's.
+        if esp['fedora'] or detected:
+            if not manual_v2_fedora_reusable(system, device, snapshot, plan, n, erased, scan, disk):refuse_manual('shares_boot_dir', n)
+            reuses = True
     # 4. Resized partitions.
     final = [(r['number'], r['startSector'], r['endSector']) for r in plan['partitions']]
     touched = {r['number'] for r in plan['partitions']} | {r['number'] for r in plan['removed']}
@@ -1463,18 +1548,105 @@ def manual_v2_admission(request, system, device, scan, shrinks=None):
         refuse_manual('erase_systems' if erased else 'nothing_to_erase')
     if erased and not request.erase_systems:refuse_manual('erase_systems')
     if request.erase_systems and not erased:refuse_manual('nothing_to_erase')
-    return snapshot, plan, erased
+    if request.confirmed_reuses is not None and reuses is not request.confirmed_reuses:
+        # Install and the ready gate: the EFI/fedora verdict the Summary showed, exactly.
+        refuse_manual('shares_boot_dir', None if kept is None else kept['number'])
+    return snapshot, plan, erased, reuses
+
+
+def manual_v2_erased_numbers(plan):
+    """The GPT numbers an existing-table plan deletes or formats."""
+    return sorted({r['number'] for r in plan['removed']} | {r['number'] for r in plan['partitions'] if r['operation'] == 'format'})
+
+
+def manual_v2_erased_identities(system, device, snapshot, numbers):
+    """{number: replaced identity (fsUuid, fsUnique, partUnique)} of erased partitions, read by the replace path's
+    read-only worker (systems/manual replaced_identity: unique among every block device of the computer)."""
+    return {n: replace_evidence(system, device, snapshot, {'replaced': n, 'esp': None, 'directories': []})['replaced']
+            for n in numbers}
+
+
+def manual_v2_stub_names(stub, identities, guids):
+    """D1/D2 proof: the numbers whose file-system UUID or PARTUUID a GRUB stub ({kind, uuid} or None) names, each
+    identity counting only when it exists on that partition alone (unknown = elsewhere)."""
+    if stub is None:return set()
+    return {n for n, found in identities.items()
+            if stub['kind'] == 'fs' and found['fsUnique'] is True and isinstance(found['fsUuid'], str)
+            and stub['uuid'].lower() == found['fsUuid'].lower()
+            or stub['kind'] == 'part' and found['partUnique'] is True and stub['uuid'].lower() == guids[n].lower()}
+
+
+def manual_v2_fedora_reusable(system, device, snapshot, plan, esp, erased, scan, disk):
+    """D2: True when the kept ESP `esp`'s EFI/fedora provably belongs to a system this existing-table plan erases,
+    so the install may rewrite it in place (like the replace path's 'hide' of Ro-ASD's own folder): its GRUB stub
+    names the unique file-system UUID or PARTUUID of exactly one partition the plan deletes or formats that is
+    also an erasedSystems item (the user confirms erasing it). Every scanned system loading from that folder
+    must be a Linux one. Anything else (no or unreadable stub, a stub naming a kept partition or another disk,
+    an identity found twice, failing evidence, a new table) is False: shares_boot_dir as before."""
+    if plan['newTable'] or snapshot.get('partitionTable') != 'gpt':return False
+    # Only partitions whose every erasedSystems item is Linux (an old Fedora / Ro-ASD), never Windows or unknown content.
+    kinds = {}
+    for row in erased:kinds.setdefault(row['number'], set()).add(row['kind'])
+    candidates = sorted(n for n, found in kinds.items() if found == {'linux'} and n in manual_v2_erased_numbers(plan))
+    if not candidates:return False
+    systems = systems_module(); folder = systems.RO_ASD_DIR
+    # The scan could not read this ESP: which loaders it holds is unknown.
+    if any(row['disk'] == disk and row['partitionNumber'] == esp for row in scan['unreadable']):return False
+    try:
+        if any(row['disk'] == disk and row['partitionNumber'] == esp and systems.system_directory(row).lower() == folder
+               and row['kind'] != 'linux' for row in scan['systems']):
+            return False
+    except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid detected system.')
+    try:
+        evidence = replace_evidence(system, device, snapshot, {'replaced': None, 'esp': esp, 'directories': [folder]})
+        stub = evidence['esp']['directories'][0]['stub']
+        if stub is None:return False
+        identities = manual_v2_erased_identities(system, device, snapshot, candidates)
+    except HelperError as error:
+        if error.code == 'DEVICE_CHANGED':raise
+        return False  # any doubt keeps the folder refused
+    guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
+    return len(manual_v2_stub_names(stub, identities, guids)) == 1
+
+
+def manual_v2_kept_in_use(system, device, snapshot, numbers, scan, disk):
+    """Görev D review 5: the first of `numbers` (partitions kept empty at /, /boot or /var) whose file-system UUID or
+    PARTUUID a scanned system's GRUB stub on an ESP of this disk names (D1's read-only proof, manual_v2_stub_names),
+    else None. Doubt (an ESP of this disk the scan could not read, a failing evidence worker, an odd scan row) is
+    `numbers[0]`. ESPs of other disks are not read (the replace evidence worker is bound to this disk)."""
+    if any(row['disk'] == disk for row in scan['unreadable']):return numbers[0]
+    guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
+    folder = systems_module().system_directory
+    by_esp = {}
+    for row in scan['systems']:
+        if row['disk'] != disk:continue
+        if row['partitionNumber'] not in guids:return numbers[0]
+        try:by_esp.setdefault(row['partitionNumber'], set()).add(folder(row))
+        except (ValueError, TypeError, KeyError):return numbers[0]
+    if not by_esp:return None
+    try:
+        identities = manual_v2_erased_identities(system, device, snapshot, numbers)
+        for esp, directories in sorted(by_esp.items()):
+            evidence = replace_evidence(system, device, snapshot, {'replaced': None, 'esp': esp, 'directories': sorted(directories)})
+            for row in evidence['esp']['directories']:
+                named = manual_v2_stub_names(row['stub'], identities, guids)
+                if named:return min(named)
+    except HelperError as error:
+        if error.code == 'DEVICE_CHANGED':raise
+        return numbers[0]
+    return None
 
 
 def manual_v2_erased_loaders(system, device, snapshot, plan, scan, disk):
     """D1: {(ESP number, folder)} of scanned systems on the target disk whose GRUB stub provably starts a
     partition this existing-table plan erases (deleted or formatted): they cannot boot any more, so they leave
     the boot menu. The replace path's proof: the stub (systems.stub_target) names the erased partition's
-    file-system UUID or PARTUUID and that identity exists on no other block device (replaced_identity). A
+    file-system UUID or PARTUUID and that identity exists on no other block device (manual_v2_stub_names). A
     system without such a stub (Windows, a loader on another disk, unreadable evidence) stays. Reads only;
-    never writes another ESP or firmware entry."""
+    never writes another ESP or firmware entry. (A stub naming a partition kept empty at /, /boot or /var never gets
+    here: admission refuses it, kept_in_use.)"""
     if plan['newTable'] or snapshot.get('partitionTable') != 'gpt':return frozenset()
-    erased = sorted({r['number'] for r in plan['removed']} | {r['number'] for r in plan['partitions'] if r['operation'] == 'format'})
+    erased = manual_v2_erased_numbers(plan)
     guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
     folder = systems_module().system_directory
     by_esp = {}
@@ -1485,27 +1657,24 @@ def manual_v2_erased_loaders(system, device, snapshot, plan, scan, disk):
     if not erased or not by_esp:return frozenset()
     dropped = set()
     try:
-        identities = {n: replace_evidence(system, device, snapshot, {'replaced': n, 'esp': None, 'directories': []})['replaced']
-                      for n in erased}
+        identities = manual_v2_erased_identities(system, device, snapshot, erased)
         for esp, directories in sorted(by_esp.items()):
             evidence = replace_evidence(system, device, snapshot, {'replaced': None, 'esp': esp, 'directories': sorted(directories)})
             for row in evidence['esp']['directories']:
-                stub = row['stub']
-                if stub is None:continue
-                for n, found in identities.items():
-                    if (stub['kind'] == 'fs' and found['fsUnique'] is True and isinstance(found['fsUuid'], str)
-                            and stub['uuid'].lower() == found['fsUuid'].lower()
-                            or stub['kind'] == 'part' and found['partUnique'] is True and stub['uuid'].lower() == guids[n].lower()):
-                        dropped.add((esp, row['directory']))
+                if manual_v2_stub_names(row['stub'], identities, guids):
+                    dropped.add((esp, row['directory']))
     except HelperError:
         return frozenset()  # any doubt keeps every system in the menu (a stale entry, never a lost one)
     return frozenset(dropped)
 
 
-def manual_v2_approval(system, device, snapshot, plan, shrinks=None):
+def manual_v2_approval(system, device, snapshot, plan, shrinks=None, *, reuses, empty=None):
     """Helper-allocated identities, the proof spec of the rebuilt plan, the executor program (gpt
-    executor_steps_v2, with the admission's shrink facts) and the first proof (every owned slot, or the
-    whole table, still 'before'): what the executor and the ready gate are bound to."""
+    executor_steps_v2, with the admission's shrink facts), the first proof (every owned slot, or the
+    whole table, still 'before'), the admission's D2 verdict (reusesEspFedora) and (Phase 2a / D) the free bytes of
+    every partition kept empty at /, /boot or /var (keptFreeBytes, {"<number>": bytes}; `empty` is the admission's
+    dict): what the executor, the mount session, the preflight and the ready gate are bound to."""
+    if type(reuses) is not bool:raise TypeError('reuses must be a bool')
     gpt = gpt_module()
     allocation = allocation_guids_v2(snapshot, plan)
     try:
@@ -1516,24 +1685,32 @@ def manual_v2_approval(system, device, snapshot, plan, shrinks=None):
     if not same_plan_value(proof['snapshot'], snapshot) or not gpt.proof_states(proof, spec, 'before'):
         fail('DEVICE_CHANGED', 'GPT changed during manual admission.')
     return {'intent': plan, 'allocationGuids': allocation, 'proofSpec': spec, 'preservationFingerprint': proof.get('preservationFingerprint'),
-            'steps': steps}
+            'steps': steps, 'reusesEspFedora': reuses, 'keptFreeBytes': manual_v2_kept_free(empty)}
+
+
+def manual_v2_kept_free(empty):
+    """The approval's keptFreeBytes of an admission's `empty` dict ({number: bytes})."""
+    return {str(n): empty[n] for n in sorted(empty or {})}
 
 
 def manual_v2_readmission(request, system, confirmed):
     """The ready gate of a v2 manual install: the whole admission again on a fresh probe; the rebuilt
     plan, the proof spec rebuilt with the approved identities, the executor program rebuilt with fresh
-    shrink facts (inspection fingerprints included) and a fresh proof must be the approved ones."""
+    shrink facts (inspection fingerprints included), the D2 verdict (reusesEspFedora), the empty proof of every
+    partition kept at /, /boot or /var with its free bytes (keptFreeBytes, Phase 2a / D) and a fresh proof must
+    be the approved ones."""
     approval = request.confirmed_plan; gpt = gpt_module()
     refuse_live_target(system, request.disk)
     scan = admitted_systems(request, system)
-    shrinks = {}
-    snapshot, plan, _ = manual_v2_admission(request, system, confirmed, scan, shrinks)
+    shrinks = {}; empty = {}
+    snapshot, plan, _, reuses = manual_v2_admission(request, system, confirmed, scan, shrinks, empty)
     try:
         spec = gpt.proof_spec_v2(snapshot, plan, approval['allocationGuids'])
         steps = gpt.executor_steps_v2(snapshot, plan, approval['allocationGuids'], shrinks)
     except (ValueError, TypeError, KeyError):fail('DEVICE_CHANGED', 'Manual plan changed before mutation.')
     if (not same_plan_value(snapshot, request.source_snapshot) or not same_plan_value(plan, approval['intent'])
-            or not same_plan_value(spec, approval['proofSpec']) or not same_plan_value(steps, approval['steps'])):
+            or not same_plan_value(spec, approval['proofSpec']) or not same_plan_value(steps, approval['steps'])
+            or reuses is not approval.get('reusesEspFedora') or not same_plan_value(manual_v2_kept_free(empty), approval.get('keptFreeBytes'))):
         fail('DEVICE_CHANGED', 'Manual plan changed before mutation.')
     proof = system.gpt_snapshot(confirmed, owned=spec)
     if (not same_plan_value(proof['snapshot'], snapshot) or proof.get('preservationFingerprint') != approval['preservationFingerprint']
@@ -1542,18 +1719,25 @@ def manual_v2_readmission(request, system, confirmed):
 
 
 def read_request(fd):
+    """The whole request (and an optional passphrase frame) as a new bytearray. Read straight into one
+    preallocated buffer (os.readv), which is zeroed afterwards: no immutable copy of a passphrase is made."""
     deadline = time.monotonic() + REQUEST_TIMEOUT
-    raw = bytearray()
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
-            fail("REQUEST_TIMEOUT", "Request was not completed before the deadline.")
-        chunk = os.read(fd, min(4096, MAX_V2_MANUAL_REQUEST_BYTES + 1 - len(raw)))
-        if not chunk:
-            return bytes(raw)
-        raw.extend(chunk)
-        if len(raw) > MAX_V2_MANUAL_REQUEST_BYTES:
-            fail("REQUEST_TOO_LARGE", "Request exceeds the protocol size limit.")
+    buffer = bytearray(MAX_V2_MANUAL_REQUEST_BYTES + 1)
+    used = 0
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                fail("REQUEST_TIMEOUT", "Request was not completed before the deadline.")
+            with memoryview(buffer) as view:
+                count = os.readv(fd, [view[used:used + min(4096, MAX_V2_MANUAL_REQUEST_BYTES + 1 - used)]])
+            if not count:
+                return buffer[:used]
+            used += count
+            if used > MAX_V2_MANUAL_REQUEST_BYTES:
+                fail("REQUEST_TOO_LARGE", "Request exceeds the protocol size limit.")
+    finally:
+        buffer[:] = bytes(len(buffer))
 
 
 def mount_unescape(value):
@@ -1592,6 +1776,14 @@ class System:
     """Fixed OS reads and one fixed read-only tool. No caller-controlled argv."""
 
     def lsblk(self):
+        for attempt in range(LSBLK_ATTEMPTS):
+            try:
+                return self._lsblk_once()
+            except HelperError as error:
+                if error.code != "SYSTEM_ERROR" or error.message != LSBLK_TIMED_OUT or attempt + 1 >= LSBLK_ATTEMPTS:
+                    raise
+
+    def _lsblk_once(self):
         # Stream both pipes with a shared byte/deadline limit; never echo stderr.
         with subprocess.Popen(LSBLK_ARGV, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1600,13 +1792,13 @@ class System:
             streams = [process.stdout, process.stderr]
             output = bytearray()
             total = 0
-            deadline = time.monotonic() + TOOL_TIMEOUT
+            deadline = time.monotonic() + LSBLK_TIMEOUT
             try:
                 while streams:
                     remaining = deadline - time.monotonic()
                     ready = select.select(streams, [], [], max(0, remaining))[0]
                     if remaining <= 0 or not ready:
-                        fail("SYSTEM_ERROR", "Block topology query timed out.")
+                        fail("SYSTEM_ERROR", LSBLK_TIMED_OUT)
                     for stream in ready:
                         chunk = os.read(stream.fileno(), 4096)
                         total += len(chunk)
@@ -1616,7 +1808,11 @@ class System:
                             streams.remove(stream)
                         elif stream is process.stdout:
                             output.extend(chunk)
-                if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0:
+                try:
+                    status = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    fail("SYSTEM_ERROR", LSBLK_TIMED_OUT)
+                if status != 0:
                     fail("SYSTEM_ERROR", "Block topology query failed.")
             finally:
                 if process.poll() is None:
@@ -1668,11 +1864,11 @@ class System:
             except subprocess.TimeoutExpired:pass
             process.stdout.close(); process.stderr.close()
 
-    def gpt_snapshot(self, device, preserve_slots=None, manual_roles=None, layout_slots=None, admit_manual=False, candidates=False, shrunk=None,
+    def gpt_snapshot(self, device, preserve_slots=None, layout_slots=None, candidates=False, shrunk=None,
                      v2=False, owned=None):
         """`v2`: the manual v2 probe (a v2 snapshot: GPT with names, or 'other'). `owned`: a v2 proof spec
         (gpt proof_spec_v2): the worker's preservation fingerprint and the state of every owned slot."""
-        if sum(value is not None for value in (preserve_slots,manual_roles,layout_slots,owned)) + candidates + v2 > 1:
+        if sum(value is not None for value in (preserve_slots,layout_slots,owned)) + candidates + v2 > 1:
             fail('INVALID_REQUEST','Conflicting probe modes.')
         if shrunk is not None and layout_slots is None:fail('INVALID_REQUEST','Conflicting probe modes.')
         spec=self._gpt_v2_spec(owned)
@@ -1681,25 +1877,19 @@ class System:
             gpt_args=(*GPT_V2_ARGV,device.path,json.dumps(device.public(),separators=(',',':')))
             if spec is not None:gpt_args+=('--owned',json.dumps(spec,separators=(',',':')))
         if preserve_slots is not None:gpt_args+=('--preserve-slots',json.dumps(preserve_slots))
-        if manual_roles is not None:
-            if preserve_slots is not None:fail('INVALID_REQUEST','Conflicting probe modes.')
-            gpt_args=(*MANUAL_ARGV,device.path,json.dumps(device.public(),separators=(',',':')),json.dumps(manual_roles,separators=(',',':')))
-        if admit_manual:
-            if manual_roles is None:fail('INVALID_REQUEST','Manual roles required.')
-            gpt_args=(*MANUAL_ARGV,'--admit',device.path,json.dumps(device.public(),separators=(',',':')),json.dumps(manual_roles,separators=(',',':')))
         if layout_slots is not None:
-            if preserve_slots is not None or manual_roles is not None:fail('INVALID_REQUEST','Conflicting probe modes.')
+            if preserve_slots is not None:fail('INVALID_REQUEST','Conflicting probe modes.')
             gpt_args=(*MANUAL_ARGV,'--layout',device.path,json.dumps(device.public(),separators=(',',':')),json.dumps(layout_slots,separators=(',',':')))
             if shrunk is not None:gpt_args+=(str(shrunk),)
         if candidates:
             gpt_args=(*MANUAL_ARGV,'--candidates',device.path,json.dumps(device.public(),separators=(',',':')))
         child_env=CHILD_ENV
-        if (candidates or manual_roles is not None) and getattr(self,'lease_fd',None) is not None:
+        if candidates and getattr(self,'lease_fd',None) is not None:
             child_env=dict(CHILD_ENV,RO_INSTALLER_LEASE_FD=str(self.lease_fd))
         process=subprocess.Popen(gpt_args,
             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=child_env,close_fds=True,
             pass_fds=() if getattr(self,'lease_fd',None) is None else (self.lease_fd,))
-        output=bytearray();streams=[process.stdout,process.stderr];deadline=time.monotonic()+(30 if admit_manual else GPT_TIMEOUT)
+        output=bytearray();streams=[process.stdout,process.stderr];deadline=time.monotonic()+GPT_TIMEOUT
         try:
             limit=8192 if not v2 and spec is None else (gpt_module().V2_MAX_SNAPSHOT_JSON if spec is None else gpt_module().V2_MAX_PROOF_JSON)+1
             value=self._gpt_answer(process,streams,output,deadline,limit)
@@ -1708,12 +1898,6 @@ class System:
                 if candidates:
                     if not isinstance(value,dict) or set(value)!={'tableFingerprint','candidates'}:raise ValueError()
                     return value
-                if manual_roles is not None:
-                    if not isinstance(value,dict) or set(value)!={'snapshot','plan'}:raise ValueError()
-                    snapshot=v1_snapshot(value['snapshot'],device.public())
-                    computed=gpt_module().manual_plan(snapshot,manual_roles)
-                    if not same_plan_value(computed,value['plan']):raise ValueError()
-                    return {'snapshot':snapshot,'plan':computed}
                 if preserve_slots is None and layout_slots is None:return v1_snapshot(value,device.public())
                 if (not isinstance(value,dict) or set(value)!={'snapshot','preservationFingerprint'} or not isinstance(value['preservationFingerprint'],str)
                         or not re.fullmatch('[0-9a-f]{64}',value['preservationFingerprint'])):raise ValueError()
@@ -2438,14 +2622,35 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
     encoded=backend_payload(request,confirmed)
     # A manual v2 ready/continue pair carries the digest of this exact line, not the approval itself.
     digest=hashlib.sha256(encoded[:-1]).hexdigest() if manual_v2_install(request) else None
+    fds = () if lock_fd is None else (lock_fd,)
+    key_fd = None
     try:
+        if request.key is not None:
+            # Phase 2a / F: the passphrase goes into a pipe (far below its capacity) whose read end only the
+            # session inherits; the write end is closed and the buffer zeroed before the session starts.
+            key_fd, write_fd = os.pipe()
+            try:
+                with request.key.view() as view:
+                    complete = os.write(write_fd, view) == len(view)
+                if not complete:
+                    fail('BACKEND_ERROR', 'Privileged backend could not start.')
+            finally:
+                os.close(write_fd)
+                request.key.clear()
+            child_env = dict(child_env, **{KEY_FD_ENV: str(key_fd)})
+            fds = (*fds, key_fd)
         process = subprocess.Popen(BACKEND_ARGV, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env=child_env, close_fds=True, start_new_session=True,
-                                   pass_fds=() if lock_fd is None else (lock_fd,))
+                                   pass_fds=fds)
         BACKEND_RUN['started'] = True
     except OSError:
         fail("BACKEND_ERROR", "Privileged backend could not start.")
+    finally:
+        if request.key is not None:
+            request.key.clear()
+        if key_fd is not None:
+            os.close(key_fd)
     authorized = False
     # Set just before the continue gate is written: until then the backend
     # cannot have touched the disk, so a failure is reported as untouched.
@@ -2533,16 +2738,6 @@ def run_backend(request, confirmed, system, emit, *, lock_fd=None):
                                 fail("DEVICE_CHANGED", "Device changed immediately before mutation.")
                             if request.operation=='install-manual' and request.manual_v2 is not None:
                                 manual_v2_readmission(request,system,confirmed)
-                            elif request.operation=='install-manual':
-                                approval=request.confirmed_plan;intent=approval['intent']
-                                verified=system.gpt_snapshot(confirmed,manual_roles=request.manual_choices,admit_manual=True)
-                                slots=[intent[role]['number'] for role in gpt_module().ROLES if intent[role]['source']=='create']
-                                fresh=system.gpt_snapshot(confirmed,layout_slots=slots)
-                                if (not same_plan_value(verified['snapshot'],request.source_snapshot)
-                                        or not same_plan_value(verified['plan'],intent)
-                                        or not same_plan_value(fresh['snapshot'],request.source_snapshot)
-                                        or fresh['preservationFingerprint']!=approval['preservationFingerprint']):
-                                    fail('DEVICE_CHANGED','Manual plan changed before mutation.')
                             elif request.operation=='install-replace':
                                 approval=request.confirmed_plan
                                 refuse_live_target(system,request.disk)
@@ -2663,9 +2858,9 @@ def handle(request, system, emit=lambda _: None):
                     if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during GPT planning.')
                     return {'snapshot':snapshot}
                 if request.manual_v2 is not None:
-                    _,plan,erased=manual_v2_admission(request,system,before,scan)
+                    _,plan,erased,reuses=manual_v2_admission(request,system,before,scan)
                     if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual validation.')
-                    return {'plan':plan,'erasedSystems':erased}
+                    return {'plan':plan,'erasedSystems':erased,'reusesEspFedora':reuses}
                 snapshot=system.gpt_snapshot(before)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during GPT planning.')
                 try:snapshot=v1_snapshot(snapshot,before.public())
@@ -2697,19 +2892,6 @@ def handle(request, system, emit=lambda _: None):
                     except (ValueError,TypeError,KeyError):fail('AMBIGUOUS_TOPOLOGY','Invalid candidate description.')
                     if changed or validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during candidate probe.')
                     return {'candidates':rows}
-                if request.operation == 'validate-manual-plan':
-                    esp=request.manual_choices['esp']
-                    if esp['source']=='existing' and esp['formatOnInstall'] is True:
-                        guid=next((p['partitionGuid'] for p in snapshot['partitions'] if p['number']==esp['number']),None)
-                        refuse_occupied_esp(systems_scan(system),request.disk,esp['number'],guid)
-                    try:gpt_module().manual_plan(snapshot,request.manual_choices)
-                    except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Invalid manual allocation.')
-                    verified=system.gpt_snapshot(before,manual_roles=request.manual_choices)
-                    if not same_plan_value(snapshot,verified['snapshot']) or validate_device(system,request.disk)!=before:
-                        fail('DEVICE_CHANGED','Device changed during manual validation.')
-                    computed=gpt_module().manual_plan(snapshot,request.manual_choices)
-                    if not same_plan_value(computed,verified['plan']):fail('AMBIGUOUS_TOPOLOGY','Manual probe mismatch.')
-                    return {'plan':computed}
                 try:return {'plan':gpt_module().compact_plan(snapshot,request.selected_extent)}
                 except (ValueError,TypeError,KeyError):fail('INVALID_REQUEST','Selected free-space plan is no longer valid.')
             finally:del system.lease_fd
@@ -2722,43 +2904,15 @@ def handle(request, system, emit=lambda _: None):
                 scan=admitted_systems(request,system)
                 before=validate_device(system,request.disk)
                 if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
-                shrinks={}
-                initial,intent,_=manual_v2_admission(request,system,before,scan,shrinks)
-                approval=manual_v2_approval(system,before,initial,intent,shrinks)
+                shrinks={};empty={}
+                initial,intent,_,reuses=manual_v2_admission(request,system,before,scan,shrinks,empty)
+                approval=manual_v2_approval(system,before,initial,intent,shrinks,reuses=reuses,empty=empty)
                 dropped=manual_v2_erased_loaders(system,before,initial,intent,scan,request.disk)
                 effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
                 # The backend runs the approved program (ro_installer_partition.py for its table steps); its ready
                 # gate runs manual_v2_readmission and is bound to the payload by digest (see run_backend).
                 return run_backend(bind_retained(effective,scan,'manual',dropped),before,system,emit,lock_fd=lock.fd)
-            finally:del system.lease_fd
-    if request.operation=='install-manual':
-        if request.protocol_version!=2:fail('INVALID_REQUEST','Manual installation requires helper v2.')
-        if not system.platform_supported():fail('UNSUPPORTED_PLATFORM','Installation requires x86_64 UEFI.')
-        with InstallerLock() as lock:
-            system.lease_fd=lock.fd
-            try:
-                scan=admitted_systems(request,system);esp=request.confirmed_plan['esp']
-                if esp['source']=='existing' and esp['formatOnInstall'] is True:
-                    refuse_occupied_esp(scan,request.disk,esp['number'],esp['partitionGuid'])
-                before=validate_device(system,request.disk)
-                if before.public()!={'path':request.disk,**request.expected_device}:fail('DEVICE_CHANGED','Selected device changed.')
-                verified=system.gpt_snapshot(before,manual_roles=request.manual_choices,admit_manual=True)
-                initial=verified['snapshot'];intent=verified['plan']
-                if not same_plan_value(intent,request.confirmed_plan):fail('DEVICE_CHANGED','Manual plan changed since confirmation.')
-                slots=[intent[role]['number'] for role in gpt_module().ROLES if intent[role]['source']=='create']
-                proof=system.gpt_snapshot(before,layout_slots=slots)
-                if not same_plan_value(initial,proof['snapshot']):fail('DEVICE_CHANGED','GPT changed during manual admission.')
-                used={p['partitionGuid'] for p in initial['partitions']}|{initial['diskGuid']};ids={}
-                for role in gpt_module().ROLES:
-                    if intent[role]['source']=='create':
-                        value=str(uuid.uuid4())
-                        if value in used:fail('SYSTEM_ERROR','Partition identity allocation failed.')
-                        ids[role]=value;used.add(value)
-                approval={'intent':intent,'allocationGuids':ids,'preservationFingerprint':proof['preservationFingerprint']}
-                effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
-                if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
-                return run_backend(bind_retained(effective,scan,'manual'),before,system,emit,lock_fd=lock.fd)
             finally:del system.lease_fd
     if request.operation=='install-replace':
         if request.protocol_version!=2:fail('INVALID_REQUEST','Replace installation requires helper v2.')
@@ -2869,6 +3023,33 @@ def emit_message(message, version, fd):
         return False
 
 
+def harden_process():
+    """Phase 2a / F review 2: no core file ever (it could hold a passphrase) and not dumpable (no ptrace or
+    /proc/<pid>/mem read by another process of the same user). True when both took effect."""
+    try:
+        import ctypes
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        return ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0  # PR_SET_DUMPABLE, 0
+    except Exception:
+        return False
+
+
+def requested_operation(raw, version):
+    """The operation a request names, when it is one this protocol version
+    serves (one of the fixed names, never request text); else None."""
+    try:
+        if len(raw) > MAX_V2_MANUAL_REQUEST_BYTES:return None
+        data = json.loads(raw.decode('utf-8'))
+        if not isinstance(data, dict) or type(data.get('protocolVersion')) is not int or data['protocolVersion'] != version:
+            return None
+        name = data.get('operation')
+        allowed = OPERATIONS | V2_READ_OPERATIONS | V2_INSTALL_OPERATIONS if version == 2 else OPERATIONS
+        return name if isinstance(name, str) and name in allowed else None
+    except Exception:
+        return None
+
+
 def main():
     sys.dont_write_bytecode=True
     # The isolated shebang ignores Python import/environment injection before this.
@@ -2879,15 +3060,29 @@ def main():
     version = 1
     output_available = True
     request = None
+    key = None
     detail_sent = False
     BACKEND_RUN.update(started=False, succeeded=False)
+    hardened = harden_process()
     try:
         os.chdir("/")
         if sys.argv[1:] not in ([], ["--protocol=1"], ["--protocol=2"]):
             fail("INVALID_REQUEST", "Unsupported explicit helper protocol.")
         version = 2 if sys.argv[1:] == ['--protocol=2'] else 1
-        request = parse_request(read_request(sys.stdin.fileno()), version=version)
+        raw, key = split_secret(read_request(sys.stdin.fileno()))
+        # A refused request still names its operation when that is one of this
+        # protocol's fixed names, so the client can match the answer.
+        operation = requested_operation(raw, version)
+        request = parse_request(raw, version=version)
         operation = request.operation
+        # Phase 2a / F: a passphrase frame exactly when an install encrypts a partition (the parse refused
+        # encrypted rows already unless MANUAL_V2_LUKS).
+        if (key is not None) != (request.operation == 'install-manual' and manual_v2_encrypts(request.manual_v2)):
+            fail('INVALID_REQUEST', 'Encryption passphrase frame does not match the request.')
+        if key is not None:
+            if not hardened:
+                fail('SYSTEM_ERROR', 'Helper operation failed safely.')
+            request = dataclasses.replace(request, key=key)
         def emit(message):
             nonlocal output_available, detail_sent
             if message.get('type') == 'failure-detail':
@@ -2910,6 +3105,9 @@ def main():
         output = {"protocolVersion": 1, "operation": operation, "ok": False,
                   "error": {"code": "SYSTEM_ERROR", "message": "Helper operation failed safely."}}
         status = 7
+    finally:
+        if key is not None:
+            key.clear()
     output["protocolVersion"] = version
     output["type"] = "result"
     if (status != 0 and output_available and request is not None and request.include_failure_tail

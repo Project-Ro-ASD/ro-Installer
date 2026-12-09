@@ -40,95 +40,49 @@ def request():
             'tableFingerprint': s['tableFingerprint'], **choices()}
 
 
-class System(FakeGptSystem):
-    def __init__(self):
-        super().__init__(); self.snapshot = fixture()['snapshot']; self.manual_calls = 0; self.drift = False
-
-    def gpt_snapshot(self, device, manual_roles=None):
-        if manual_roles is None:
-            return copy.deepcopy(self.snapshot)
-        self.manual_calls += 1
-        value = copy.deepcopy(self.snapshot)
-        if self.drift:
-            value['tableFingerprint'] = 'b' * 64
-        return {'snapshot': value, 'plan': gpt.manual_plan(value, manual_roles)}
+def v1_install_request():
+    """What the old GUI sent for a v1 manual install: a compact v1 plan, no `manual`."""
+    f = json.loads((legacy.ROOT / 'test/fixtures/manual_ownership_v1.json').read_text())[0]
+    dev = f['snapshot']['device']
+    return {'protocolVersion': 2, 'operation': 'install-manual', 'disk': dev['path'],
+            'expectedDevice': {k: v for k, v in dev.items() if k != 'path'},
+            'confirmDestructive': True, 'confirmedPlan': f['approval']['intent'],
+            'confirmedSystemsFingerprint': legacy.EMPTY_SYSTEMS_FINGERPRINT}
 
 
-class AdmissionTests(unittest.TestCase):
-    def error(self, code, action, *args, **kwargs):
+class V1ManualRefusedTests(unittest.TestCase):
+    """The v1 manual plan is gone: the helper refuses it fail-closed, before any device is touched."""
+    MESSAGE = 'Manual plan v1 is no longer supported.'
+
+    def refused(self, value, version=2):
         with self.assertRaises(helper.HelperError) as caught:
-            action(*args, **kwargs)
-        self.assertEqual(caught.exception.code, code)
+            helper.parse_request(json.dumps(value).encode(), version)
+        self.assertEqual((caught.exception.code, caught.exception.message), ('INVALID_REQUEST', self.MESSAGE))
 
-    def parse(self, value=None, version=2):
-        return helper.parse_request(json.dumps(value or request()).encode(), version)
+    def test_v1_validate_and_install_requests_are_refused_at_the_parser(self):
+        self.refused(request())
+        self.refused(v1_install_request())
+        # Whatever else the request carries, without the v2 `manual` object it is a v1 plan.
+        self.refused({**request(), 'eraseSystems': False})
+        self.refused({**v1_install_request(), 'tableFingerprint': 'a' * 64})
+        for op in ('validate-manual-plan', 'install-manual'):
+            self.refused({'protocolVersion': 2, 'operation': op, 'disk': '/dev/vda'})
 
-    def test_strict_v2_choices_no_inventory_commands_or_write_authority(self):
-        self.assertEqual(self.parse().manual_choices, choices())
-        for patch in [{'sourceSnapshot': fixture()['snapshot']}, {'confirmDestructive': True},
-                      {'confirmedPlan': {}}, {'tableFingerprint': True},
-                      {'root': {'source': 'existing', 'number': 2, 'formatOnInstall': 1}},
-                      {'root': {'source': 'existing', 'number': 2, 'formatOnInstall': False}},
-                      {'boot': {'source': 'existing', 'number': 8, 'formatOnInstall': False}}, {'boot': None},
-                      {'esp': {**choices()['esp'], 'path': '/dev/vdb1'}}]:
-            self.error('INVALID_REQUEST', self.parse, {**request(), **patch})
-        self.error('INVALID_REQUEST', self.parse, {**request(), 'protocolVersion': 1}, 1)
-        self.error('INVALID_REQUEST', self.parse, {k: v for k, v in request().items() if k != 'boot'})
-        for op in ('install-manual', 'install-manual-plan'):
-            self.error('INVALID_REQUEST', self.parse, {**request(), 'operation': op})
-
-    def test_under_lease_recomputes_roles_and_never_starts_backend(self):
-        system = System()
+    def test_a_v1_plan_never_reaches_a_device_or_the_backend(self):
+        system = FakeGptSystem()
+        system.gpt_snapshot = mock.Mock(side_effect=AssertionError('no probe for a v1 plan'))
         with mock.patch.object(helper.os, 'geteuid', return_value=0), \
              mock.patch.object(helper, 'InstallerLock') as lock, mock.patch.object(helper, 'run_backend') as backend:
-            lock.return_value.__enter__.return_value.fd = 123
-            self.assertEqual(helper.handle(self.parse(), system), {'plan': gpt.manual_plan(system.snapshot, choices())})
-            self.assertEqual(system.manual_calls, 1)
+            for value in (request(), v1_install_request()):
+                self.refused(value)
+            lock.assert_not_called()
             backend.assert_not_called()
-            self.assertFalse(hasattr(system, 'lease_fd'))
+            system.gpt_snapshot.assert_not_called()
 
-    def test_stale_table_device_or_probe_drift_is_rejected(self):
-        with mock.patch.object(helper.os, 'geteuid', return_value=0), mock.patch.object(helper, 'InstallerLock'):
-            self.error('DEVICE_CHANGED', helper.handle, self.parse({**request(), 'tableFingerprint': 'b' * 64}), System())
-            self.error('DEVICE_CHANGED', helper.handle, self.parse({**request(), 'expectedDevice': {**request()['expectedDevice'], 'diskSequence': 12}}), System())
-            system = System(); system.drift = True
-            self.error('DEVICE_CHANGED', helper.handle, self.parse(), system)
-            self.assertFalse(hasattr(system, 'lease_fd'))
-
-    def test_root_platform_busy_and_occupied_ranges_reject_before_fs_reader(self):
-        system = System()
-        with mock.patch.object(helper.os, 'geteuid', return_value=1000):
-            self.error('ROOT_REQUIRED', helper.handle, self.parse(), system)
-        with mock.patch.object(helper.os, 'geteuid', return_value=0):
-            system.supported = False
-            self.error('UNSUPPORTED_PLATFORM', helper.handle, self.parse(), system)
-            system.supported = True
-            with mock.patch.object(helper, 'InstallerLock', side_effect=helper.HelperError('BUSY', 'busy')):
-                self.error('BUSY', helper.handle, self.parse(), system)
-            with mock.patch.object(helper, 'InstallerLock'):
-                bad = {**request(), 'root': {'source': 'create', 'startSector': 2048, 'endSector': 100000000}}
-                self.error('INVALID_REQUEST', helper.handle, self.parse(bad), system)
-        self.assertEqual(system.manual_calls, 0)
-
-    def test_manual_worker_transport_checks_result_and_inherits_exact_lease(self):
-        system = helper.System()
-        device = helper.Device('/dev/vda', '252:0', fixture()['snapshot']['device']['size'], 11, '/sys/mock/vda')
-        with tempfile.TemporaryDirectory() as td:
-            lease = os.open(Path(td) / 'lease', os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                system.lease_fd = lease
-                stub = Path(td) / 'worker.py'
-                value = {'snapshot': fixture()['snapshot'], 'plan': gpt.manual_plan(fixture()['snapshot'], choices())}
-                stub.write_text(f"import os\nos.fstat(int(os.environ['RO_INSTALLER_LEASE_FD']))\nprint({json.dumps(value)!r})\n")
-                with mock.patch.object(helper, 'MANUAL_ARGV', (sys.executable, '-I', str(stub))):
-                    self.assertEqual(system.gpt_snapshot(device, manual_roles=choices()), value)
-                    value['plan']['esp']['formatOnInstall'] = True
-                    stub.write_text(f'print({json.dumps(value)!r})\n')
-                    self.error('AMBIGUOUS_TOPOLOGY', system.gpt_snapshot, device, manual_roles=choices())
-                    stub.write_text("print('X'*9000)\n")
-                    self.error('AMBIGUOUS_TOPOLOGY', system.gpt_snapshot, device, manual_roles=choices())
-            finally:
-                os.close(lease)
+    def test_v1_manual_helpers_are_gone(self):
+        self.assertFalse(hasattr(gpt, 'manual_intent_choices'))
+        self.assertFalse(hasattr(worker, 'probe_manual'))
+        self.assertNotIn('--admit', (legacy.ROOT / 'linux/ro_installer_manual.py').read_text().replace('--admit-v2', ''))
 
 
 def candidates_request():
@@ -140,9 +94,10 @@ def candidates_request():
 
 def described():
     """One row per partition of the fixture that a role could use."""
-    rows = [{'number': p['number'], 'state': 'known', 'fileSystem': 'vfat' if p['typeGuid'] == gpt.ESP_TYPE else 'ext4',
-             'label': 'home', 'usable': True} for p in fixture()['snapshot']['partitions']
-            if p['typeGuid'] in (gpt.ESP_TYPE, gpt.LINUX_TYPE) and p['attributesHex'] == '0' * 16]
+    fs = {gpt.ESP_TYPE: 'vfat', gpt.LINUX_TYPE: 'ext4', gpt.BASIC_DATA_TYPE: 'ntfs'}
+    rows = [{'number': p['number'], 'state': 'known', 'fileSystem': fs[p['typeGuid']],
+             'label': 'home', 'usable': p['typeGuid'] != gpt.BASIC_DATA_TYPE} for p in fixture()['snapshot']['partitions']
+            if p['typeGuid'] in (gpt.ESP_TYPE, gpt.LINUX_TYPE, gpt.BASIC_DATA_TYPE) and p['attributesHex'] == '0' * 16]
     return {'tableFingerprint': fixture()['snapshot']['tableFingerprint'], 'candidates': sorted(rows, key=lambda r: r['number'])}
 
 
@@ -216,6 +171,23 @@ class CandidateDescriptionTests(unittest.TestCase):
         for value in [{**described(), 'snapshot': {}}, {'candidates': []}]:
             self.error('AMBIGUOUS_TOPOLOGY', self.handle, value)
 
+    def test_basic_data_rows_are_described_and_the_type_set_is_one_text(self):
+        # Phase 2a / G: an unsigned Linux data or Basic data row may be plain dm-crypt/VeraCrypt; the UI warns
+        # before erasing it, so Basic data rows are described too. Worker, helper and Dart use one set.
+        self.assertEqual(set(gpt.MANUAL_CANDIDATE_TYPES), {gpt.ESP_TYPE, gpt.LINUX_TYPE, gpt.BASIC_DATA_TYPE})
+        dart = (legacy.ROOT / 'lib/models/manual_candidate.dart').read_text()
+        block = re.search(r'static const candidateTypes = \{([^}]*)\}', dart).group(1)
+        names = {'espTypeGuid': gpt.ESP_TYPE, 'rootTypeGuid': gpt.LINUX_TYPE, 'basicDataTypeGuid': gpt.BASIC_DATA_TYPE}
+        self.assertEqual({names[n] for n in re.findall(r'ManualInstallationPlan\.(\w+)', block)}, set(gpt.MANUAL_CANDIDATE_TYPES))
+        self.assertIn(7, [r['number'] for r in described()['candidates']])  # the fixture's Basic data row
+        good = described()['candidates']; seven = good.index(next(r for r in good if r['number'] == 7))
+        def row(**change):
+            rows = copy.deepcopy(good); rows[seven].update(change); return {**described(), 'candidates': rows}
+        blank = {'number': 7, 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
+        self.assertEqual(self.handle(row())['candidates'][seven], good[seven])
+        self.assertEqual(self.handle(row(**dict(blank, state='unrecognized')))['candidates'][seven], dict(blank, state='unrecognized'))
+        self.assertEqual(self.handle(row(usable=True))['candidates'][seven], blank)  # NTFS is never a usable target
+
     def test_label_allow_list_is_one_text_and_the_worker_stays_inside_it(self):
         dart = (legacy.ROOT / 'lib/models/manual_candidate.dart').read_text()
         self.assertEqual(dart.count("r'" + worker.LABEL_CHARACTERS + "'"), 1)
@@ -245,7 +217,7 @@ class CandidateDescriptionTests(unittest.TestCase):
                     self.assertEqual(system.gpt_snapshot(device, candidates=True), described())
                     stub.write_text("print('X'*9000)\n")
                     self.error('AMBIGUOUS_TOPOLOGY', lambda: system.gpt_snapshot(device, candidates=True))
-                    self.error('INVALID_REQUEST', lambda: system.gpt_snapshot(device, manual_roles=choices(), candidates=True))
+                    self.error('INVALID_REQUEST', lambda: system.gpt_snapshot(device, preserve_slots=[], candidates=True))
             finally: os.close(lease)
 
     def describe(self, prepare, part=None, **patches):
@@ -405,23 +377,6 @@ class FilesystemTests(unittest.TestCase):
                     b'TYPE=xfs\nUSAGE=filesystem\nBAD LINE', b'X'*4097, b'\xff']:
             with self.assertRaises(ValueError): worker.parse_blkid(raw)
 
-    def test_roles_require_fs_eligibility_and_reprobe_entire_gpt_afterwards(self):
-        source = fixture()['snapshot']; device = source['device']
-        with mock.patch.object(worker, 'probe_device', return_value=source) as probe, \
-             mock.patch.object(worker, 'probe_filesystem', side_effect=['vfat', 'xfs', 'ext4']) as fs:
-            result = worker.probe_manual('/dev/vda', device, choices())
-            self.assertEqual(result['plan'], gpt.manual_plan(source, choices()))
-            self.assertEqual(probe.call_count, 2); self.assertEqual(fs.call_count, 3)
-            self.assertEqual([c.args[1]['mountPoint'] for c in fs.call_args_list], ['/boot/efi', '/boot', '/'])
-        for types in (['ext4', 'ext4', 'btrfs'], ['vfat', 'vfat', 'btrfs'], ['vfat', 'ext4', 'vfat']):
-            with mock.patch.object(worker, 'probe_device', return_value=source), \
-                 mock.patch.object(worker, 'probe_filesystem', side_effect=types):
-                with self.assertRaises(ValueError): worker.probe_manual('/dev/vda', device, choices())
-        changed = copy.deepcopy(source); changed['tableFingerprint'] = 'b'*64
-        with mock.patch.object(worker, 'probe_device', side_effect=[source, changed]), \
-             mock.patch.object(worker, 'probe_filesystem', side_effect=['vfat', 'ext4', 'xfs']):
-            with self.assertRaises(ValueError): worker.probe_manual('/dev/vda', device, choices())
-
     def test_partition_descriptor_uses_fd_identity_size_sequence_and_kernel_geometry(self):
         s = fixture()['snapshot']; part = gpt.manual_plan(s, choices())['esp']; parent = '/sys/dev/block/252:0'
         files = {parent+'/diskseq': '11', parent+'/size': str(s['device']['size']//512),
@@ -465,15 +420,6 @@ class FilesystemTests(unittest.TestCase):
             self.assertEqual(worker.partition_descriptor(source,binding),('/dev/vda1','252:1'))
             files[parent+'/vda1/start']='256'
             with self.assertRaises(ValueError):worker.partition_descriptor(source,binding)
-
-    def test_new_roles_skip_all_existing_filesystem_probes(self):
-        source=fixture()['snapshot']
-        selected={'esp':{'source':'create','startSector':80*1024**3//512,'endSector':81*1024**3//512-1},
-                  'boot':{'source':'create','startSector':90*1024**3//512,'endSector':92*1024**3//512-1},
-                  'root':{'source':'create','startSector':100*1024**3//512,'endSector':150*1024**3//512-1}}
-        with mock.patch.object(worker,'probe_device',return_value=source),mock.patch.object(worker,'probe_filesystem') as fs:
-            self.assertEqual(worker.probe_manual('/dev/vda',source['device'],selected)['plan'],gpt.manual_plan(source,selected))
-            fs.assert_not_called()
 
     def test_real_blkid_uses_only_inherited_readonly_fd_and_never_exports_label(self):
         with tempfile.TemporaryDirectory() as td:
@@ -548,8 +494,8 @@ class FilesystemTests(unittest.TestCase):
                 self.assertNotIn(n.func.attr,{'write','pwrite','truncate','ftruncate','system','unlink','remove'})
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(worker.os,'geteuid',return_value=0), \
-             mock.patch.object(sys,'argv',['worker','/dev/vda','{}','{}']), \
-             mock.patch.object(worker,'probe_manual',side_effect=ValueError('PRIVATE')),redirect_stdout(out),redirect_stderr(err):
+             mock.patch.object(sys,'argv',['worker','--candidates','/dev/vda','{}']), \
+             mock.patch.object(worker,'probe_candidates',side_effect=ValueError('PRIVATE')),redirect_stdout(out),redirect_stderr(err):
             self.assertEqual(worker.main(),2)
         self.assertEqual(out.getvalue()+err.getvalue(),'')
 

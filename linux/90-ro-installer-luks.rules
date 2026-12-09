@@ -1,0 +1,3 @@
+# Ro-Installer (manual partitioning v2, LUKS): the installer's own short-lived LUKS mappers are never shown,
+# mounted or held by the desktop (udisks) while the installer formats, mounts and closes them.
+SUBSYSTEM=="block", ENV{DM_NAME}=="ro-luks-*", ENV{UDISKS_IGNORE}="1"

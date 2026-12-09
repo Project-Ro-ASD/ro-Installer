@@ -15,9 +15,6 @@ set -Eeuo pipefail
 #   v1  t1 with the live ISO on a built-in disk (as Ventoy does): menu shown
 #   w1  real Windows disk (RO_DISK1_FROM, SATA, TPM): free-space install beside it,
 #       menu shown, the Windows entry starts Windows (it writes RO_WINDOWS_UP to COM1)
-#   m1  manual install, new ESP + /boot + root beside an existing partition
-#   m2  manual install reusing the fake Windows ESP
-#   m3  manual install formatting an existing empty ESP
 #   r1  copy of the real Windows disk (as w1) + a fake Ubuntu ext4 partition; its
 #       EFI/ubuntu stub and NVRAM entry exist; "replace one partition" on the Ubuntu
 #       partition: EFI/ubuntu and its entry are gone, Windows stays and starts
@@ -51,9 +48,9 @@ set -Eeuo pipefail
 #       (the journal is never replayed), the whole disk byte-identical
 #   l5  as an ext4 data disk like s6: the guest powers off at the partition-table write, right after
 #       the resize succeeded; a second live boot reinstalls: "resumable", resized:false, install ends
-#   u1..u9  manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
-#       the packaged helper admits it and runs the real backend, stages 1-9). Named u here because m1..m3 above
-#       are the old manual-v1 scenarios; the campaign calls them M1..M9. RO_U_CASE picks a variant:
+#   u1..u15 manual partitioning v2 (the app's RO_MANUAL_V2 path: the driver sends a v2 plan like the GUI,
+#       the packaged helper admits it and runs the real backend, stages 1-9). The campaign calls them M1..M9
+#       (the old manual-v1 scenarios m1..m3 are gone). RO_U_CASE picks a variant:
 #   u1  blank disk, new table: new ESP, ext4 /boot (2 GiB), Btrfs root, swap, separate /var (ext4) and /tmp (XFS):
 #       boots, stage 8 passed, swap active, no resume=
 #   u2  as u1 with an ext4 root; u3 an XFS root (xfs.ko in every initramfs)
@@ -66,6 +63,40 @@ set -Eeuo pipefail
 #   u8  refusals, disk byte-identical (RO_U_CASE=mbr|lvm|lvmkeep|luks|hiber)
 #   u9  RO_U_CASE=4k (4096-byte logical sectors) | clone (kept ext4 with a duplicate UUID: PARTUUID in fstab) |
 #       ntfs (kept NTFS at a custom path: ntfs3, ro, nofail, partition byte-identical)
+#   u10 fake old Fedora/Ro-ASD (ESP with EFI/fedora whose stub names the old ext4 /boot's UUID, ext4 /boot,
+#       Btrfs root): format /boot and the root in place, keep the ESP (D2: the helper proves EFI/fedora is the
+#       erased system's and reuses it); EFI/fedora/grub.cfg then names the new /boot, the system boots, no old entry
+#   u11 blank disk, new table: new ESP and a Btrfs root, NO separate /boot (phase 2a / C; campaign label m10): /boot
+#       is a directory of the root's `root` subvolume; BLS paths /root/boot/..., the ESP stub names the root's UUID
+#       with prefix /root/boot/grub2, grubenv has blsdir=/root/boot/loader/entries; the menu is always visible
+#       (decision a); boots twice with no GRUB "error:" on serial; boot1/boot2 00_header lines are saved
+#   u12 as u11 with an ext4 root (campaign label m11): BLS paths /boot/..., stub prefix /boot/grub2, no blsdir,
+#       hidden menu
+#   u13 as u12 with an XFS root (xfs.ko in every initramfs; GRUB reads /boot on the XFS root)
+#   u14 blank disk, new table: ESP, ext4 /boot, Btrfs root with an edited subvolume list (phase 2a / E; campaign
+#       label m13): home removed, var_cache renamed to cache, an added data at /srv/data with compress zstd, var_tmp
+#       with compression off (none) and an unmounted scratch; the install passes, the top-level subvolumes are exactly
+#       the planned ones, data's compression property is zstd and var_tmp's none, fstab has exactly the planned
+#       subvolume lines with the root row's options and no compress= anywhere (findmnt options recorded)
+#   u15 an existing GPT whose only partition is an EMPTY ext4 (only lost+found; phase 2a / D): kept unformatted as /
+#       (noatime) beside a new ESP and a new ext4 /boot; the helper proves it empty, the root keeps its old UUID,
+#       fstab names it `UUID=<old> / ext4 defaults,noatime 1 1`, the system boots and is graded like u2.
+#       RO_U_CASE=file: the same ext4 holds one file: validation and install both refuse kept_not_empty 1, the
+#       whole disk byte-identical; dirty: empty but needs_recovery set (debugfs): refused the same way; xfs / btrfs: the
+#       kept empty root is XFS (fstab 0 0) / Btrfs (the standard subvolumes are made in its top level); boot: the empty
+#       ext4 (3 GiB) is kept as /boot beside a new ESP and a new Btrfs root. Every installing variant: the kept file
+#       system keeps its UUID and its root directory belongs to 0:0 in the booted system
+#   u16 blank disk, new table: ESP, plain ext4 /boot, ENCRYPTED (LUKS2) Btrfs root (phase 2a / F; campaign label m14;
+#       needs a build with RO_INSTALLER_ENABLE_MANUAL_V2_LUKS=1): the driver sends the test passphrase as the GUI's
+#       frame; the live guest opens the root to read it; at boot the passphrase is typed with QMP send-key (retried
+#       until the guest agent answers); the booted root is a dm-crypt device named luks-<UUID>, crypttab and
+#       rd.luks.uuid name that UUID, the header is LUKS2, the initramfs has systemd-cryptsetup
+#   u17 as u16 with a plain Btrfs root and an ENCRYPTED ext4 /home (campaign label m15): no rd.luks.uuid, crypttab
+#       names /home's LUKS device, the passphrase is asked by the booted system
+#       u16/u17: after the install the live guest appends console=ttyS0 to the BLS entries (test only) so the
+#       passphrase prompt shows on serial; the passphrase is typed once per prompt seen there (a relabel reboot asks
+#       again). RO_U_CASE=tr (u16): the live X layout is Turkish Q (localectl) before the install: the installed
+#       /etc/vconsole.conf and the initramfs must say KEYMAP=trq (review 1)
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -74,7 +105,7 @@ set -Eeuo pipefail
 #   RO_ENFORCING      live system enforcing while the installer runs
 #   RO_U_CASE         u5, u7, u8, u9: the variant (see above)
 #   RO_U_CRASH_AFTER  u7 crash: the guest powers off after this table write (default 2)
-#   RO_ESP_MIB        size of the pre-made ESP (t3, m2, m3)
+#   RO_ESP_MIB        size of the pre-made ESP (t3)
 #   RO_SREL           put loader/entries.srel (type1) on the pre-made ESP
 #   RO_NTFS           NTFS image written into the fake Windows data partition
 #   RO_KILL_COPY      kill QEMU during the copy (regex: leading GB digits)
@@ -94,12 +125,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|m1..m3|r1..r5|s1..s6|l1..l5|u1..u9 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u15 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5, u1..u9 (see header of this script).
+  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u15 (see header of this script).
   --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
-                         stop (no ISO, RPM or KVM needed; for u1..u9).
+                         stop (no ISO, RPM or KVM needed; for u1..u15).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
@@ -157,8 +188,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|m1|m2|m3|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, m1..m3, r1..r5, s1..s6, l1..l5, u1..u9. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14|u15|u16|u17) ;;
+  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u17. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -169,7 +200,10 @@ case "${SCENARIO}:${U_CASE}" in
   u7:crash) ;;
   u8:mbr|u8:lvm|u8:lvmkeep|u8:luks|u8:hiber) ;;
   u9:4k|u9:clone|u9:ntfs) ;;
-  u[1-4]:|u6:) ;;
+  u15:|u15:empty) U_CASE=empty ;;
+  u15:file|u15:dirty|u15:xfs|u15:btrfs|u15:boot) ;;
+  u[1-4]:|u6:|u10:|u11:|u12:|u13:|u14:|u16:|u17:) ;;
+  u16:tr) ;;
   u*) fail "${SCENARIO}: RO_U_CASE '${U_CASE}' is not a variant of this scenario (see the header)." ;;
 esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
@@ -275,10 +309,23 @@ PHASE=1
 TWO_PHASE=0
 [[ ${SCENARIO} =~ ^(s6|l5)$ || ${SCENARIO}:${U_CASE} == u7:crash ]] && TWO_PHASE=1
 
-# Manual v2 (u1..u9): what the driver plans and what the booted system must show (the plan itself is written
+# Manual v2 (u1..u15): what the driver plans and what the booted system must show (the plan itself is written
 # with the disk, see write_u_plan). FH_SKIP: the pre-existing slots the plan changes (left out of the byte compare).
 U_MENU=hidden; U_ROOT=btrfs; U_SWAPS=0; U_SYSTEMS=none; U_MOUNTS="/:btrfs /boot:ext4 /boot/efi:vfat"
+# U_NOBOOT=1: the plan has no /boot partition (u11..u13); /boot is a directory of the root.
+U_NOBOOT=0
 U_DRIVER_EXTRA="--expect-erased ''"; U_FSTAB_RE=(); U_FSTAB_ABSENT=(); FH_SKIP=""; U_TRAP=""
+# U_SUBVOLUMES: the plan's own subvolume list (JSON, u14); U_SUBVOLUME_NAMES: the top-level names the booted system must show.
+U_SUBVOLUMES=""; U_SUBVOLUME_NAMES=""
+# U_LUKS (phase 2a / F): which mount point is encrypted (u16 /, u17 /home); LUKS_TEST_PASSPHRASE must equal the driver's
+# (lower-case letters without i and digits: the same keys in the US and Turkish Q console keymaps).
+U_LUKS=""
+LUKS_TEST_PASSPHRASE=rotestluks2026
+# u15: the UUID of the old empty file system kept as the root or /boot (phase 2a / D); it must survive the install.
+# U15_FS: its file system, U15_AT: where the plan keeps it.
+U15_ROOT_UUID=6a2f4c1e-15d0-4e2b-9c3a-7b8d9e0f1a2b
+U15_FS=ext4; U15_AT=/
+case "${SCENARIO}:${U_CASE}" in u15:xfs) U15_FS=xfs ;; u15:btrfs) U15_FS=btrfs ;; u15:boot) U15_AT=/boot ;; esac
 case "${SCENARIO}:${U_CASE}" in
   u1:*) U_SWAPS=1; U_MOUNTS="${U_MOUNTS} /var:ext4 /tmp:xfs"; U_FSTAB_RE=('^(UUID|PARTUUID)=[^ ]+ +none +swap ' '^(UUID|PARTUUID)=[^ ]+ +/tmp +xfs ') ;;
   u2:*) U_ROOT=ext4; U_MOUNTS="/:ext4 /boot:ext4 /boot/efi:vfat" ;;
@@ -301,7 +348,47 @@ case "${SCENARIO}:${U_CASE}" in
         U_FSTAB_RE=('^PARTUUID=[^ ]+ +/home +ext4 ' '^PARTUUID=[^ ]+ +/data +ext4 ')
         U_FSTAB_ABSENT=('^UUID=3b1f0a52-9b7e-4c9a-8d21-9a4c7e5b1f77 ') ;;
   u9:ntfs) U_MOUNTS="${U_MOUNTS} /windata:ntfs3"; U_FSTAB_RE=(' /windata +ntfs3 [^ ]*\bro\b' ' /windata +ntfs3 [^ ]*\bnofail\b') ;;
+  # u10: the old Fedora on this disk is what the scan must find (and the plan then erases).
+  u10:*) U_SYSTEMS=linux; FH_SKIP='2|3'
+        U_DRIVER_EXTRA="--confirm-erase --expect-erased 2:linux,3:linux --expect-reuses-esp-fedora" ;;
+  # u11: a Btrfs root without /boot always gets a visible menu (review decision a).
+  u11:*) U_NOBOOT=1; U_MENU=visible; U_MOUNTS="/:btrfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
+  u12:*) U_NOBOOT=1; U_ROOT=ext4; U_MOUNTS="/:ext4 /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
+  u13:*) U_NOBOOT=1; U_ROOT=xfs; U_MOUNTS="/:xfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
+  # u14: exactly the planned subvolume lines, each with the root row's options (no compress): a subvolume's own
+  # compression is only its root directory's property (G/E review E1).
+  u14:*) U_MOUNTS="${U_MOUNTS} /srv/data:btrfs /var/log:btrfs /var/cache:btrfs /var/tmp:btrfs"
+        U_FSTAB_RE=('^UUID=[^ ]+ +/srv/data +btrfs +defaults,noatime,subvol=data +0 0$'
+                    '^UUID=[^ ]+ +/var/tmp +btrfs +defaults,noatime,subvol=var_tmp +0 0$'
+                    '^UUID=[^ ]+ +/var/cache +btrfs +defaults,noatime,subvol=cache +0 0$'
+                    '^UUID=[^ ]+ +/ +btrfs +defaults,noatime,subvol=root +0 0$')
+        U_FSTAB_ABSENT=(' /home +' 'subvol=home' 'subvol=scratch' 'subvol=var_cache' 'compress')
+        U_SUBVOLUMES='[{"name":"root","mountPoint":"/","compress":null},{"name":"data","mountPoint":"/srv/data","compress":"zstd"},{"name":"scratch","mountPoint":null,"compress":null},{"name":"var_log","mountPoint":"/var/log","compress":null},{"name":"cache","mountPoint":"/var/cache","compress":null},{"name":"var_tmp","mountPoint":"/var/tmp","compress":"none"}]'
+        U_SUBVOLUME_NAMES='cache data root scratch var_log var_tmp' ;;
+  # u16/u17: the encrypted file system is named by its own UUID in fstab (the mapper's file system).
+  u16:*) U_LUKS=/ ;;
+  u17:*) U_LUKS=/home; U_MOUNTS="${U_MOUNTS} /home:ext4"; U_FSTAB_RE=('^UUID=[^ ]+ +/home +ext4 +defaults +1 2$') ;;
+  # u15: the kept empty ext4 root keeps its UUID; no nofail on a system mount.
+  u15:empty) U_ROOT=ext4; U_MOUNTS="/:ext4 /boot:ext4 /boot/efi:vfat"; FH_SKIP='1'
+        U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +ext4 +defaults,noatime +1 1\$")
+        U_FSTAB_ABSENT=(' / +ext4 +[^ ]*nofail') ;;
+  u15:xfs) U_ROOT=xfs; U_MOUNTS="/:xfs /boot:ext4 /boot/efi:vfat"; FH_SKIP='1'
+        U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +xfs +defaults,noatime +0 0\$")
+        U_FSTAB_ABSENT=(' / +xfs +[^ ]*nofail') ;;
+  u15:btrfs) FH_SKIP='1'
+        U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +btrfs +defaults,noatime,subvol=root +0 0\$")
+        U_FSTAB_ABSENT=(' / +btrfs +[^ ]*nofail') ;;
+  u15:boot) FH_SKIP='1'
+        U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/boot +ext4 +defaults +1 2\$")
+        U_FSTAB_ABSENT=(' /boot +ext4 +[^ ]*nofail') ;;
+  u15:file|u15:dirty) U_ROOT=ext4; U_DRIVER_EXTRA="--expect-refusal kept_not_empty:1" ;;
 esac
+
+u_boot_prefix() {
+  # /boot as GRUB sees it on the file system it reads /boot from (what Fedora's grub2-mkrelpath /boot prints there):
+  # '' on a separate /boot; /root/boot inside a Btrfs root's `root` subvolume; /boot inside an ext4 or XFS root.
+  if (( ! U_NOBOOT )); then printf ''; elif [[ ${U_ROOT} == btrfs ]]; then printf '/root/boot'; else printf '/boot'; fi
+}
 
 cleanup() {
   if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -646,8 +733,6 @@ live_grubenv() {
     record FAIL "${label}: grubenv is not a regular 1024-byte file"
   fi
   local esp_row='RoASD_EFI c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat 512M'
-  # m2/m3 use an existing ESP, which keeps its own name and size.
-  [[ ! ${SCENARIO} =~ ^m[23]$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat ${RO_ESP_MIB:-[0-9]+}M"
   # The replace scenarios reuse the disk's ESP (any size) except r5, which gets a new one.
   [[ ! ${SCENARIO} =~ ^(r[124]|s[15]|l1)$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
   if grep -aqE " ${esp_row}\$" "${out}" &&
@@ -962,7 +1047,7 @@ check_ntfs_data() {
   read -r start size < <(part_geom "${DISK1}" 1) || { record FAIL "${SCENARIO}: slot 1 missing"; return 0; }
   volume="$(head -n 1 "${RUN_DIR}/shrink-volume-done.txt" 2>/dev/null || true)"
   [[ ${volume} =~ ^[0-9]+$ ]] || { record FAIL "${SCENARIO}: no NTFS volume size recorded"; return 0; }
-  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count="${volume}" conv=sparse status=none
+  dd if="${DISK1}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
   while read -r hash name; do
     if [[ "$(ntfscat -f "${scratch}" "${name}" 2>/dev/null | sha256sum | cut -d' ' -f1)" == "${hash}" ]]; then
       record PASS "${SCENARIO}: ${name} is unchanged inside the shrunk NTFS volume"
@@ -1067,11 +1152,8 @@ boot_live_and_install() {
     t2) expect=windows ;;
     t3|w1) mode=free-space; expect=windows ;;
     v1) mode='full --allow-unreadable' ;;
-    m1) mode=manual ;;
-    m3) mode='manual --existing-esp 1 --format-esp' ;;
-    m2) mode='manual --existing-esp 1'; expect=windows ;;
     r?) mode="replace ${REPL_DRIVER}"; expect=${REPL_SYSTEMS} ;;
-    u?) mode="manual-v2 --v2-plan ${GUEST_STAGE}/$([[ ${PHASE} == 2 ]] && echo v2-plan2.json || echo v2-plan.json) ${U_DRIVER_EXTRA}"; expect=${U_SYSTEMS} ;;
+    u[0-9]|u[1-9][0-9]) mode="manual-v2 --v2-plan ${GUEST_STAGE}/$([[ ${PHASE} == 2 ]] && echo v2-plan2.json || echo v2-plan.json) ${U_DRIVER_EXTRA}"; expect=${U_SYSTEMS} ;;
     [sl]?) mode="shrink ${REPL_DRIVER}"; expect=${REPL_SYSTEMS}
       # The second live boot of s6 and l5 must find the interrupted shrink and resume it.
       [[ ! ${SCENARIO} =~ ^(s6|l5)$ || ${PHASE} != 2 ]] || mode="${mode} --expect-state resumable" ;;
@@ -1085,8 +1167,10 @@ boot_live_and_install() {
     umount ${HOST_MOUNT} &&
     for pkg in ${GUEST_STAGE}/extra/*.rpm; do
       [ -f \"\$pkg\" ] || continue
-      echo RO_EXTRA_RPM_CHECK; if rpm -K \"\$pkg\"; then rpm -Uvh \"\$pkg\" || exit 1;
-      else echo RO_EXTRA_RPM_UNVERIFIED; rpm -Uvh --nosignature \"\$pkg\" || exit 1; fi
+      # The live session may still hold the RPM lock (PackageKit): 10 tries, 6 s apart, like the installer RPM below.
+      echo RO_EXTRA_RPM_CHECK; if rpm -K \"\$pkg\"; then sig=; else echo RO_EXTRA_RPM_UNVERIFIED; sig=--nosignature; fi
+      ok=0; for try in 1 2 3 4 5 6 7 8 9 10; do rpm -Uvh \$sig \"\$pkg\" && { ok=1; break; }; sleep 6; done
+      [ \$ok = 1 ] || exit 1
     done &&
     # The live session may still hold the RPM lock (PackageKit) for a while.
     for try in 1 2 3 4 5 6 7 8 9 10; do rpm -Uvh --force --nodeps ${GUEST_STAGE}/ro-installer.rpm && break; sleep 6; done &&
@@ -1112,7 +1196,7 @@ while :; do
 done
 WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
-  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125]|u[1-79])$ && ${PHASE} == 1 ]]; then
+  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125]|u[1-79]|u1[0-5])$ && ${PHASE} == 1 ]]; then
     esp_manifest before || record FAIL "${SCENARIO}: the ESP could not be listed before the install"
   fi
   if [[ ${SCENARIO} =~ ^(s6|l5)$ && ${PHASE} == 1 ]]; then
@@ -1150,6 +1234,9 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
       kill -9 "${QEMU_PID}"; record INFO "QEMU killed during copy: $(grep -a 'RO_DRIVER copy' "${serial}" | tail -n 1)" ) &
   fi
   local run_driver="python3 -I ${GUEST_STAGE}/qemu-helper-driver.py --mode ${mode} --disk ${disk} --expect-systems ${expect} --log ${GUEST_STAGE}/driver.log"
+  # u16 tr (review 1): the live session's X layout is Turkish Q, as localed keeps it.
+  [[ ${SCENARIO}:${U_CASE} != u16:tr ]] || guest 60 "localectl set-x11-keymap tr && cat /etc/X11/xorg.conf.d/00-keyboard.conf" ||
+    record FAIL "u16 tr: the live X layout could not be set to tr"
   if [[ -n "${RO_ENFORCING:-}" ]]; then
     # Like pkexec from the desktop: unconfined_t while the live system enforces.
     guest "${INSTALL_TIMEOUT}" "printf '%s\n' 'setenforce 1; id -Z; echo before \$(getenforce)' '${run_driver}; rc=\$?' 'echo after \$(getenforce); setenforce 0; echo \$rc > ${GUEST_STAGE}/rc' > ${GUEST_STAGE}/enf.sh
@@ -1163,7 +1250,9 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     umount ${HOST_MOUNT}" || true
   record INFO "report selinuxRelabel: $(grep -rhaoE '"selinuxRelabel": ?"?[A-Za-z]+"?' "${RUN_DIR}/guest-records" | sort | uniq -c | tr '\n' ' ')"
   grep -a '^RO_DRIVER' "${QGA_LOG}" > "${RUN_DIR}/driver-qga.log" || true
-  if [[ -n "${EXPECT_KILL}" ]] && ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+  # A QEMU that was killed or powered off may still be exiting (VM triage hl5/s6): give it up to 60 s before the test.
+  if [[ ${EXPECT_KILL} == trap || ${EXPECT_KILL} == copy ]] && [[ -n "${QEMU_PID}" ]]; then wait_qemu_exit 60 || true; fi
+  if [[ -n "${EXPECT_KILL}" ]] && { [[ -z "${QEMU_PID}" ]] || ! kill -0 "${QEMU_PID}" 2>/dev/null; }; then
     # s5: QEMU was killed during the copy; s6 phase 1: the guest powered itself off at the table write.
     wait "${QEMU_PID}" 2>/dev/null || true; QEMU_PID=""
     save_driver_serial "phase${PHASE}"
@@ -1191,27 +1280,38 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     record INFO "install: continuing to the boot checks; mounts left behind are in mount-watch.log"
   else
     record FAIL "install: $(grep -aE 'FAIL|INSTALL_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
+    # The helper's failure detail: the failing program's last lines and/or the
+    # engine's reason for a failed check (stage 8 verifications run no command).
+    local detail
+    while IFS= read -r detail; do record INFO "failure detail: ${detail}"; done \
+      < <(grep -a '^RO_DRIVER DETAIL' "${RUN_DIR}/driver-qga.log" | sed 's/^RO_DRIVER //')
     # Evidence for a failed install: what is still mounted, then flush and
     # power off cleanly so the installed disk can be inspected offline.
     guest 60 "sync" || true
-    live_grubenv "after-failed-install" || true
+    if [[ ${SCENARIO} =~ ^u ]]; then
+      # The v1 probe expects a 512 MiB ESP and a Btrfs root/subvol=root; v2 layouts differ.
+      live_probe_v2 "after-failed-install" || true
+      u_failed_target_dump || true
+    else
+      live_grubenv "after-failed-install" || true
+    fi
     qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff -f' >> "${QGA_LOG}" 2>&1 || true
     wait_qemu_exit 120 || true
     read_grubenv "after-failed-install" || true
     return 1
   fi
   record INFO "detected: $(grep -a 'SYSTEMS_OK' "${RUN_DIR}/driver-qga.log" | tail -n 1)"
-  if [[ ${SCENARIO} =~ ^(r3|s2|l3|l4|u8)$ ]]; then
+  if [[ ${SCENARIO} =~ ^(r3|s2|l3|l4|u8)$ || ${SCENARIO}:${U_CASE} =~ ^u15:(file|dirty)$ ]]; then
     # Refused before any write: nothing else to do in the live system (the plan line is not expected either).
-    case "${SCENARIO}" in r3) ;; u8) check_u8_log ;; *) check_refusal_log ;; esac
+    case "${SCENARIO}" in r3) ;; u8|u15) check_u8_log ;; *) check_refusal_log ;; esac
     guest 60 "sync" || true
     qga --timeout 30 submit /bin/sh -c 'sleep 2; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || true
     wait_qemu_exit 180 || fail "Live VM did not power off."
     return 0
   fi
-  if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks
+  if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks; [[ -z ${U_LUKS} ]] || u_luks_console
   else live_grubenv "after-install" || true; fi
-  if [[ ${SCENARIO} =~ ^u[1-79]$ ]]; then
+  if [[ ${SCENARIO} =~ ^(u[1-79]|u1[0-5])$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
     save_driver_serial "phase${PHASE}"
@@ -1339,10 +1439,11 @@ power_off() {
 
 check_hidden_boot() {
   local label="$1"
-  read_grubenv "before-${label}" || true
+  # u11..u13 have no /boot partition to read offline; live_probe_v2 read the file on the root.
+  (( U_NOBOOT )) || read_grubenv "before-${label}" || true
   boot_installed "${label}"
   wait_booted "${label}" || return 1
-  guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv - list" || true
+  guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo \"### devs \$(stat -c %d /) \$(stat -c %d /boot)\"; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv - list" || true
   BOOTED_ENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-guest-${label}.txt")"
   record INFO "grubenv ${label} (booted guest: file + grub2-editenv list): ${BOOTED_ENV_VALUES}"
   local passes
@@ -1352,12 +1453,27 @@ check_hidden_boot() {
   else
     record FAIL "${label}: ${passes} firmware passes on serial (expected 1)"
   fi
+  if (( U_NOBOOT )); then
+    # u11..u13: /boot is a directory of the root (same device, no mount); a Btrfs root keeps blsdir (and env_block).
+    if [[ ${U_ROOT} == btrfs ]]; then
+      [[ " ${BOOTED_ENV_VALUES} " == *" blsdir=/root/boot/loader/entries "* ]] &&
+        record PASS "${label}: grubenv blsdir=/root/boot/loader/entries" || record FAIL "${label}: grubenv blsdir missing or wrong"
+    else
+      check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
+    fi
+    if ! grep -qE ' /boot$' "${RUN_DIR}/grubenv-guest-${label}.txt" && grep -aqE '^### devs ([0-9]+) \1$' "${RUN_DIR}/grubenv-guest-${label}.txt"; then
+      record PASS "${label}: /boot is a directory of the root file system (no mount, same device)"
+    else
+      record FAIL "${label}: /boot is a mount or another device (grubenv-guest-${label}.txt)"
+    fi
+  else
   check_plain_env "grubenv ${label} (booted)" "${BOOTED_ENV_VALUES}"
   # grep, not a fixed line: grub2-editenv warnings on stderr may come first.
   if grep -qE '^/dev/[sv]da[0-9]+ ext4 /boot$' "${RUN_DIR}/grubenv-guest-${label}.txt"; then
     record PASS "${label}: /boot is the ext4 partition"
   else
     record FAIL "${label}: /boot is not mounted from an ext4 partition"
+  fi
   fi
   sleep 45; shot "screen-${label}"
   if menu_seen "${BOOT_SERIAL}"; then
@@ -1476,7 +1592,7 @@ scenario_t4() {
     record FAIL "boot3: /boot/grub2/grubenv is no longer a regular 1024-byte file"
 }
 
-# ---- Manual partitioning v2 (scenarios u1..u9) -------------------------------------------------------------
+# ---- Manual partitioning v2 (scenarios u1..u15) ------------------------------------------------------------
 # The driver sends a v2 plan exactly like the GUI (probe-manual-v2, validate-manual-plan, install-manual); the
 # packaged helper admits it and runs the real backend (mount, fstab, bootloader, validation = Dart stages 1-9).
 # Verdicts: the disk image offline (scripts/qemu-v2-grade.py), then the installed system's own boot.
@@ -1685,15 +1801,77 @@ size=8G, type=${U_NTFS_T}, name=\"u9-windata\""
 
 # The plan files (JSON, the driver resolves the symbolic sizes; see resolve_v2_spec in qemu-helper-driver.py).
 U_OP_ESP='{"kind":"create","startMiB":"prev","sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}'
+U10_BOOT_UUID=4f1d2c3b-6a5e-4d7c-8b9a-0e1f2a3b4c5d
+make_u10_disk() {
+  # The old Fedora / Ro-ASD: ESP with EFI/fedora (shim, GRUB and Fedora's stock stub naming the old /boot's UUID),
+  # ext4 /boot (kernel, initramfs, BLS entry, grub2), Btrfs root with an os-release. The plan formats 2 and 3.
+  u_table "label: gpt
+start=2048, size=${U_ESP_SECTORS}, type=${U_ESP_T}, name=\"EFI system partition\"
+size=2G, type=${U_LIN_T}, name=\"fedora-boot\"
+size=50G, type=${U_LIN_T}, name=\"fedora-root\""
+  u_esp "${DISK1}" 2048 "${U_ESP_SECTORS}" 5A1E0010
+  local boot="${RUN_DIR}/u10-boot" root="${RUN_DIR}/u10-root" esp="${RUN_DIR}/u10-esp" off="${DISK1}@@$((2048 * 512))"
+  mkdir -p "${boot}/loader/entries" "${boot}/grub2" "${root}/etc" "${esp}"
+  head -c 65536 /dev/urandom > "${boot}/vmlinuz-6.8.5-301.fc40.x86_64"
+  head -c 65536 /dev/urandom > "${boot}/initramfs-6.8.5-301.fc40.x86_64.img"
+  printf 'title Fedora Linux (6.8.5-301.fc40.x86_64) 40\nlinux /vmlinuz-6.8.5-301.fc40.x86_64\n' > "${boot}/loader/entries/old-6.8.5.conf"
+  printf 'blscfg\n' > "${boot}/grub2/grub.cfg"
+  printf 'NAME="Fedora Linux"\nID=fedora\nVERSION_ID=40\nPRETTY_NAME="Fedora Linux 40"\n' > "${root}/etc/os-release"
+  mkfs_ext4_in "${DISK1}" 2 fedora-boot "${U10_BOOT_UUID}" "${boot}"
+  put_fs "${DISK1}" 3 btrfs fedora "${root}"
+  head -c 4096 /dev/urandom > "${esp}/shimx64.efi"; head -c 8192 /dev/urandom > "${esp}/grubx64.efi"
+  printf 'search --no-floppy --root-dev-only --fs-uuid --set=dev %s\nset prefix=($dev)/grub2\nexport $prefix\nconfigfile $prefix/grub.cfg\n' \
+    "${U10_BOOT_UUID}" > "${esp}/grub.cfg"
+  MTOOLS_SKIP_CHECK=1 mmd -i "${off}" ::/EFI ::/EFI/fedora
+  MTOOLS_SKIP_CHECK=1 mcopy -i "${off}" "${esp}/shimx64.efi" "${esp}/grubx64.efi" "${esp}/grub.cfg" ::/EFI/fedora/
+  # Both old file systems are formatted: no file of theirs is graded.
+  : > "${U_FILES}"
+  rm -rf "${boot}" "${root}"
+}
+
+make_u15_disk() {
+  # Phase 2a / D: one old file system as the only partition (56 GiB as a root, 3 GiB as /boot), empty: ext4 by
+  # mkfs.ext4 -d from an empty directory (only lost+found), XFS / Btrfs made empty in a scratch volume and copied in.
+  # file: the ext4 holds one file; dirty: empty, needs_recovery set offline (debugfs). The rest of the disk is free.
+  local size=56G src="${RUN_DIR}/u15-src" start psize scratch="${RUN_DIR}/u15-volume.img"
+  [[ ${U15_AT} == / ]] || size=3G
+  u_table "label: gpt
+start=2048, size=${size}, type=${U_LIN_T}, name=\"old-${U15_FS}\""
+  rm -rf "${src}"; mkdir -p "${src}"
+  [[ ${U_CASE} != file ]] || printf 'left behind\n' > "${src}/notes.txt"
+  read -r start psize < <(part_geom "${DISK1}" 1) || fail "slot 1 not in ${DISK1}"
+  case "${U15_FS}" in
+    ext4) mkfs_ext4_in "${DISK1}" 1 oldroot "${U15_ROOT_UUID}" "${src}" ;;
+    xfs|btrfs)
+      truncate -s $((psize * 512)) "${scratch}"
+      if [[ ${U15_FS} == xfs ]]; then mkfs.xfs -q -f -L oldroot -m uuid="${U15_ROOT_UUID}" "${scratch}" || fail "mkfs.xfs failed (u15)."
+      else mkfs.btrfs -q -f -L oldroot -U "${U15_ROOT_UUID}" "${scratch}" >/dev/null || fail "mkfs.btrfs failed (u15)."; fi
+      dd if="${scratch}" of="${DISK1}" bs=4M oflag=seek_bytes seek=$((start * 512)) conv=notrunc,sparse status=none
+      rm -f "${scratch}" ;;
+  esac
+  if [[ ${U_CASE} == dirty ]]; then
+    debugfs -w -R 'feature needs_recovery' "${DISK1}?offset=$((start * 512))" >/dev/null 2>&1 || fail "debugfs could not set needs_recovery (u15)."
+    debugfs -R 'stats -h' "${DISK1}?offset=$((start * 512))" 2>/dev/null | grep -aq 'needs_recovery' ||
+      fail "needs_recovery is not set after debugfs (u15)."
+  fi
+  # The kept file system is written by the install; the refused cases are graded byte for byte instead.
+  : > "${U_FILES}"
+  rm -rf "${src}"
+}
+
 u_op_boot() { printf '{"kind":"create","startMiB":%s,"sizeMiB":2048,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot"}' "$1"; }
 u_op_root() { printf '{"kind":"create","startMiB":%s,"sizeMiB":"fill","fileSystem":"%s","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":%s}' "$1" "$2" "${3:-[]}"; }
+# u_encrypted OP: the same create op with "encrypt": true (phase 2a / F).
+u_encrypted() { printf '%s,"encrypt":true}' "${1%\}}"; }
 U_OP_KEEP_ESP='{"kind":"keep","number":1,"fileSystem":"vfat","mountPoint":"/boot/efi","mountOptions":[]}'
 u_plan() {
-  # u_plan FILE NEWTABLE OP...
+  # u_plan FILE NEWTABLE OP...: with U_SUBVOLUMES set, the plan carries that subvolume list (u14).
   local file="$1" new="$2" first=1 op; shift 2
   { printf '{"newTable":%s,"operations":[' "${new}"
     for op in "$@"; do (( first )) || printf ','; first=0; printf '%s' "${op}"; done
-    printf ']}\n'; } > "${file}"
+    printf ']'
+    [[ -z "${U_SUBVOLUMES}" ]] || printf ',"subvolumes":%s' "${U_SUBVOLUMES}"
+    printf '}\n'; } > "${file}"
 }
 
 write_u_plan() {
@@ -1749,6 +1927,23 @@ write_u_plan() {
     u9:ntfs) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
       '{"kind":"keep","number":2,"fileSystem":"ntfs","mountPoint":"/windata","mountOptions":[]}' \
       "$(u_op_boot '{"after":2}')" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u11:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u12:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' ext4 '["noatime"]')" ;;
+    u13:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_root '"prev"' xfs '["noatime"]')" ;;
+    u14:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_op_root '"prev"' btrfs '["noatime"]')" ;;
+    u16:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" "$(u_encrypted "$(u_op_root '"prev"' btrfs "${btrfs_opts}")")" ;;
+    u17:*) u_plan "${f}" true "${U_OP_ESP}" "$(u_op_boot '"prev"')" \
+      "$(u_encrypted '{"kind":"create","startMiB":"prev","sizeMiB":8192,"fileSystem":"ext4","mountPoint":"/home","label":"RoASD_Home","gptName":"RoASD_Home"}')" \
+      "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u15:boot) u_plan "${f}" false '{"kind":"keep","number":1,"fileSystem":"ext4","mountPoint":"/boot","mountOptions":[]}' \
+      '{"kind":"create","startMiB":{"after":1},"sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}' \
+      "$(u_op_root '"prev"' btrfs "${btrfs_opts}")" ;;
+    u15:*) u_plan "${f}" false "{\"kind\":\"keep\",\"number\":1,\"fileSystem\":\"${U15_FS}\",\"mountPoint\":\"/\",\"mountOptions\":[\"noatime\"]}" \
+      '{"kind":"create","startMiB":{"after":1},"sizeMiB":600,"fileSystem":"vfat","mountPoint":"/boot/efi","label":"RoASD_EFI","gptName":"RoASD_EFI","flags":["esp"]}' \
+      "$(u_op_boot '"prev"')" ;;
+    u10:*) u_plan "${f}" false "${U_OP_KEEP_ESP}" \
+      '{"kind":"format","number":2,"fileSystem":"ext4","mountPoint":"/boot","label":"RoASD_Boot","gptName":"RoASD_Boot","mountOptions":[]}' \
+      '{"kind":"format","number":3,"fileSystem":"btrfs","mountPoint":"/","label":"RoASD","gptName":"RoASD_Root","mountOptions":["compress=zstd:1","noatime"]}' ;;
   esac
 }
 
@@ -1790,6 +1985,7 @@ check_u8_log() {
     luks) code='unreadable number=2' ;;
     hiber) code='hibernated number=3' ;;
     lvmkeep) code='' ;;
+    file|dirty) code='kept_not_empty number=1' ;;
   esac
   if [[ -n "${code}" ]]; then
     if grep -aq "RO_DRIVER REFUSED code=${code}[[:space:]]*\$" "${log}" && grep -aq "RO_DRIVER REFUSED_INSTALL code=${code}[[:space:]]*\$" "${log}"; then
@@ -1811,9 +2007,73 @@ check_u8_log() {
   fi
 }
 
+live_probe_v2_noboot() {
+  # live_probe_v2_noboot LABEL (u11..u13): no /boot partition; /boot is a directory of the root. Mount the root and the
+  # ESP read-only: grubenv, BLS paths (with GRUB's prefix of /boot), the ESP stub (the root's UUID and that prefix).
+  # Two statements: `local` expands every word before it assigns any (set -u: label unbound).
+  local label="$1" ropts=ro prefix bad uuid
+  local out="${RUN_DIR}/grubenv-file-${label}.txt"
+  prefix="$(u_boot_prefix)"
+  [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
+  [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
+  guest_to "${out}" 120 "t=/run/ro-env-probe; e=/run/ro-esp-stub; mkdir -p \$t \$e
+    echo '### layout'; lsblk -nrpo NAME,PARTLABEL,PARTTYPE,FSTYPE,SIZE ${LIVE_TARGET}
+    root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
+    [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] || exit 1
+    echo \"### root uuid \$(blkid -s UUID -o value \"\$root\")\"
+    mount -o ${ropts} \"\$root\" \$t || exit 1
+    echo \"### bootdir \$(stat -c '%F' \$t/boot)\"
+    echo '### stat'; stat -c '%F %s %n' \$t/boot/grub2/grubenv
+    echo '### file'; cat \$t/boot/grub2/grubenv | tr -d '#'
+    echo '### boot'; ls -la \$t/boot \$t/boot/loader/entries
+    echo '### bls'; grep -hE '^(version|linux|initrd) ' \$t/boot/loader/entries/*.conf
+    if [ -e \$t/.autorelabel ]; then echo 'AUTORELABEL present'; else echo 'AUTORELABEL absent'; fi
+    echo '### fstab'; cat \$t/etc/fstab
+    umount \$t
+    esp=\$(lsblk -nrpo NAME,PARTTYPE ${LIVE_TARGET} | awk 'tolower(\$2)==\"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"{print \$1}' | head -n 1)
+    [ -n \"\$esp\" ] && mount -o ro \"\$esp\" \$e || exit 1
+    echo '### stub'; cat \$e/EFI/fedora/grub.cfg
+    umount \$e" || { record FAIL "${label}: the installed root and ESP could not be read in the live guest (see ${out})"; return 1; }
+  GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
+  record INFO "grubenv ${label} (file on the root, from the live guest): ${GRUBENV_FILE_VALUES}"
+  if [[ ${U_ROOT} == btrfs ]]; then
+    # Fedora's grub2-mkconfig (10_linux) points GRUB's blscfg at the entries inside the subvolume.
+    [[ " ${GRUBENV_FILE_VALUES} " == *" blsdir=/root/boot/loader/entries "* ]] &&
+      record PASS "${label}: grubenv blsdir=/root/boot/loader/entries (BLS entries inside the Btrfs root)" ||
+      record FAIL "${label}: grubenv has no blsdir=/root/boot/loader/entries; GRUB would find no BLS entry"
+  else
+    check_plain_env "grubenv ${label} (live)" "${GRUBENV_FILE_VALUES}"
+  fi
+  if grep -aqE '^regular file 1024 ' "${out}"; then record PASS "${label}: grubenv is a regular 1024-byte file"
+  else record FAIL "${label}: grubenv is not a regular 1024-byte file"; fi
+  if grep -aqx '### bootdir directory' "${out}"; then record PASS "${label}: /boot is a directory of the root file system"
+  else record FAIL "${label}: /boot is not a plain directory of the root (see ${out})"; fi
+  if grep -aqE ' RoASD_Boot ' "${out}"; then record FAIL "${label}: the layout has a RoASD_Boot partition although the plan has none"
+  else record PASS "${label}: no /boot partition in the layout"; fi
+  if grep -aqx 'AUTORELABEL absent' "${out}"; then record PASS "${label}: labels were written during the install (no /.autorelabel)"
+  else record FAIL "${label}: /.autorelabel is left; the first boot would restart itself"; fi
+  # Every BLS path: GRUB's prefix of /boot exactly once, then a file of /boot (Fedora's 20-grub.install, grub2-mkrelpath).
+  bad="$({ grep -aE '^(linux|initrd) ' "${out}" || true; } | awk -v p="${prefix}" '{
+    for (i = 2; i <= NF; i++) { t = $i; if (t == "$tuned_initrd") continue
+      if (index(t, p "/") != 1) { print t; continue }
+      if (substr(t, length(p) + 1) ~ /^\/(boot|root)(\/|$)/) print t } }')"
+  if [[ -n "${bad}" ]]; then record FAIL "${label}: BLS paths without exactly the prefix ${prefix}: ${bad//$'\n'/ }"
+  elif grep -aqE "^linux ${prefix}/vmlinuz-" "${out}" && grep -aqE "^initrd ${prefix}/initramfs-" "${out}"; then
+    record PASS "${label}: BLS entries use ${prefix}/vmlinuz- and ${prefix}/initramfs- (GRUB reads the root file system)"
+  else record FAIL "${label}: no BLS entry with ${prefix}/vmlinuz- and ${prefix}/initramfs- paths"; fi
+  uuid="$(sed -n 's/^### root uuid //p' "${out}" | tr -d '\r\0 ')"
+  if [[ -n "${uuid}" ]] && grep -aqxF "search --no-floppy --root-dev-only --fs-uuid --set=dev ${uuid}" "${out}" &&
+      grep -aqxF "set prefix=(\$dev)${prefix}/grub2" "${out}"; then
+    record PASS "${label}: the ESP stub names the root (${uuid}) with prefix ${prefix}/grub2"
+  else record FAIL "${label}: the ESP stub does not name the root ${uuid:-?} with prefix ${prefix}/grub2 (see ${out})"; fi
+}
+
 live_probe_v2() {
   # live_probe_v2 LABEL: in the live guest, mount the installed /boot and root read-only; the v2 counterpart of live_grubenv.
-  local label="$1" out="${RUN_DIR}/grubenv-file-${label}.txt" ropts=ro
+  if (( U_NOBOOT )); then live_probe_v2_noboot "$@"; return; fi
+  # Two statements: `local` expands every word before it assigns any (set -u: label unbound).
+  local label="$1" ropts=ro
+  local out="${RUN_DIR}/grubenv-file-${label}.txt"
   [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
   [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
   guest_to "${out}" 120 "t=/run/ro-env-probe; mkdir -p \$t
@@ -1828,10 +2088,13 @@ live_probe_v2() {
     umount \$t
     root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
     [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] || exit 1
+    $( [[ ${U_LUKS:-} != / ]] || printf '%s' "printf '%s' '${LUKS_TEST_PASSPHRASE}' | cryptsetup open --type luks2 --key-file=- \"\$root\" ro-probe-root || exit 1; root=/dev/mapper/ro-probe-root" )
     mount -o ${ropts} \"\$root\" \$t || exit 1
     if [ -e \$t/.autorelabel ]; then echo 'AUTORELABEL present'; else echo 'AUTORELABEL absent'; fi
     echo '### fstab'; cat \$t/etc/fstab
-    umount \$t" || { record FAIL "${label}: the installed /boot and root could not be read in the live guest (see ${out})"; return 1; }
+    echo '### crypttab'; cat \$t/etc/crypttab 2>/dev/null
+    umount \$t
+    $( [[ ${U_LUKS:-} != / ]] || printf '%s' 'cryptsetup close ro-probe-root' )" || { record FAIL "${label}: the installed /boot and root could not be read in the live guest (see ${out})"; return 1; }
   GRUBENV_FILE_VALUES="$(parse_env_values "${out}")"
   record INFO "grubenv ${label} (file, from the live guest): ${GRUBENV_FILE_VALUES}"
   check_plain_env "grubenv ${label} (live)" "${GRUBENV_FILE_VALUES}"
@@ -1846,16 +2109,65 @@ live_probe_v2() {
   else record FAIL "${label}: no 2 GiB ext4 RoASD_Boot partition in the layout (see ${out})"; fi
 }
 
+u_failed_target_dump() {
+  # After a failed v2 install: the installed target's boot configuration, read in the live guest with every file
+  # system mounted read-only (an ext4 journal is not replayed), into target-after-failed-install.txt.
+  local out="${RUN_DIR}/target-after-failed-install.txt" ropts=ro,noload
+  [[ ${U_ROOT} != btrfs ]] || ropts=ro,subvol=root
+  [[ ${U_ROOT} != xfs ]] || ropts=ro,norecovery
+  guest_to "${out}" 180 "t=/run/ro-fail-probe; b=/run/ro-fail-boot; v=/run/ro-fail-var; mkdir -p \$t \$b \$v
+    show() { for f in \"\$@\"; do echo \"### \$f\"; if [ -f \"\$f\" ]; then cat \"\$f\"; else echo '(missing)'; fi; done; }
+    echo '### layout'; lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTTYPE,PARTUUID,UUID,MOUNTPOINTS ${LIVE_TARGET}
+    echo '### mounts'; findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS | grep -E '^/mnt|${LIVE_TARGET}' || true
+    root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
+    boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
+    if [ \$(printf '%s\n' \"\$root\" | grep -c .) -eq 1 ] && mount -o ${ropts} \"\$root\" \$t; then
+      show \$t/etc/kernel/cmdline \$t/etc/fstab \$t/etc/default/grub \$t/etc/kernel/install.conf
+      echo \"### fstab bytes \$(wc -c < \$t/etc/fstab), last byte \$(tail -c 1 \$t/etc/fstab | od -An -c)\"
+      if [ -z \"\$boot\" ]; then
+        # u11..u13: /boot is a directory of the root.
+        for f in \$t/boot/loader/entries/*.conf; do show \"\$f\"; done
+        show \$t/boot/grub2/grub.cfg
+        echo '### grubenv (file)'; tr -d '#' < \$t/boot/grub2/grubenv
+      fi
+      var=\$(awk '\$2==\"/var\" && \$1 ~ /^UUID=/ {sub(/^UUID=/,\"\",\$1); print \$1}' \$t/etc/fstab)
+      vroot=\$t/var
+      if [ -n \"\$var\" ] && dev=\$(blkid -U \"\$var\") &&
+          { mount -o ro,noload \"\$dev\" \$v || mount -o ro,norecovery \"\$dev\" \$v || mount -o ro \"\$dev\" \$v; } 2>/dev/null; then
+        vroot=\$v
+      fi
+      show \$vroot/lib/ro-asd/install/metadata.json
+      logs=\$vroot/log
+      echo \"### \$logs/ro-installer*\"; ls -laR \$logs/ro-installer* 2>&1 | head -n 200
+      for f in \$(find \$logs/ro-installer* -maxdepth 2 -type f -size -256k 2>/dev/null | head -n 20); do show \"\$f\"; done
+      mountpoint -q \$v && umount \$v
+      umount \$t
+    else echo '(root not mounted)'; fi
+    if [ \$(printf '%s\n' \"\$boot\" | grep -c .) -eq 1 ] && mount -o ro,noload \"\$boot\" \$b; then
+      for f in \$b/loader/entries/*.conf; do show \"\$f\"; done
+      show \$b/grub2/grub.cfg
+      echo '### grub2-editenv list'; grub2-editenv \$b/grub2/grubenv list
+      umount \$b
+    else echo '(/boot not mounted)'; fi
+    esp=\$(lsblk -nrpo NAME,PARTTYPE ${LIVE_TARGET} | awk '\$2==\"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"{print \$1}' | head -n 1)
+    if [ -n \"\$esp\" ] && mount -o ro \"\$esp\" \$b; then show \$b/EFI/fedora/grub.cfg; ls -la \$b/EFI/*; umount \$b; fi
+    true" < /dev/null || { record INFO "failed install: the target could not be read in full (see ${out})"; return 1; }
+  record INFO "failed install: kernel cmdline $(grep -a -A1 '^### .*/etc/kernel/cmdline$' "${out}" | tail -n 1)"
+  record INFO "failed install: target boot configuration in ${out}"
+}
+
 u_live_checks() {
   # In the live guest, right after the install: the evidence listing; the XFS volumes' files (XFS cannot be read offline);
   # u8 never gets here.
+  # ro,norecovery: a plain ro XFS mount may still write (log recovery); fm5e saw untouched slot 8 change after this read
+  # while the installer's own mount watch never mounted it. The later byte compare must see the volume as the install left it.
   guest_to "${RUN_DIR}/lsblk-after-install.txt" 60 "lsblk -o NAME,SIZE,FSTYPE,PARTLABEL,PARTTYPE,PARTUUID,UUID ${LIVE_TARGET}; blockdev --getss ${LIVE_TARGET}" || true
   local slot fs hash path
   while read -r slot fs hash path; do
     [[ ${fs} == xfs ]] || continue
     if guest_to "${RUN_DIR}/u-xfs-guest.txt" 120 "t=/run/ro-xfs-probe; mkdir -p \$t
       dev=\$(lsblk -nrpo NAME,PARTN ${LIVE_TARGET} | awk '\$2==${slot}{print \$1}'); [ -n \"\$dev\" ]
-      mount -o ro \"\$dev\" \$t && cd \$t && printf '%s  %s\n' '${hash}' '${path#/}' | sha256sum -c -; rc=\$?; cd /; umount \$t; exit \$rc" < /dev/null; then
+      mount -o ro,norecovery \"\$dev\" \$t && cd \$t && printf '%s  %s\n' '${hash}' '${path#/}' | sha256sum -c -; rc=\$?; cd /; umount \$t; exit \$rc" < /dev/null; then
       record PASS "v2 files: slot ${slot} xfs ${path} is unchanged (read in the live guest)"
     else record FAIL "v2 files: slot ${slot} xfs ${path} differs or the XFS volume cannot be mounted (u-xfs-guest.txt)"; fi
   done < "${U_FILES}" 2>/dev/null || true
@@ -1877,6 +2189,23 @@ v2_inspect() {
   else record PASS "${label}: no resume= on the kernel command line or in a BLS entry"; fi
   grep -aq 'systemd.gpt_auto=0' "${cmd}" && record PASS "${label}: systemd.gpt_auto=0 on the kernel command line" || record FAIL "${label}: systemd.gpt_auto=0 missing"
   grep -aqE 'root=(UUID|PARTUUID)=' "${cmd}" && record PASS "${label}: the root is named by UUID or PARTUUID" || record FAIL "${label}: no root=UUID/PARTUUID on the command line"
+  if (( U_NOBOOT )); then
+    guest_to "${RUN_DIR}/bootdir-${label}.txt" 30 "findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo \"### devs \$(stat -c %d /) \$(stat -c %d /boot)\"; grub2-editenv - list" || true
+    if ! grep -aqE ' /boot$' "${RUN_DIR}/bootdir-${label}.txt" && grep -aqE '^### devs ([0-9]+) \1$' "${RUN_DIR}/bootdir-${label}.txt"; then
+      record PASS "${label}: /boot is a directory of the root file system (no mount, same device)"
+    else record FAIL "${label}: /boot is a mount or another device (bootdir-${label}.txt)"; fi
+    if [[ ${U_ROOT} == btrfs ]]; then
+      grep -aqx 'blsdir=/root/boot/loader/entries' "${RUN_DIR}/bootdir-${label}.txt" && record PASS "${label}: grubenv blsdir=/root/boot/loader/entries" ||
+        record FAIL "${label}: grubenv blsdir missing or wrong (bootdir-${label}.txt)"
+      grep -aq '^menu_auto_hide=' "${RUN_DIR}/bootdir-${label}.txt" && record FAIL "${label}: menu_auto_hide set on a Btrfs root without /boot" ||
+        record PASS "${label}: no menu_auto_hide (Btrfs root without /boot: visible menu)"
+    fi
+    # GRUB passes the BLS linux path it loaded as BOOT_IMAGE: the entry with GRUB's prefix of /boot booted.
+    local prefix; prefix="$(u_boot_prefix)"
+    head -n 1 "${cmd}" | grep -aqE "BOOT_IMAGE=(\([^)]*\))?${prefix}/vmlinuz-" &&
+      record PASS "${label}: GRUB booted the BLS entry ${prefix}/vmlinuz-... (BOOT_IMAGE)" ||
+      record FAIL "${label}: BOOT_IMAGE is not ${prefix}/vmlinuz-... (cmdline-${label}.txt)"
+  fi
   if [[ ${U_ROOT} == btrfs ]]; then
     grep -aq 'rootflags=subvol=root' "${cmd}" && record PASS "${label}: rootflags=subvol=root for the Btrfs root" || record FAIL "${label}: rootflags=subvol=root missing for a Btrfs root"
   else
@@ -1898,7 +2227,7 @@ v2_inspect() {
   done
   record INFO "${label}: systemd says $(head -n 1 "${RUN_DIR}/system-${label}.txt" | tr -d '\0'); failed units: $(sed -n '2,$p' "${RUN_DIR}/system-${label}.txt" | grep -a 'failed' | tr -s ' ' | cut -d' ' -f1 | tr '\n' ' ')"
   case "${SCENARIO}:${U_CASE}" in
-    u3:*)
+    u3:*|u13:*)
       guest_to "${RUN_DIR}/xfs-initramfs-${label}.txt" 120 "for i in /boot/initramfs-*.img; do n=\$(lsinitrd \"\$i\" 2>/dev/null | grep -c 'kernel/fs/xfs/xfs\\.ko'); echo \"\$i \$n\"; done" || true
       if [[ -s "${RUN_DIR}/xfs-initramfs-${label}.txt" ]] && ! grep -aqE ' 0$' "${RUN_DIR}/xfs-initramfs-${label}.txt"; then
         record PASS "${label}: xfs.ko is in every initramfs ($(wc -l < "${RUN_DIR}/xfs-initramfs-${label}.txt") images)"
@@ -1910,6 +2239,44 @@ v2_inspect() {
       while read -r _ _ hash path; do
         grep -aq "^${hash}  ${path#/user/}\$" "${RUN_DIR}/u6-home-${label}.txt" && record PASS "u6: /home${path} reads unchanged in the booted system" || record FAIL "u6: /home${path} differs in the booted system (u6-home-${label}.txt)"
       done < "${U_FILES}" ;;
+    u10:*)
+      if grep -aq '41_ro_other_systems' "${RUN_DIR}/system-${label}.txt"; then record FAIL "u10: 41_ro_other_systems exists: the erased old Fedora is still a menu entry (D1)"
+      else record PASS "u10: no 41_ro_other_systems: the erased old Fedora is not in the boot menu (D1)"; fi
+      guest_to "${RUN_DIR}/u10-stub-${label}.txt" 30 "findmnt -no UUID /boot; cat /boot/efi/EFI/fedora/grub.cfg" || true
+      local new_boot; new_boot="$(head -n 1 "${RUN_DIR}/u10-stub-${label}.txt" | tr -d '\r\0 ')"
+      if [[ -n "${new_boot}" && ${new_boot} != "${U10_BOOT_UUID}" ]] &&
+          grep -aqE "^search --no-floppy --root-dev-only --fs-uuid --set=dev ${new_boot}\$" "${RUN_DIR}/u10-stub-${label}.txt" &&
+          ! grep -aqi "${U10_BOOT_UUID}" "${RUN_DIR}/u10-stub-${label}.txt"; then
+        record PASS "u10: EFI/fedora/grub.cfg names the new /boot (${new_boot}), not the old one (D2)"
+      else record FAIL "u10: EFI/fedora/grub.cfg does not name the new /boot (u10-stub-${label}.txt)"; fi ;;
+    u14:*)
+      # Top-level subvolumes (top level 5) only: systemd may add nested ones (var/lib/machines) below root.
+      guest_to "${RUN_DIR}/u14-subvolumes-${label}.txt" 60 "btrfs subvolume list /; echo '### property'; btrfs property get -t inode /srv/data compression; echo '### property off'; btrfs property get -t inode /var/tmp compression; echo '### findmnt'; findmnt -rn -o TARGET,FSROOT,OPTIONS -t btrfs" || true
+      local names; names="$(awk '/^### property/ { exit } / top level 5 path / { print $NF }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | sort | tr '\n' ' ' | sed 's/ $//')"
+      [[ ${names} == "${U_SUBVOLUME_NAMES}" ]] && record PASS "u14: the top-level subvolumes are exactly the planned ones (${names})" ||
+        record FAIL "u14: top-level subvolumes '${names}', expected '${U_SUBVOLUME_NAMES}' (u14-subvolumes-${label}.txt)"
+      grep -aqx 'compression=zstd' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /srv/data (subvolume data) has compression=zstd" ||
+        record FAIL "u14: /srv/data has no compression=zstd property (u14-subvolumes-${label}.txt)"
+      grep -aqx 'compression=none' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /var/tmp (subvolume var_tmp) has compression=none" ||
+        record FAIL "u14: /var/tmp has no compression=none property (u14-subvolumes-${label}.txt)"
+      grep -aqE '^/srv/data /data ' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /srv/data shows the data subvolume (FSROOT /data)" ||
+        record FAIL "u14: /srv/data is not the data subvolume (u14-subvolumes-${label}.txt)"
+      grep -aqE '^/home ' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record FAIL "u14: something is mounted at /home although home was removed" ||
+        record PASS "u14: nothing mounted at /home (home removed from the list)"
+      # Btrfs applies compress= per file system (the first mount's wins): no subvolume line carries one (G/E review E1);
+      # the options are recorded, not graded.
+      record INFO "u14: findmnt options / = $(awk '$1 == "/" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1); /srv/data = $(awk '$1 == "/srv/data" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1)" ;;
+    u15:*)
+      # Phase 2a / D: the kept file system was never reformatted (same UUID), its root belongs to root (review 6) and
+      # it is labelled like a new one.
+      guest_to "${RUN_DIR}/u15-kept-${label}.txt" 60 "findmnt -no UUID,FSTYPE ${U15_AT}; stat -c 'owner %u %g' ${U15_AT}; ls -Z -d /etc /usr/bin" || true
+      if grep -aqiE "^${U15_ROOT_UUID} +${U15_FS}\$" "${RUN_DIR}/u15-kept-${label}.txt"; then
+        record PASS "u15 ${U_CASE}: ${U15_AT} is the kept ${U15_FS} with its old UUID ${U15_ROOT_UUID}"
+      else record FAIL "u15 ${U_CASE}: ${U15_AT} is not the kept ${U15_FS} ${U15_ROOT_UUID} (u15-kept-${label}.txt)"; fi
+      if grep -aqx 'owner 0 0' "${RUN_DIR}/u15-kept-${label}.txt"; then record PASS "u15 ${U_CASE}: ${U15_AT} belongs to 0:0"
+      else record FAIL "u15 ${U_CASE}: ${U15_AT} does not belong to 0:0 (u15-kept-${label}.txt)"; fi
+      if grep -aq 'unlabeled_t' "${RUN_DIR}/u15-kept-${label}.txt"; then record FAIL "u15 ${U_CASE}: unlabelled files (u15-kept-${label}.txt)"
+      else record PASS "u15 ${U_CASE}: /etc and /usr/bin carry SELinux labels"; fi ;;
     u9:4k)
       [[ "$(tail -n 1 "${RUN_DIR}/lsblk-${label}.txt" | tr -d '\r\0 ')" == 4096 ]] && record PASS "u9 4k: the installed system sees 4096-byte logical sectors" || record FAIL "u9 4k: the guest does not see 4096-byte sectors (lsblk-${label}.txt)" ;;
     u9:ntfs)
@@ -1941,22 +2308,150 @@ u_boot_checks() {
   fi
   v2_inspect boot1
   power_off
+  (( ! U_NOBOOT )) || grub_serial_errors boot1
 }
 
-u_finish() {
-  # Everything after a finished v2 install, for u1..u7 and u9 (u8 never installs).
+grub_serial_errors() {
+  # grub_serial_errors LABEL: GRUB's part of serial-LABEL.log (up to the kernel) has no "error:" line (env_block,
+  # blsdir, BLS paths, a file system GRUB cannot read would all print one).
+  local label="$1" log="${RUN_DIR}/serial-$1.log" out="${RUN_DIR}/grub-errors-$1.txt"
+  awk '/EFI stub:|Linux version/ { exit } /error:/' "${log}" > "${out}" 2>/dev/null || true
+  if [[ -s "${out}" ]]; then record FAIL "${label}: GRUB printed errors on serial: $(head -n 3 "${out}" | tr -d '\r\0' | tr '\n' ' ')"
+  else record PASS "${label}: no GRUB error: line on serial"; fi
+}
+
+grub_cfg_header() {
+  # grub_cfg_header LABEL: the generated 00_header lines of the target grub.cfg (how env_block is resolved) and the
+  # environment the booted system sees, into grubcfg-00_header-LABEL.txt.
+  local out="${RUN_DIR}/grubcfg-00_header-$1.txt"
+  guest_to "${out}" 30 "sed -n '/BEGIN \/etc\/grub.d\/00_header/,/END \/etc\/grub.d\/00_header/p' /boot/grub2/grub.cfg; echo '### grub2-editenv list'; grub2-editenv - list" || true
+  record INFO "$1: 00_header env lines: $(grep -aE 'env_block|load_env' "${out}" | tr -s ' ' | tr '\n' ';' | cut -c1-400)"
+}
+
+u_visible_noboot() {
+  # u11: Btrfs root without /boot, visible menu (decision a). Two boots: GRUB must print no "error:" on either (the
+  # second one reads boot_success from the Btrfs env_block written by the first); 00_header saved on both.
+  local label
+  for label in boot1 boot2; do
+    boot_installed "${label}"
+    if wait_serial "${BOOT_SERIAL}" 'Press enter to boot the selected OS|highlighted' 120; then record PASS "${label}: GRUB menu shown on serial (visible policy)"
+    else record FAIL "${label}: GRUB menu not shown on serial (expected visible)"; fi
+    sleep 1; shot "menu-${label}"; keys --combo ret
+    if ! wait_booted "${label}"; then power_off; grub_serial_errors "${label}"; return 1; fi
+    if [[ ${label} == boot1 ]]; then sleep 45; shot "screen-${label}"; v2_inspect "${label}"; fi
+    grub_cfg_header "${label}"
+    power_off
+    grub_serial_errors "${label}"
+  done
+}
+
+u_luks_console() {
+  # u16, u17 (review 9; test only): console=ttyS0 on every BLS entry of the installed /boot, so the LUKS prompt is on
+  # serial. Done in the live guest after every install check read the untouched entries.
+  guest 60 "t=/run/ro-console; mkdir -p \$t
+    boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
+    mount \"\$boot\" \$t && sed -i '/^options /s/\$/ console=tty0 console=ttyS0,115200/' \$t/loader/entries/*.conf &&
+    grep -h '^options' \$t/loader/entries/*.conf; rc=\$?; umount \$t; exit \$rc" &&
+    record INFO "u16/u17: console=ttyS0 added to the installed BLS entries (test only)" ||
+    record FAIL "u16/u17: console=ttyS0 could not be added to the installed BLS entries"
+}
+
+LUKS_PROMPT='Please enter passphrase|[Pp]assphrase for'
+luks_unlock() {
+  # luks_unlock LABEL (u16, u17; review 9): the booted system waits for the LUKS passphrase (the initramfs for an
+  # encrypted root, the system itself for /home). Type the test passphrase once per prompt seen on serial (a reboot
+  # after a first-boot relabel asks again; so does a lost keystroke) until the guest agent answers. Without any prompt
+  # on serial within 180 s, fall back to typing every 40 s. At most five tries; each one is logged.
+  local label="$1" tries=0 seen=0 count waited=0
+  while (( tries < 5 && waited < 900 )); do
+    count="$(grep -acE "${LUKS_PROMPT}" "${BOOT_SERIAL}" 2>/dev/null || true)"; count="${count:-0}"
+    if (( count > seen )) || (( count == 0 && waited >= 180 && waited % 40 == 0 )); then
+      seen="${count}"; tries=$((tries + 1)); sleep 2
+      shot "luks-prompt-${label}-${tries}"
+      record INFO "${label}: LUKS try ${tries} ($( (( count )) && echo "prompt ${count} on serial" || echo 'no prompt on serial, timed'))"
+      keys --text "${LUKS_TEST_PASSPHRASE}" --enter || true
+    fi
+    if (( tries )) && qga --timeout 5 ready >> "${QGA_LOG}" 2>&1; then
+      record PASS "${label}: the LUKS passphrase typed at boot unlocked the system (${tries} tries, ${seen} prompts on serial)"
+      return 0
+    fi
+    kill -0 "${QEMU_PID}" 2>/dev/null || break
+    sleep 5; waited=$((waited + 5))
+  done
+  record FAIL "${label}: the system did not come up after ${tries} LUKS tries (${seen} prompts on serial; luks-prompt-${label}-*.png)"
+  return 1
+}
+
+luks_inspect() {
+  # luks_inspect LABEL (u16, u17): what the booted system shows of the encrypted file system.
+  local label="$1" out="${RUN_DIR}/luks-$1.txt" uuid
+  guest_to "${out}" 60 "echo '### source'; findmnt -no SOURCE --mountpoint '${U_LUKS}'; echo '### crypttab'; cat /etc/crypttab
+    echo '### cmdline'; cat /proc/cmdline
+    dev=\$(findmnt -no SOURCE --mountpoint '${U_LUKS}'); echo '### status'; cryptsetup status \"\$dev\"
+    back=\$(cryptsetup status \"\$dev\" | awk '\$1==\"device:\"{print \$2}'); echo '### dump'; cryptsetup luksDump \"\$back\" | grep -E '^(Version|UUID):'
+    echo '### initramfs'; lsinitrd -m /boot/initramfs-\$(uname -r).img | grep -x crypt; lsinitrd /boot/initramfs-\$(uname -r).img | grep -c 'usr/lib/systemd/systemd-cryptsetup\$'
+    echo '### vconsole'; cat /etc/vconsole.conf; echo '### initramfs vconsole'; lsinitrd -f etc/vconsole.conf /boot/initramfs-\$(uname -r).img" || true
+  # Review 1: the console keymap the passphrase was typed in (US live layout, or Turkish Q for u16 tr).
+  local keymap=us; [[ ${U_CASE} != tr ]] || keymap=trq
+  awk '/^### vconsole/ { d=1; next } /^###/ { d=0 } d' "${out}" | grep -aqx "KEYMAP=${keymap}" &&
+    record PASS "${label}: /etc/vconsole.conf has KEYMAP=${keymap}" || record FAIL "${label}: /etc/vconsole.conf lacks KEYMAP=${keymap} (luks-${label}.txt)"
+  if [[ ${U_LUKS} == / ]]; then
+    awk '/^### initramfs vconsole/ { d=1; next } d' "${out}" | grep -aqx "KEYMAP=${keymap}" &&
+      record PASS "${label}: the initramfs carries KEYMAP=${keymap}" || record FAIL "${label}: the initramfs lacks KEYMAP=${keymap} (luks-${label}.txt)"
+  fi
+  uuid="$(awk '/^### dump/ { d=1; next } d && $1 == "UUID:" { print $2; exit }' "${out}")"
+  if [[ -n ${uuid} ]] && grep -aqx "/dev/mapper/luks-${uuid}" "${out}"; then record PASS "${label}: ${U_LUKS} is mounted from the dm-crypt device luks-${uuid}"
+  else record FAIL "${label}: ${U_LUKS} is not mounted from its luks-<UUID> mapper (luks-${label}.txt)"; fi
+  awk '/^### dump/ { d=1; next } /^###/ { d=0 } d' "${out}" | grep -aqE '^Version:\s+2$' && record PASS "${label}: the LUKS header is LUKS2" ||
+    record FAIL "${label}: the LUKS header is not LUKS2 (luks-${label}.txt)"
+  [[ -n ${uuid} ]] && grep -aqx "luks-${uuid} UUID=${uuid} none discard" "${out}" && record PASS "${label}: crypttab names the LUKS device (Fedora form)" ||
+    record FAIL "${label}: crypttab lacks 'luks-${uuid} UUID=${uuid} none discard' (luks-${label}.txt)"
+  local cmd; cmd="$(awk '/^### cmdline/ { getline; print; exit }' "${out}")"
+  if [[ ${U_LUKS} == / ]]; then
+    [[ -n ${uuid} && " ${cmd} " == *" rd.luks.uuid=${uuid} "* ]] && record PASS "${label}: rd.luks.uuid names the root's LUKS device" ||
+      record FAIL "${label}: rd.luks.uuid=${uuid} missing from the kernel command line"
+    awk '/^### initramfs/ { d=1; next } d' "${out}" | grep -aqx crypt && record PASS "${label}: the initramfs has dracut's crypt module" ||
+      record FAIL "${label}: the initramfs lacks dracut's crypt module (luks-${label}.txt)"
+  else
+    [[ " ${cmd} " != *" rd.luks.uuid="* ]] && record PASS "${label}: no rd.luks.uuid (the root is not encrypted)" ||
+      record FAIL "${label}: rd.luks.uuid on the command line although only ${U_LUKS} is encrypted"
+  fi
+}
+
+u_finish_luks() {
+  # u16, u17 (phase 2a / F): as u_finish with a hidden menu, but the boot waits for the LUKS passphrase.
   check_v2_install_log
   u_offline_checks
   read_grubenv "after-install" || true
+  live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" || record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
+  boot_installed boot1
+  if luks_unlock boot1 && wait_booted boot1; then
+    sleep 30; shot screen-boot1
+    luks_inspect boot1
+    v2_inspect boot1
+  fi
+  power_off
+}
+
+u_finish() {
+  # Everything after a finished v2 install, for u1..u7, u9..u13 (u8 never installs).
+  check_v2_install_log
+  u_offline_checks
+  # u11..u13: no /boot partition to read offline (live_probe_v2 read grubenv on the root).
+  (( U_NOBOOT )) || read_grubenv "after-install" || true
   if [[ ${U_MENU} == hidden ]]; then
     live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" || record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
     u_boot_checks hidden || true
     u_after_boot_offline
   else
-    live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although another system is kept" || record PASS "install: no menu_auto_hide (visible policy)"
-    u_boot_checks visible || true
-    check_windows_entry boot2
-    foreign_hash after-boots
+    live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although the menu must be visible" || record PASS "install: no menu_auto_hide (visible policy)"
+    if (( U_NOBOOT )); then
+      u_visible_noboot || true
+    else
+      u_boot_checks visible || true
+      check_windows_entry boot2
+      foreign_hash after-boots
+    fi
   fi
 }
 
@@ -2011,7 +2506,8 @@ case "${SCENARIO}" in
       fi
     fi ;;
   s3|s4|s6) make_ntfs_data_disk ;;
-  u1|u2|u3) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+  u16|u17) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
+  u1|u2|u3|u11|u12|u13|u14) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
   u5) make_u5_disk ;;
   u6) make_u6_disk ;;
   u7) make_u7_disk
@@ -2041,6 +2537,9 @@ TRAP
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt"
     else make_u8_disk; fi ;;
   u9) make_u9_disk ;;
+  u10) make_u10_disk ;;
+  u15) make_u15_disk
+    [[ ! ${U_CASE} =~ ^(file|dirty)$ ]] || sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
   l1) make_l1_disk ;;
   l2|l5) make_linux_data_disk "$([[ ${SCENARIO} == l2 ]] && echo btrfs || echo ext4)" ;;
   l3) make_linux_data_disk xfs; sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt" ;;
@@ -2072,7 +2571,7 @@ TRAP
       sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
     mkdir -p "${RUN_DIR}/data-src"; cp "${REPO_ROOT}/linux/ro-installer-helper" "${RUN_DIR}/data-src/"
     mkfs_ext4_in "${DISK1}" 1 userdata "$(cat /proc/sys/kernel/random/uuid)" "${RUN_DIR}/data-src" ;;
-  t3|m2) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" --esp-mib "${RO_ESP_MIB:-260}"
+  t3) "${SCRIPT_DIR}/qemu-fake-windows-esp.sh" --output "${DISK1}" --disk-size "${DISK_SIZE}" --esp-mib "${RO_ESP_MIB:-260}"
     # MSR and a data partition with random content, like a Windows disk.
     printf 'size=32768, type=E3C9E316-0B5C-4DB8-817D-F92DF00215AE, name="Microsoft reserved partition"\nsize=8388608, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Basic data partition"\n' |
       sfdisk --quiet --append --no-reread --no-tell-kernel "${DISK1}"
@@ -2084,14 +2583,6 @@ TRAP
       MTOOLS_SKIP_CHECK=1 mcopy -i "${DISK1}@@1048576" "${RUN_DIR}/entries.srel" ::/loader/entries.srel
     fi
     [[ ! -f "${RO_NTFS:-/x}" ]] || dd if="${RO_NTFS}" of="${DISK1}" bs=1M seek=$((off / 2048)) conv=notrunc status=none ;;
-  m3) truncate -s "${DISK_SIZE}" "${DISK1}"
-    # an existing FAT ESP without any system, then free space
-    printf 'label: gpt\nstart=2048, size=1228800, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI system partition"\n' | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
-    MTOOLS_SKIP_CHECK=1 mformat -i "${DISK1}@@1048576" -F -T 1228800 -h 64 -s 32 -N 5A1E0002 -v OLDESP :: ;;
-  m1) truncate -s "${DISK_SIZE}" "${DISK1}"
-    # an existing Linux data partition (ext4 with a file) and free space
-    printf 'label: gpt\nstart=2048, size=8388608, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"\n' | sfdisk --quiet --no-reread --no-tell-kernel "${DISK1}"
-    mkfs.ext4 -q -F -d "${REPO_ROOT}/linux" -E offset=1048576 -L userdata "${DISK1}" 4G ;;
   *) if [[ -n "${RO_DISK1_FROM:-}" ]]; then cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; cp -f "${RO_VARS_FROM:-${OVMF_VARS}}" "${VARS}"; fi
     truncate -s "${DISK_SIZE}" "${DISK1}" ;;
 esac
@@ -2123,7 +2614,17 @@ if (( install_ok )) && [[ ${SCENARIO} =~ ^s[346]$ ]]; then check_ntfs_data; fi
 if (( install_ok )) && [[ ${SCENARIO} =~ ^l[125]$ ]]; then check_linux_fs done; fi
 if (( install_ok )); then
   case "${SCENARIO}" in
-    u[1-79]) u_finish ;;
+    u16|u17) u_finish_luks ;;
+    u[1-79]|u1[0-4]) u_finish ;;
+    u15)
+      if [[ ! ${U_CASE} =~ ^(file|dirty)$ ]]; then u_finish
+      else
+        # Refused (kept_not_empty): not one byte of the disk may differ.
+        sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
+        cmp -s "${RUN_DIR}/whole-before.txt" "${RUN_DIR}/whole-after.txt" &&
+          record PASS "u15 ${U_CASE}: the whole disk is byte-identical after the refusal" ||
+          record FAIL "u15 ${U_CASE}: the disk changed although the kept file system was refused"
+      fi ;;
     r3|s2|l3|l4|u8)
       # Refused: not one byte of the disk may differ.
       sha256sum "${DISK1}" > "${RUN_DIR}/whole-after.txt"
@@ -2171,7 +2672,7 @@ if (( install_ok )); then
       wait_booted boot1 && { sleep 45; shot screen-boot1; } || true
       power_off
       foreign_hash after-boots ;;
-    t1|m1|m3)
+    t1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing for a single-system install"
@@ -2196,7 +2697,7 @@ if (( install_ok )); then
       shot windows-boot1
       qmp quit >/dev/null 2>&1 || true
       wait_qemu_exit 30 || true ;;
-    t2|t3|m2|w1|r1|s1)
+    t2|t3|w1|r1|s1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although Windows was retained" ||
         record PASS "install: no menu_auto_hide (visible policy)"

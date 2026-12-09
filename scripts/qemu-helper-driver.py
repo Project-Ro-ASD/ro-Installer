@@ -18,6 +18,10 @@ import subprocess
 import sys
 
 HELPER_ARGV = ('/usr/libexec/ro-installer-helper', '--protocol=2')
+# Phase 2a / F (u16, u17): the TEST passphrase of encrypted rows. Lower-case letters without `i` and digits only: the
+# same scan codes give the same characters in the US and Turkish Q console keymaps, so test-qemu-boot-menu.sh can type
+# it at boot with QMP send-key whatever keymap the installed initramfs has. Never a real secret.
+LUKS_TEST_PASSPHRASE = b'rotestluks2026'
 PROTOCOL_VERSION = 2
 MAX_LINE = 65536
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -118,6 +122,7 @@ def full_install_request(identity, systems_fingerprint, ui_language='en', copy_p
         'confirmedSystemsFingerprint': require_fingerprint(systems_fingerprint),
         'uiLanguage': ui_language,
         'confirmedPlan': full_disk_plan(identity),
+        'includeFailureTail': True,
     }
     if copy_progress:
         request['includeCopyProgress'] = True
@@ -195,28 +200,11 @@ def free_space_install_request(intent, systems_fingerprint, ui_language='en', co
         'confirmedPlan': intent,
         'confirmedSystemsFingerprint': require_fingerprint(systems_fingerprint),
         'uiLanguage': ui_language,
+        'includeFailureTail': True,
     }
     if copy_progress:
         request['includeCopyProgress'] = True
     return request
-
-
-def manual_choices(snapshot, extent, existing_esp, format_esp=False):
-    """Campaign extension: new /boot and root (and ESP unless reused) in one gap."""
-    sector = snapshot['logicalSectorBytes']
-    align = 1048576 // sector
-    cursor = (extent['startSector'] + align - 1) // align * align
-    choices = {}
-    if existing_esp:
-        choices['esp'] = {'source': 'existing', 'number': existing_esp, 'formatOnInstall': format_esp}
-    else:
-        choices['esp'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + ESP_BYTES // sector - 1}
-        cursor += ESP_BYTES // sector
-    choices['boot'] = {'source': 'create', 'startSector': cursor, 'endSector': cursor + BOOT_BYTES // sector - 1}
-    cursor += BOOT_BYTES // sector
-    choices['root'] = {'source': 'create', 'startSector': cursor,
-                       'endSector': (extent['endSector'] + 1) // align * align - 1}
-    return choices
 
 
 def describe_replace_request(snapshot):
@@ -327,6 +315,8 @@ def check_systems(result, expect, allow_unreadable=False):
         raise DriverError('UNEXPECTED_SYSTEMS', 'expected no systems')
     if expect == 'windows' and kinds != ['windows']:
         raise DriverError('UNEXPECTED_SYSTEMS', 'expected exactly one Windows system')
+    if expect == 'linux' and kinds != ['linux']:
+        raise DriverError('UNEXPECTED_SYSTEMS', 'expected exactly one Linux system')
     return result['systemsFingerprint']
 
 
@@ -347,8 +337,9 @@ def validate_manual_v2_request(snapshot, manual, systems_fingerprint, erase_syst
             'manual': manual, 'eraseSystems': bool(erase_systems)}
 
 
-def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_language='en', copy_progress=True):
-    """HelperClient.installManualV2: erased is exactly the list the (simulated) user confirmed."""
+def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_language='en', copy_progress=True, reuses=False):
+    """HelperClient.installManualV2: erased is exactly the list the (simulated) user confirmed, reuses the EFI/fedora
+    verdict the validation answered (the Summary line)."""
     if ui_language not in UI_LANGUAGES:
         raise DriverError('INVALID_REQUEST', 'ui language')
     request = {'protocolVersion': PROTOCOL_VERSION, 'operation': 'install-manual',
@@ -360,7 +351,11 @@ def install_manual_v2_request(snapshot, manual, systems_fingerprint, erased, ui_
                'manual': manual,
                'confirmedErasedSystems': sorted(({'number': row['number'], 'kind': row['kind']} for row in erased),
                                                 key=lambda row: (row['number'], row['kind'])),
-               'uiLanguage': ui_language}
+               'confirmedReusesEspFedora': reuses is True,
+               'uiLanguage': ui_language,
+               # The failing program's last lines, or the engine's own reason
+               # for a failed check, as one failure-detail frame.
+               'includeFailureTail': True}
     if copy_progress:
         request['includeCopyProgress'] = True
     return request
@@ -397,7 +392,8 @@ def resolve_v2_spec(spec, snapshot, keep_floors=None):
                       {"through": N} (grow to the end of partition N) | {"untilStartOf": N}
     startMiB (create): int | "prev" (right after the previous create, or the first usable MiB) | {"after": N}
                        (first MiB after partition N's final end)
-    sizeMiB (create):  int | "fill" (up to the next partition or the end of the usable range; must come last)."""
+    sizeMiB (create):  int | "fill" (up to the next partition or the end of the usable range; must come last).
+    subvolumes (optional, phase 2a / E): passed on unchanged."""
     new_table = bool(spec.get('newTable'))
     sector, spm, first, last = v2_geometry(snapshot, new_table)
     parts = {} if new_table else {p['number']: p for p in snapshot.get('partitions', [])}
@@ -469,11 +465,16 @@ def resolve_v2_spec(spec, snapshot, keep_floors=None):
             row[key] = op[key] if key in op else V2_DEFAULTS.get(key)
             if key == 'reservedPercent' and key not in op and row['fileSystem'] == 'ext4':
                 row[key] = 5
+        if op['kind'] in ('create', 'format') and 'encrypt' in op:  # phase 2a / F (u16, u17)
+            row['encrypt'] = op['encrypt']
         extra = set(op) - set(row)
         if extra:
             raise DriverError('INVALID_REQUEST', 'v2 plan keys %s' % ','.join(sorted(extra)))
         resolved.append(row)
-    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': new_table, 'operations': resolved}
+    request = {'schemaVersion': 2, 'mode': 'manual', 'newTable': new_table, 'operations': resolved}
+    if 'subvolumes' in spec:  # phase 2a / E (u14): the root's own subvolume list, passed on as the GUI sends it
+        request['subvolumes'] = spec['subvolumes']
+    return request
 
 
 def canonical_v2_request(request):
@@ -550,14 +551,17 @@ def decode_line(raw):
     return message
 
 
-def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
-    """One helper process per request, as HelperClient._call."""
+def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen, secret=None):
+    """One helper process per request, as HelperClient._call. secret (phase 2a / F): the passphrase frame after the
+    request line, as the GUI sends it (0x1e, passphrase, newline)."""
     installing = request['operation'] in ('install-full-disk', 'install-free-space', 'install-manual', 'install-replace',
                                       'install-shrink')
     max_line = MAX_LINE_V2 if request['operation'] in V2_MANUAL_OPERATIONS else MAX_LINE
     process = spawn(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     env={'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C'}, close_fds=True)
     process.stdin.write((json.dumps(request, separators=(',', ':')) + '\n').encode())
+    if secret is not None:
+        process.stdin.write(b'\x1e' + secret + b'\n')
     process.stdin.close()
     result, total, last_stage, last_copy = None, 0, -1, None
     for raw in process.stdout:
@@ -581,7 +585,15 @@ def call(request, out, argv=HELPER_ARGV, spawn=subprocess.Popen):
                 last_copy = bucket
         elif kind == 'session-report' and installing:
             out.line('session-report status=%s' % message.get('status'))
-        elif kind == 'result' and message.get('operation') == request['operation']:
+        elif kind == 'failure-detail' and installing:
+            lines = message.get('lines') if isinstance(message.get('lines'), list) else []
+            out.line('DETAIL untouched=%s tool=%s stage=%s lines=%d' % (
+                message.get('untouched'), message.get('tool'), message.get('stage'), len(lines)))
+            for text in lines:
+                out.line('DETAIL_LINE %s' % str(text)[:400])
+        elif kind == 'result' and (message.get('operation') == request['operation']
+                                   # Refused while it was parsed: an older helper names no operation.
+                                   or message.get('operation') is None and message.get('ok') is False):
             result = message
         else:
             process.kill()
@@ -616,21 +628,6 @@ def run(args, out, helper=call):
         identity = device_identity(probed.get('device'), args.disk)
         out.line('DEVICE %s' % json.dumps(identity, sort_keys=True))
         request = full_install_request(identity, fingerprint, args.ui_language)
-    elif args.mode == 'manual':
-        snapshot = helper(probe_free_space_request(args.disk), out).get('snapshot')
-        device_identity(snapshot.get('device'), args.disk)
-        choices = manual_choices(snapshot, largest_extent(snapshot), args.existing_esp, args.format_esp)
-        validated = helper({'protocolVersion': PROTOCOL_VERSION, 'operation': 'validate-manual-plan',
-                            'disk': args.disk, 'expectedDevice': expected_device(snapshot['device']),
-                            'tableFingerprint': snapshot['tableFingerprint'], **choices}, out)
-        plan = validated['plan']
-        for role, choice in choices.items():
-            for key, value in choice.items():
-                if plan[role][key] != value:
-                    raise DriverError('PROTOCOL_ERROR', 'manual plan differs: ' + role + ' ' + key)
-        out.line('MANUAL_PLAN %s' % json.dumps({r: plan[r] for r in choices}, sort_keys=True))
-        request = free_space_install_request(plan, fingerprint, args.ui_language)
-        request['operation'] = 'install-manual'
     else:
         probed = helper(probe_free_space_request(args.disk), out)
         snapshot = probed.get('snapshot')
@@ -784,8 +781,12 @@ def run_manual_v2(args, out, helper, fingerprint):
     def validate(erase):
         return helper(validate_manual_v2_request(snapshot, manual, fingerprint, erase), out)
 
-    def install(erased):
-        return helper(install_manual_v2_request(snapshot, manual, fingerprint, erased, args.ui_language), out)
+    # Phase 2a / F: an encrypting install carries the test passphrase frame (validation never does).
+    encrypts = any(op.get('encrypt') is True for op in manual['operations'])
+
+    def install(erased, reuses=False):
+        request = install_manual_v2_request(snapshot, manual, fingerprint, erased, args.ui_language, reuses=reuses)
+        return helper(request, out, secret=LUKS_TEST_PASSPHRASE) if encrypts else helper(request, out)
 
     expected = parse_expected_refusal(args.expect_refusal) if args.expect_refusal else None
     try:
@@ -822,17 +823,23 @@ def run_manual_v2(args, out, helper, fingerprint):
     erased = validated.get('erasedSystems') or []
     if not isinstance(plan, dict) or plan.get('mode') != 'manual':
         raise DriverError('PROTOCOL_ERROR', 'manual v2 plan')
-    out.line('V2_PLAN %s' % json.dumps({'partitions': plan.get('partitions'), 'removed': plan.get('removed'),
-                                         'newTable': plan.get('newTable')}, sort_keys=True, separators=(',', ':')))
+    shown = {'partitions': plan.get('partitions'), 'removed': plan.get('removed'), 'newTable': plan.get('newTable')}
+    if 'subvolumes' in plan:
+        shown['subvolumes'] = plan['subvolumes']
+    out.line('V2_PLAN %s' % json.dumps(shown, sort_keys=True, separators=(',', ':')))
     out.line('V2_ERASED %s' % erased_label(erased))
     if args.expect_erased is not None:
         want = ','.join(sorted(item for item in args.expect_erased.split(',') if item)) or '-'
         got = ','.join(sorted(erased_label(erased).split(','))) if erased else '-'
         if want != got:
             raise DriverError('UNEXPECTED_ERASED', 'got %s want %s' % (got, want))
+    reuses = validated.get('reusesEspFedora') is True
+    out.line('V2_REUSES_ESP_FEDORA %s' % ('true' if reuses else 'false'))
+    if args.expect_reuses_esp_fedora and not reuses:
+        raise DriverError('UNEXPECTED_ESP_REUSE', 'the helper did not prove the kept EFI/fedora (D2)')
     out.line('INSTALL_START operation=install-manual disk=%s' % args.disk)
     try:
-        result = install(erased)
+        result = install(erased, reuses)
     except DriverError as error:
         if not args.expect_install_failure:
             raise
@@ -847,7 +854,7 @@ def run_manual_v2(args, out, helper, fingerprint):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--mode', choices=('full', 'free-space', 'manual', 'replace', 'shrink', 'manual-v2'), required=True)
+    parser.add_argument('--mode', choices=('full', 'free-space', 'replace', 'shrink', 'manual-v2'), required=True)
     parser.add_argument('--replace-number', type=int, default=0, help='replace mode: GPT slot of the partition')
     parser.add_argument('--expect-reason', default='', help='replace/shrink mode: expect this refusal, write nothing')
     parser.add_argument('--expect-refusal', default='', metavar='CODE[:N]',
@@ -865,12 +872,12 @@ def main(argv=None):
                         help='manual-v2 mode: the validated erased-systems list must be exactly this ("" = none)')
     parser.add_argument('--list-erased', action='store_true',
                         help='manual-v2 mode: after an expected refusal ask again with eraseSystems and print the list')
+    parser.add_argument('--expect-reuses-esp-fedora', action='store_true',
+                        help='manual-v2 mode: the helper must reuse the kept ESP\'s EFI/fedora (D2, the erased old Fedora\'s)')
     parser.add_argument('--expect-install-failure', action='store_true',
                         help='manual-v2 mode: the install must fail before its first write (recorded, exit 0)')
-    parser.add_argument('--existing-esp', type=int, default=0)
-    parser.add_argument('--format-esp', action='store_true')
     parser.add_argument('--disk', required=True)
-    parser.add_argument('--expect-systems', choices=('none', 'windows', 'any'), default='any')
+    parser.add_argument('--expect-systems', choices=('none', 'windows', 'linux', 'any'), default='any')
     parser.add_argument('--allow-unreadable', action='store_true',
                         help='live ISO on an internal disk: that disk counts as not fully read')
     parser.add_argument('--ui-language', default='en', choices=UI_LANGUAGES)

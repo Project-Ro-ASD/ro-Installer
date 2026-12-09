@@ -2,6 +2,7 @@ import '../services/helper_protocol.dart';
 import 'approved_full_disk_plan.dart';
 import 'gpt_disk_snapshot.dart';
 import 'manual_installation_plan.dart';
+import 'standard_storage_layout.dart';
 
 /// Manual plan v2 (schemaVersion 2): a user-defined layout.
 ///
@@ -22,6 +23,10 @@ abstract final class ManualPlanV2Rules {
   static const mib = 1024 * 1024;
   static const maxMib = maximumSnapshotBytes ~/ mib;
   static const maxOperations = 64;
+
+  /// Phase 2a / D: mount points where a partition kept unformatted must be
+  /// proven empty by the helper (the copy writes the new system there).
+  static const emptyProofMountPoints = {'/', '/boot', '/var'};
 
   /// Final entries of a plan and entries of a v2 snapshot (Task 2 raised it
   /// from 32). The size caps below are the helper's V2_MAX_* constants
@@ -231,6 +236,28 @@ abstract final class ManualPlanV2Rules {
     '/boot/efi': ['noauto', 'ro', 'x-systemd.automount'],
     '/var': ['noauto', 'ro', 'x-systemd.automount'],
   };
+
+  /// Phase 2a / E: the optional `subvolumes` list of a new Btrfs root
+  /// (absent = `StandardStorageLayout.subvolumes` minus those a partition
+  /// mount covers). The helper's V2_SUBVOLUME_* constants. Compression is
+  /// the subvolume root's `compression` property: an algorithm only (Btrfs
+  /// has no per-subvolume level), `none` = off.
+  static const subvolumeName = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}';
+  static const subvolumeCompress = r'zstd|lzo|zlib|none';
+
+  /// The standard names and their only mount points (the helper's
+  /// V2_STANDARD_SUBVOLUMES): the handoff carries names only, so a standard
+  /// name elsewhere (or unmounted) would mislead Btrfs Manager / roll-back.
+  static const standardSubvolumes = StandardStorageLayout.subvolumes;
+  static const subvolumesLimit = 16;
+  static const subvolumeReserved = ['/boot', '/boot/efi'];
+
+  /// Phase 2a / F: optional `encrypt` on create/format (absent = false; the
+  /// canonical form omits false): LUKS2 under a new Btrfs/ext4/XFS file
+  /// system that is mounted, never at /boot (nor ESP, swap: their file systems
+  /// are not listed). An encrypted `/` needs a separate, unencrypted /boot.
+  static const optionalKeys = {'encrypt'};
+  static const encryptFileSystems = ['btrfs', 'ext4', 'xfs'];
 }
 
 typedef _R = ManualPlanV2Rules;
@@ -374,6 +401,74 @@ List<String> canonicalMountOptions(
   return tokens;
 }
 
+/// One Btrfs subvolume of a new root (Phase 2a / E): created in the top
+/// level, mounted at [mountPoint] (null: created, not mounted), new files
+/// compressed with [compress] (its root's `compression` property; null: the
+/// root row's mount options, which Btrfs applies to the whole file system).
+final class ManualV2Subvolume {
+  const ManualV2Subvolume(this.name, this.mountPoint, this.compress);
+  final String name;
+  final String? mountPoint, compress;
+
+  Map<String, dynamic> get json => {
+    'name': name,
+    'mountPoint': mountPoint,
+    'compress': compress,
+  };
+}
+
+/// Canonical subvolume list: `root` (at `/`, only it) first, then by name;
+/// unique names and mount points. [ManualPlanV2Error] `subvolumes` otherwise.
+List<ManualV2Subvolume> canonicalSubvolumes(Object? value) {
+  const error = ManualPlanV2Error('subvolumes');
+  if (value is! List || value.isEmpty || value.length > _R.subvolumesLimit) {
+    throw error;
+  }
+  final out = <ManualV2Subvolume>[];
+  for (final item in value) {
+    if (item is! Map<String, dynamic> ||
+        !exactFields(item, {'name', 'mountPoint', 'compress'})) {
+      throw error;
+    }
+    final name = item['name'], compress = item['compress'];
+    if (name is! String || !_full(_R.subvolumeName, name)) throw error;
+    if (compress != null &&
+        (compress is! String || !_full(_R.subvolumeCompress, compress))) {
+      throw error;
+    }
+    final String? mount;
+    try {
+      mount = canonicalMountPoint(item['mountPoint']);
+    } on ManualPlanV2Error {
+      throw error;
+    }
+    if (mount == 'swap' ||
+        _R.subvolumeReserved.contains(mount) ||
+        (mount == '/') != (name == 'root') ||
+        (_R.standardSubvolumes.containsKey(name) &&
+            _R.standardSubvolumes[name] != mount)) {
+      throw error;
+    }
+    out.add(ManualV2Subvolume(name, mount, compress as String?));
+  }
+  final names = [for (final v in out) v.name];
+  final mounts = [
+    for (final v in out)
+      if (v.mountPoint != null) v.mountPoint!,
+  ];
+  if (!names.contains('root') ||
+      names.toSet().length != names.length ||
+      mounts.toSet().length != mounts.length) {
+    throw error;
+  }
+  out.sort(
+    (a, b) => (a.name == 'root') != (b.name == 'root')
+        ? (a.name == 'root' ? -1 : 1)
+        : a.name.compareTo(b.name),
+  );
+  return List.unmodifiable(out);
+}
+
 /// Splits the UI's comma-separated option text into tokens for
 /// [canonicalMountOptions]. UI convenience only; not part of the wire.
 List<String> mountOptionsFromText(String text) => [
@@ -395,8 +490,12 @@ final class ManualV2Operation {
     this.flags = const [],
     this.mountOptions = const [],
     this.reservedPercent,
+    this.encrypt = false,
   });
   final ManualV2Kind kind;
+
+  /// Phase 2a / F: LUKS2 under the new file system (create/format only).
+  final bool encrypt;
   final int? number, startMiB, sizeMiB, reservedPercent;
   final String? fileSystem, mountPoint, label, gptName;
   final List<String> flags, mountOptions;
@@ -408,7 +507,11 @@ final class ManualV2Operation {
     if (kind is! String || !_R.keys.containsKey(kind)) {
       throw const ManualPlanV2Error('kind');
     }
-    if (!exactFields(op, _R.keys[kind]!)) {
+    if (!exactFields(op, {
+      ..._R.keys[kind]!,
+      if ((kind == 'create' || kind == 'format') && op.containsKey('encrypt'))
+        'encrypt',
+    })) {
       throw const ManualPlanV2Error('shape');
     }
     final k = ManualV2Kind.values.byName(kind);
@@ -450,6 +553,15 @@ final class ManualV2Operation {
     if (k == ManualV2Kind.keep && mount == null) {
       throw const ManualPlanV2Error('noop');
     }
+    final encrypt = op['encrypt'];
+    if (op.containsKey('encrypt') &&
+        (encrypt is! bool ||
+            encrypt &&
+                (!_R.encryptFileSystems.contains(fs) ||
+                    mount == null ||
+                    mount == '/boot'))) {
+      throw const ManualPlanV2Error('encrypt');
+    }
     return ManualV2Operation._(
       k,
       number: number,
@@ -462,6 +574,7 @@ final class ManualV2Operation {
       flags: List.unmodifiable(flags),
       mountOptions: List.unmodifiable(options),
       reservedPercent: reserved,
+      encrypt: encrypt == true,
     );
   }
 
@@ -482,25 +595,31 @@ final class ManualV2Operation {
     },
     if (kind != ManualV2Kind.delete)
       'mountOptions': List<String>.of(mountOptions),
+    if (encrypt) 'encrypt': true,
   };
 }
 
 /// The canonical v2 request: what the UI sends, without its snapshot.
 final class ManualPlanV2Request {
-  ManualPlanV2Request._(this.newTable, List<ManualV2Operation> operations)
-    : operations = List.unmodifiable(operations);
+  ManualPlanV2Request._(
+    this.newTable,
+    List<ManualV2Operation> operations,
+    this.subvolumes,
+  ) : operations = List.unmodifiable(operations);
   final bool newTable;
+
+  /// Phase 2a / E: the root's subvolume list; null = the standard one.
+  final List<ManualV2Subvolume>? subvolumes;
 
   /// Existing slots by number, then new partitions by start.
   final List<ManualV2Operation> operations;
 
   factory ManualPlanV2Request.fromJson(Object? value) {
+    const keys = {'schemaVersion', 'mode', 'newTable', 'operations'};
     if (value is! Map<String, dynamic> ||
         !exactFields(value, {
-          'schemaVersion',
-          'mode',
-          'newTable',
-          'operations',
+          ...keys,
+          if (value.containsKey('subvolumes')) 'subvolumes',
         }) ||
         value['schemaVersion'] is! int ||
         value['schemaVersion'] != 2 ||
@@ -538,7 +657,13 @@ final class ManualPlanV2Request {
     if (starts.toSet().length != starts.length) {
       throw const ManualPlanV2Error('overlap');
     }
-    return ManualPlanV2Request._(value['newTable'] as bool, ops);
+    return ManualPlanV2Request._(
+      value['newTable'] as bool,
+      ops,
+      value.containsKey('subvolumes')
+          ? canonicalSubvolumes(value['subvolumes'])
+          : null,
+    );
   }
 
   Map<String, dynamic> get json => {
@@ -546,6 +671,7 @@ final class ManualPlanV2Request {
     'mode': 'manual',
     'newTable': newTable,
     'operations': [for (final o in operations) o.json],
+    if (subvolumes != null) 'subvolumes': [for (final v in subvolumes!) v.json],
   };
 }
 
@@ -575,6 +701,9 @@ final class ManualPlanV2Partition {
   String get fileSystem => source.fileSystem!;
   String? get mountPoint => source.mountPoint;
 
+  /// Phase 2a / F: LUKS2 under the new file system.
+  bool get encrypt => source.encrypt;
+
   Map<String, dynamic> get json => {
     'operation': operation.name,
     'number': number,
@@ -594,6 +723,7 @@ final class ManualPlanV2Partition {
       'flags': List<String>.of(source.flags),
       'reservedPercent': source.reservedPercent,
     },
+    if (source.encrypt) 'encrypt': true,
   };
 }
 
@@ -638,6 +768,9 @@ final class ManualPlanV2 {
   /// Deleted entries (all of them for a new table), by number.
   final List<GptPartitionSnapshot> removed;
   bool get newTable => request.newTable;
+
+  /// Phase 2a / E: the new Btrfs root's own subvolume list; null = standard.
+  List<ManualV2Subvolume>? get subvolumes => request.subvolumes;
 
   factory ManualPlanV2.build({
     required Object? snapshot,
@@ -809,10 +942,6 @@ final class ManualPlanV2 {
     }
     if (!mounts.contains('/')) throw const ManualPlanV2Error('no_root');
     if (!mounts.contains('/boot/efi')) throw const ManualPlanV2Error('no_esp');
-    if (rows.firstWhere((r) => r.mountPoint == '/').fileSystem == 'xfs' &&
-        !mounts.contains('/boot')) {
-      throw const ManualPlanV2Error('boot_required');
-    }
     // G4: a kept ESP is mounted only as the ESP (another system's loaders
     // never at a writable data path).
     if (rows.any(
@@ -837,6 +966,34 @@ final class ManualPlanV2 {
     ];
     if (kept.any((k) => mounts.any((m) => m.startsWith('$k/')))) {
       throw const ManualPlanV2Error('below_kept');
+    }
+    // Phase 2a / F: GRUB reads the kernels from an unencrypted /boot; an
+    // encrypted / never holds them.
+    if (rows.any((r) => r.mountPoint == '/' && r.encrypt) &&
+        !mounts.contains('/boot')) {
+      throw const ManualPlanV2Error('encrypt_boot');
+    }
+    // Phase 2a / E: only a new (created or formatted) Btrfs root has an
+    // editable list; no subvolume at or below a partition's mount point.
+    final subvolumes = req.subvolumes;
+    if (subvolumes != null) {
+      final root = rows.firstWhere((r) => r.mountPoint == '/');
+      if (root.fileSystem != 'btrfs' ||
+          (root.operation != ManualV2Kind.create &&
+              root.operation != ManualV2Kind.format)) {
+        throw const ManualPlanV2Error('subvolumes_root');
+      }
+      final parts = mounts.where((m) => m != '/');
+      if (subvolumes.any(
+        (v) =>
+            v.mountPoint != null &&
+            v.mountPoint != '/' &&
+            parts.any(
+              (p) => v.mountPoint == p || v.mountPoint!.startsWith('$p/'),
+            ),
+      )) {
+        throw const ManualPlanV2Error('subvolume_mount');
+      }
     }
     rows.sort((a, b) => a.startSector.compareTo(b.startSector));
     return ManualPlanV2._(s, req, first, last, rows, removed);
@@ -868,6 +1025,7 @@ final class ManualPlanV2 {
     'lastUsableSector': lastUsableSector,
     'partitions': [for (final p in partitions) p.json],
     'removed': [for (final p in removed) p.json],
+    if (subvolumes != null) 'subvolumes': [for (final v in subvolumes!) v.json],
   };
 
   Map<String, dynamic> get json => {...request.json, 'snapshot': snapshot.json};

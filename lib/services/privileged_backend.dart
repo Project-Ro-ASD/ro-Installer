@@ -64,6 +64,11 @@ Future<int> runPrivilegedBackend(
         isManual &&
         source is Map<String, dynamic> &&
         source['schemaVersion'] == 2;
+    // The v1 manual plan is gone: a manual approval without the v2 schema
+    // is refused before anything else is read.
+    if (isManual && !isManualV2) {
+      throw const FormatException('Manual plan v1 is no longer supported');
+    }
     if (!isManualV2 && utf8.encode(line).length > backendInputLimit) {
       throw const FormatException('Input limit');
     }
@@ -143,7 +148,7 @@ Future<int> runPrivilegedBackend(
         !samePlanValue(manualV2Plan.device.json, identity.json)) {
       throw const FormatException('Manual v2 identity mismatch');
     }
-    final manualPlan = (isManual && !isManualV2) || isReplace || isShrink
+    final manualPlan = isReplace || isShrink
         ? ApprovedManualPlan.fromJson({
             'snapshot': request['sourceSnapshot'],
             'approval': request['confirmedPlan'],

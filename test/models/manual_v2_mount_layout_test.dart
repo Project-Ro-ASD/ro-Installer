@@ -7,7 +7,11 @@ import 'package:test/test.dart';
 
 /// The Windows fixture disk (ESP 1, MSR 2, NTFS 3, recovery 4, free from
 /// 164864 MiB) with the given operations.
-ManualPlanV2 plan(List<Map<String, dynamic>> ops, {bool newTable = false}) {
+ManualPlanV2 plan(
+  List<Map<String, dynamic>> ops, {
+  bool newTable = false,
+  List<Map<String, dynamic>>? subvolumes,
+}) {
   final value =
       jsonDecode(
             File(
@@ -17,6 +21,7 @@ ManualPlanV2 plan(List<Map<String, dynamic>> ops, {bool newTable = false}) {
           as Map<String, dynamic>;
   value['operations'] = ops;
   value['newTable'] = newTable;
+  if (subvolumes != null) value['subvolumes'] = subvolumes;
   return ManualPlanV2.fromJson(value);
 }
 
@@ -76,9 +81,7 @@ void main() {
                 ).readAsStringSync(),
               )
               as Map<String, dynamic>;
-      final layout = ManualV2MountLayout.fromPlan(
-        ManualPlanV2.fromJson(value),
-      );
+      final layout = ManualV2MountLayout.fromPlan(ManualPlanV2.fromJson(value));
       expect(layout.mounts.map((m) => m.mountPoint), [
         '/',
         '/boot',
@@ -403,7 +406,13 @@ void main() {
     };
 
     test('exactly the mounted numbers, each a node of the disk', () {
-      final bound = ManualV2BoundMounts.bind(layout, '/dev/vda', 7, answer());
+      final bound = ManualV2BoundMounts.bind(
+        layout,
+        '/dev/vda',
+        7,
+        answer(),
+        reusesEspFedora: false,
+      );
       expect(bound.node(layout.mounts.first), '/dev/vda6');
       expect(bound.majorMinor(layout.mounts.first), '252:6');
       expect(bound.topLevelArgv, [
@@ -423,6 +432,53 @@ void main() {
         '/mnt/home',
       ]);
       expect(bound.disk, '/dev/vda');
+      expect(bound.reusesEspFedora, isFalse);
+    });
+
+    test('D2: reusing EFI/fedora needs the protected (kept) ESP', () {
+      final bound = ManualV2BoundMounts.bind(
+        layout,
+        '/dev/vda',
+        7,
+        answer(),
+        reusesEspFedora: true,
+      );
+      expect(layout.reusesEsp, isTrue);
+      expect(bound.reusesEspFedora, isTrue);
+      final fresh = ManualV2MountLayout.fromPlan(
+        plan([
+          create(1, 600, 'vfat', '/boot/efi', flags: ['esp']),
+          create(601, 1024, 'ext4', '/boot'),
+          create(1625, 40960, 'btrfs', '/'),
+        ], newTable: true),
+      );
+      final nodes = {
+        'step': 1,
+        'mounts': [
+          for (final n in [1, 2, 3])
+            {'number': n, 'node': '/dev/vda$n', 'majorMinor': '252:$n'},
+        ],
+      };
+      expect(
+        ManualV2BoundMounts.bind(
+          fresh,
+          '/dev/vda',
+          1,
+          nodes,
+          reusesEspFedora: false,
+        ).reusesEspFedora,
+        isFalse,
+      );
+      expect(
+        () => ManualV2BoundMounts.bind(
+          fresh,
+          '/dev/vda',
+          1,
+          nodes,
+          reusesEspFedora: true,
+        ),
+        throwsFormatException,
+      );
     });
 
     test('anything else is refused', () {
@@ -438,8 +494,7 @@ void main() {
         'the disk': (a) => (a['mounts'] as List)[0]['node'] = '/dev/vda',
         'bad node': (a) => (a['mounts'] as List)[0]['node'] = '/dev/vda1 x',
         'bad maj:min': (a) => (a['mounts'] as List)[0]['majorMinor'] = '8',
-        'shared node': (a) =>
-            (a['mounts'] as List)[1]['node'] = '/dev/vda1',
+        'shared node': (a) => (a['mounts'] as List)[1]['node'] = '/dev/vda1',
         'shared maj:min': (a) =>
             (a['mounts'] as List)[1]['majorMinor'] = '252:1',
         'extra key': (a) => a['extra'] = 1,
@@ -453,19 +508,159 @@ void main() {
         final value = jsonDecode(jsonEncode(answer())) as Map<String, dynamic>;
         change(value);
         expect(
-          () => ManualV2BoundMounts.bind(layout, '/dev/vda', 7, value),
+          () => ManualV2BoundMounts.bind(
+            layout,
+            '/dev/vda',
+            7,
+            value,
+            reusesEspFedora: false,
+          ),
           throwsFormatException,
           reason: name,
         );
       });
       expect(
-        () => ManualV2BoundMounts.bind(layout, '/dev/vda', 6, answer()),
+        () => ManualV2BoundMounts.bind(
+          layout,
+          '/dev/vda',
+          6,
+          answer(),
+          reusesEspFedora: false,
+        ),
         throwsFormatException,
       );
       expect(
-        () => ManualV2BoundMounts.bind(layout, '/dev/vda', 7, null),
+        () => ManualV2BoundMounts.bind(
+          layout,
+          '/dev/vda',
+          7,
+          null,
+          reusesEspFedora: false,
+        ),
         throwsFormatException,
       );
     });
   });
+
+  group('Phase 2a / E: an edited subvolume list', () {
+    Map<String, dynamic> sv(String name, String? mount, [String? c]) => {
+      'name': name,
+      'mountPoint': mount,
+      'compress': c,
+    };
+    final edited = [
+      sv('root', '/'),
+      sv('var_log', '/var/log'),
+      sv('data', '/srv/data', 'zstd'),
+      sv('scratch', null, 'lzo'),
+    ];
+
+    test('creates exactly the list, root first, mounts only those with a '
+        'mount point', () {
+      final layout = ManualV2MountLayout.fromPlan(
+        plan([
+          espKeep,
+          boot,
+          create(165888, 40960, 'btrfs', '/', options: ['compress=zstd:1']),
+        ], subvolumes: edited),
+      );
+      expect(layout.subvolumes, {
+        'root': '/',
+        'data': '/srv/data',
+        'scratch': null,
+        'var_log': '/var/log',
+      });
+      expect(layout.compression, {'data': 'zstd', 'scratch': 'lzo'});
+      expect([for (final m in layout.mounts) m.mountPoint], [
+        '/',
+        '/boot',
+        '/boot/efi',
+        '/srv/data',
+        '/var/log',
+      ]);
+      final data = layout.mounts.firstWhere((m) => m.subvolume == 'data');
+      // G/E review E1: the root row's options (Btrfs takes `compress=` per
+      // file system); the subvolume's own compression is only its property.
+      expect(data.options, ['compress=zstd:1', 'rw', 'subvol=data']);
+      expect(data.compress, 'zstd');
+      expect(data.rootMode, '0755');
+      final log = layout.mounts.firstWhere((m) => m.subvolume == 'var_log');
+      expect(log.options, ['compress=zstd:1', 'rw', 'subvol=var_log']);
+      expect(log.compress, isNull);
+      expect(layout.mounts.first.options, [
+        'compress=zstd:1',
+        'rw',
+        'subvol=root',
+      ]);
+    });
+
+    test('a removed default stays removed; the default list is unchanged '
+        'without one', () {
+      final standard = ManualV2MountLayout.fromPlan(withRoot([]));
+      expect(standard.subvolumes, {
+        'root': '/',
+        'home': '/home',
+        'var_log': '/var/log',
+        'var_cache': '/var/cache',
+        'var_tmp': '/var/tmp',
+      });
+      expect(standard.compression, isEmpty);
+      expect(standard.mounts.every((m) => m.compress == null), isTrue);
+      final only = ManualV2MountLayout.fromPlan(
+        plan([espKeep, boot, root], subvolumes: [sv('root', '/')]),
+      );
+      expect(only.subvolumes, {'root': '/'});
+      expect([for (final m in only.mounts) m.mountPoint], [
+        '/',
+        '/boot',
+        '/boot/efi',
+      ]);
+    });
+
+    test('G/E review E5: subvolume mount points are re-checked against '
+        'partition mount points and each other', () {
+      ManualV2Subvolume v(String name, String? mount) =>
+          ManualV2Subvolume(name, mount, null);
+      const parts = {'/', '/boot', '/boot/efi', '/home', '/srv'};
+      ManualV2MountLayout.checkSubvolumeMounts([
+        v('root', '/'),
+        v('data', '/data'),
+        v('x', null),
+        v('homes', '/homes'),
+      ], parts);
+      for (final bad in [
+        [v('root', '/'), v('a', '/home')],
+        [v('root', '/'), v('a', '/home/x')],
+        [v('root', '/'), v('a', '/srv')],
+        [v('root', '/'), v('a', '/boot')],
+        [v('root', '/'), v('a', '/boot/efi/x')],
+        [v('root', '/'), v('a', '/data'), v('b', '/data')],
+        [v('root', '/'), v('a', '/')],
+        [v('root', null)],
+        [v('root', '/x')],
+        [v('root', '/'), v('a', 'swap')],
+        [v('root', '/'), v('a', '/data/')],
+        [v('root', '/'), v('a', '/srv/../etc')],
+        [v('root', '/'), v('a', 'data')],
+      ]) {
+        expect(
+          () => ManualV2MountLayout.checkSubvolumeMounts(bad, parts),
+          throwsFormatException,
+          reason: '${[for (final x in bad) '${x.name}:${x.mountPoint}']}',
+        );
+      }
+    });
+
+    test('a subvolume at /tmp is the target /tmp (no scratch tmpfs)', () {
+      final layout = ManualV2MountLayout.fromPlan(
+        plan([espKeep, boot, root], subvolumes: [sv('root', '/'), sv('t', '/tmp')]),
+      );
+      expect(layout.ownsTmp, isTrue);
+      expect(
+        layout.mounts.firstWhere((m) => m.subvolume == 't').rootMode,
+        '1777',
+      );
+    });
+  });
+
 }

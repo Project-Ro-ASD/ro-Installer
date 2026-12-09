@@ -7,6 +7,7 @@ import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/install_stages.dart';
 import 'package:ro_installer/services/install_stages/manual_v2_execution.dart';
+import 'package:ro_installer/services/install_stages/manual_v2_mounting.dart';
 import 'package:ro_installer/services/mount_session.dart';
 import 'package:test/test.dart';
 
@@ -34,6 +35,13 @@ class V2Graph extends MountGraph {
   /// Mount points whose walker refuses (a symlink, a non-empty directory).
   final refusedMountPoints = <String>{};
 
+  /// Mount targets whose kept-empty re-check finds content (Görev D review 1).
+  final nonEmptyKept = <String>{};
+
+  /// D2: what the kept ESP already holds at EFI/fedora: nothing (null), a
+  /// plain directory ('dir') or a symlink ('link').
+  String? existingFedora;
+
   /// node -> MAJ:MIN lsblk reports (default 252:N for /dev/vdaN).
   final lsblk = <String, String>{};
 
@@ -46,7 +54,34 @@ class V2Graph extends MountGraph {
 
   int get steps => approved.steps.length;
   String majorMinor(String node) =>
-      lsblk[node] ?? '252:${node.substring('/dev/vda'.length)}';
+      lsblk[node] ??
+      (node.startsWith('/dev/mapper/ro-luks-')
+          ? '253:${node.substring('/dev/mapper/ro-luks-'.length)}'
+          : '252:${node.substring('/dev/vda'.length)}');
+
+  /// Phase 2a / F: keyed cryptsetup calls failing; `lsblk -nrs` and the
+  /// mapper's blkid TYPE overrides (default: a healthy chain, the plan's fs).
+  final keyedFailing = <String>{};
+  final chains = <String, String>{};
+  final mapperTypes = <String, String>{};
+  bool forgetFails = false;
+
+  @override
+  Future<CommandResult> runKeyed(
+    String command,
+    List<String> args, {
+    CommandLogCallback? onLog,
+    Duration? timeout,
+  }) async {
+    commandLog.add(RecordedCommand(command: 'KEYED $command', args: args));
+    return _result(command, args, keyedFailing.contains(args.first) ? 1 : 0);
+  }
+
+  @override
+  Future<bool> forgetKey() async {
+    commandLog.add(RecordedCommand(command: 'FORGET', args: const []));
+    return !forgetFails;
+  }
 
   @override
   String text() => rows
@@ -147,9 +182,52 @@ class V2Graph extends MountGraph {
         stderr: '',
       );
     }
+    if (command == 'sh' &&
+        args.length == 4 &&
+        args[2] == 'ro-installer-kept-empty') {
+      commandLog.add(RecordedCommand(command: command, args: args));
+      expect(args[1], manualV2KeptEmptyCheckScript);
+      return _result(command, args, nonEmptyKept.contains(args[3]) ? 1 : 0);
+    }
     if (command == 'test' && args.last.startsWith(stage)) {
       commandLog.add(RecordedCommand(command: command, args: args));
-      return _result(command, args, args.last.endsWith('/fedora') ? 1 : 0);
+      if (!args.last.endsWith('/fedora')) return _result(command, args);
+      final there = switch (args.first) {
+        '-L' => existingFedora == 'link',
+        '-d' => existingFedora == 'dir',
+        _ => existingFedora != null,
+      };
+      return _result(command, args, there ? 0 : 1);
+    }
+    if (command == 'lsblk' && args.first == '-nrs') {
+      commandLog.add(RecordedCommand(command: command, args: args));
+      final n = args.last.substring('/dev/mapper/ro-luks-'.length);
+      return CommandResult(
+        command: command,
+        args: args,
+        started: true,
+        exitCode: 0,
+        stdout:
+            chains[args.last] ??
+            '253:$n crypt\n252:$n part\n${approved.device.majorMinor} disk\n',
+        stderr: '',
+      );
+    }
+    if (command == 'blkid' && args.last.startsWith('/dev/mapper/')) {
+      commandLog.add(RecordedCommand(command: command, args: args));
+      final n = int.parse(args.last.substring('/dev/mapper/ro-luks-'.length));
+      return CommandResult(
+        command: command,
+        args: args,
+        started: true,
+        exitCode: 0,
+        stdout:
+            mapperTypes[args.last] ??
+            approved.plan.partitions
+                .firstWhere((p) => p.number == n)
+                .fileSystem,
+        stderr: '',
+      );
     }
     if (command == 'lsblk' && args.first == '-dnro') {
       commandLog.add(RecordedCommand(command: command, args: args));
@@ -245,7 +323,7 @@ ManualV2BoundMounts boundOf(V2Graph g) {
       for (final n in layout.numbers.toList()..sort())
         {'number': n, 'node': '/dev/vda$n', 'majorMinor': '252:$n'},
     ],
-  });
+  }, reusesEspFedora: g.approved.reusesEspFedora);
 }
 
 StageContext contextFor(
@@ -265,10 +343,17 @@ StageContext contextFor(
     log: (_) {},
     onProgress: (_, _) {},
     commandRunner: g,
-    runCmd: (command, args, _, {isMock = false, allowedExitCodes = const [0]}) async {
-      final r = await g.run(command, args);
-      return r.started && allowedExitCodes.contains(r.exitCode);
-    },
+    runCmd:
+        (
+          command,
+          args,
+          _, {
+          isMock = false,
+          allowedExitCodes = const [0],
+        }) async {
+          final r = await g.run(command, args);
+          return r.started && allowedExitCodes.contains(r.exitCode);
+        },
     mountSession: session,
     approvedManualV2Plan: approved,
     manualV2Supported: supported,
@@ -302,104 +387,251 @@ void main() {
     oracle = jsonDecode(result.stdout as String) as Map<String, dynamic>;
   });
 
-  group('mounting stage', () {
-    test('kept ESP, /boot, Btrfs root, separate /home: exact sequence', () async {
-      final g = V2Graph(approvalOf('mixed'));
+  group('LUKS (phase 2a / F)', () {
+    test('each encrypted partition is opened, proven and mounted as its '
+        'mapper; the key is forgotten before the first mount', () async {
+      final g = V2Graph(approvalOf('luks'));
       final s = await ready(g);
       final ctx = contextFor(g, s);
-      expect(ctx.reusesEsp, isTrue);
       final result = await const MountingStage().execute(ctx);
       expect(result.success, isTrue, reason: result.message);
-      final root = 'compress=zstd:1,noatime,rw';
-      expect(calls(g), [
-        'writer --mounts 9',
+      final disk = g.approved.device.majorMinor;
+      expect(calls(g).take(9), [
+        'writer --mounts ${g.steps}',
+        'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda6 '
+            'ro-luks-6',
+        'blkid -p -o value -s TYPE /dev/mapper/ro-luks-6',
+        'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda7 '
+            'ro-luks-7',
+        'blkid -p -o value -s TYPE /dev/mapper/ro-luks-7',
+        'FORGET ',
         'mkdir -p /mnt',
-        'mount -t btrfs -o subvolid=5 /dev/vda6 /mnt',
+        'mount -t btrfs -o subvolid=5 /dev/mapper/ro-luks-6 /mnt',
         'btrfs subvolume create /mnt/root',
-        'btrfs subvolume create /mnt/var_log',
-        'btrfs subvolume create /mnt/var_cache',
-        'btrfs subvolume create /mnt/var_tmp',
-        'umount /mnt',
-        'mount -t btrfs -o $root,subvol=root /dev/vda6 /mnt',
-        'chmod 0755 /mnt',
-        'writer --mount-point /mnt/boot',
-        'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
-        'chmod 0755 /mnt/boot',
-        'writer --mount-point /mnt/home',
-        'mount -t xfs -o nodev,nosuid,rw /dev/vda7 /mnt/home',
-        'chmod 0755 /mnt/home',
-        'writer --mount-point $stage',
-        'writer --mount-point $base',
-        'mkdir -p $stage $base',
-        'mount -t vfat -o rw,nosuid,nodev,noexec,umask=0077 /dev/vda1 $stage',
-        'budget',
-        'mkdir -p $stage/EFI',
-        'mkdir $stage/EFI/fedora',
-        'mount --bind $stage $base',
-        'mount -o remount,bind,ro,nosuid,nodev,noexec $base',
-        'mount --bind $stage/EFI/fedora $owned',
-        'umount $stage',
-        'writer --mount-point /mnt/var/cache',
-        'mount -t btrfs -o $root,subvol=var_cache /dev/vda6 /mnt/var/cache',
-        'chmod 0755 /mnt/var/cache',
-        'writer --mount-point /mnt/var/log',
-        'mount -t btrfs -o $root,subvol=var_log /dev/vda6 /mnt/var/log',
-        'chmod 0755 /mnt/var/log',
-        'writer --mount-point /mnt/var/tmp',
-        'mount -t btrfs -o $root,subvol=var_tmp /dev/vda6 /mnt/var/tmp',
-        'chmod 1777 /mnt/var/tmp',
       ]);
-      // Mount point modes go to the walker; the ESP's parent dirs are 0700.
       expect(
         [
           for (final c in g.commandLog)
-            if (c.args.length > 3 && c.args[2] == '--mount-point')
-              '${c.args[3]} ${c.args[4]}',
+            if (c.command == 'lsblk' && c.args.first == '-nrs')
+              c.args.join(' '),
         ],
         [
-          '/mnt/boot 0555',
-          '/mnt/home 0755',
-          '$stage 0700',
-          '$base 0700',
-          '/mnt/var/cache 0755',
-          '/mnt/var/log 0755',
-          '/mnt/var/tmp 1777',
+          '-nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-6',
+          '-nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-7',
         ],
       );
-      expect(await s.verifyProtectedEsp(), isTrue);
-      expect(ctx.manualV2Mounts?.layout.mounts.length, 7);
-      expect(mountTargets(g), [
-        '/mnt',
-        '/mnt/boot',
-        '/mnt/home',
-        base,
-        owned,
-        '/mnt/var/cache',
-        '/mnt/var/log',
-        '/mnt/var/tmp',
+      expect(disk, isNotEmpty);
+      final mounts = calls(g).where((c) => c.startsWith('mount -t'));
+      expect(
+        mounts,
+        contains('mount -t xfs -o rw /dev/mapper/ro-luks-7 /mnt/home'),
+      );
+      expect(mounts, contains('mount -t ext4 -o rw /dev/vda5 /mnt/boot'));
+      expect(mounts.where((c) => c.contains('/dev/vda6')), isEmpty);
+      expect(ctx.openLuksMappers, {6, 7});
+      final bound = ctx.manualV2Mounts!;
+      expect(bound.partitionNode(6), '/dev/vda6');
+      expect(
+        bound.majorMinor(
+          bound.layout.mounts.firstWhere((m) => m.mountPoint == '/home'),
+        ),
+        '253:7',
+      );
+      // Stage 9: unmount everything, then close the mappers.
+      expect((await s.cleanup()).success, isTrue);
+      expect(await closeOpenLuksMappers(ctx), isTrue);
+      expect(ctx.openLuksMappers, isEmpty);
+      expect(calls(g).where((c) => c.contains('cryptsetup close')), [
+        '/usr/sbin/cryptsetup close ro-luks-6',
+        '/usr/sbin/cryptsetup close ro-luks-7',
       ]);
-      // The installer's scratch tmpfs is still allowed: the plan has no /tmp.
-      expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isTrue);
-      final report = await s.cleanup();
-      expect(report.success, isTrue, reason: report.reason);
-      expect(mountTargets(g), isEmpty);
     });
 
-    test('a new table: the formatted ESP is a plain allowlisted mount', () async {
-      final g = V2Graph(approvalOf('newTable'));
+    final refusals = <String, void Function(V2Graph)>{
+      'open fails': (g) => g.keyedFailing.add('open'),
+      'the mapper sits on another partition': (g) =>
+          g.chains['/dev/mapper/ro-luks-6'] =
+              '253:6 crypt\n252:9 part\n${g.approved.device.majorMinor} disk\n',
+      'the mapper sits on another disk': (g) =>
+          g.chains['/dev/mapper/ro-luks-7'] =
+              '253:7 crypt\n252:7 part\n8:0 disk\n',
+      'not a crypt device': (g) => g.chains['/dev/mapper/ro-luks-6'] =
+          '253:6 lvm\n252:6 part\n${g.approved.device.majorMinor} disk\n',
+      'a stacked device': (g) => g.chains['/dev/mapper/ro-luks-6'] =
+          '253:6 crypt\n253:1 crypt\n252:6 part\n${g.approved.device.majorMinor} disk\n',
+      'another file system inside': (g) =>
+          g.mapperTypes['/dev/mapper/ro-luks-7'] = 'ext4',
+      'the session keeps the key': (g) => g.forgetFails = true,
+      'the mapper shares the device of a partition': (g) =>
+          g.chains['/dev/mapper/ro-luks-6'] =
+              '252:5 crypt\n252:6 part\n${g.approved.device.majorMinor} disk\n',
+    };
+    for (final entry in refusals.entries) {
+      test('refused before any mount: ${entry.key}', () async {
+        final g = V2Graph(approvalOf('luks'));
+        entry.value(g);
+        final s = await ready(g);
+        final ctx = contextFor(g, s);
+        final result = await const MountingStage().execute(ctx);
+        expect(result.success, isFalse);
+        expect(calls(g).where((c) => c.startsWith('mount ')), isEmpty);
+        // Whatever it opened (or tried to: review 4) stays listed for the
+        // cleanup.
+        expect(ctx.openLuksMappers, isNotEmpty);
+      });
+    }
+
+    test('without encrypted rows nothing is opened or forgotten', () async {
+      final g = V2Graph(approvalOf('mixed'));
       final s = await ready(g);
-      final ctx = contextFor(g, s);
-      expect(ctx.reusesEsp, isFalse);
-      final result = await const MountingStage().execute(ctx);
-      expect(result.success, isTrue, reason: result.message);
       expect(
-        calls(g).where((c) => c.startsWith('mount -t vfat')),
-        ['mount -t vfat -o rw /dev/vda1 /mnt/boot/efi'],
+        (await const MountingStage().execute(contextFor(g, s))).success,
+        isTrue,
       );
-      expect(calls(g), isNot(contains('chmod 0755 /mnt/boot/efi')));
-      expect(calls(g), contains('btrfs subvolume create /mnt/home'));
-      expect((await s.cleanup()).success, isTrue);
+      expect(
+        g.commandLog.where(
+          (c) => c.command.startsWith('KEYED') || c.command == 'FORGET',
+        ),
+        isEmpty,
+      );
     });
+  });
+
+  group('mounting stage', () {
+    test(
+      'kept ESP, /boot, Btrfs root, separate /home: exact sequence',
+      () async {
+        final g = V2Graph(approvalOf('mixed'));
+        final s = await ready(g);
+        final ctx = contextFor(g, s);
+        expect(ctx.reusesEsp, isTrue);
+        final result = await const MountingStage().execute(ctx);
+        expect(result.success, isTrue, reason: result.message);
+        final root = 'compress=zstd:1,noatime,rw';
+        expect(calls(g), [
+          'writer --mounts 9',
+          'mkdir -p /mnt',
+          'mount -t btrfs -o subvolid=5 /dev/vda6 /mnt',
+          'btrfs subvolume create /mnt/root',
+          'btrfs subvolume create /mnt/var_log',
+          'btrfs subvolume create /mnt/var_cache',
+          'btrfs subvolume create /mnt/var_tmp',
+          'umount /mnt',
+          'mount -t btrfs -o $root,subvol=root /dev/vda6 /mnt',
+          'chmod 0755 /mnt',
+          'writer --mount-point /mnt/boot',
+          'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
+          'chmod 0755 /mnt/boot',
+          'writer --mount-point /mnt/home',
+          'mount -t xfs -o nodev,nosuid,rw /dev/vda7 /mnt/home',
+          'chmod 0755 /mnt/home',
+          'writer --mount-point $stage',
+          'writer --mount-point $base',
+          'mkdir -p $stage $base',
+          'mount -t vfat -o rw,nosuid,nodev,noexec,umask=0077 /dev/vda1 $stage',
+          'budget',
+          'mkdir -p $stage/EFI',
+          'mkdir $stage/EFI/fedora',
+          'mount --bind $stage $base',
+          'mount -o remount,bind,ro,nosuid,nodev,noexec $base',
+          'mount --bind $stage/EFI/fedora $owned',
+          'umount $stage',
+          'writer --mount-point /mnt/var/cache',
+          'mount -t btrfs -o $root,subvol=var_cache /dev/vda6 /mnt/var/cache',
+          'chmod 0755 /mnt/var/cache',
+          'writer --mount-point /mnt/var/log',
+          'mount -t btrfs -o $root,subvol=var_log /dev/vda6 /mnt/var/log',
+          'chmod 0755 /mnt/var/log',
+          'writer --mount-point /mnt/var/tmp',
+          'mount -t btrfs -o $root,subvol=var_tmp /dev/vda6 /mnt/var/tmp',
+          'chmod 1777 /mnt/var/tmp',
+        ]);
+        // Mount point modes go to the walker; the ESP's parent dirs are 0700.
+        expect(
+          [
+            for (final c in g.commandLog)
+              if (c.args.length > 3 && c.args[2] == '--mount-point')
+                '${c.args[3]} ${c.args[4]}',
+          ],
+          [
+            '/mnt/boot 0555',
+            '/mnt/home 0755',
+            '$stage 0700',
+            '$base 0700',
+            '/mnt/var/cache 0755',
+            '/mnt/var/log 0755',
+            '/mnt/var/tmp 1777',
+          ],
+        );
+        expect(await s.verifyProtectedEsp(), isTrue);
+        expect(ctx.manualV2Mounts?.layout.mounts.length, 7);
+        expect(mountTargets(g), [
+          '/mnt',
+          '/mnt/boot',
+          '/mnt/home',
+          base,
+          owned,
+          '/mnt/var/cache',
+          '/mnt/var/log',
+          '/mnt/var/tmp',
+        ]);
+        // The installer's scratch tmpfs is still allowed: the plan has no /tmp.
+        expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isTrue);
+        final report = await s.cleanup();
+        expect(report.success, isTrue, reason: report.reason);
+        expect(mountTargets(g), isEmpty);
+      },
+    );
+
+    test('D2: an existing EFI/fedora is rewritten only with the approved '
+        'reuse verdict', () async {
+      Future<(bool, List<String>)> run(String name, String? existing) async {
+        final g = V2Graph(approvalOf(name))..existingFedora = existing;
+        final s = await ready(g);
+        final result = await const MountingStage().execute(contextFor(g, s));
+        final done = result.success && await s.verifyProtectedEsp();
+        await s.cleanup();
+        return (done, calls(g));
+      }
+
+      // Without the helper's proof (every plan before D2): refused as before,
+      // nothing of the ESP is bound.
+      var (ok, log) = await run('mixed', 'dir');
+      expect(ok, isFalse);
+      expect(log, isNot(contains('mount --bind $stage $base')));
+      // With it: the old folder is reused in place (no mkdir), bound as the
+      // only writable part of the ESP.
+      (ok, log) = await run('reusesFedora', 'dir');
+      expect(ok, isTrue);
+      expect(log, isNot(contains('mkdir $stage/EFI/fedora')));
+      expect(log, contains('mount --bind $stage/EFI/fedora $owned'));
+      // A symlink is never taken over, proof or not.
+      (ok, log) = await run('reusesFedora', 'link');
+      expect(ok, isFalse);
+      expect(log, isNot(contains('mount --bind $stage $base')));
+      // No folder at all: made as for every plan.
+      (ok, log) = await run('reusesFedora', null);
+      expect(ok, isTrue);
+      expect(log, contains('mkdir $stage/EFI/fedora'));
+    });
+
+    test(
+      'a new table: the formatted ESP is a plain allowlisted mount',
+      () async {
+        final g = V2Graph(approvalOf('newTable'));
+        final s = await ready(g);
+        final ctx = contextFor(g, s);
+        expect(ctx.reusesEsp, isFalse);
+        final result = await const MountingStage().execute(ctx);
+        expect(result.success, isTrue, reason: result.message);
+        expect(calls(g).where((c) => c.startsWith('mount -t vfat')), [
+          'mount -t vfat -o rw /dev/vda1 /mnt/boot/efi',
+        ]);
+        expect(calls(g), isNot(contains('chmod 0755 /mnt/boot/efi')));
+        expect(calls(g), contains('btrfs subvolume create /mnt/home'));
+        expect((await s.cleanup()).success, isTrue);
+      },
+    );
 
     test('an XFS root is mounted whole: no top level, no subvolume', () async {
       final g = V2Graph(approvalOf('xfsRoot'));
@@ -419,6 +651,242 @@ void main() {
       expect((await s.cleanup()).success, isTrue);
     });
 
+    // Phase 2a / C: no /boot row: nothing is mounted at /mnt/boot; the
+    // protected ESP's walker makes /mnt/boot inside the root (0755, the copy
+    // then gives it the live /boot's mode) and the ESP below it.
+    for (final name in ['btrfsNoBoot', 'ext4NoBoot', 'xfsNoBoot']) {
+      test(
+        '$name: /boot is a directory of the root, the ESP below it',
+        () async {
+          final g = V2Graph(approvalOf(name));
+          final s = await ready(g);
+          final result = await const MountingStage().execute(contextFor(g, s));
+          expect(result.success, isTrue, reason: result.message);
+          final mounts = mountTargets(g);
+          expect(mounts.first, '/mnt');
+          expect(mounts, isNot(contains('/mnt/boot')));
+          expect(mounts, containsAll([base, owned]));
+          expect(
+            calls(g).where((c) => c == 'writer --mount-point /mnt/boot'),
+            isEmpty,
+          );
+          expect(calls(g), contains('writer --mount-point $base'));
+          expect(await s.verifyProtectedEsp(), isTrue);
+          expect((await s.cleanup()).success, isTrue);
+        },
+      );
+    }
+
+    test('Phase 2a / E: exactly the edited subvolumes, their compression '
+        'property, only the mounted ones mounted', () async {
+      final g = V2Graph(approvalOf('subvolumes'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(calls(g).where((c) => c.startsWith('btrfs ')).toList(), [
+        'btrfs subvolume create /mnt/root',
+        'btrfs subvolume create /mnt/data',
+        'btrfs property set -t inode /mnt/data compression zstd',
+        'btrfs subvolume create /mnt/scratch',
+        'btrfs property set -t inode /mnt/scratch compression lzo',
+        'btrfs subvolume create /mnt/users',
+        'btrfs subvolume create /mnt/var_log',
+        'btrfs property set -t inode /mnt/var_log compression none',
+      ]);
+      final root = 'compress=zstd:1,noatime,rw';
+      expect(calls(g).where((c) => c.startsWith('mount -t btrfs')), [
+        'mount -t btrfs -o subvolid=5 /dev/vda6 /mnt',
+        'mount -t btrfs -o $root,subvol=root /dev/vda6 /mnt',
+        'mount -t btrfs -o $root,subvol=users /dev/vda6 /mnt/home',
+        // G/E review E1: the root row's options, never the subvolume's own.
+        'mount -t btrfs -o $root,subvol=data /dev/vda6 /mnt/srv/data',
+        'mount -t btrfs -o $root,subvol=var_log /dev/vda6 /mnt/var/log',
+      ]);
+      expect(mountTargets(g), isNot(contains('/mnt/scratch')));
+      expect((await s.cleanup()).success, isTrue);
+    });
+
+    test('Phase 2a / D: a kept empty ext4 root and XFS /var are mounted like '
+        'new ones (chmod), /boot is created inside the kept root', () async {
+      final g = V2Graph(approvalOf('keptRoot'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(calls(g).where((c) => c.startsWith('mount -t')).take(3), [
+        'mount -t ext4 -o noatime,rw /dev/vda2 /mnt',
+        'mount -t ext4 -o rw /dev/vda5 /mnt/boot',
+        'mount -t xfs -o rw /dev/vda4 /mnt/var',
+      ]);
+      expect(calls(g), contains('writer --mount-point /mnt/boot'));
+      expect(calls(g), contains('writer --mount-point /mnt/var'));
+      expect(calls(g), contains('chmod 0755 /mnt'));
+      expect(calls(g), contains('chmod 0755 /mnt/var'));
+      expect(calls(g).where((c) => c.startsWith('btrfs')), isEmpty);
+      // Review 1: each kept mount is re-checked right after its mount, before
+      // its chmod and before any mount point is made inside it.
+      final list = calls(g);
+      int at(String c) => list.indexWhere((l) => l.startsWith(c));
+      for (final target in ['/mnt', '/mnt/var']) {
+        final check = list.indexOf(
+          'sh -c $manualV2KeptEmptyCheckScript ro-installer-kept-empty $target',
+        );
+        expect(
+          check,
+          greaterThan(at('mount -t ${target == '/mnt' ? 'ext4' : 'xfs'}')),
+        );
+        expect(check, lessThan(list.indexOf('chmod 0755 $target')));
+      }
+      expect(
+        list.indexOf(
+          'sh -c $manualV2KeptEmptyCheckScript ro-installer-kept-empty /mnt',
+        ),
+        lessThan(list.indexOf('writer --mount-point /mnt/boot')),
+      );
+      expect(
+        list.where((c) => c.contains('ro-installer-kept-empty /mnt/boot')),
+        isEmpty,
+        reason: 'the new /boot is not checked',
+      );
+      expect((await s.cleanup()).success, isTrue);
+    });
+
+    for (final target in ['/mnt', '/mnt/var']) {
+      test('Phase 2a / D review 1: a kept $target that is no longer empty '
+          'stops stage 4 before its chmod and any mount below it', () async {
+        final g = V2Graph(approvalOf('keptRoot'))..nonEmptyKept.add(target);
+        final s = await ready(g);
+        final result = await const MountingStage().execute(contextFor(g, s));
+        expect(result.success, isFalse);
+        expect(calls(g), isNot(contains('chmod 0755 $target')));
+        if (target == '/mnt') {
+          expect(
+            calls(g).where((c) => c.startsWith('writer --mount-point')),
+            isEmpty,
+          );
+        }
+        expect((await s.cleanup()).success, isTrue);
+      });
+    }
+
+    test('Phase 2a / D review 1: a kept Btrfs root is re-checked before its '
+        'subvolumes are created', () async {
+      final g = V2Graph(approvalOf('keptBtrfsRoot'));
+      final s = await ready(g);
+      expect(
+        (await const MountingStage().execute(contextFor(g, s))).success,
+        isTrue,
+      );
+      final list = calls(g);
+      final check = list.indexOf(
+        'sh -c $manualV2KeptEmptyCheckScript ro-installer-kept-empty /mnt',
+      );
+      expect(
+        check,
+        greaterThan(
+          list.indexOf('mount -t btrfs -o subvolid=5 /dev/vda2 /mnt'),
+        ),
+      );
+      expect(check, lessThan(list.indexOf('btrfs subvolume create /mnt/root')));
+      final full = V2Graph(approvalOf('keptBtrfsRoot'))
+        ..nonEmptyKept.add('/mnt');
+      final fs = await ready(full);
+      expect(
+        (await const MountingStage().execute(contextFor(full, fs))).success,
+        isFalse,
+      );
+      expect(
+        calls(full).where((c) => c.startsWith('btrfs subvolume')),
+        isEmpty,
+      );
+      expect((await fs.cleanup()).success, isTrue);
+    });
+
+    test('Phase 2a / D review 1: the re-check script (real shell)', () async {
+      Future<int> check(void Function(Directory d) build) async {
+        final d = await Directory.systemTemp.createTemp('kept-empty');
+        try {
+          build(d);
+          final r = await Process.run('sh', [
+            '-c',
+            manualV2KeptEmptyCheckScript,
+            'ro-installer-kept-empty',
+            d.path,
+          ]);
+          return r.exitCode;
+        } finally {
+          await d.delete(recursive: true);
+        }
+      }
+
+      expect(await check((_) {}), 0);
+      expect(
+        await check((d) => Directory('${d.path}/lost+found').createSync()),
+        0,
+      );
+      for (final entry in <String, void Function(Directory)>{
+        'a file': (d) => File('${d.path}/etc').writeAsStringSync('x'),
+        'a hidden file': (d) => File('${d.path}/.x').writeAsStringSync(''),
+        'beside lost+found': (d) {
+          Directory('${d.path}/lost+found').createSync();
+          Directory('${d.path}/boot').createSync();
+        },
+        'inside lost+found': (d) =>
+            File('${d.path}/lost+found/#12').createSync(recursive: true),
+        'hidden inside lost+found': (d) =>
+            File('${d.path}/lost+found/.x').createSync(recursive: true),
+        'lost+found a file': (d) =>
+            File('${d.path}/lost+found').writeAsStringSync(''),
+        // A link to an empty directory elsewhere: ls would follow it.
+        'lost+found a link': (d) => Link('${d.path}/lost+found').createSync(
+          Directory.systemTemp.createTempSync('kept-elsewhere').path,
+        ),
+        'a name with a newline': (d) =>
+            File('${d.path}/lost+found\nx').writeAsStringSync(''),
+      }.entries) {
+        expect(await check(entry.value), isNot(0), reason: entry.key);
+      }
+      expect(
+        (await Process.run('sh', [
+          '-c',
+          manualV2KeptEmptyCheckScript,
+          'ro-installer-kept-empty',
+          '/nonexistent-ro-kept',
+        ])).exitCode,
+        isNot(0),
+      );
+    });
+
+    test('Phase 2a / D review 1: no other plan runs the re-check', () async {
+      for (final name in ['mixed', 'kept', 'ext4Root', 'separate']) {
+        final g = V2Graph(approvalOf(name));
+        final s = await ready(g);
+        await const MountingStage().execute(contextFor(g, s));
+        expect(
+          calls(g).where((c) => c.contains('ro-installer-kept-empty')),
+          isEmpty,
+          reason: name,
+        );
+        await s.cleanup();
+      }
+    });
+
+    test('Phase 2a / D: a kept empty Btrfs root gets the standard subvolumes '
+        'in its top level, /boot inside its root subvolume', () async {
+      final g = V2Graph(approvalOf('keptBtrfsRoot'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(
+        calls(g).where((c) => c.startsWith('btrfs subvolume create')).first,
+        'btrfs subvolume create /mnt/root',
+      );
+      expect(calls(g).where((c) => c.startsWith('mount -t btrfs')).take(2), [
+        'mount -t btrfs -o subvolid=5 /dev/vda2 /mnt',
+        'mount -t btrfs -o rw,subvol=root /dev/vda2 /mnt',
+      ]);
+      expect((await s.cleanup()).success, isTrue);
+    });
+
     test('an ext4 root beside a Btrfs /home: both plain mounts', () async {
       final g = V2Graph(approvalOf('ext4Root'));
       final s = await ready(g);
@@ -433,32 +901,41 @@ void main() {
       expect((await s.cleanup()).success, isTrue);
     });
 
-    test('separate /var and /tmp: subvolumes follow, no scratch tmpfs', () async {
-      final g = V2Graph(approvalOf('separate'));
-      final s = await ready(g);
-      final result = await const MountingStage().execute(contextFor(g, s));
-      expect(result.success, isTrue, reason: result.message);
-      expect(
-        calls(g).where((c) => c.startsWith('btrfs subvolume create')),
-        ['btrfs subvolume create /mnt/root', 'btrfs subvolume create /mnt/home'],
-      );
-      expect(calls(g), contains('mount -t ext4 -o noatime,rw /dev/vda7 /mnt/var'));
-      expect(
-        calls(g),
-        contains('mount -t xfs -o nodev,nosuid,rw /dev/vda8 /mnt/tmp'),
-      );
-      expect(calls(g), contains('chmod 1777 /mnt/tmp'));
-      // The plan's /tmp partition is the target's /tmp: the installer's tmpfs
-      // never stacks on it (refused without marking the session unsafe).
-      final count = g.commandLog.length;
-      expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isFalse);
-      expect(g.commandLog.length, count);
-      expect((await s.cleanup()).success, isTrue);
-    });
+    test(
+      'separate /var and /tmp: subvolumes follow, no scratch tmpfs',
+      () async {
+        final g = V2Graph(approvalOf('separate'));
+        final s = await ready(g);
+        final result = await const MountingStage().execute(contextFor(g, s));
+        expect(result.success, isTrue, reason: result.message);
+        expect(calls(g).where((c) => c.startsWith('btrfs subvolume create')), [
+          'btrfs subvolume create /mnt/root',
+          'btrfs subvolume create /mnt/home',
+        ]);
+        expect(
+          calls(g),
+          contains('mount -t ext4 -o noatime,rw /dev/vda7 /mnt/var'),
+        );
+        expect(
+          calls(g),
+          contains('mount -t xfs -o nodev,nosuid,rw /dev/vda8 /mnt/tmp'),
+        );
+        expect(calls(g), contains('chmod 1777 /mnt/tmp'));
+        // The plan's /tmp partition is the target's /tmp: the installer's tmpfs
+        // never stacks on it (refused without marking the session unsafe).
+        final count = g.commandLog.length;
+        expect(await s.mount(['-t', 'tmpfs', 'tmpfs', '/mnt/tmp']), isFalse);
+        expect(g.commandLog.length, count);
+        expect((await s.cleanup()).success, isTrue);
+      },
+    );
 
     test('fails closed before any command or mount', () async {
       for (final (name, change) in <(String, void Function(V2Graph))>[
-        ('writer refused', (g) => g.writerAnswer = (3, '{"step":6,"refusal":"unchanged"}')),
+        (
+          'writer refused',
+          (g) => g.writerAnswer = (3, '{"step":6,"refusal":"unchanged"}'),
+        ),
         ('writer lost', (g) => g.writerAnswer = (2, '')),
         (
           'other slots',
@@ -494,22 +971,30 @@ void main() {
       }
     });
 
-    test('the first failure stops: a refused mount point is never mounted', () async {
-      for (final target in ['/mnt/boot', '/mnt/var', '/mnt/tmp']) {
-        final g = V2Graph(approvalOf('separate'))..refusedMountPoints.add(target);
+    test(
+      'the first failure stops: a refused mount point is never mounted',
+      () async {
+        for (final target in ['/mnt/boot', '/mnt/var', '/mnt/tmp']) {
+          final g = V2Graph(approvalOf('separate'))
+            ..refusedMountPoints.add(target);
+          final s = await ready(g);
+          final result = await const MountingStage().execute(contextFor(g, s));
+          expect(result.success, isFalse, reason: target);
+          expect(calls(g).last, startsWith('writer --mount-point $target'));
+          expect(mountTargets(g), isNot(contains(target)));
+          expect((await s.cleanup()).success, isTrue);
+        }
+        final g = V2Graph(approvalOf('separate'))
+          ..failedMountTargets.add('/mnt/var');
         final s = await ready(g);
-        final result = await const MountingStage().execute(contextFor(g, s));
-        expect(result.success, isFalse, reason: target);
-        expect(calls(g).last, startsWith('writer --mount-point $target'));
-        expect(mountTargets(g), isNot(contains(target)));
+        expect(
+          (await const MountingStage().execute(contextFor(g, s))).success,
+          isFalse,
+        );
+        expect(calls(g).last, startsWith('mount -t ext4'));
         expect((await s.cleanup()).success, isTrue);
-      }
-      final g = V2Graph(approvalOf('separate'))..failedMountTargets.add('/mnt/var');
-      final s = await ready(g);
-      expect((await const MountingStage().execute(contextFor(g, s))).success, isFalse);
-      expect(calls(g).last, startsWith('mount -t ext4'));
-      expect((await s.cleanup()).success, isTrue);
-    });
+      },
+    );
 
     // Task 7: an ext4 or XFS root is no longer refused; a mount below a
     // read-only mount still is (final fixes G3: below a kept NTFS is now a
@@ -540,25 +1025,28 @@ void main() {
       expect(await s.mount(b.argv(b.layout.mounts.first)), isTrue);
     }
 
-    test('binding: once, verified target, excludes every other layout', () async {
-      final g = V2Graph(approvalOf('separate'));
-      final s = g.session();
-      expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
-      await s.initialize();
-      expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
-      await s.validateTarget('/dev/vda');
-      s.bindManualV2Layout(boundOf(g));
-      expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
-      expect(s.useFullDiskLayout, throwsStateError);
-      final other = await ready(V2Graph(approvalOf('separate')));
-      other.useFullDiskLayout();
-      expect(() => other.bindManualV2Layout(boundOf(g)), throwsStateError);
-      final wrongDisk = V2Graph(approvalOf('separate'));
-      final w = wrongDisk.session();
-      await w.initialize();
-      await w.validateTarget('/dev/vdb');
-      expect(() => w.bindManualV2Layout(boundOf(g)), throwsStateError);
-    });
+    test(
+      'binding: once, verified target, excludes every other layout',
+      () async {
+        final g = V2Graph(approvalOf('separate'));
+        final s = g.session();
+        expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
+        await s.initialize();
+        expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
+        await s.validateTarget('/dev/vda');
+        s.bindManualV2Layout(boundOf(g));
+        expect(() => s.bindManualV2Layout(boundOf(g)), throwsStateError);
+        expect(s.useFullDiskLayout, throwsStateError);
+        final other = await ready(V2Graph(approvalOf('separate')));
+        other.useFullDiskLayout();
+        expect(() => other.bindManualV2Layout(boundOf(g)), throwsStateError);
+        final wrongDisk = V2Graph(approvalOf('separate'));
+        final w = wrongDisk.session();
+        await w.initialize();
+        await w.validateTarget('/dev/vdb');
+        expect(() => w.bindManualV2Layout(boundOf(g)), throwsStateError);
+      },
+    );
 
     test('only the exact argv of the next mount in depth order', () async {
       final (g, s, b) = await bound('separate');
@@ -638,7 +1126,10 @@ void main() {
       g.lsblk['/dev/vda6'] = '252:66';
       final before = g.commandLog.where((c) => c.command == 'mount').length;
       expect(await s.mount(b.argv(b.layout.mounts.first)), isFalse);
-      expect(g.commandLog.where((c) => c.command == 'mount'), hasLength(before));
+      expect(
+        g.commandLog.where((c) => c.command == 'mount'),
+        hasLength(before),
+      );
       expect(mountTargets(g), isEmpty);
       // The kernel reports something else after the mount: unsafe.
       for (final (name, change) in <(String, void Function(V2Graph))>[
@@ -650,20 +1141,29 @@ void main() {
       ]) {
         (g, s, b) = await bound('separate');
         change(g);
-        expect(await s.mount(b.argv(b.layout.mounts.first)), isFalse, reason: name);
+        expect(
+          await s.mount(b.argv(b.layout.mounts.first)),
+          isFalse,
+          reason: name,
+        );
         expect((await s.cleanup()).success, isFalse, reason: name);
       }
       for (final (name, change) in <(String, void Function(V2Graph))>[
         ('ext4 device', (g) => g.reportedDevice['/mnt/var'] = '252:9'),
         ('ext4 root', (g) => g.reportedRoot['/mnt/var'] = '/x'),
         ('ext4 type', (g) => g.reportedType['/mnt/var'] = 'xfs'),
-        ('missing nosuid', (g) => g.reportedOptions['/mnt/tmp'] = {'rw', 'nodev'}),
+        (
+          'missing nosuid',
+          (g) => g.reportedOptions['/mnt/tmp'] = {'rw', 'nodev'},
+        ),
       ]) {
         (g, s, b) = await bound('separate');
         change(g);
         var ok = true;
         for (final m in b.layout.mounts) {
-          ok = m.protectedEsp ? await s.mountProtectedEsp() : await s.mount(b.argv(m));
+          ok = m.protectedEsp
+              ? await s.mountProtectedEsp()
+              : await s.mount(b.argv(m));
           if (!ok) break;
         }
         expect(ok, isFalse, reason: name);

@@ -2,6 +2,7 @@ import '../models/prepared_boot_capacity.dart';
 import '../models/prepared_root_capacity.dart';
 import 'dart:convert';
 import 'command_runner.dart';
+import '../models/manual_plan_v2.dart';
 import '../models/manual_v2_mount_layout.dart';
 import '../models/manual_v2_target.dart';
 import '../models/prepared_mount_capacity.dart';
@@ -65,9 +66,22 @@ class InstallPreflight {
     'ro-installer-preflight',
     ...tools,
   ];
-  Future<bool> check(StageContext ctx) async {
+
+  /// True when every read-only check passes. See [inspect] for the reason.
+  Future<bool> check(StageContext ctx) async => await inspect(ctx) == null;
+
+  static String _gib(int bytes) =>
+      '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)}GiB';
+  static String _short(String what, int need, int have) =>
+      '${what}_too_small need=${_gib(need)} have=${_gib(have)}';
+
+  /// Null when every check passes; otherwise a short fixed-vocabulary
+  /// reason for the first refusal, e.g. `root_too_small need=15.0GiB
+  /// have=13.2GiB` (sizes rounded, mount points only, no paths, no command
+  /// output). The refusal itself is the same as [check]'s.
+  Future<String?> inspect(StageContext ctx) async {
     if (ctx.isMock) {
-      return true; // Explicit simulation, never selected by GUI input.
+      return null; // Explicit simulation, never selected by GUI input.
     }
     try {
       await ctx.mountSession!.assertEmpty();
@@ -79,7 +93,7 @@ class InstallPreflight {
         'sh',
         toolCheckArguments,
       );
-      if (!available.started || available.exitCode != 0) return false;
+      if (!available.started || available.exitCode != 0) return 'tools_missing';
       final gpt = await _read(ctx, 'preflight.gpt.sgdisk', 'sh', [
         '-c',
         'command -v sgdisk >/dev/null 2>&1',
@@ -89,7 +103,9 @@ class InstallPreflight {
           '-c',
           'command -v parted >/dev/null 2>&1',
         ]);
-        if (!fallback.started || fallback.exitCode != 0) return false;
+        if (!fallback.started || fallback.exitCode != 0) {
+          return 'partition_tool_missing';
+        }
       }
       final sourceExcludes =
           await (ctx.observation?.span(
@@ -98,7 +114,7 @@ class InstallPreflight {
                 success: (value) => value != null,
               ) ??
               const FileCopyStage().inspectSource(ctx));
-      if (sourceExcludes == null) return false;
+      if (sourceExcludes == null) return 'source_measure_failed';
       for (final path in FileCopyStage.requiredFiles) {
         for (final flag in ['-f', '-s', '-r']) {
           final index = FileCopyStage.requiredFiles.indexOf(path);
@@ -109,13 +125,17 @@ class InstallPreflight {
             'preflight.file.grub',
           ][index];
           final result = await _read(ctx, operation, 'test', [flag, path]);
-          if (!result.started || result.exitCode != 0) return false;
+          if (!result.started || result.exitCode != 0) {
+            return 'source_file_missing';
+          }
         }
       }
       final release = await _read(ctx, 'preflight.metadata', 'cat', [
         '/usr/lib/ro-asd/release.json',
       ]);
-      if (!release.started || release.exitCode != 0) return false;
+      if (!release.started || release.exitCode != 0) {
+        return 'release_metadata_unreadable';
+      }
       final data = jsonDecode(release.stdout);
       if (data is! Map ||
           data['schema_version'] != 'ro-asd-release-metadata-v1' ||
@@ -126,27 +146,37 @@ class InstallPreflight {
           data['base']['distribution'] != 'Fedora Linux' ||
           data['base']['release'] != 44 ||
           data['primary_architecture'] != 'x86_64') {
-        return false;
+        return 'release_metadata_mismatch';
       }
       final capacity = await _read(ctx, 'preflight.capacity', 'blockdev', [
         '--getsize64',
         disk,
       ]);
       final diskBytes = int.tryParse(capacity.stdout.trim());
-      if (!capacity.started ||
-          capacity.exitCode != 0 ||
-          diskBytes == null ||
-          diskBytes < StandardStorageLayout.minimumDiskBytes) {
-        return false;
+      if (!capacity.started || capacity.exitCode != 0 || diskBytes == null) {
+        return 'disk_size_unreadable';
       }
+      final minimumDisk = ctx.approvedManualV2Plan != null
+          ? StandardStorageLayout.manualV2MinimumDiskBytes
+          : StandardStorageLayout.minimumDiskBytes;
+      if (diskBytes < minimumDisk) {
+        return _short('disk', minimumDisk, diskBytes);
+      }
+      final targetProblem = ctx.approvedManualV2Plan == null
+          ? null
+          : manualV2TargetProblem(ctx.approvedManualV2Plan!.plan);
+      if (targetProblem != null) return 'target_problem $targetProblem';
       final rootBytes = _rootCapacity(ctx, diskBytes);
       final bootBytes = _bootCapacity(ctx, diskBytes);
-      if (rootBytes == null || bootBytes == null) return false;
+      if (rootBytes == null) return 'root_unavailable';
+      if (bootBytes == null) return 'boot_unavailable';
       final btrfs = await _read(ctx, 'preflight.btrfs', 'sh', [
         '-c',
         'grep -qw btrfs /proc/filesystems || modprobe -n -q btrfs',
       ]);
-      if (!btrfs.started || btrfs.exitCode != 0) return false;
+      if (!btrfs.started || btrfs.exitCode != 0) {
+        return 'kernel_fs_unsupported btrfs';
+      }
       // Manual v2: the kernel must also mount every other planned type.
       for (final type in _manualV2KernelTypes(ctx)) {
         final support = await _read(ctx, 'preflight.filesystem', 'sh', [
@@ -155,7 +185,9 @@ class InstallPreflight {
           'ro-installer-filesystem',
           type,
         ]);
-        if (!support.started || support.exitCode != 0) return false;
+        if (!support.started || support.exitCode != 0) {
+          return 'kernel_fs_unsupported $type';
+        }
       }
       final kernels = await _read(ctx, 'preflight.kernels', 'sh', [
         '-c',
@@ -164,7 +196,7 @@ class InstallPreflight {
       if (!kernels.started ||
           kernels.exitCode != 0 ||
           kernels.stdout.trim().isEmpty) {
-        return false;
+        return 'no_kernels';
       }
       final inventory = await _read(
         ctx,
@@ -177,8 +209,15 @@ class InstallPreflight {
         ], dryRun: true),
         timeout: const Duration(seconds: 60),
       );
-      if (!inventory.started || inventory.exitCode != 0) return false;
-      final budget = PreparedRootCapacity.fromRsyncStats(inventory.stdout);
+      if (!inventory.started || inventory.exitCode != 0) {
+        return 'source_measure_failed';
+      }
+      final PreparedRootCapacity budget;
+      try {
+        budget = PreparedRootCapacity.fromRsyncStats(inventory.stdout);
+      } on FormatException {
+        return 'source_measure_failed';
+      }
       final bootInventory = await _read(
         ctx,
         'preflight.boot-size',
@@ -186,30 +225,62 @@ class InstallPreflight {
         FileCopyStage.bootInventoryArguments,
         timeout: const Duration(seconds: 60),
       );
-      if (!bootInventory.started || bootInventory.exitCode != 0) return false;
-      final bootBudget = PreparedBootCapacity(
-        PreparedRootCapacity.fromRsyncStats(bootInventory.stdout),
-        const LineSplitter().convert(kernels.stdout.trim()).length,
-      );
-      if (!bootBudget.fits(bootBytes)) return false;
-      if (!await _manualV2MountsFit(ctx, sourceExcludes, diskBytes)) {
-        return false;
+      if (!bootInventory.started || bootInventory.exitCode != 0) {
+        return 'boot_measure_failed';
       }
-      if (budget.requiredRootBytes > rootBytes ||
-          ctx.state['selectedDisk'] != disk ||
+      final PreparedBootCapacity bootBudget;
+      try {
+        bootBudget = PreparedBootCapacity(
+          PreparedRootCapacity.fromRsyncStats(bootInventory.stdout),
+          const LineSplitter().convert(kernels.stdout.trim()).length,
+        );
+      } on FormatException {
+        return 'boot_measure_failed';
+      }
+      // Phase 2a / C: a v2 plan without a separate /boot keeps the kernels,
+      // initramfs images and the rescue image on the root, which must then
+      // hold both budgets (bootBytes is the root's size).
+      final bootInRoot = _manualV2BootInRoot(ctx);
+      if (bootBudget.kernelCount <= 0) return 'no_kernels';
+      if (!bootInRoot && !bootBudget.fits(bootBytes)) {
+        return _short(
+          'boot',
+          bootBudget.requiredFileBytes,
+          PreparedBootCapacity.usableBytes(bootBytes),
+        );
+      }
+      final mountReason = await _manualV2MountsFit(
+        ctx,
+        sourceExcludes,
+        diskBytes,
+      );
+      if (mountReason != null) return mountReason;
+      final rootNeed =
+          (ctx.approvedManualV2Plan != null
+              ? budget.requiredRootBytesAtLeast(
+                  StandardStorageLayout.manualV2MinimumRootBytes,
+                )
+              : budget.requiredRootBytes) +
+          (bootInRoot ? bootBudget.requiredFileBytes : 0);
+      if (rootNeed > rootBytes) return _short('root', rootNeed, rootBytes);
+      if (ctx.state['selectedDisk'] != disk ||
           ctx.state['partitionMethod'] != method ||
           _rootCapacity(ctx, diskBytes) != rootBytes ||
           _bootCapacity(ctx, diskBytes) != bootBytes) {
-        return false;
+        return 'state_changed';
       }
-      return true;
+      return null;
     } catch (_) {
-      return false; // No raw source metadata, command stderr or exception in UI errors.
+      return 'check_error'; // No raw source metadata, command stderr or exception in UI errors.
     }
   }
 
   /// Bytes of a manual v2 plan's [mountPoint] row; the plan (not the
-  /// legacy `fileSystem` state key) decides the root file system.
+  /// legacy `fileSystem` state key) decides the root file system. Phase 2a
+  /// / D: a partition kept at /, /boot or /var offers what its file system
+  /// has free, as the helper measured it on the read-only mount of the
+  /// proven empty file system (`keptFreeBytes`), never its partition size
+  /// (the file system may be smaller, ext4 reserves blocks).
   int? _manualV2Bytes(StageContext ctx, String mountPoint, int diskBytes) {
     final approved = ctx.approvedManualV2Plan!;
     if (manualV2TargetProblem(approved.plan) != null) return null;
@@ -218,14 +289,16 @@ class InstallPreflight {
     );
     if (rows.length != 1) return null;
     final row = rows.single;
-    final bytes =
-        (row.endSector - row.startSector + 1) * approved.logicalSectorBytes;
-    return bytes <= diskBytes ? bytes : null;
+    final bytes = row.operation == ManualV2Kind.keep
+        ? approved.keptFreeBytes[row.number]
+        : (row.endSector - row.startSector + 1) * approved.logicalSectorBytes;
+    return bytes != null && bytes <= diskBytes ? bytes : null;
   }
 
   /// Manual v2: the root row must hold the whole measured payload with the
-  /// same temporary 40 GiB floor as every other mode
-  /// ([PreparedRootCapacity.requiredRootBytes]); a separate /home, /var or
+  /// measured 15 GiB floor of Phase 2a / H
+  /// ([PreparedRootCapacity.requiredRootBytesAtLeast]; every other mode keeps
+  /// the temporary 40 GiB floor); a separate /home, /var or
   /// custom mount does not lower it (conservative). The plan's own 10 GiB
   /// root floor only blocks plans that can never work.
   int? _rootCapacity(StageContext ctx, int diskBytes) {
@@ -263,10 +336,21 @@ class InstallPreflight {
     }
   }
 
+  /// A manual v2 plan without a /boot row: /boot is a directory of the root.
+  bool _manualV2BootInRoot(StageContext ctx) {
+    final approved = ctx.approvedManualV2Plan;
+    return approved != null &&
+        !approved.plan.partitions.any((p) => p.mountPoint == '/boot');
+  }
+
   int? _bootCapacity(StageContext ctx, int diskBytes) {
     if (!ctx.approvedStateMatches) return null;
     if (ctx.approvedManualV2Plan != null) {
-      return _manualV2Bytes(ctx, '/boot', diskBytes);
+      return _manualV2Bytes(
+        ctx,
+        _manualV2BootInRoot(ctx) ? '/' : '/boot',
+        diskBytes,
+      );
     }
     switch (ctx.state['partitionMethod']) {
       case 'full':
@@ -295,17 +379,17 @@ class InstallPreflight {
   /// path) must hold its measured share ([PreparedMountCapacity]). Kept
   /// mounts receive nothing (stage 5 excludes them); the root budget stays
   /// the whole payload (conservative). True for every other mode.
-  Future<bool> _manualV2MountsFit(
+  Future<String?> _manualV2MountsFit(
     StageContext ctx,
     List<String> sourceExcludes,
     int diskBytes,
   ) async {
     final approved = ctx.approvedManualV2Plan;
-    if (approved == null) return true;
+    if (approved == null) return null;
     final layout = ManualV2MountLayout.fromPlan(approved.plan);
     for (final mount in manualV2CopiedMountPoints(layout)) {
       final bytes = _manualV2Bytes(ctx, mount, diskBytes);
-      if (bytes == null) return false;
+      if (bytes == null) return 'mount_unavailable $mount';
       final inventory = await _read(
         ctx,
         'preflight.mount-size',
@@ -313,22 +397,37 @@ class InstallPreflight {
         manualV2MountInventoryArguments(sourceExcludes, layout, mount),
         timeout: const Duration(seconds: 60),
       );
-      if (!inventory.started || inventory.exitCode != 0) return false;
-      final budget = PreparedMountCapacity.fromRsyncStats(inventory.stdout);
-      if (budget.requiredBytes > bytes) return false;
+      if (!inventory.started || inventory.exitCode != 0) {
+        return 'mount_measure_failed $mount';
+      }
+      final PreparedMountCapacity budget;
+      try {
+        budget = PreparedMountCapacity.fromRsyncStats(inventory.stdout);
+      } on FormatException {
+        return 'mount_measure_failed $mount';
+      }
+      if (budget.requiredBytes > bytes) {
+        return _short(
+          'mount',
+          budget.requiredBytes,
+          bytes,
+        ).replaceFirst('mount_too_small', 'mount_too_small $mount');
+      }
     }
-    return true;
+    return null;
   }
 
   static const _notCopiedInto = {'/', '/boot', '/boot/efi'};
 
   /// Mount points of [layout] that get their own new file system and part of
   /// the copy, in mount order. Root subvolumes live on the root; kept mounts
-  /// are excluded from the copy.
+  /// are excluded from the copy, except (Phase 2a / D) a kept /var, which
+  /// the helper proved empty and the copy fills like a new one.
   static List<String> manualV2CopiedMountPoints(ManualV2MountLayout layout) => [
     for (final m in layout.mounts)
       if (m.subvolume == null &&
-          !m.kept &&
+          (!m.kept ||
+              ManualPlanV2Rules.emptyProofMountPoints.contains(m.mountPoint)) &&
           !_notCopiedInto.contains(m.mountPoint))
         m.mountPoint,
   ];

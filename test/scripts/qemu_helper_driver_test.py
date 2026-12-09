@@ -211,6 +211,18 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(driver.check_systems(internal, 'none', True), FINGERPRINT)
         with self.assertRaises(driver.DriverError):driver.check_systems(windows, 'none', True)
 
+    def test_linux_expectation_is_exactly_one_linux_system(self):
+        # VM fm10: u10's disk holds an old Fedora the scan must find (not "no systems").
+        base = {'protocolVersion': 2, 'type': 'result', 'operation': 'probe-systems', 'ok': True,
+                'unreadable': [], 'systemsFingerprint': FINGERPRINT}
+        fedora = {'kind': 'linux', 'label': 'Fedora', 'disk': '/dev/vda', 'partitionNumber': 1}
+        self.assertEqual(driver.check_systems(dict(base, systems=[fedora]), 'linux'), FINGERPRINT)
+        for systems in ([], [{'kind': 'windows', 'label': 'Windows'}], [fedora, fedora]):
+            with self.subTest(systems=systems), self.assertRaises(driver.DriverError):
+                driver.check_systems(dict(base, systems=systems), 'linux')
+        with self.assertRaises(driver.DriverError):
+            driver.check_systems(dict(base, systems=[fedora]), 'none')
+
 
 class ShrinkFlowTests(unittest.TestCase):
     """run_shrink against a scripted helper: the order of requests and what is graded."""
@@ -362,6 +374,8 @@ class ManualV2Tests(unittest.TestCase):
         install = parse(driver.install_manual_v2_request(
             snap, manual, FINGERPRINT, [{'number': 2, 'kind': 'linux'}, {'number': 0, 'kind': 'unknown'}]))
         self.assertEqual(install.operation, 'install-manual')
+        self.assertIs(install.confirmed_reuses, False)
+        self.assertIs(parse(driver.install_manual_v2_request(snap, manual, FINGERPRINT, [], reuses=True)).confirmed_reuses, True)
 
     def test_refusal_parsing(self):
         parse_refusal = lambda text, code='INVALID_REQUEST': driver.parse_refusal(driver.DriverError(code, text))
@@ -375,7 +389,7 @@ class ManualV2Tests(unittest.TestCase):
 
     def args(self, **kw):
         base = dict(disk='/dev/vda', v2_plan='', ui_language='en', expect_refusal='', confirm_erase=False, expect_erased=None,
-                    list_erased=False, expect_install_failure=False)
+                    list_erased=False, expect_install_failure=False, expect_reuses_esp_fedora=False)
         return types.SimpleNamespace(**{**base, **kw})
 
     def run_flow(self, spec, answers, **kw):
@@ -388,7 +402,10 @@ class ManualV2Tests(unittest.TestCase):
         self.addCleanup(os.unlink, handle.name)
         queue = {key: list(value) for key, value in answers.items()}
 
+        self.sent = []
+
         def helper(request, out):
+            self.sent.append(request)
             key = request['operation']
             if key == 'validate-manual-plan' and request['eraseSystems']:
                 key += ':erase'
@@ -439,6 +456,25 @@ class ManualV2Tests(unittest.TestCase):
             'validate-manual-plan': [self.refused('Manual plan refused: erase_systems')]})
         self.assertEqual(error.code, 'INVALID_REQUEST')
         self.assertNotIn('install-manual', calls)
+
+    def test_esp_fedora_reuse_is_printed_and_can_be_required(self):
+        # D2 (u10): the helper's verdict that the kept ESP's EFI/fedora is the erased old Fedora's.
+        answer = lambda reuses: {
+            'probe-manual-v2': [self.snap()],
+            'validate-manual-plan': [self.refused('Manual plan refused: erase_systems')],
+            'validate-manual-plan:erase': [{'plan': self.PLAN, 'erasedSystems': [{'number': 2, 'kind': 'linux'}],
+                                            'reusesEspFedora': reuses}],
+            'install-manual': [{'installed': True}]}
+        calls, sink, error = self.run_flow(self.SPEC, answer(True), confirm_erase=True, expect_erased='2:linux',
+                                           expect_reuses_esp_fedora=True)
+        self.assertIsNone(error)
+        self.assertIn('V2_REUSES_ESP_FEDORA true', sink.lines)
+        self.assertIs(self.sent[-1]['confirmedReusesEspFedora'], True)  # the install repeats the verdict
+        calls, sink, error = self.run_flow(self.SPEC, answer(False), confirm_erase=True, expect_erased='2:linux',
+                                           expect_reuses_esp_fedora=True)
+        self.assertEqual(error.code, 'UNEXPECTED_ESP_REUSE')
+        self.assertNotIn('install-manual', calls)
+        self.assertIn('V2_REUSES_ESP_FEDORA false', sink.lines)
 
     def test_wrong_erased_list_stops_before_the_install(self):
         calls, sink, error = self.run_flow(self.SPEC, {
@@ -563,6 +599,58 @@ class TransportTests(unittest.TestCase):
                        ['{"protocolVersion":2,"a":1,"a":2}'], []):
             with self.subTest(frames=frames), self.assertRaises((driver.DriverError, ValueError)):
                 self.call(request, frames)
+
+
+class CampaignOneTests(unittest.TestCase):
+    """VM campaign 1: the failing stage-8 check never reached the driver output,
+    and a parse-time refusal (l3) became PROTOCOL_ERROR."""
+    call = TransportTests.call
+
+    def test_every_install_asks_for_the_failure_detail(self):
+        snap = {'device': dict(IDENTITY), 'tableFingerprint': TABLE}
+        intent = {'device': dict(IDENTITY)}
+        for request in (driver.full_install_request(IDENTITY, FINGERPRINT),
+                        driver.free_space_install_request(intent, FINGERPRINT),
+                        driver.replace_install_request(intent, FINGERPRINT),
+                        driver.shrink_install_request(intent, FINGERPRINT),
+                        driver.install_manual_v2_request(snap, {}, FINGERPRINT, [])):
+            with self.subTest(operation=request['operation']):
+                self.assertIs(request['includeFailureTail'], True)
+        self.assertNotIn('includeFailureTail', driver.probe_systems_request())
+
+    def test_failure_detail_is_printed_line_by_line(self):
+        request = driver.full_install_request(IDENTITY, FINGERPRINT)
+        frames = [json.dumps(f) for f in (
+            {'protocolVersion': 2, 'type': 'failure-detail', 'untouched': False, 'tool': 'ro-installer', 'stage': 8,
+             'lines': ['HATA: /dev/vda1 üzerinde 3 imza bulundu.', 'Yeni bölümlerde eski imza kalmış.']},
+            {'protocolVersion': 2, 'type': 'result', 'operation': 'install-full-disk', 'ok': False,
+             'error': {'code': 'INSTALL_FAILED', 'message': 'x'}})]
+        with self.assertRaisesRegex(driver.DriverError, 'INSTALL_FAILED'):
+            self.call(request, frames, status=8)
+        process = FakeProcess(frames, 8)
+        sink = Sink()
+        with self.assertRaises(driver.DriverError):
+            driver.call(request, sink, spawn=lambda *a, **k: process)
+        self.assertEqual(sink.lines, [
+            'DETAIL untouched=False tool=ro-installer stage=8 lines=2',
+            'DETAIL_LINE HATA: /dev/vda1 üzerinde 3 imza bulundu.',
+            'DETAIL_LINE Yeni bölümlerde eski imza kalmış.'])
+        # Only an install may carry one.
+        with self.assertRaisesRegex(driver.DriverError, 'PROTOCOL_ERROR'):
+            self.call(driver.probe_systems_request(), frames[:1])
+
+    def test_parse_refusal_without_operation_is_the_helpers_error(self):
+        request = driver.probe_systems_request()
+        refusal = {'protocolVersion': 2, 'type': 'result', 'operation': None, 'ok': False,
+                   'error': {'code': 'INVALID_REQUEST', 'message': 'Shrink is not offered: FACT_REFUSALS'}}
+        with self.assertRaisesRegex(driver.DriverError, 'INVALID_REQUEST') as raised:
+            self.call(request, [json.dumps(refusal)], status=2)
+        self.assertEqual(raised.exception.code, 'INVALID_REQUEST')
+        # A success always names its operation.
+        with self.assertRaisesRegex(driver.DriverError, 'PROTOCOL_ERROR'):
+            self.call(request, [json.dumps({**refusal, 'ok': True})])
+        with self.assertRaisesRegex(driver.DriverError, 'PROTOCOL_ERROR'):
+            self.call(request, [json.dumps({**refusal, 'operation': 'probe-disk'})], status=2)
 
 
 if __name__ == '__main__':

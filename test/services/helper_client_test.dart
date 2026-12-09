@@ -26,6 +26,20 @@ class FakeHelperProcess implements HelperProcess {
     sent += text;
   }
 
+  /// Phase 2a / F: copies of every raw frame, and whether input was closed
+  /// before it was sent (it must not be).
+  final sentBytes = <List<int>>[];
+
+  /// The very buffers handed over (the client zeroes them afterwards).
+  final sentBuffers = <List<int>>[];
+  bool bytesAfterClose = false;
+  @override
+  Future<void> sendBytes(List<int> value) async {
+    if (closed) bytesAfterClose = true;
+    sentBytes.add(List.of(value));
+    sentBuffers.add(value);
+  }
+
   @override
   Future<void> closeInput() async {
     closed = true;

@@ -16,6 +16,11 @@ const manualV2Refusals = [
   'fs_mismatch',
   'grow_not_free',
   'hibernated',
+  'kept_features',
+  'kept_in_use',
+  'kept_not_empty',
+  'kept_resized',
+  'kept_uuid_duplicate',
   'live',
   'lvm_raid',
   'nothing_to_erase',
@@ -98,21 +103,31 @@ final class ManualV2ErasedSystem {
 
 /// A v2 manual plan the helper admitted, and the systems it erases.
 final class ManualV2Validation {
-  ManualV2Validation._(this.plan, List<ManualV2ErasedSystem> erased)
-    : erasedSystems = List.unmodifiable(erased);
+  ManualV2Validation._(
+    this.plan,
+    List<ManualV2ErasedSystem> erased,
+    this.reusesEspFedora,
+  ) : erasedSystems = List.unmodifiable(erased);
   final ManualPlanV2 plan;
   final List<ManualV2ErasedSystem> erasedSystems;
+
+  /// D2: the kept ESP's `EFI/fedora` belongs to a system the plan erases and
+  /// is rewritten with Ro-ASD's boot files (the Summary says so).
+  final bool reusesEspFedora;
 
   /// The helper's answer for [plan]: its plan must be exactly
   /// [ManualPlanV2.intentJson]; erased systems sorted and unique, each a
   /// removed (deleted) or formatted slot of the GPT (or, without one, a kernel
   /// partition or 0); non-empty exactly when the request confirmed
-  /// [eraseSystems] (the helper refuses either mismatch).
+  /// [eraseSystems] (the helper refuses either mismatch). [reusesEspFedora]
+  /// (D2) is a bool, true only on an existing table that keeps its ESP at
+  /// /boot/efi and erases a system.
   factory ManualV2Validation.fromHelper(
     Object? answerPlan,
     Object? answerErased,
     ManualPlanV2 plan, {
     required bool eraseSystems,
+    Object? reusesEspFedora = false,
   }) {
     if (!samePlanValue(answerPlan, plan.intentJson) ||
         answerErased is! List ||
@@ -153,6 +168,17 @@ final class ManualV2Validation {
     if (rows.isNotEmpty != eraseSystems) {
       throw const FormatException('Unconfirmed erase');
     }
-    return ManualV2Validation._(plan, rows);
+    if (reusesEspFedora is! bool ||
+        reusesEspFedora &&
+            (plan.newTable ||
+                rows.isEmpty ||
+                !plan.partitions.any(
+                  (p) =>
+                      p.operation == ManualV2Kind.keep &&
+                      p.mountPoint == '/boot/efi',
+                ))) {
+      throw const FormatException('Invalid EFI/fedora reuse verdict');
+    }
+    return ManualV2Validation._(plan, rows, reusesEspFedora);
   }
 }

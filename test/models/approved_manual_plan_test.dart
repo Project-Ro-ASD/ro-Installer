@@ -3,8 +3,6 @@ import 'dart:io';
 import 'package:test/test.dart';
 import 'package:ro_installer/models/approved_manual_plan.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
-import 'package:ro_installer/services/fake_command_runner.dart';
-import 'package:ro_installer/services/install_service.dart';
 
 List<Map<String, dynamic>> fixtures() =>
     (jsonDecode(
@@ -242,33 +240,4 @@ void main() {
       }
     },
   );
-  test('private manual facts do not bypass platform admission', () async {
-    final plan = approved(fixtures()[0]);
-    final runner = FakeCommandRunner(defaultSuccess: false)
-      ..addResponse('uname', ['-m'], stdout: 'aarch64')
-      ..addResponse('test', ['-d', '/sys/firmware/efi']);
-    final service = InstallService(commandRunner: runner);
-    expect(
-      await service.runInstall(
-        {
-          'selectedDisk': '/dev/vda',
-          'partitionMethod': 'manual',
-          'fileSystem': 'btrfs',
-          '_approvedManualPlan': plan.json,
-        },
-        (_, _) {},
-        (_) {},
-      ),
-      false,
-    );
-    expect(service.lastOutcome!.primaryFailure, 'UNSUPPORTED_PLATFORM');
-    expect(
-      runner.commandLog.where(
-        (c) =>
-            c.command.startsWith('mkfs.') ||
-            const ['sfdisk', 'sgdisk', 'wipefs', 'mount'].contains(c.command),
-      ),
-      isEmpty,
-    );
-  });
 }

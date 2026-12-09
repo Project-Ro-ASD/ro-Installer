@@ -4,7 +4,6 @@ import '../services/helper_protocol.dart';
 import '../models/approved_full_disk_plan.dart';
 import '../models/detected_systems.dart';
 import '../models/free_space_installation_plan.dart';
-import '../models/manual_installation_plan.dart';
 import '../models/manual_v2_selection.dart';
 import '../models/replace_installation_plan.dart';
 import '../models/shrink_installation_plan.dart';
@@ -77,8 +76,6 @@ class InstallerState extends ChangeNotifier {
     _confirmedPlan = null;
     _freeSpaceProposal = null;
     _confirmedFreeSpacePlan = null;
-    _manualProposal = null;
-    _confirmedManualPlan = null;
     _manualV2Proposal = null;
     _confirmedManualV2 = null;
     _replaceProposal = null;
@@ -131,36 +128,6 @@ class InstallerState extends ChangeNotifier {
     }
     _confirmedDevice = plan.snapshot.device;
     _confirmedFreeSpacePlan = plan;
-    return true;
-  }
-
-  ManualInstallationPlan? _manualProposal, _confirmedManualPlan;
-  ManualInstallationPlan? get selectedManualPlan => _manualProposal;
-  ManualInstallationPlan? get confirmedManualPlan => _confirmedManualPlan;
-  bool selectManualPlan(ManualInstallationPlan plan) {
-    if (installationActive ||
-        partitionMethod != 'manual' ||
-        selectedDisk != plan.snapshot.device.path ||
-        fileSystem != 'btrfs') {
-      return false;
-    }
-    clearConfirmation();
-    _manualProposal = plan;
-    notifyListeners();
-    return true;
-  }
-
-  bool confirmManualPlan(ManualInstallationPlan plan, int revision) {
-    if (installationActive ||
-        revision != _diskSelectionRevision ||
-        !identical(plan, _manualProposal) ||
-        partitionMethod != 'manual' ||
-        selectedDisk != plan.snapshot.device.path ||
-        fileSystem != 'btrfs') {
-      return false;
-    }
-    _confirmedDevice = plan.snapshot.device;
-    _confirmedManualPlan = plan;
     return true;
   }
 
@@ -265,8 +232,6 @@ class InstallerState extends ChangeNotifier {
     _confirmedPlan = null;
     _freeSpaceProposal = null;
     _confirmedFreeSpacePlan = null;
-    _manualProposal = null;
-    _confirmedManualPlan = null;
     _manualV2Proposal = null;
     _confirmedManualV2 = null;
     _replaceProposal = null;

@@ -1,3 +1,4 @@
+import '../target_system_settings.dart';
 import '../../models/approved_manual_plan.dart';
 import '../../models/approved_manual_v2_plan.dart';
 import '../../models/manual_v2_mount_layout.dart';
@@ -48,6 +49,7 @@ class StageContext {
     this.approvedManualPlan,
     this.approvedManualV2Plan,
     this.manualV2Supported = false,
+    this.manualV2LuksSupported = false,
     this.retainedSystems = const [],
     this.bootMenuHidden = false,
   });
@@ -94,6 +96,20 @@ class StageContext {
   /// the v2 path refuses before its first write. Tests set it to reach the
   /// executor.
   final bool manualV2Supported;
+
+  /// Phase 2a / F: whether a plan with encrypted (LUKS) rows may be written
+  /// (`manualV2LuksImplemented`); off, such a plan is refused before the
+  /// first write. Tests set it to reach the LUKS steps.
+  final bool manualV2LuksSupported;
+
+  /// Phase 2a / F: the LUKS mappers this install opened and has not closed
+  /// (GPT numbers); the mount session's cleanup closes them after the
+  /// unmounts.
+  final Set<int> openLuksMappers = {};
+
+  /// Phase 2a / F review 1: the console keyboard the target gets when a row
+  /// is encrypted (stage 2 maps the live layout, stage 7 writes it).
+  TargetKeyboardSettings? luksKeyboard;
 
   /// The next step of the v2 program to run: set by stage 2 to its first mkfs
   /// step, by stage 3 to the end. Null until stage 2 finished.
@@ -150,6 +166,14 @@ class StageContext {
 
   /// Whether the boot menu may stay hidden (no retained or unknown systems).
   final bool bootMenuHidden;
+
+  /// The menu policy stages 7 and 8 write and check: [bootMenuHidden], except
+  /// for a manual v2 Btrfs root without a separate /boot (phase 2a / C,
+  /// review decision a), which always gets a visible menu: GRUB keeps
+  /// boot_success in the Btrfs env_block, but Fedora's grub2-set-bootflag only
+  /// writes the grubenv file, so auto-hide would not work reliably there.
+  bool get bootMenuHiddenApplied =>
+      bootMenuHidden && manualV2Target?.grubBlsDir == null;
 
   /// Set by stage 9; null while nothing was decided.
   SelinuxRelabel? selinuxRelabel;

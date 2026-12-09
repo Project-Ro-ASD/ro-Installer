@@ -83,8 +83,10 @@ class DiskPreparationStage {
         }
       }
       return mounted;
-    } catch (e) {
-      ctx.log('HATA: lsblk JSON çıktısı çözümlenemedi: $e');
+    } catch (_) {
+      // Fixed text: a FormatException quotes the output, which must not
+      // reach the failure reason (`HATA:` lines).
+      ctx.log('HATA: lsblk JSON çıktısı çözümlenemedi.');
       return null;
     }
   }

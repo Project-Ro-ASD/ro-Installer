@@ -2,6 +2,7 @@ import 'package:ro_installer/services/install_preflight.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:test/test.dart';
+import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/install_observation.dart';
 import 'package:ro_installer/services/install_stages/leftover_cleanup.dart';
 import 'package:ro_installer/services/install_stages/selinux_relabel.dart';
@@ -146,6 +147,95 @@ void main() {
       },
     );
   }
+  // VM campaign 1: a failed check (no failing command) left no trace outside
+  // the guest. The stage's own error lines now go to the session.
+  for (final fault in ['success', 'bootloader']) {
+    test('a failed stage reports its own error lines ($fault)', () async {
+      final graph = PipelineGraph()..fault = fault;
+      if (fault == 'bootloader') {
+        graph.addResponse('chroot', [
+          '/mnt',
+          'sh',
+          '-c',
+          bootloaderDracutScript,
+        ], exitCode: 1);
+      }
+      final reasons = <Map<String, dynamic>>[];
+      final service = InstallService(
+        commandRunner: graph,
+        sessionFactory: (_) async => graph.session(),
+        failureReasonSink: (request) async => reasons.add(request),
+      );
+      final result = await service.runInstall(
+        state(),
+        (_, _) {},
+        (_) {},
+        isMock: true,
+      );
+      expect(result, fault == 'success');
+      expect(reasons, [
+        if (fault == 'bootloader')
+          {
+            'op': 'reason',
+            'stage': 7,
+            'lines': ['HATA: Dracut initramfs oluşturma başarısız.'],
+          },
+      ]);
+    });
+  }
+  // VM u3: rsync exit 23 named no cause. rsync's own error lines (redacted)
+  // now lead the stage-5 reason, the stage summary and message close it.
+  test(
+    'a failed copy reports rsync error lines first, within the bound',
+    () async {
+      final graph = _RsyncErrorGraph();
+      final reasons = <Map<String, dynamic>>[];
+      final service = InstallService(
+        commandRunner: graph,
+        sessionFactory: (_) async => graph.session(),
+        failureReasonSink: (request) async => reasons.add(request),
+      );
+      expect(
+        await service.runInstall(state(), (_, _) {}, (_) {}, isMock: true),
+        isFalse,
+      );
+      expect(reasons, hasLength(1));
+      expect(reasons.single['stage'], 5);
+      final lines = reasons.single['lines'] as List<String>;
+      expect(lines, hasLength(InstallService.failureReasonLines));
+      expect(
+        lines.first,
+        'HATA: rsync: [receiver] rsync_xal_set: lsetxattr(/mnt/usr/lib/…, security.selinux) failed: Operation not supported (95)',
+      );
+      expect(lines[7], 'HATA: rsync: 3 hata satırı daha gösterilmedi');
+      expect(
+        lines[8],
+        'HATA: copy.main başarısız; son durum: rsync çıkış kodu 23',
+      );
+      expect(lines[9], contains('Ana dosya aktarımı başarısız'));
+      expect(lines.join('\n'), isNot(contains('secret')));
+    },
+  );
+  test('a throwing reason sink never changes the result', () async {
+    final graph = PipelineGraph()..fault = 'bootloader';
+    graph.addResponse('chroot', [
+      '/mnt',
+      'sh',
+      '-c',
+      bootloaderDracutScript,
+    ], exitCode: 1);
+    final service = InstallService(
+      commandRunner: graph,
+      sessionFactory: (_) async => graph.session(),
+      failureReasonSink: (_) async => throw StateError('boom'),
+    );
+    expect(
+      await service.runInstall(state(), (_, _) {}, (_) {}, isMock: true),
+      false,
+    );
+    empty(graph);
+    expect(service.lastOutcome!.primaryFailure, 'STAGE_7_FAILED');
+  });
   test('throwing telemetry construction never changes engine result', () async {
     final graph = PipelineGraph();
     final service = InstallService(
@@ -316,4 +406,38 @@ void main() {
       expect(seen, hasLength(1));
     });
   });
+}
+
+class _RsyncErrorGraph extends PipelineGraph {
+  @override
+  Future<CommandResult> run(
+    String command,
+    List<String> args, {
+    bool isMock = false,
+    CommandLogCallback? onLog,
+    Duration? timeout,
+    String? stdinText,
+  }) {
+    if (command == 'rsync' && args.last == '/mnt/') {
+      addResponse(
+        command,
+        args,
+        exitCode: 23,
+        stderr: [
+          'rsync: [receiver] rsync_xal_set: lsetxattr(""/mnt/usr/lib/secret-a/x"","security.selinux") failed: Operation not supported (95)',
+          for (var i = 0; i < 8; i++)
+            'rsync: [receiver] rsync_xal_set: lsetxattr("/mnt/opt/d$i/x","user.$i") failed: Operation not permitted (1)',
+          'rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1394) [sender=3.5.0]',
+        ].join('\n'),
+      );
+    }
+    return super.run(
+      command,
+      args,
+      isMock: isMock,
+      onLog: onLog,
+      timeout: timeout,
+      stdinText: stdinText,
+    );
+  }
 }

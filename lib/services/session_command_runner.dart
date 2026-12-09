@@ -103,6 +103,44 @@ class SessionCommandRunner extends CommandRunner {
     if (isMock) {
       throw StateError('Production session cannot execute mock requests');
     }
+    return _execute(command, args, onLog, {
+      'op': 'command',
+      'command': command,
+      'args': args,
+      'stdin': stdinText,
+      'timeoutMs': timeout?.inMilliseconds,
+    });
+  }
+
+  @override
+  Future<CommandResult> runKeyed(
+    String command,
+    List<String> args, {
+    CommandLogCallback? onLog,
+    Duration? timeout,
+  }) => _execute(command, args, onLog, {
+    'op': 'keyed-command',
+    'command': command,
+    'args': args,
+    'timeoutMs': timeout?.inMilliseconds,
+  });
+
+  @override
+  Future<bool> forgetKey() async {
+    try {
+      final answer = await control({'op': 'forget-key'});
+      return exactFields(answer, {'forgotten'}) && answer['forgotten'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<CommandResult> _execute(
+    String command,
+    List<String> args,
+    CommandLogCallback? onLog,
+    Map<String, dynamic> request,
+  ) async {
     final captured = BoundedCommandOutput(
       rsync: command.split('/').last == 'rsync',
     );
@@ -131,13 +169,7 @@ class SessionCommandRunner extends CommandRunner {
     );
     Map<String, dynamic>? result;
     try {
-      await for (final event in _exchange({
-        'op': 'command',
-        'command': command,
-        'args': args,
-        'stdin': stdinText,
-        'timeoutMs': timeout?.inMilliseconds,
-      })) {
+      await for (final event in _exchange(request)) {
         if (result != null) {
           throw const FormatException('Events after completion');
         }

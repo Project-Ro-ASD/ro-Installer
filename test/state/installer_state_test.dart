@@ -12,8 +12,9 @@ import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
-import 'package:ro_installer/models/gpt_disk_snapshot.dart';
-import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_selection.dart';
+import 'package:ro_installer/models/manual_v2_validation.dart';
 import 'package:ro_installer/services/helper_protocol.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/theme/app_theme.dart';
@@ -168,32 +169,32 @@ void main() {
   test(
     'manual approval is immutable across language changes and blocked while installing',
     () {
-      final state = InstallerState(translations: _catalog())
-        ..selectedDisk = '/dev/vda'
-        ..partitionMethod = 'manual';
-      final plan = ManualInstallationPlan.build(
-        snapshot: _existingSnapshot(),
-        esp: const ManualPartitionChoice.existing(
-          number: 1,
-          formatOnInstall: false,
-        ),
-        boot: const ManualPartitionChoice.existing(
-          number: 8,
-          formatOnInstall: true,
-        ),
-        root: const ManualPartitionChoice.existing(
-          number: 2,
-          formatOnInstall: true,
-        ),
+      final plan = ManualPlanV2.fromJson(
+        jsonDecode(
+              File(
+                'test/fixtures/manual_installation_plan_v2.json',
+              ).readAsStringSync(),
+            )
+            as Map<String, dynamic>,
       );
-      expect(state.selectManualPlan(plan), true);
+      final state = InstallerState(translations: _catalog())
+        ..selectedDisk = plan.snapshot.device.path
+        ..partitionMethod = 'manual';
+      final selection = ManualV2Selection(plan)
+        ..validation = ManualV2Validation.fromHelper(
+          plan.intentJson,
+          const [],
+          plan,
+          eraseSystems: false,
+        );
+      expect(state.selectManualV2(selection), true);
       final revision = state.diskSelectionRevision;
       state.updateLanguage('tr');
-      expect(state.confirmManualPlan(plan, revision), true);
+      expect(state.confirmManualV2(selection, revision), true);
       state.beginInstallation();
-      expect(state.selectManualPlan(plan), false);
+      expect(state.selectManualV2(selection), false);
       state.updatePartitionMethod('full');
-      expect(state.confirmedManualPlan, same(plan));
+      expect(state.confirmedManualV2, same(selection));
       expect(state.partitionMethod, 'manual');
     },
   );
@@ -253,8 +254,8 @@ void main() {
 
       state.updatePartitionMethod('manual');
       expect(state.partitionMethod, 'manual');
-      expect(state.selectedManualPlan, isNull);
-      expect(state.confirmedManualPlan, isNull);
+      expect(state.selectedManualV2, isNull);
+      expect(state.confirmedManualV2, isNull);
 
       state.updatePartitionMethod('alongside');
       expect(state.partitionMethod, 'manual');
@@ -325,8 +326,3 @@ class _NoSystemsClient extends HelperClient {
     'systemsFingerprint': 'ab' * 32,
   });
 }
-
-GptDiskSnapshot _existingSnapshot() => GptDiskSnapshot.fromJson(
-  (jsonDecode(File('test/fixtures/manual_ownership_v1.json').readAsStringSync())
-      as List)[0]['snapshot'],
-);

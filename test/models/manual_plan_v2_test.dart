@@ -250,16 +250,6 @@ final rejections = <(String, void Function(Map<String, dynamic>))>[
   ),
   ('no_root', (v) => op(v, mount: '/')['mountPoint'] = '/srv'),
   ('no_esp', (v) => op(v, kind: 'keep')['mountPoint'] = '/srv'),
-  (
-    'boot_required',
-    (v) {
-      op(v, mount: '/')
-        ..['fileSystem'] = 'xfs'
-        ..['label'] = null
-        ..['mountOptions'] = [];
-      op(v, mount: '/boot')['mountPoint'] = '/data';
-    },
-  ),
   ('snapshot', (v) => v['snapshot']['schemaVersion'] = 2),
   ('mount_point', (v) => op(v, mount: '/home')['mountPoint'] = path129),
   ('mount_point', (v) => op(v, mount: '/home')['mountPoint'] = '/${'b' * 65}'),
@@ -321,6 +311,33 @@ final rejections = <(String, void Function(Map<String, dynamic>))>[
       ..['mountOptions'] = [],
   ),
   ('mount_point', (v) => op(v, mount: '/home')['mountPoint'] = '/efi/x'),
+  // Phase 2a / F: LUKS2 only under a new, mounted Btrfs/ext4/XFS (never /boot);
+  // an encrypted / needs a separate /boot.
+  ('encrypt', (v) => op(v, mount: '/home')['encrypt'] = 1),
+  ('encrypt', (v) => op(v, mount: '/home')['encrypt'] = null),
+  ('encrypt', (v) => op(v, mount: 'swap')['encrypt'] = true),
+  ('encrypt', (v) => op(v, mount: '/boot')['encrypt'] = true),
+  (
+    'encrypt',
+    (v) => (v['operations'] as List).add(
+      create(260000, 64, 'ext4', null, {'encrypt': true}),
+    ),
+  ),
+  (
+    'encrypt',
+    (v) => (v['operations'] as List)
+      ..removeWhere((o) => o['kind'] == 'keep')
+      ..add({...secondEsp(), 'encrypt': true}),
+  ),
+  ('shape', (v) => op(v, kind: 'keep')['encrypt'] = true),
+  ('shape', (v) => op(v, kind: 'resize')['encrypt'] = false),
+  (
+    'encrypt_boot',
+    (v) {
+      op(v, mount: '/')['encrypt'] = true;
+      op(v, mount: '/boot')['mountPoint'] = '/data';
+    },
+  ),
 ];
 
 Map<String, dynamic> secondEsp() => create(260000, 600, 'vfat', '/boot/efi', {
@@ -460,9 +477,38 @@ final acceptances = <void Function(Map<String, dynamic>)>[
       ..removeWhere((o) => o['kind'] == 'keep')
       ..add(secondEsp());
   },
+  // Phase 2a / F: encrypted root and /home beside a plain /boot; `false` is
+  // canonicalised away; an encrypted data path; a new table.
+  (v) {
+    op(v, mount: '/')['encrypt'] = true;
+    op(v, mount: '/home')['encrypt'] = true;
+  },
+  (v) => op(v, mount: '/')['encrypt'] = false,
+  (v) => (v['operations'] as List).add(
+    create(260000, 300, 'xfs', '/srv/data', {'encrypt': true}),
+  ),
+  (v) {
+    v['newTable'] = true;
+    v['operations'] = [
+      for (final o in standardCreates())
+        o['mountPoint'] == '/' ? {...o, 'encrypt': true} : o,
+    ];
+  },
+  // Phase 2a / C: no separate /boot (it lives in the root) for every root
+  // file system; an XFS root no longer needs one (boot_required is gone).
+  for (final fs in const ['btrfs', 'ext4', 'xfs'])
+    (v) {
+      op(v, mount: '/')
+        ..['fileSystem'] = fs
+        ..['label'] = null
+        ..['mountOptions'] = []
+        ..['reservedPercent'] = fs == 'ext4' ? 1 : null;
+      op(v, mount: '/boot')['mountPoint'] = '/data';
+    },
 ];
 
 const _pools = <String, List<Object?>>{
+  'encrypt': [true, false, 1, 'yes'],
   'kind': ['create', 'delete', 'format', 'keep', 'resize', 'move', null],
   'number': [1, 2, 3, 4, 5, 9, 0, true, '3'],
   'startMiB': [0, 1, 513, 102929, 164864, 260000, -1, 1.5],
@@ -570,7 +616,7 @@ List<Map<String, dynamic>> fuzzCases(int count) {
     for (var n = 1 + random.nextInt(3); n > 0; n--) {
       final choice = random.nextInt(10);
       if (choice == 0) {
-        ops.add({
+        ops.add(<String, dynamic>{
           'kind': 'delete',
           'number': pick([2, 3, 4, 9]),
         });
@@ -810,6 +856,256 @@ extension<T> on T {
   }
 }
 
+/// Phase 2a / E: a subvolume list entry.
+Map<String, dynamic> subvolume(
+  Object? name, [
+  Object? mount,
+  Object? compress,
+]) => {'name': name, 'mountPoint': mount, 'compress': compress};
+
+List<Map<String, dynamic>> subvolumeList() => [
+  subvolume('var_log', '/var/log'),
+  subvolume('root', '/'),
+  subvolume('data', '/srv/data/', 'zstd'),
+  subvolume('scratch', null, 'lzo'),
+];
+
+Map<String, dynamic> withSubvolumes([List<Map<String, dynamic>>? list]) =>
+    fixtureV2()..['subvolumes'] = copy<List<dynamic>>(list ?? subvolumeList());
+
+/// The root as an existing slot (3, the NTFS one): formatted or kept.
+void rootOnSlot3(Map<String, dynamic> v, String kind) {
+  final ops = v['operations'] as List;
+  ops.removeWhere(
+    (o) =>
+        o['mountPoint'] == '/' ||
+        o['mountPoint'] == '/boot' ||
+        o['number'] == 3,
+  );
+  ops.add(
+    kind == 'keep'
+        ? {
+            'kind': 'keep',
+            'number': 3,
+            'fileSystem': 'btrfs',
+            'mountPoint': '/',
+            'mountOptions': <String>[],
+          }
+        : {
+            'kind': 'format',
+            'number': 3,
+            'fileSystem': 'btrfs',
+            'mountPoint': '/',
+            'label': null,
+            'mountOptions': <String>[],
+            'gptName': null,
+            'flags': <String>[],
+            'reservedPercent': null,
+          },
+  );
+}
+
+/// Mutations of [withSubvolumes] with the code both sides reject them with.
+final subvolumeRejections = <(String, void Function(Map<String, dynamic>))>[
+  ('subvolumes', (v) => v['subvolumes'] = null),
+  ('subvolumes', (v) => v['subvolumes'] = 'root'),
+  ('subvolumes', (v) => v['subvolumes'] = []),
+  (
+    'subvolumes',
+    (v) => v['subvolumes'] = [
+      subvolume('root', '/'),
+      for (var n = 0; n < 16; n++) subvolume('s$n'),
+    ],
+  ),
+  ('subvolumes', (v) => (v['subvolumes'] as List).add(['x'])),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[0]['extra'] = 1),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[0].remove('compress')),
+  for (final name in <Object?>[
+    '',
+    '.',
+    '..',
+    '.hidden',
+    '-x',
+    'a b',
+    'a/b',
+    'ü',
+    'a' * 33,
+    5,
+    null,
+    'x\n',
+  ])
+    ('subvolumes', (v) => (v['subvolumes'] as List)[2]['name'] = name),
+  for (final compress in <Object?>[
+    '',
+    'zstd:0',
+    'zstd:1',
+    'zstd:3',
+    'zstd:15',
+    'zstd:16',
+    'zstd:01',
+    'zlib:3',
+    'lzo:1',
+    'no',
+    'None',
+    'off',
+    'ZSTD',
+    'zstd ',
+    5,
+    true,
+  ])
+    ('subvolumes', (v) => (v['subvolumes'] as List)[2]['compress'] = compress),
+  // G/E review E3: a standard name lives only at its standard mount point.
+  for (final (name, mount) in const [
+    ('home', '/srv/home'),
+    ('home', null),
+    ('var_cache', '/var/cache2'),
+    ('var_cache', null),
+    ('var_tmp', '/tmp'),
+    ('var_tmp', '/var/tmp/x'),
+  ])
+    (
+      'subvolumes',
+      (v) => (v['subvolumes'] as List).add(subvolume(name, mount)),
+    ),
+  (
+    'subvolumes',
+    (v) => (v['subvolumes'] as List)[0]['mountPoint'] = '/var/logs',
+  ),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[0]['mountPoint'] = null),
+  for (final mount in <Object?>[
+    'swap',
+    'srv',
+    '/usr',
+    '/usr/x',
+    '/boot',
+    '/boot/efi',
+    '/',
+    '/srv/../etc',
+    '/.x',
+    5,
+    false,
+  ])
+    ('subvolumes', (v) => (v['subvolumes'] as List)[2]['mountPoint'] = mount),
+  ('subvolumes', (v) => (v['subvolumes'] as List).removeAt(1)),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[1]['mountPoint'] = '/root'),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[1]['mountPoint'] = null),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[1]['name'] = 'rootfs'),
+  (
+    'subvolumes',
+    (v) => (v['subvolumes'] as List).add(subvolume('data', '/srv/other')),
+  ),
+  (
+    'subvolumes',
+    (v) => (v['subvolumes'] as List).add(subvolume('other', '/srv//data')),
+  ),
+  (
+    'subvolume_mount',
+    (v) => (v['subvolumes'] as List)[2]['mountPoint'] = '/home',
+  ),
+  (
+    'subvolume_mount',
+    (v) => (v['subvolumes'] as List)[2]['mountPoint'] = '/home/data',
+  ),
+  (
+    'subvolumes_root',
+    (v) => op(v, mount: '/')
+      ..['fileSystem'] = 'xfs'
+      ..['label'] = null
+      ..['mountOptions'] = <String>[],
+  ),
+  (
+    'subvolumes_root',
+    (v) => op(v, mount: '/')
+      ..['fileSystem'] = 'ext4'
+      ..['label'] = null
+      ..['mountOptions'] = <String>[]
+      ..['reservedPercent'] = 5,
+  ),
+  ('subvolumes_root', (v) => rootOnSlot3(v, 'keep')),
+];
+
+/// Accepted subvolume variants (each on [withSubvolumes]).
+final subvolumeAcceptances = <void Function(Map<String, dynamic>)>[
+  (_) {},
+  (v) => rootOnSlot3(v, 'format'),
+  (v) => v['subvolumes'] = [subvolume('root', '/')],
+  for (final compress in [null, 'zstd', 'lzo', 'zlib', 'none'])
+    (v) => v['subvolumes'] = [
+      subvolume('root', '/', compress),
+      subvolume('x', '', compress),
+    ],
+  (v) => v['subvolumes'] = [
+    subvolume('root', '/'),
+    for (var n = 0; n < 15; n++) subvolume('s_$n.${'a' * 20}', '/srv/s$n'),
+  ],
+  (v) => (v['subvolumes'] as List)[2]['mountPoint'] = '/homes',
+  (v) => (v['subvolumes'] as List).add(subvolume('tmp', '/tmp', 'none')),
+  (v) => (v['subvolumes'] as List).add(subvolume('var_cache', '/var/cache')),
+];
+
+/// Seeded random edits of [subvolumeList] (valid and invalid).
+List<Map<String, dynamic>> subvolumeFuzz(int count) {
+  final random = Random(20261209);
+  T pick<T>(List<T> list) => list[random.nextInt(list.length)];
+  const names = [
+    'root',
+    'home',
+    'var_log',
+    'var_tmp',
+    'data',
+    '.x',
+    'a b',
+    'Z9_.-',
+    '',
+  ];
+  const mounts = [
+    '/',
+    '/home',
+    '/home/x',
+    '/srv/data',
+    '/var/log',
+    '/var/tmp',
+    '/boot',
+    '/tmp',
+    null,
+    '',
+    'swap',
+    '/srv/data/',
+  ];
+  const compress = [
+    null,
+    'zstd',
+    'zstd:9',
+    'zstd:16',
+    'lzo',
+    'zlib',
+    'no',
+    'none',
+  ];
+  final cases = <Map<String, dynamic>>[];
+  for (var i = 0; i < count; i++) {
+    final list = subvolumeList();
+    for (var n = 1 + random.nextInt(3); n > 0; n--) {
+      final choice = random.nextInt(4);
+      if (choice == 0) {
+        list.add(subvolume(pick(names), pick(mounts), pick(compress)));
+      } else if (choice == 1 && list.isNotEmpty) {
+        list.removeAt(random.nextInt(list.length));
+      } else if (list.isNotEmpty) {
+        final entry = list[random.nextInt(list.length)];
+        final key = pick(['name', 'mountPoint', 'compress']);
+        entry[key] = key == 'name'
+            ? pick(names)
+            : key == 'mountPoint'
+            ? pick(mounts)
+            : pick(compress);
+      }
+    }
+    cases.add(withSubvolumes(list));
+  }
+  return cases;
+}
+
 void main() {
   test('v2 snapshots: names, the other form and the 64-entry cap', () async {
     final v2 = withNames(fixtureV2());
@@ -959,6 +1255,54 @@ void main() {
       mutate(v);
       expect(codeOf(v), expected, reason: jsonEncode(v['operations']));
     }
+  });
+
+  test('no separate /boot is accepted for Btrfs, ext4 and XFS roots', () {
+    // Phase 2a / C: the last three acceptances (boot_required is gone).
+    for (final mutate in acceptances.sublist(acceptances.length - 3)) {
+      final v = fixtureV2();
+      mutate(v);
+      expect(codeOf(v), isNull, reason: jsonEncode(v['operations']));
+      final plan = ManualPlanV2.fromJson(v);
+      expect(plan.partitions.where((p) => p.mountPoint == '/boot'), isEmpty);
+    }
+    expect(
+      {
+        for (final mutate in acceptances.sublist(acceptances.length - 3))
+          (fixtureV2().also(mutate)['operations'] as List).firstWhere(
+            (o) => o['mountPoint'] == '/',
+          )['fileSystem'],
+      },
+      {'btrfs', 'ext4', 'xfs'},
+    );
+  });
+
+  test('Phase 2a / F: encrypt travels only as true, per create/format row', () {
+    final v = fixtureV2();
+    op(v, mount: '/')['encrypt'] = true;
+    op(v, mount: '/home')['encrypt'] = false;
+    final plan = ManualPlanV2.fromJson(v);
+    expect(
+      [
+        for (final p in plan.partitions)
+          if (p.encrypt) p.mountPoint,
+      ],
+      ['/'],
+    );
+    final rows = (plan.intentJson['partitions'] as List)
+        .cast<Map<String, dynamic>>();
+    expect(rows.where((r) => r.containsKey('encrypt')).single, {
+      ...rows.firstWhere((r) => r['mountPoint'] == '/'),
+      'encrypt': true,
+    });
+    final ops = (plan.request.json['operations'] as List)
+        .cast<Map<String, dynamic>>();
+    expect(ops.where((o) => o.containsKey('encrypt')), hasLength(1));
+    // A plan without encrypted rows is byte-identical to before.
+    expect(
+      jsonEncode(ManualPlanV2.fromJson(fixtureV2()).intentJson),
+      isNot(contains('encrypt')),
+    );
   });
 
   test('errors stay FormatExceptions for existing callers', () {
@@ -1137,5 +1481,80 @@ void main() {
       () => GptDiskSnapshot.fromV1Json(snap(otherDisk(fixtureV2()))),
       throwsFormatException,
     );
+  });
+
+  group('Phase 2a / E: subvolume lists', () {
+    test('an absent list keeps requests and plans byte-identical', () {
+      final plan = ManualPlanV2.fromJson(fixtureV2());
+      expect(plan.intentJson, resolvedV2());
+      expect(plan.intentJson.containsKey('subvolumes'), isFalse);
+      expect(plan.request.json.containsKey('subvolumes'), isFalse);
+      expect(plan.subvolumes, isNull);
+    });
+
+    test('a list is canonical: root first, then by name', () {
+      final expected = [
+        subvolume('root', '/'),
+        subvolume('data', '/srv/data', 'zstd'),
+        subvolume('scratch', null, 'lzo'),
+        subvolume('var_log', '/var/log'),
+      ];
+      final plan = ManualPlanV2.fromJson(withSubvolumes());
+      expect(plan.request.json['subvolumes'], expected);
+      expect(plan.intentJson['subvolumes'], expected);
+      expect(Map.of(plan.intentJson)..remove('subvolumes'), resolvedV2());
+      expect(
+        [for (final s in plan.subvolumes!) s.name],
+        ['root', 'data', 'scratch', 'var_log'],
+      );
+      expect(
+        ManualPlanV2.fromJson(withSubvolumes(expected)).intentJson,
+        plan.intentJson,
+      );
+      expect(ManualPlanV2.fromJson(plan.json).intentJson, plan.intentJson);
+    });
+
+    test('every rejection carries its code', () {
+      for (final (expected, mutate) in subvolumeRejections) {
+        final v = withSubvolumes();
+        mutate(v);
+        expect(codeOf(v), expected, reason: jsonEncode(v['subvolumes']));
+      }
+      for (final mutate in subvolumeAcceptances) {
+        final v = withSubvolumes();
+        mutate(v);
+        expect(codeOf(v), isNull, reason: jsonEncode(v['subvolumes']));
+      }
+    });
+
+    test('Python and Dart agree on subvolume lists', () async {
+      final cases = <Map<String, dynamic>>[
+        for (final sector in [512, 4096]) ...[
+          for (final mutate in subvolumeAcceptances)
+            withSector(withSubvolumes(), sector)..also(mutate),
+          for (final (_, mutate) in subvolumeRejections)
+            withSector(withSubvolumes(), sector)..also(mutate),
+        ],
+        ...subvolumeFuzz(300),
+      ];
+      final expected = cases.map(dartResult).toList();
+      final actual = await pythonResults(cases);
+      var accepted = 0;
+      final codes = <String>{};
+      for (var i = 0; i < cases.length; i++) {
+        expect(
+          actual[i],
+          expected[i],
+          reason: jsonEncode(cases[i]['subvolumes']),
+        );
+        if (expected[i]['plan'].containsKey('ok')) accepted++;
+        codes.add('${expected[i]['plan']['error']}');
+      }
+      expect(accepted, greaterThan(40));
+      expect(
+        codes,
+        containsAll(['subvolumes', 'subvolume_mount', 'subvolumes_root']),
+      );
+    });
   });
 }

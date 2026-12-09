@@ -7,7 +7,9 @@ import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
 import 'package:ro_installer/models/free_space_installation_plan.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
-import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_selection.dart';
+import 'package:ro_installer/models/manual_v2_validation.dart';
 import 'package:ro_installer/models/replace_installation_plan.dart';
 import 'package:ro_installer/models/shrink_installation_plan.dart';
 import 'package:ro_installer/services/command_runner.dart';
@@ -61,9 +63,18 @@ void main() {
     );
   }
 
-  ManualInstallationPlan manualPlan() => ManualInstallationPlan.fromJson(
-    _json('test/fixtures/manual_installation_plan_v1.json'),
-  );
+  ManualV2Selection manualSelection() {
+    final plan = ManualPlanV2.fromJson(
+      _json('test/fixtures/manual_installation_plan_v2.json'),
+    );
+    return ManualV2Selection(plan)
+      ..validation = ManualV2Validation.fromHelper(
+        plan.intentJson,
+        const [],
+        plan,
+        eraseSystems: false,
+      );
+  }
 
   /// A fully confirmed state for [method]; [confirm] false leaves the plan
   /// selected but unconfirmed.
@@ -97,12 +108,12 @@ void main() {
           );
         }
       case 'manual':
-        final p = manualPlan();
-        state.updateDiskParams(p.snapshot.device.path, 'btrfs', 'manual');
-        expect(state.selectManualPlan(p), isTrue);
+        final p = manualSelection();
+        state.updateDiskParams(p.plan.snapshot.device.path, 'btrfs', 'manual');
+        expect(state.selectManualV2(p), isTrue);
         if (confirm) {
           expect(
-            state.confirmManualPlan(p, state.diskSelectionRevision),
+            state.confirmManualV2(p, state.diskSelectionRevision),
             isTrue,
           );
         }

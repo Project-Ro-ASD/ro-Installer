@@ -1,14 +1,19 @@
 import 'dart:convert';
 
+import '../../models/approved_full_disk_plan.dart' show samePlanValue;
 import '../../models/installer_handoff.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/manual_v2_target.dart';
 import 'bootloader_stage.dart'
     show
+        bootDirectoryInRootCheck,
         grubenvFileCheck,
         grubenvListProblem,
+        grubProbeProblem,
         manualV2XfsDracutConf,
         manualV2XfsDracutLine,
         otherSystemsScriptPath;
+import 'fstab_verification.dart';
 import 'kernel_install_config.dart';
 import 'manual_v2_identities.dart';
 import 'other_systems_menu.dart';
@@ -50,20 +55,9 @@ desktop_id_exists() {
     [ -f "/var/lib/flatpak/exports/share/applications/${desktop_id}" ]
 }
 
-while IFS= read -r file; do
-  while IFS= read -r line || [ -n "$line" ]; do
-    [[ "$line" == launchers=* ]] || continue
-    IFS=',' read -r -a launchers <<< "${line#launchers=}"
-    for item in "${launchers[@]}"; do
-      [[ "$item" == applications:* ]] || continue
-      desktop_id="${item#applications:}"
-      if ! desktop_id_exists "$desktop_id"; then
-        printf 'Missing launcher desktop id in %s: %s\n' "$file" "$desktop_id" >&2
-        bad=1
-      fi
-    done
-  done < "$file"
-done < <(
+# A command substitution, never a process substitution: bash waits for this
+# one, so nothing of the script outlives it (the session counts that a leak).
+launcher_files="$(
   find \
     /etc/xdg \
     /etc/skel \
@@ -71,7 +65,23 @@ done < <(
     /root \
     -path '*/.config/plasma-org.kde.plasma.desktop-appletsrc' \
     -type f 2>/dev/null || true
-)
+)"
+if [ -n "$launcher_files" ]; then
+  while IFS= read -r file; do
+    while IFS= read -r line || [ -n "$line" ]; do
+      [[ "$line" == launchers=* ]] || continue
+      IFS=',' read -r -a launchers <<< "${line#launchers=}"
+      for item in "${launchers[@]}"; do
+        [[ "$item" == applications:* ]] || continue
+        desktop_id="${item#applications:}"
+        if ! desktop_id_exists "$desktop_id"; then
+          printf 'Missing launcher desktop id in %s: %s\n' "$file" "$desktop_id" >&2
+          bad=1
+        fi
+      done
+    done < "$file"
+  done <<< "$launcher_files"
+fi
 exit "$bad"
 ''';
 
@@ -81,8 +91,8 @@ final postInstallPlasmaLauncherValidationScriptV2 =
     keptTreeShellFilter +
     replaceOnceInScript(
       postInstallPlasmaLauncherValidationScript,
-      'while IFS= read -r file; do\n',
-      'while IFS= read -r file; do\n  under_kept "\$file" && continue\n',
+      '  while IFS= read -r file; do\n',
+      '  while IFS= read -r file; do\n    under_kept "\$file" && continue\n',
     );
 
 const postInstallNoGpuDebugArgsValidationScript = r'''
@@ -312,6 +322,48 @@ validate_options() {
   return postInstallBlsValidationScript.replaceFirst(_blsV1Options, v2);
 }();
 
+const _blsV1ResolveHead = r'''
+resolve_boot_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
+  # Paths are relative to the /boot filesystem. A /boot or Btrfs subvolume
+  # prefix means the entry was written for another layout; GRUB would not
+  # find the file.
+  case "$1" in /boot|/boot/*|/root|/root/*) return 1 ;; esac
+  boot_file="/boot$1"
+''';
+
+/// Manual v2 with /boot inside the root (phase 2a / C): [postInstallBlsValidationScriptV2]
+/// with one more argument, `$4`, the prefix GRUB needs in front of every
+/// `linux`/`initrd` path because it reads the root file system from its top
+/// level: `/boot` (ext4 or XFS root) or `/root/boot` (Btrfs root). Fedora's
+/// kernel-install (20-grub.install: `grub2-mkrelpath /boot<path>`) writes the
+/// entries that way, and the rescue entry is a copy of one. Every path must
+/// start with exactly that prefix; what follows is checked like v1's paths
+/// relative to /boot (no second /boot or /root prefix). The rest is v2's.
+final String postInstallBlsValidationScriptV2InRoot = () {
+  const inRoot = r'''
+resolve_boot_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1" in */../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
+  # /boot is a directory of the root: GRUB reads the root file system from
+  # its top level, so each path carries the prefix of /boot there ($4).
+  [ -n "$boot_prefix" ] || return 1
+  case "$1" in "$boot_prefix"/*) ;; *) return 1 ;; esac
+  rel="${1#"$boot_prefix"}"
+  case "$rel" in /boot|/boot/*|/root|/root/*) return 1 ;; esac
+  boot_file="/boot$rel"
+''';
+  const args = 'required_arg="\$3"\n';
+  final v2 = postInstallBlsValidationScriptV2;
+  if (!v2.contains(_blsV1ResolveHead) || !v2.contains(args)) {
+    throw StateError('BLS validation script changed');
+  }
+  return v2
+      .replaceFirst(_blsV1ResolveHead, inRoot)
+      .replaceFirst(args, '${args}boot_prefix="\$4"\n');
+}();
+
 /// Manual v2 with an XFS root: the dracut drop-in is in place and every
 /// prepared kernel's initramfs carries the xfs module. Runs in the target.
 const postInstallXfsInitramfsValidationScript =
@@ -350,6 +402,259 @@ awk -v search="search --no-floppy --root-dev-only --fs-uuid --set=dev $boot_uuid
   END { exit bad || n != 4 }
 ' "$stub"
 test -s /mnt/boot/grub2/grub.cfg
+''';
+
+/// Manual v2 with /boot inside the root (phase 2a / C): the same four stock
+/// lines as [postInstallGrubStubValidationScript], naming the root's UUID
+/// (`$1`) and the prefix `grub2-mkrelpath /boot/grub2` gives there (`$2`:
+/// `/boot/grub2` or `/root/boot/grub2`, never `/grub2`).
+final String postInstallGrubStubValidationScriptInRoot = () {
+  const from = '  want[2] = "set prefix=(\$dev)/grub2"\n';
+  const head = 'boot_uuid="\$1"\n';
+  const awk = 'awk -v search=';
+  final v1 = postInstallGrubStubValidationScript;
+  if (!v1.contains(from) || !v1.contains(head) || !v1.contains(awk)) {
+    throw StateError('GRUB stub validation script changed');
+  }
+  return v1
+      .replaceFirst(
+        head,
+        '$head'
+        'grub_dir="\$2"\n'
+        '[ -n "\$grub_dir" ]\n',
+      )
+      .replaceFirst(awk, 'awk -v grub_dir="\$grub_dir" -v search=')
+      .replaceFirst(from, '  want[2] = "set prefix=(\$dev)" grub_dir\n');
+}();
+
+/// Prints `<`, the file `$1` byte for byte, then `>`. Both production
+/// command runners hand back trimmed output (`BoundedCommandOutput.value`),
+/// so a plain `cat` loses the file's final newline and any leading or
+/// trailing blank: VM campaigns 1 and 2 failed stage 8's byte comparison of
+/// /etc/fstab on exactly that. The markers survive the trim.
+const exactFileReadScript = "printf '<' && cat -- \"\$1\" && printf '>'";
+
+/// The file content between [exactFileReadScript]'s markers, or null.
+String? exactFileContent(String stdout) =>
+    stdout.length >= 2 && stdout.startsWith('<') && stdout.endsWith('>')
+    ? stdout.substring(1, stdout.length - 1)
+    : null;
+
+String _clip(String value, [int max = 80]) =>
+    value.length <= max ? value : '${value.substring(0, max)}…';
+
+/// How an fstab source names a file system, without the value: UUIDs and
+/// PARTUUIDs are masked in the failure detail anyway, so the kind and length
+/// tell the two apart.
+String _sourceKind(String source) {
+  final eq = source.indexOf('=');
+  return eq > 0
+      ? '${source.substring(0, eq + 1)}… (${source.length - eq - 1} karakter)'
+      : _clip(source);
+}
+
+/// Manual v2, stage 8: where the read /etc/fstab ([actual]) differs from
+/// the generated one ([expected]), as at most three `HATA:` lines naming the
+/// line, its mount point and the field (expected vs. read). Empty when they
+/// are byte-equal.
+List<String> fstabDifferences(String expected, String? actual) {
+  if (actual == null) return ['HATA: /mnt/etc/fstab okunamadı.'];
+  if (actual == expected) return const [];
+  final want = expected.split('\n'), got = actual.split('\n');
+  final problems = <String>[];
+  if (actual.trimRight() == expected.trimRight()) {
+    problems.add(
+      'HATA: fstab yalnızca sonundaki boşluk/satır sonunda farklı '
+      '(beklenen ${expected.length} bayt, okunan ${actual.length} bayt).',
+    );
+    return problems;
+  }
+  if (want.length != got.length) {
+    problems.add(
+      'HATA: fstab satır sayısı farklı: beklenen ${want.length}, '
+      'okunan ${got.length}.',
+    );
+  }
+  const names = ['kaynak', 'yol', 'tür', 'seçenekler', 'dump', 'pass'];
+  for (var i = 0; i < want.length || i < got.length; i++) {
+    // An empty line (the end of the file) counts as no line.
+    final w = i < want.length && want[i].isNotEmpty ? want[i] : null;
+    final g = i < got.length && got[i].isNotEmpty ? got[i] : null;
+    if (w == g) continue;
+    final wf = w?.split(' ') ?? const <String>[];
+    final gf = g?.trim().split(RegExp(r'\s+')) ?? const <String>[];
+    final point = wf.length > 1 ? wf[1] : (gf.length > 1 ? gf[1] : '?');
+    final at = 'HATA: fstab satır ${i + 1} ($point)';
+    if (w == null || g == null) {
+      problems.add(
+        w == null
+            ? '$at fazla: ${_clip(gf.skip(1).join(' '))}'
+            : '$at eksik: ${_clip(wf.skip(1).join(' '))}',
+      );
+    } else if (wf.join(' ') == gf.join(' ')) {
+      problems.add('$at yalnızca boşluklarda farklı.');
+    } else if (wf.length != gf.length) {
+      problems.add(
+        '$at alan sayısı farklı: beklenen ${wf.length}, okunan ${gf.length} '
+        '(${_clip(gf.skip(1).join(' '))}).',
+      );
+    } else {
+      for (var f = 0; f < wf.length; f++) {
+        if (wf[f] == gf[f]) continue;
+        final name = f < names.length ? names[f] : '${f + 1}. alan';
+        problems.add(
+          f == 0
+              ? '$at $name farklı: beklenen ${_sourceKind(wf[f])}, '
+                    'okunan ${_sourceKind(gf[f])}.'
+              : '$at $name farklı: beklenen ${_clip(wf[f])}, '
+                    'okunan ${_clip(gf[f])}.',
+        );
+        break;
+      }
+    }
+    if (problems.length >= 3) break;
+  }
+  return problems.take(3).toList();
+}
+
+/// Manual v2, stage 8: the identities read again against the ones stage 6
+/// wrote fstab from, as `HATA:` lines naming the row and the field (at most
+/// three). Empty when they are equal.
+List<String> identityDifferences(
+  ManualV2Target target,
+  Map<int, ManualV2Identity> written,
+  Map<int, ManualV2Identity> read,
+) {
+  String point(int n) =>
+      target.rows.where((r) => r.number == n).firstOrNull?.mountPoint ?? '#$n';
+  final problems = <String>[];
+  for (final n in {...written.keys, ...read.keys}.toList()..sort()) {
+    final w = written[n], r = read[n];
+    if (w == r) continue;
+    final at = 'HATA: ${point(n)} kimliği aşama 6\'dakinden farklı';
+    if (w == null || r == null) {
+      problems.add('$at: ${w == null ? 'yeni' : 'artık okunamıyor'}.');
+    } else if (w.node != r.node) {
+      problems.add('$at: düğüm ${w.node} yerine ${r.node}.');
+    } else if (w.uuid != r.uuid) {
+      problems.add('$at: dosya sistemi UUID\'si değişti.');
+    } else if (w.partitionGuid != r.partitionGuid) {
+      problems.add('$at: PARTUUID değişti.');
+    } else if (w.luksUuid != r.luksUuid) {
+      problems.add('$at: LUKS UUID\'si değişti.');
+    } else {
+      problems.add(
+        '$at: fstab kaynağı ${w.byPartition ? 'PARTUUID' : 'UUID'} yerine '
+        '${r.byPartition ? 'PARTUUID' : 'UUID'}.',
+      );
+    }
+  }
+  if (problems.length > 3) {
+    return [
+      ...problems.take(2),
+      'HATA: … ve ${problems.length - 2} kimlik daha.',
+    ];
+  }
+  return problems;
+}
+
+/// Manual v2, stage 8: why one `findmnt -rn -o FSTYPE,UUID,FSROOT,SOURCE`
+/// row differs from the plan, field by field; null when it matches.
+String? findmntRowProblem(
+  String output, {
+  required String type,
+  required String uuid,
+  required String fsRoot,
+  required String node,
+}) {
+  final lines = output
+      .split('\n')
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+  if (lines.length != 1) {
+    return '${lines.length} satır (${_clip(lines.join(' | '), 120)})';
+  }
+  final fields = lines.single.split(RegExp(r'\s+'));
+  if (fields.length != 4) {
+    return '${fields.length} alan, 4 bekleniyordu (${_clip(lines.single, 120)})';
+  }
+  if (fields[0] != type) {
+    return 'FSTYPE beklenen $type, okunan ${_clip(fields[0])}';
+  }
+  if (fields[1] != uuid) {
+    return 'UUID farklı (beklenen ${uuid.length}, okunan '
+        '${fields[1].length} karakter)';
+  }
+  if (fields[2] != fsRoot) {
+    return 'FSROOT beklenen $fsRoot, okunan ${_clip(fields[2])}';
+  }
+  if (fields[3] != node && fields[3] != '$node[$fsRoot]') {
+    return 'SOURCE beklenen $node veya $node[$fsRoot], okunan '
+        '${_clip(fields[3])}';
+  }
+  return null;
+}
+
+/// `wipefs --output TYPE` of a new file system shows nothing but its own
+/// signature. libblkid reports a FAT file system once per magic it checks
+/// (boot sector type string, jump byte, 0x55AA: three lines, all `vfat`);
+/// every other type exactly once. Any other type, or more lines, is an old
+/// signature next to the new one.
+bool showsOnlyOwnSignature(List<String> types, String type) => type == 'vfat'
+    ? types.isNotEmpty && types.length <= 3 && types.every((t) => t == 'vfat')
+    // Phase 2a / F: LUKS2 has a primary and a secondary header.
+    : type == 'crypto_LUKS'
+    ? types.isNotEmpty &&
+          types.length <= 2 &&
+          types.every((t) => t == 'crypto_LUKS')
+    : types.length == 1 && types.single == type;
+
+/// Phase 2a / F, stage 8 (in the target chroot): `$1` the exact
+/// `rd.luks.uuid=` token of the encrypted root, `$2` the exact
+/// GRUB_CMDLINE_LINUX value. /etc/default/grub carries exactly that value
+/// (grub2-mkconfig regenerates every entry from it), and /etc/kernel/cmdline
+/// and every BLS entry's options name exactly that one LUKS device, once.
+const postInstallLuksCmdlineValidationScript = r'''
+set -e
+token="$1"
+grep -Fxq "GRUB_CMDLINE_LINUX=\"$2\"" /etc/default/grub
+check() {
+  awk -v token="$token" '
+    { for (i=1; i<=NF; i++) { if ($i == token) n++; else if ($i ~ /^rd\.luks\.uuid=/) bad=1 } }
+    END { exit bad || n != 1 }
+  '
+}
+check < /etc/kernel/cmdline
+found=0
+for entry in /boot/loader/entries/*.conf; do
+  test -r "$entry"
+  awk '$1 == "options" { $1=""; print }' "$entry" | check
+  found=1
+done
+[ "$found" -eq 1 ]
+''';
+
+/// Phase 2a / F, stage 8 (in the target chroot): the crypt drop-in is there
+/// and every prepared kernel's initramfs holds dracut's crypt module,
+/// systemd-cryptsetup and dm-crypt (a module, or built into that kernel).
+const postInstallLuksInitramfsValidationScript =
+    'set -e\n$preparedKernelDiscoveryScript'
+    '\ngrep -Fxq \'${ManualV2Luks.dracutLine}\' ${ManualV2Luks.dracutConf}\n'
+    r'''
+candidates="$(discover_prepared_kernels)"
+[ -n "$candidates" ]
+while IFS="$(printf '\t')" read -r kver image; do
+  img="/boot/initramfs-$kver.img"
+  lsinitrd -m "$img" | grep -qx crypt
+  lsinitrd -f etc/vconsole.conf "$img" | grep -Fxq "KEYMAP=$1"
+  listing="$(lsinitrd "$img")"
+  printf '%s\n' "$listing" | grep -Eq ' usr/lib/systemd/systemd-cryptsetup$'
+  printf '%s\n' "$listing" | grep -Eq '/dm-crypt\.ko(\.(xz|zst|gz))?$' ||
+    grep -Eq '/dm-crypt\.ko$' "/lib/modules/$kver/modules.builtin"
+done <<CANDIDATES
+$candidates
+CANDIDATES
 ''';
 
 /// Stage 8 verifies deployed storage, boot artifacts, cleanup, identity and
@@ -450,12 +755,11 @@ class PostInstallValidationStage {
     ], 'Plasma launcher hedefi bulunamadı.');
     if (failure != null) return failure;
 
-    failure = await _requireCommand(ctx, 'findmnt', [
-      '--verify',
-      '--tab-file',
-      '/mnt/etc/fstab',
-    ], '/etc/fstab doğrulaması başarısız.');
-    if (failure != null) return failure;
+    if (!await verifyTargetFstab(ctx, v2: v2)) {
+      const message = '/etc/fstab doğrulaması başarısız.';
+      ctx.log('HATA: $message');
+      return StageResult.fail(message);
+    }
     final List<String> blsArguments;
     final String bootUuid;
     if (v2) {
@@ -471,14 +775,30 @@ class PostInstallValidationStage {
       failure = await _validateSingleSignatures(ctx, [
         for (final row in target.rows)
           if (row.formatted) (ids[row.number]!.node, row.blkidType),
+        // Phase 2a / F: the partition under a mapper carries only LUKS.
+        for (final row in target.encryptedRows)
+          (ctx.manualV2Mounts!.partitionNode(row.number), 'crypto_LUKS'),
       ]);
       if (failure != null) return failure;
+      if (target.encryptedRows.isNotEmpty) {
+        failure = await _validateLuks(ctx, target, ids);
+        if (failure != null) return failure;
+      }
+      // Phase 2a / C: /boot inside the root is a real directory there.
+      if (!target.separateBoot) {
+        failure = await _requireCommand(ctx, 'sh', [
+          '-c',
+          bootDirectoryInRootCheck,
+        ], '/boot kök dosya sisteminin içinde bir dizin değil.');
+        if (failure != null) return failure;
+      }
       blsArguments = [
         'root=${ids[target.root.number]!.spec}',
         target.rootFlags ?? '',
         ManualV2Target.gptAutoOff,
+        if (!target.separateBoot) target.grubBootPrefix,
       ];
-      bootUuid = ids[target.boot.number]!.uuid;
+      bootUuid = ids[target.bootFileSystem.number]!.uuid;
     } else {
       final rootUuid = await _readUuid(ctx, '/mnt');
       if (rootUuid == null) return StageResult.fail('Root UUID okunamadı.');
@@ -520,7 +840,11 @@ class PostInstallValidationStage {
       '/mnt',
       'sh',
       '-c',
-      v2 ? postInstallBlsValidationScriptV2 : postInstallBlsValidationScript,
+      !v2
+          ? postInstallBlsValidationScript
+          : ctx.manualV2Target!.separateBoot
+          ? postInstallBlsValidationScriptV2
+          : postInstallBlsValidationScriptV2InRoot,
       'bls-validation',
       ...blsArguments,
     ], 'Kernel cmdline veya kernel başına BLS referansları tutarsız.');
@@ -553,11 +877,24 @@ class PostInstallValidationStage {
       ], 'EFI boot binary bulunamadı veya boş: $binary');
       if (failure != null) return failure;
     }
+    final inRoot = v2 && !ctx.manualV2Target!.separateBoot;
+    // Phase 2a / D: a kept /boot is probed like /boot inside the root.
+    if (inRoot || (v2 && ctx.manualV2Target!.bootFileSystem.keepsData)) {
+      final problem = await grubProbeProblem(
+        ctx,
+        bootUuid,
+        ctx.manualV2Target!.grubFileSystem,
+      );
+      if (problem != null) return _bootFail(ctx, problem);
+    }
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
-      postInstallGrubStubValidationScript,
+      inRoot
+          ? postInstallGrubStubValidationScriptInRoot
+          : postInstallGrubStubValidationScript,
       'grub-validation',
       bootUuid,
+      if (inRoot) ctx.manualV2Target!.grubDirectory,
     ], 'GRUB stub UUID/prefix/yönlendirme veya ana grub.cfg tutarsız.');
     if (failure != null) return failure;
     failure = await _validateBootMenu(ctx);
@@ -614,7 +951,8 @@ class PostInstallValidationStage {
     }
     final envProblem = grubenvListProblem(
       list.stdout,
-      hidden: ctx.bootMenuHidden,
+      hidden: ctx.bootMenuHiddenApplied,
+      btrfsBlsDir: ctx.manualV2Target?.grubBlsDir,
     );
     if (envProblem != null) return _bootFail(ctx, envProblem);
 
@@ -677,22 +1015,34 @@ class PostInstallValidationStage {
   /// from (stage 6), fstab must be exactly the generated one, and every
   /// allowlisted mount must show its planned file system, UUID and subvolume
   /// (and, for a whole non-Btrfs file system, its proven node). Null on any
-  /// mismatch.
+  /// mismatch, after a `HATA:` line naming it (the failure reason channel
+  /// carries those lines out of the session).
   Future<Map<int, ManualV2Identity>?> _validateManualV2Storage(
     StageContext ctx,
     ManualV2Target target,
   ) async {
     final written = ctx.manualV2Identities;
+    if (written == null) {
+      ctx.log('HATA: Aşama 6\'nın okuduğu kimlikler yok.');
+      return null;
+    }
     final ids = await readManualV2Identities(ctx);
-    if (written == null ||
-        ids == null ||
-        ids.length != written.length ||
-        ids.entries.any((e) => written[e.key] != e.value)) {
+    if (ids == null) {
+      ctx.log('HATA: Kimlikler aşama 8\'de yeniden okunamadı.');
+      return null;
+    }
+    final changed = identityDifferences(target, written, ids);
+    if (changed.isNotEmpty) {
+      changed.forEach(ctx.log);
       return null;
     }
     if (ctx.isMock) return ids;
-    final fstab = await _readFile(ctx, '/mnt/etc/fstab');
-    if (fstab != target.fstab(ids)) return null;
+    final fstab = await _readFileExact(ctx, '/mnt/etc/fstab');
+    final differences = fstabDifferences(target.fstab(ids), fstab);
+    if (differences.isNotEmpty) {
+      differences.forEach(ctx.log);
+      return null;
+    }
     for (final m in target.layout.mounts) {
       final result = await ctx.commandRunner.run('findmnt', [
         '-rn',
@@ -701,21 +1051,135 @@ class PostInstallValidationStage {
         '--mountpoint',
         m.target,
       ]);
-      final fields = result.stdout.trim().split(RegExp(r'\s+'));
       final id = ids[m.number]!;
       final root = m.subvolume == null ? '/' : '/${m.subvolume}';
-      if (!result.started ||
-          result.exitCode != 0 ||
-          fields.length != 4 ||
-          fields[0] != m.type ||
-          fields[1] != id.uuid ||
-          fields[2] != root ||
-          (fields[3] != id.node && fields[3] != '${id.node}[$root]')) {
-        ctx.log('HATA: ${m.mountPoint} bağlaması plana uymuyor.');
+      final problem = !result.started || result.exitCode != 0
+          ? 'findmnt çıkış kodu ${result.started ? result.exitCode : 'başlamadı'}'
+          : findmntRowProblem(
+              result.stdout,
+              type: m.type,
+              uuid: id.uuid,
+              fsRoot: root,
+              node: id.node,
+            );
+      if (problem != null) {
+        ctx.log('HATA: ${m.mountPoint} bağlaması plana uymuyor: $problem.');
         return null;
+      }
+      // Phase 2a / E: a subvolume's own compression is its root directory's
+      // `compression` property (the `compress=` option is per file system).
+      final compress = m.compress;
+      if (compress != null) {
+        final property = await ctx.commandRunner.run('btrfs', [
+          'property',
+          'get',
+          '-t',
+          'inode',
+          m.target,
+          'compression',
+        ]);
+        final want = 'compression=$compress';
+        if (!property.started ||
+            property.exitCode != 0 ||
+            property.stdout.trim() != want) {
+          ctx.log(
+            'HATA: ${m.mountPoint} sıkıştırması plana uymuyor: beklenen '
+            '$want, okunan ${_clip(property.stdout.trim())} '
+            '(çıkış ${property.exitCode}).',
+          );
+          return null;
+        }
       }
     }
     return ids;
+  }
+
+  /// Phase 2a / F: /etc/crypttab exactly the generated one; every encrypted
+  /// partition's header is LUKS2 with the identity's UUID (`cryptsetup
+  /// luksDump`: header fields only, never key material); an encrypted root:
+  /// the kernel command line names it ([postInstallLuksCmdlineValidationScript])
+  /// and every initramfs can open it ([postInstallLuksInitramfsValidationScript]).
+  Future<StageResult?> _validateLuks(
+    StageContext ctx,
+    ManualV2Target target,
+    Map<int, ManualV2Identity> ids,
+  ) async {
+    StageResult fail(String why) {
+      ctx.log('HATA: Şifreleme: $why.');
+      return StageResult.fail('Şifreli bölümler plana uymuyor.');
+    }
+
+    if (!ctx.isMock) {
+      // Review 1: the console keymap the passphrase was typed in.
+      final keyboard = ctx.luksKeyboard;
+      final vconsole = await _readFileExact(ctx, '/mnt/etc/vconsole.conf');
+      if (keyboard == null || vconsole != ManualV2Luks.vconsole(keyboard)) {
+        return fail('/etc/vconsole.conf açılış klavyesini taşımıyor');
+      }
+      final want = target.crypttab(ids)!;
+      final read = await _readFileExact(ctx, '/mnt/etc/crypttab');
+      if (read != want) {
+        return fail(
+          read == null
+              ? '/etc/crypttab okunamadı'
+              : '/etc/crypttab üretilenle aynı değil '
+                    '(${read.split('\n').length - 1} satır, beklenen '
+                    '${want.split('\n').length - 1})',
+        );
+      }
+    }
+    for (final row in target.encryptedRows) {
+      final partition = ctx.manualV2Mounts!.partitionNode(row.number);
+      final dump = await ctx.commandRunner.run(
+        ManualV2Luks.cryptsetup,
+        ['luksDump', partition],
+        isMock: ctx.isMock,
+        timeout: const Duration(seconds: 30),
+      );
+      if (ctx.isMock) continue;
+      final lines = dump.stdout.split('\n').map((l) => l.trim()).toList();
+      String? field(String key) {
+        final hits = [
+          for (final l in lines)
+            if (RegExp('^$key:\\s').hasMatch(l))
+              l.substring(key.length + 1).trim(),
+        ];
+        return hits.length == 1 ? hits.single : null;
+      }
+
+      if (!dump.started ||
+          dump.exitCode != 0 ||
+          field('Version') != '2' ||
+          field('UUID') != ids[row.number]!.luksUuid) {
+        return fail(
+          '${row.mountPoint} LUKS başlığı LUKS2 değil ya da UUID\'si farklı '
+          '(çıkış ${dump.exitCode})',
+        );
+      }
+    }
+    if (target.root.encrypt) {
+      final root = ids[target.root.number]!;
+      var failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallLuksCmdlineValidationScript,
+        'luks-cmdline',
+        target.luksRootToken(root)!,
+        target.grubCmdlineLinuxFor(root),
+      ], 'Çekirdek komut satırı şifreli kökü adlandırmıyor.');
+      if (failure != null) return failure;
+      failure = await _requireCommand(ctx, 'chroot', [
+        '/mnt',
+        'sh',
+        '-c',
+        postInstallLuksInitramfsValidationScript,
+        'luks-initramfs',
+        ctx.luksKeyboard?.consoleKeymap ?? '',
+      ], 'Initramfs şifreli kökü açamıyor (crypt modülü veya klavye eksik).');
+      if (failure != null) return failure;
+    }
+    return null;
   }
 
   /// New file systems on reused ranges (replace, shrink, manual v2) must each
@@ -738,9 +1202,12 @@ class PostInstallValidationStage {
           .toList();
       if (!result.started ||
           result.exitCode != 0 ||
-          types.length != 1 ||
-          types.single != type) {
-        ctx.log('HATA: $device üzerinde ${types.length} imza bulundu.');
+          !showsOnlyOwnSignature(types, type)) {
+        ctx.log(
+          'HATA: $device üzerinde ${types.length} imza bulundu '
+          '(${_clip(types.join(' '))}; beklenen yalnızca $type, '
+          'çıkış ${result.exitCode}).',
+        );
         return StageResult.fail(
           'Yeni bölümlerde eski dosya sistemi imzası kalmış.',
         );
@@ -752,6 +1219,19 @@ class PostInstallValidationStage {
   Future<String?> _readFile(StageContext ctx, String path) async {
     final result = await ctx.commandRunner.run('cat', [path]);
     return result.started && result.exitCode == 0 ? result.stdout : null;
+  }
+
+  /// [path] byte for byte (see [exactFileReadScript]), or null.
+  Future<String?> _readFileExact(StageContext ctx, String path) async {
+    final result = await ctx.commandRunner.run('sh', [
+      '-c',
+      exactFileReadScript,
+      'exact-read',
+      path,
+    ]);
+    return result.started && result.exitCode == 0
+        ? exactFileContent(result.stdout)
+        : null;
   }
 
   Future<StageResult?> _requireCommand(
@@ -796,19 +1276,43 @@ class PostInstallValidationStage {
       for (final path in [installerSeedPath, installMetadataPath]) {
         final result = await ctx.commandRunner.run('cat', ['/mnt$path']);
         if (!result.started || result.exitCode != 0) {
+          ctx.log('HATA: $path okunamadı (çıkış ${result.exitCode}).');
           return StageResult.fail(
             'Firstboot seed veya install metadata okunamadı.',
           );
         }
-        values.add(jsonDecode(result.stdout));
+        try {
+          values.add(jsonDecode(result.stdout));
+        } on FormatException {
+          // Parse errors can include source excerpts; never log them.
+          ctx.log('HATA: $path geçerli JSON değil.');
+          rethrow;
+        }
       }
+      final expected = ctx.manualV2Target?.metadata();
       if (isValidInstallerHandoff(
         values[0],
         values[1],
         expectedMode: ctx.state['partitionMethod'] ?? 'full',
-        expectedMetadata: ctx.manualV2Target?.metadata(),
+        expectedMetadata: expected,
       )) {
         return null;
+      }
+      final metadata = values[1];
+      if (expected != null && metadata is Map) {
+        // Manual v2: name the keys whose values differ (never the values).
+        final keys = {
+          ...expected.keys,
+          ...metadata.keys.map((k) => '$k'),
+        }.where((k) => !samePlanValue(expected[k], metadata[k])).toList();
+        if (keys.isNotEmpty) {
+          ctx.log(
+            'HATA: install metadata v2 alanları farklı: '
+            '${_clip(keys.join(', '), 160)}.',
+          );
+        } else {
+          ctx.log('HATA: firstboot seed sözleşmesi geçersiz.');
+        }
       }
     } catch (_) {
       // JSON parse errors can include source excerpts; never log them.

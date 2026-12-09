@@ -187,6 +187,32 @@ def long_system(index,disk='/dev/nvme15n15'):
             'partitionGuid':'%08x-0000-4000-8000-%012x'%(index,index),'espUuid':'F'*36,'loaderPath':'/EFI/%s/grubx64.efi'%name}
 
 
+class LsblkDeadlineTests(unittest.TestCase):
+    """VM fm7b: lsblk timed out at INSTALL_START right after a systems scan."""
+    def run_lsblk(self,body,timeout=0.5):
+        with tempfile.TemporaryDirectory() as td:
+            script=Path(td)/'lsblk.py';count=Path(td)/'count'
+            script.write_text('import json,sys,time\nfrom pathlib import Path\nc=Path(%r)\nn=int(c.read_text()) if c.exists() else 0\nc.write_text(str(n+1))\n'%str(count)+body)
+            with mock.patch.object(helper,'LSBLK_ARGV',(sys.executable,'-I',str(script))),mock.patch.object(helper,'LSBLK_TIMEOUT',timeout):
+                try:return helper.System().lsblk(),int(count.read_text())
+                except helper.HelperError as error:return error,int(count.read_text())
+    def test_deadline_and_one_retry(self):
+        self.assertEqual((helper.LSBLK_TIMEOUT,helper.LSBLK_ATTEMPTS,helper.TOOL_TIMEOUT),(20,2,5))
+    def test_a_timed_out_query_is_retried_once(self):
+        value,runs=self.run_lsblk('if n==0:time.sleep(5)\nprint(json.dumps({"blockdevices":[]}))\n')
+        self.assertEqual((value,runs),({'blockdevices':[]},2))
+    def test_two_timeouts_fail(self):
+        error,runs=self.run_lsblk('time.sleep(5)\n',timeout=0.3)
+        self.assertIsInstance(error,helper.HelperError)
+        self.assertEqual((error.code,error.message,runs),('SYSTEM_ERROR','Block topology query timed out.',2))
+    def test_other_failures_are_not_retried(self):
+        for body,code in [('sys.exit(2)\n','SYSTEM_ERROR'),('print("{")\n','AMBIGUOUS_TOPOLOGY')]:
+            with self.subTest(body=body):
+                error,runs=self.run_lsblk(body)
+                self.assertIsInstance(error,helper.HelperError)
+                self.assertEqual((error.code,runs),(code,1))
+
+
 class SystemsBindingTests(unittest.TestCase):
     def error(self,code,action,*args,**kwargs):
         with self.assertRaises(helper.HelperError) as raised:action(*args,**kwargs)
@@ -262,8 +288,8 @@ class SystemsBindingTests(unittest.TestCase):
             self.error('AMBIGUOUS_TOPOLOGY',run,'print("{")\n')
             self.error('AMBIGUOUS_TOPOLOGY',run,'print(\'{"a":1,"a":2}\')\n')
     def test_install_requires_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace,shrink_install_test as shrink
-        for data in [dict(V2),free.public_request(),manual.request(),replace.install_request(replace.System()),shrink.install_request(shrink.System())]:
+        import free_space_install_test as free,replace_install_test as replace,shrink_install_test as shrink
+        for data in [dict(V2),free.public_request(),replace.install_request(replace.System()),shrink.install_request(shrink.System())]:
             data={**data,'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT}
             self.assertEqual(helper.parse_request(json.dumps(data).encode(),2).systems_fingerprint,legacy.EMPTY_SYSTEMS_FINGERPRINT)
             missing={k:v for k,v in data.items() if k!='confirmedSystemsFingerprint'}
@@ -275,8 +301,8 @@ class SystemsBindingTests(unittest.TestCase):
         for op in ['probe-disk','probe-free-space']:
             self.error('INVALID_REQUEST',helper.parse_request,json.dumps({'protocolVersion':2,'operation':op,'disk':'/dev/vda','confirmedSystemsFingerprint':'a'*64}).encode(),2)
     def test_install_rejects_changed_systems_fingerprint(self):
-        import free_space_install_test as free,manual_install_test as manual,replace_install_test as replace,shrink_install_test as shrink
-        for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),(manual.request(),manual.System()),
+        import free_space_install_test as free,replace_install_test as replace,shrink_install_test as shrink
+        for data,system in [(dict(V2),legacy.FakeSystem()),(free.public_request(),free.System()),
                             ({**replace.install_request(replace.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},replace.System()),
                             ({**shrink.install_request(shrink.System()),'confirmedSystemsFingerprint':legacy.EMPTY_SYSTEMS_FINGERPRINT},shrink.System())]:
             with self.subTest(operation=data['operation']):
@@ -406,7 +432,7 @@ class SystemsBindingTests(unittest.TestCase):
             spawn.assert_not_called()
         self.assertEqual(error.message,'Too many partitions and detected systems for one installation.')
     def test_payload_with_16_systems_fits_message_limit(self):
-        import free_space_install_test as free,manual_install_test as manual
+        import free_space_install_test as free
         systems=[long_system(i) for i in range(16)]
         unreadable=[{'disk':'/dev/nvme14n14','partitionNumber':4096-i} for i in range(16)]
         scan=legacy.systems_output(systems,unreadable)
@@ -416,7 +442,7 @@ class SystemsBindingTests(unittest.TestCase):
         request=helper.parse_request(json.dumps(data).encode(),2)
         with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend:
             helper.handle(request,system);sizes['full']=helper.backend_payload(*backend.call_args.args[:2])
-        for module,data,system in [(free,free.public_request(),free.System()),(manual,manual.request(0),manual.System(0)),(manual,manual.request(5),manual.System(5))]:
+        for module,data,system in [(free,free.public_request(),free.System())]:
             system.systems=scan
             data={**data,'confirmedSystemsFingerprint':scan['systemsFingerprint'],'uiLanguage':'pt_BR','includeCopyProgress':True}
             with mock.patch.object(helper.os,'geteuid',return_value=0),mock.patch.object(helper,'InstallerLock'),mock.patch.object(helper,'run_backend',return_value={'installed':True}) as backend, \
@@ -600,6 +626,24 @@ class FailureDetailTests(legacy.ErrorAssertions,unittest.TestCase):
         # Before the gate the backend's own finally already said untouched.
         status,frames=self.run_main({**V2,'includeFailureTail':True},self.backend_handle('sys.exit(1)\n'))
         self.assertEqual([f['type'] for f in frames],['failure-detail','session-report','result']);self.assertTrue(frames[0]['untouched'])
+
+    # VM campaign 1 (l3): a request refused while it was parsed answered with
+    # operation null; the client could not match it and said PROTOCOL_ERROR.
+    def test_parse_refusal_names_the_requested_operation_when_it_is_one(self):
+        cases=[({**V2,'includeFailureTail':'yes'},V2['operation']),
+               ({'protocolVersion':2,'operation':'validate-shrink-plan','x':1},'validate-shrink-plan'),
+               ({'protocolVersion':2,'operation':'exec'},None),
+               ({'protocolVersion':2,'operation':['install-manual']},None),
+               ({'protocolVersion':1,'operation':'install-manual'},None),   # another protocol version's request
+               ({'protocolVersion':2},None)]
+        for data,operation in cases:
+            with self.subTest(data=data):
+                status,frames=self.run_main(data,lambda *a:self.fail('parsed'))
+                self.assertEqual(frames[-1]['type'],'result');self.assertIs(frames[-1]['ok'],False)
+                self.assertEqual(frames[-1]['error']['code'],'INVALID_REQUEST')
+                self.assertEqual(frames[-1]['operation'],operation)
+        for raw in (b'\xff',b'[]',b'{"operation":"install-manual",'):
+            self.assertIsNone(helper.requested_operation(raw,2))
 
     def test_main_success_has_no_detail(self):
         body=READY+legacy.BackendBridgeTests.success+self.frame(self.report())

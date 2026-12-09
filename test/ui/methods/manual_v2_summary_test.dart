@@ -30,6 +30,7 @@ void main() {
   ManualV2Selection plan(
     ManualV2Draft d, {
     List<Map<String, dynamic>>? erased,
+    bool reusesEspFedora = false,
   }) {
     final built = d.build();
     expect(built.error, isNull);
@@ -39,9 +40,138 @@ void main() {
       erased ?? const [],
       s.plan,
       eraseSystems: erased != null && erased.isNotEmpty,
+      reusesEspFedora: reusesEspFedora,
     );
     return s;
   }
+
+  test('D2: replacing an old Fedora in place says its EFI/fedora is '
+      'rewritten', () {
+    ManualV2Draft oldFedora() {
+      final f = linuxDraft();
+      f.byNumber(1)!.mount = '/boot/efi';
+      f.normalise(f.byNumber(1)!);
+      f.byNumber(2)!
+        ..mount = '/'
+        ..format = true;
+      f.normalise(f.byNumber(2)!);
+      return f;
+    }
+
+    final erased = [
+      {'number': 2, 'kind': 'linux'},
+    ];
+    for (final lang in v2Locales) {
+      final lines = manualV2Lines(
+        stateOf(lang),
+        plan(oldFedora(), erased: erased, reusesEspFedora: true),
+      );
+      final line = lines.where((l) => l.text.contains('EFI/fedora')).toList();
+      expect(line, hasLength(1), reason: lang);
+      expect(line.single.tone, SummaryTone.erase, reason: lang);
+      expect(line.single.text, contains('/dev/vda1'), reason: lang);
+      expect(line.single.text, isNot(contains('{')), reason: lang);
+    }
+    final en = manualV2Lines(
+      stateOf('en'),
+      plan(oldFedora(), erased: erased, reusesEspFedora: true),
+    );
+    expect(
+      en.singleWhere((l) => l.text.contains('EFI/fedora')).text,
+      "The old system's boot files on /dev/vda1 (EFI/fedora) will be "
+      "replaced with Ro-ASD's",
+    );
+    // Without the helper's verdict nothing is said about EFI/fedora.
+    expect(
+      manualV2Lines(
+        stateOf('en'),
+        plan(oldFedora(), erased: erased),
+      ).where((l) => l.text.contains('EFI/fedora')),
+      isEmpty,
+    );
+  });
+
+  test('Phase 2a / G: a partition without a recognised file system that '
+      'is erased may hold dm-crypt/VeraCrypt data', () {
+    final d = linuxDraft();
+    d.byNumber(1)!.mount = '/boot/efi';
+    d.normalise(d.byNumber(1)!);
+    d.byNumber(2)!
+      ..mount = '/'
+      ..format = true;
+    d.normalise(d.byNumber(2)!);
+    d.delete(d.byNumber(3)!);
+    final built = d.build();
+    expect(built.error, isNull);
+    for (final lang in v2Locales) {
+      final lines = manualV2Lines(
+        stateOf(lang),
+        ManualV2Selection(built.plan!, unsignedErased: const [3]),
+      );
+      final line = lines.where((l) => l.text.contains('VeraCrypt')).toList();
+      expect(line, hasLength(1), reason: lang);
+      expect(line.single.tone, SummaryTone.erase, reason: lang);
+      expect(line.single.text, contains('/dev/vda3'), reason: lang);
+      expect(line.single.text, isNot(contains('{')), reason: lang);
+    }
+    expect(
+      manualV2Lines(
+        stateOf('tr'),
+        ManualV2Selection(built.plan!, unsignedErased: const [3]),
+      ).singleWhere((l) => l.text.contains('VeraCrypt')).text,
+      '/dev/vda3: Bu bölümde tanınan bir dosya sistemi yok; şifreli '
+      '(dm-crypt/VeraCrypt) veri olabilir. Silmeden önce emin ol.',
+    );
+    expect(
+      manualV2Lines(
+        stateOf('en'),
+        ManualV2Selection(built.plan!),
+      ).where((l) => l.text.contains('VeraCrypt')),
+      isEmpty,
+    );
+  });
+
+  test('Phase 2a / D: an old partition kept as / says it is used unformatted '
+      'and empty', () {
+    ManualV2Draft keptRoot() {
+      final f = linuxDraft();
+      f.byNumber(1)!.mount = '/boot/efi';
+      f.normalise(f.byNumber(1)!);
+      f.byNumber(2)!.mount = '/';
+      f.normalise(f.byNumber(2)!);
+      f.byNumber(3)!.mount = '/home';
+      f.normalise(f.byNumber(3)!);
+      return f;
+    }
+
+    for (final lang in v2Locales) {
+      final s = stateOf(lang);
+      final lines = manualV2Lines(s, plan(keptRoot()));
+      final root = lines.where((l) => l.text.contains('/dev/vda2')).toList();
+      expect(root, hasLength(1), reason: lang);
+      expect(root.single.tone, SummaryTone.keep, reason: lang);
+      expect(
+        root.single.text,
+        s.t('m2_sum_keep_empty', {
+          'part': '/dev/vda2',
+          'mount': '/',
+          'fs': 'ext4',
+        }),
+        reason: lang,
+      );
+      // A kept /home keeps the plain keep line.
+      final home = lines.singleWhere((l) => l.text.contains('/dev/vda3'));
+      expect(
+        home.text,
+        s.t('m2_sum_keep', {
+          'part': '/dev/vda3',
+          'mount': '/home',
+          'fs': 'ext4',
+        }),
+        reason: lang,
+      );
+    }
+  });
 
   test('every operation has its own line and the risky ones are red', () {
     final d = linuxDraft();

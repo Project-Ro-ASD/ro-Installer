@@ -199,6 +199,11 @@ class VerifiedMountSession implements MountSession {
   bool get espSpaceShort => _espSpaceShort;
   static const espProbeTarget = '/mnt/.ro-installer-esp-probe';
   static const espStageTarget = '/mnt/.ro-installer-esp-stage';
+
+  /// The EFI budget worker walks the live image's EFI payload: on a cold live
+  /// system it took over 10 s (VM triage hr2), like the rsync inventories it
+  /// gets 60 s. A timeout is still no measurement (fail closed).
+  static const espBudgetTimeout = Duration(seconds: 60);
   static const bootTarget = '/mnt/boot';
   static const espTarget = '/mnt/boot/efi';
   static const espOwnedTarget = '/mnt/boot/efi/EFI/fedora';
@@ -278,9 +283,7 @@ class VerifiedMountSession implements MountSession {
   String? get _bootPart =>
       _manualLayout?.bootPath ?? _freeLayout?.bootPath ?? _fullPart(2);
   String? get _rootPart =>
-      _manualLayout?.rootPath ??
-      _freeLayout?.rootPath ??
-      _fullPart(3);
+      _manualLayout?.rootPath ?? _freeLayout?.rootPath ?? _fullPart(3);
 
   /// The final root subvolume, not the temporary top-level (subvolid=5) mount.
   bool get _rootMounted => _owned.values.any(
@@ -460,7 +463,7 @@ class VerifiedMountSession implements MountSession {
       '--efi-budget',
       target,
       device,
-    ], timeout: const Duration(seconds: 10));
+    ], timeout: espBudgetTimeout);
     if (result.started &&
         result.exitCode == 0 &&
         utf8.encode(result.stdout).length <= 4096) {
@@ -668,13 +671,15 @@ class VerifiedMountSession implements MountSession {
     }
   }
 
-  /// No EFI/fedora at all, or (replace only) the replaced system's own one as
-  /// a plain directory.
+  /// No EFI/fedora at all, or the erased system's own one as a plain
+  /// directory, rewritten in place: replace ('hide' of Ro-ASD's folder) or a
+  /// manual v2 plan the helper approved with `reusesEspFedora` (D2).
   Future<bool> _fedoraUsable(String root, ApprovedManualPlan? approved) async {
     final path = '$root/EFI/fedora';
     if (await _exists('-L', path)) return false;
     if (!await _exists('-e', path)) return true;
-    return replacesRoAsdDirectory(approved) && await _exists('-d', path);
+    return (replacesRoAsdDirectory(approved) || _v2?.reusesEspFedora == true) &&
+        await _exists('-d', path);
   }
 
   /// Removes each proven leftover folder through the writable stage view.

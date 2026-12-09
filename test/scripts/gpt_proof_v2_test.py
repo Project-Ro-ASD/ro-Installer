@@ -124,8 +124,11 @@ def fixture_disk(sector=512):
     return Disk(s)
 
 
-def request(ops, new_table=False):
-    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': new_table, 'operations': copy.deepcopy(ops)}
+def request(ops, new_table=False, subvolumes=None):
+    out = {'schemaVersion': 2, 'mode': 'manual', 'newTable': new_table, 'operations': copy.deepcopy(ops)}
+    if subvolumes is not None:  # Phase 2a / E
+        out['subvolumes'] = copy.deepcopy(subvolumes)
+    return out
 
 
 def create(start, size, fs='ext4', mount=None, **extra):
@@ -181,10 +184,10 @@ MIXED_OPS = copy.deepcopy(FIXTURE['operations']) + [
 class Approved:
     """Admission as the helper will do it: v2 snapshot, plan, allocation, spec, first proof."""
 
-    def __init__(self, disk, ops, new_table=False, disk_guid=None):
+    def __init__(self, disk, ops, new_table=False, disk_guid=None, subvolumes=None):
         self.disk = disk
         self.snapshot = disk.v2()
-        self.plan = gpt.manual_plan_v2(self.snapshot, request(ops, new_table))
+        self.plan = gpt.manual_plan_v2(self.snapshot, request(ops, new_table, subvolumes))
         self.alloc = allocation(self.plan, disk_guid)
         self.spec = gpt.proof_spec_v2(self.snapshot, self.plan, self.alloc)
         self.first = disk.v2(self.spec)
@@ -603,10 +606,12 @@ class Caps(unittest.TestCase):
                'oldEndSector': gpt.MAX_BYTES}
         plan = {'schemaVersion': 2, 'mode': 'manual', 'device': self.DEV, 'tableFingerprint': 'a' * 64, 'logicalSectorBytes': 4096,
                 'newTable': True, 'firstUsableSector': gpt.MAX_BYTES, 'lastUsableSector': gpt.MAX_BYTES,
-                'partitions': [row] * gpt.V2_MAX_PARTITIONS, 'removed': [srow] * gpt.V2_MAX_PARTITIONS}
+                'partitions': [row] * gpt.V2_MAX_PARTITIONS, 'removed': [srow] * gpt.V2_MAX_PARTITIONS,
+                'subvolumes': [{'name': 'x' * 32, 'mountPoint': mount, 'compress': 'zstd'}] * gpt.V2_SUBVOLUMES_LIMIT}
         op = {'kind': 'create', 'startMiB': gpt.V2_MAX_MIB, 'sizeMiB': gpt.V2_MAX_MIB, 'fileSystem': 'btrfs', 'mountPoint': mount,
               'label': 'x' * 64, 'mountOptions': options, 'gptName': 'x' * 36, 'flags': ['boot', 'hidden', 'msftdata'], 'reservedPercent': 50}
-        canonical = {'schemaVersion': 2, 'mode': 'manual', 'newTable': False, 'operations': [op] * gpt.V2_MAX_OPERATIONS}
+        canonical = {'schemaVersion': 2, 'mode': 'manual', 'newTable': False, 'operations': [op] * gpt.V2_MAX_OPERATIONS,
+                     'subvolumes': plan['subvolumes']}
         owned = {'schemaVersion': 2, 'newTable': False,
                  'slots': [{'number': 4096, 'mask': 'type_name', 'before': 'a' * 64, 'after': 'b' * 64}] * gpt.V2_MAX_OWNED_SLOTS}
         proof = {'snapshot': snapshot, 'preservationFingerprint': 'a' * 64,

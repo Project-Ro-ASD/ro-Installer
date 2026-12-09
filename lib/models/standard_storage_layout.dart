@@ -16,6 +16,16 @@ class StandardStorageLayout {
   // the final Ro-ASD product minimum; lowering it needs validated payload and
   // filesystem-headroom evidence.
   static const int temporaryMinimumRootBytes = 40 * 1024 * 1024 * 1024;
+
+  /// Phase 2a / H: manual v2 floor measured on a VM install (see progress.md,
+  /// "Görev H"): uncompressed payload 8 282 817 188 B + 223 102 entries x
+  /// 4 KiB = 9.2 GB (8.6 GiB), +30 % = 11.2 GiB; the preflight's own budget
+  /// for the same payload (payload + 20 % + 16 KiB per entry + 2 GiB) is
+  /// 14.7 GiB, so the floor is 15 GiB: the screen never accepts a root the
+  /// preflight would refuse for the live image. Other modes keep 40 GiB.
+  static const int manualV2MinimumRootBytes = 15 * 1024 * 1024 * 1024;
+  static const int manualV2MinimumDiskBytes =
+      espBytes + manualV2MinimumRootBytes + 2 * 1024 * 1024;
   static const int minimumDiskBytes =
       espBytes + bootBytes + temporaryMinimumRootBytes + 2 * 1024 * 1024;
 

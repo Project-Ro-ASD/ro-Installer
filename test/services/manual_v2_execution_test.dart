@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:ro_installer/models/approved_full_disk_plan.dart';
 import 'package:ro_installer/models/approved_manual_v2_plan.dart';
 import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_luks.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/copy_progress.dart';
 import 'package:ro_installer/services/install_localizer.dart';
@@ -42,6 +43,25 @@ class ScriptedRunner extends CommandRunner {
   }) async {
     calls.add((command, args, stdinText, timeout));
     return answer(command, args, stdinText) ?? ok(command, args, '');
+  }
+
+  /// Phase 2a / F: keyed cryptsetup calls (the session supplies the key);
+  /// recorded as `KEYED <command>` with no stdin; `keyedFail` by first arg.
+  final keyedFail = <String>{};
+  @override
+  Future<CommandResult> runKeyed(
+    String command,
+    List<String> args, {
+    CommandLogCallback? onLog,
+    Duration? timeout,
+  }) async {
+    calls.add(('KEYED $command', args, null, timeout));
+    return ok(
+      'KEYED $command',
+      args,
+      '',
+      keyedFail.contains(args.first) ? 1 : 0,
+    );
   }
 }
 
@@ -117,14 +137,43 @@ class FakeDisk {
     if (fail.containsKey(command)) {
       return ok(command, args, fail[command]!.$2, fail[command]!.$1);
     }
+    // Review 1: localed's keyboard file of the live system.
+    if (command == 'sh' &&
+        args.length == 4 &&
+        args[2] == 'ro-installer-keyboard') {
+      final conf = keyboard;
+      return conf == null
+          ? ok(command, args, '', 3)
+          : ok(command, args, '<$conf>');
+    }
+    // Phase 2a / F: the partition's MAJ:MIN and an opened mapper's chain.
+    if (command == 'lsblk' && args.first == '-dnro') {
+      return ok(command, args, '252:${args.last.substring('/dev/vda'.length)}');
+    }
+    if (command == 'lsblk' && args.first == '-nrs') {
+      final n = args.last.substring('/dev/mapper/ro-luks-'.length);
+      return ok(
+        command,
+        args,
+        chains[args.last] ??
+            '253:$n crypt\n252:$n part\n${approved.device.majorMinor} disk\n',
+      );
+    }
     return null;
   }
+
+  /// Phase 2a / F: `lsblk -nrs` overrides per mapper.
+  final chains = <String, String>{};
+
+  /// Review 1: the live 00-keyboard.conf (null: none, US).
+  String? keyboard;
 }
 
 StageContext contextFor(
   ApprovedManualV2Plan approved,
   CommandRunner runner, {
   bool supported = true,
+  bool luks = true,
   List<String>? gate,
 }) {
   final state = <String, dynamic>{
@@ -142,6 +191,7 @@ StageContext contextFor(
         true,
     approvedManualV2Plan: approved,
     manualV2Supported: supported,
+    manualV2LuksSupported: luks,
     beforeFirstMutation: () async => gate?.add('gate'),
   );
 }
@@ -234,6 +284,54 @@ void main() {
         ApprovedManualV2Plan.fromJson(approvalOf('multi')).inspectedResizes,
         2,
       );
+    });
+
+    test('D2: the EFI/fedora reuse verdict is an approval key', () async {
+      final python = await Process.run('python3', [
+        '-I',
+        '-c',
+        'import importlib.util, json, sys\n'
+            'spec = importlib.util.spec_from_file_location("w", "linux/ro_installer_partition.py")\n'
+            'w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)\n'
+            'print(json.dumps(sorted(w.APPROVAL_KEYS)))',
+      ]);
+      expect(python.exitCode, 0, reason: python.stderr.toString());
+      final keys = (jsonDecode(python.stdout as String) as List).toSet();
+      expect(ApprovedManualV2Plan.approvalKeys, keys);
+      expect(
+        ApprovedManualV2Plan.approvalKeys,
+        (oracle['mixed']['approval'] as Map).keys.toSet(),
+      );
+      expect(ApprovedManualV2Plan.approvalKeys, contains('reusesEspFedora'));
+      expect(
+        ApprovedManualV2Plan.fromJson(
+          approvalOf('reusesFedora'),
+        ).reusesEspFedora,
+        isTrue,
+      );
+      expect(
+        ApprovedManualV2Plan.fromJson(approvalOf('mixed')).reusesEspFedora,
+        isFalse,
+      );
+      final cases = <String, Map<String, dynamic> Function()>{
+        'missing': () =>
+            approvalOf('mixed')..['approval'].remove('reusesEspFedora'),
+        'not a bool': () =>
+            approvalOf('mixed')..['approval']['reusesEspFedora'] = 1,
+        'null': () =>
+            approvalOf('mixed')..['approval']['reusesEspFedora'] = null,
+        'new table': () =>
+            approvalOf('newTable')..['approval']['reusesEspFedora'] = true,
+        'blank disk': () =>
+            approvalOf('blank')..['approval']['reusesEspFedora'] = true,
+      };
+      cases.forEach((name, value) {
+        expect(
+          () => ApprovedManualV2Plan.fromJson(value()),
+          throwsFormatException,
+          reason: name,
+        );
+      });
     });
 
     test('a tampered approval is refused', () {
@@ -521,6 +619,251 @@ void main() {
       },
     );
 
+    test('Phase 2a / F: an encrypted row is wiped, luksFormatted and opened '
+        '(keyed, each on a freshly proven node), mkfs on its mapper, then '
+        'closed', () async {
+      final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+      final runner = ScriptedRunner(FakeDisk(approved).call);
+      final ctx = contextFor(approved, runner);
+      expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+      expect(
+        runner.calls.first.$2.join(' '),
+        contains(
+          'ro-installer-tools /usr/lib/systemd/systemd-cryptsetup '
+          '/usr/sbin/cryptsetup mkfs.btrfs',
+        ),
+        reason: 'the tools check names cryptsetup and systemd-cryptsetup',
+      );
+      final before = runner.calls.length;
+      expect((await formatApprovedManualV2(ctx)).success, isTrue);
+      expect(describe(runner).sublist(before), [
+        '--node 1',
+        'wipefs -a /dev/vda5',
+        '--node 1',
+        'mkfs.ext4 -F -m 5 /dev/vda5',
+        '--node 2',
+        'wipefs -a /dev/vda6',
+        '--node 2',
+        'KEYED /usr/sbin/cryptsetup luksFormat --type luks2 --batch-mode '
+            '--key-file=- /dev/vda6',
+        '--node 2',
+        'lsblk -dnro MAJ:MIN /dev/vda6',
+        'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda6 '
+            'ro-luks-6',
+        'lsblk -nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-6',
+        'mkfs.btrfs -f /dev/mapper/ro-luks-6',
+        'test -e /dev/mapper/ro-luks-6',
+        '/usr/sbin/cryptsetup close ro-luks-6',
+        '--node 3',
+        'wipefs -a /dev/vda7',
+        '--node 3',
+        'KEYED /usr/sbin/cryptsetup luksFormat --type luks2 --batch-mode '
+            '--key-file=- /dev/vda7',
+        '--node 3',
+        'lsblk -dnro MAJ:MIN /dev/vda7',
+        'KEYED /usr/sbin/cryptsetup open --type luks2 --key-file=- /dev/vda7 '
+            'ro-luks-7',
+        'lsblk -nrs -o MAJ:MIN,TYPE /dev/mapper/ro-luks-7',
+        'mkfs.xfs -f /dev/mapper/ro-luks-7',
+        'test -e /dev/mapper/ro-luks-7',
+        '/usr/sbin/cryptsetup close ro-luks-7',
+        '--node 4',
+        'wipefs -a /dev/vda8',
+        '--node 4',
+        'mkswap /dev/vda8',
+      ]);
+      expect(ctx.openLuksMappers, isEmpty);
+      // No command of the engine carries anything on stdin for cryptsetup.
+      expect(
+        runner.calls.where((c) => c.$1.contains('cryptsetup') && c.$3 != null),
+        isEmpty,
+      );
+    });
+
+    test(
+      'Phase 2a / F: a failing LUKS step stops before the next write',
+      () async {
+        for (final (fail, last) in [
+          ('luksFormat', 'luksFormat'),
+          ('open', 'open'),
+        ]) {
+          final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+          final runner = ScriptedRunner(FakeDisk(approved).call)
+            ..keyedFail.add(fail);
+          final ctx = contextFor(approved, runner);
+          expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+          expect((await formatApprovedManualV2(ctx)).success, isFalse);
+          final tail = describe(runner).lastWhere((c) => c.contains('KEYED'));
+          expect(tail, contains(last), reason: fail);
+          expect(
+            describe(
+              runner,
+            ).where((c) => c.contains('ro-luks-6') && c.startsWith('mkfs')),
+            isEmpty,
+          );
+          // Review 4: a failed open stays listed (it may have made the
+          // mapper); the cleanup closes it or finds it absent.
+          expect(ctx.openLuksMappers, fail == 'open' ? {6} : isEmpty);
+          expect(await closeOpenLuksMappers(ctx), isTrue);
+          expect(ctx.openLuksMappers, isEmpty);
+        }
+        // Review 5: a mapper on another partition never gets mkfs.
+        {
+          final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+          final disk = FakeDisk(approved)
+            ..chains['/dev/mapper/ro-luks-6'] =
+                '253:6 crypt\n252:9 part\n${approved.device.majorMinor} disk\n';
+          final runner = ScriptedRunner(disk.call);
+          final ctx = contextFor(approved, runner);
+          expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+          expect((await formatApprovedManualV2(ctx)).success, isFalse);
+          expect(
+            describe(runner).where((c) => c.startsWith('mkfs.btrfs')),
+            isEmpty,
+          );
+        }
+        // An absent mapper counts as closed (no cryptsetup close).
+        {
+          final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+          final runner = ScriptedRunner(
+            FakeDisk(approved, fail: {'test': (1, '')}).call,
+          );
+          final ctx = contextFor(approved, runner)..openLuksMappers.add(7);
+          expect(await closeOpenLuksMappers(ctx), isTrue);
+          expect(describe(runner).where((c) => c.contains('close')), isEmpty);
+        }
+        // mkfs on the opened mapper fails: the mapper stays listed for cleanup.
+        final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+        final runner = ScriptedRunner(
+          FakeDisk(approved, fail: {'mkfs.btrfs': (1, '')}).call,
+        );
+        final ctx = contextFor(approved, runner);
+        expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+        expect((await formatApprovedManualV2(ctx)).success, isFalse);
+        expect(ctx.openLuksMappers, {6});
+        expect(await closeOpenLuksMappers(ctx), isTrue);
+        expect(ctx.openLuksMappers, isEmpty);
+      },
+    );
+
+    test('Phase 2a / F review 1: the live layout becomes the console keymap; '
+        'an unmappable one refuses encryption before any write', () async {
+      final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+      final disk = FakeDisk(approved)
+        ..keyboard =
+            'Section "InputClass"\n  Option "XkbLayout" "tr"\nEndSection\n';
+      final ctx = contextFor(approved, ScriptedRunner(disk.call));
+      expect((await partitionApprovedManualV2(ctx)).success, isTrue);
+      expect(ctx.luksKeyboard!.consoleKeymap, 'trq');
+      for (final layout in ['us,tr', 'cn']) {
+        final bad = FakeDisk(approved)
+          ..keyboard = 'Option "XkbLayout" "$layout"\n';
+        final runner = ScriptedRunner(bad.call);
+        final gate = <String>[];
+        final result = await partitionApprovedManualV2(
+          contextFor(approved, runner, gate: gate),
+        );
+        expect(result.code, 'UNSUPPORTED_MODE', reason: layout);
+        expect(gate, isEmpty);
+        expect(describe(runner).where((c) => c.startsWith('--table')), isEmpty);
+      }
+      // A plan without encrypted rows never reads it.
+      final plain = ApprovedManualV2Plan.fromJson(approvalOf('mixed'));
+      final runner = ScriptedRunner(FakeDisk(plain).call);
+      await partitionApprovedManualV2(contextFor(plain, runner));
+      expect(
+        describe(runner).where((c) => c.contains('ro-installer-keyboard')),
+        isEmpty,
+      );
+    });
+
+    test('Phase 2a / F: mkfs only on its own mapper for an encrypted row, '
+        'never on a mapper for a plain one', () {
+      final approved = ApprovedManualV2Plan.fromJson(approvalOf('luks'));
+      final root = approved.row(6),
+          home = approved.row(7),
+          boot = approved.row(5);
+      expect(manualV2MkfsCommand(root, '/dev/mapper/ro-luks-6'), [
+        'mkfs.btrfs',
+        '-f',
+        '/dev/mapper/ro-luks-6',
+      ]);
+      for (final (row, node) in [
+        (root, '/dev/vda6'),
+        (root, '/dev/mapper/ro-luks-7'),
+        (home, '/dev/mapper/ro-luks-6'),
+        (boot, '/dev/mapper/ro-luks-5'),
+      ]) {
+        expect(
+          () => manualV2MkfsCommand(row, node),
+          throwsFormatException,
+          reason: '${row.number} $node',
+        );
+      }
+    });
+
+    test('Phase 2a / F: encrypted rows need the LUKS build gate: nothing runs '
+        'without it', () async {
+      final approved = ApprovedManualV2Plan.fromJson(approvalOf('luksHome'));
+      final runner = ScriptedRunner(FakeDisk(approved).call);
+      final gate = <String>[];
+      final result = await partitionApprovedManualV2(
+        contextFor(approved, runner, luks: false, gate: gate),
+      );
+      expect(result.code, 'UNSUPPORTED_MODE');
+      expect(runner.calls, isEmpty);
+      expect(gate, isEmpty);
+      expect(manualV2LuksImplemented, isFalse);
+      expect(
+        File('lib/models/manual_v2_luks.dart').readAsStringSync(),
+        contains(
+          "const manualV2LuksImplemented = bool.fromEnvironment('RO_MANUAL_V2_LUKS');",
+        ),
+      );
+      // A plain plan is unaffected by the LUKS gate.
+      final plain = ApprovedManualV2Plan.fromJson(approvalOf('mixed'));
+      final plainRunner = ScriptedRunner(FakeDisk(plain).call);
+      expect(
+        (await partitionApprovedManualV2(
+          contextFor(plain, plainRunner, luks: false),
+        )).success,
+        isTrue,
+      );
+    });
+
+    test('Phase 2a / F: the install service refuses encrypted rows before any '
+        'command unless the LUKS gate is on', () async {
+      for (final luks in [false, true]) {
+        final runner = ScriptedRunner((command, args, stdin) => null);
+        final service = InstallService(
+          commandRunner: runner,
+          manualV2Supported: true,
+          manualV2LuksSupported: luks,
+          sessionFactory: (_) async => throw StateError('no session here'),
+        );
+        await service.runInstall(
+          {
+            'selectedDisk': '/dev/vda',
+            'partitionMethod': 'manual',
+            'fileSystem': 'btrfs',
+            '_approvedManualV2Plan': approvalOf('luks'),
+          },
+          (_, _) {},
+          (_) {},
+          isMock: true,
+        );
+        if (!luks) {
+          expect(service.lastOutcome?.primaryFailure, 'UNSUPPORTED_MODE');
+          expect(runner.calls, isEmpty);
+        } else {
+          expect(
+            service.lastOutcome?.primaryFailure,
+            isNot('UNSUPPORTED_MODE'),
+          );
+        }
+      }
+    });
+
     test('unsupported until mounting exists: nothing runs at all', () async {
       final approved = ApprovedManualV2Plan.fromJson(approvalOf('multi'));
       final runner = ScriptedRunner(FakeDisk(approved).call);
@@ -641,6 +984,18 @@ void main() {
         final result = await partitionApprovedManualV2(ctx);
         expect(result.success, isFalse, reason: name);
         expect(result.code, code, reason: name);
+        // Phase 2a / u5: the reason names the cause by a fixed token.
+        final cause = {
+          'node refused': 'küçültülmedi (node)',
+          'shrink refused': 'küçültülmedi (trial_failed)',
+          'shrink failed': 'küçültülmüş olabilir (resize_failed)',
+          'shrink lost': 'küçültülmüş olabilir (no_answer)',
+          'grow refused': 'büyütülmedi (dirty)',
+          'grow too big': 'yarım kalmış olabilir (unexpected)',
+        }[name];
+        if (cause != null) {
+          expect(result.message, contains(cause), reason: name);
+        }
         expect(describe(runner).last, startsWith(last), reason: name);
         expect(ctx.manualV2NextStep, isNull, reason: name);
         expect(

@@ -8,7 +8,8 @@ import 'package:provider/provider.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/models/gpt_disk_snapshot.dart';
-import 'package:ro_installer/models/manual_installation_plan.dart';
+import 'package:ro_installer/models/manual_plan_v2.dart';
+import 'package:ro_installer/models/manual_v2_selection.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
@@ -252,20 +253,20 @@ void main() {
       await tester.pumpAndSettle();
       h.state.updatePartitionMethod('manual');
       expect(
-        h.state.selectManualPlan(
-          ManualInstallationPlan.fromJson(
-            readJson('manual_installation_plan_v1.json'),
+        h.state.selectManualV2(
+          ManualV2Selection(
+            ManualPlanV2.fromJson(readJson('manual_installation_plan_v2.json')),
           ),
         ),
         isTrue,
       );
       await tester.pumpAndSettle();
-      expect(h.state.selectedManualPlan, isNotNull);
+      expect(h.state.selectedManualV2, isNotNull);
       await tester.tap(find.byKey(const ValueKey('rehber-back')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('rehber-primary')));
       await tester.pumpAndSettle();
-      expect(h.state.selectedManualPlan, isNull);
+      expect(h.state.selectedManualV2, isNull);
     });
 
     testWidgets('free-space plan', (tester) async {

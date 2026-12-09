@@ -138,10 +138,74 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
           ),
         );
       case ManualV2Kind.keep:
-        lines.add(SummaryLine(SummaryTone.keep, s.t('m2_sum_keep', params)));
+        // Phase 2a / D: kept at /, /boot or /var only when proven empty.
+        final empty = ManualPlanV2Rules.emptyProofMountPoints.contains(
+          p.mountPoint,
+        );
+        lines.add(
+          SummaryLine(
+            SummaryTone.keep,
+            s.t(empty ? 'm2_sum_keep_empty' : 'm2_sum_keep', params),
+          ),
+        );
       case ManualV2Kind.delete:
         break;
     }
+  }
+  // Phase 2a / E: the root's own subvolume list (the standard one is not
+  // repeated here).
+  final subvolumes = plan.subvolumes;
+  if (subvolumes != null) {
+    lines.add(
+      SummaryLine(
+        SummaryTone.ro,
+        s.t('m2_sum_subvols', {
+          'list': [
+            for (final v in subvolumes)
+              '${v.name} → ${v.mountPoint ?? '—'}'
+                  '${switch (v.compress) {
+                    null => '',
+                    'none' => ' (${s.t('m2_sv_compress_none')})',
+                    final c => ' ($c)',
+                  }}',
+          ].join(', '),
+        }),
+      ),
+    );
+  }
+  // Phase 2a / F: encrypted file systems (mount points only; the passphrase
+  // is never shown).
+  final encrypted = [
+    for (final p in plan.partitions)
+      if (p.encrypt) p.mountPoint!,
+  ];
+  if (encrypted.isNotEmpty) {
+    lines.add(
+      SummaryLine(
+        SummaryTone.ro,
+        s.t('m2_sum_luks', {'mounts': encrypted.join(', ')}),
+      ),
+    );
+  }
+  // D2: the old system's EFI/fedora on the kept ESP is rewritten in place.
+  if (selection.reusesEspFedora) {
+    final esp = plan.partitions.where(
+      (p) => p.operation == ManualV2Kind.keep && p.mountPoint == '/boot/efi',
+    );
+    if (esp.isNotEmpty) {
+      lines.add(
+        SummaryLine(
+          SummaryTone.erase,
+          s.t('m2_sum_esp_fedora', {'part': name(esp.first.number)}),
+        ),
+      );
+    }
+  }
+  // Phase 2a / G: nothing recognised there; may be dm-crypt or VeraCrypt.
+  for (final n in selection.unsignedErased) {
+    lines.add(
+      SummaryLine(SummaryTone.erase, s.t('m2_sum_nosig', {'part': name(n)})),
+    );
   }
   for (final e in selection.erasedSystems) {
     if (merged.contains(e.number)) continue;

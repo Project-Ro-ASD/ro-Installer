@@ -244,14 +244,34 @@ class Tail:
 BENIGN_FAILURE_TOOLS = frozenset(('test', 'findmnt'))
 
 
+# The engine's own reason for a failed stage (op 'reason'): its error lines,
+# which name the check that failed when no command did (a verification).
+ENGINE_TOOL = 'ro-installer'
+REASON_LINES = 10
+
+
 class FailureRecord:
     """The last command that ended with a non-zero status, per engine stage.
     The reported one belongs to the stage that was running when the engine
-    failed, so cleanup and probes after it never stand in for the cause."""
+    failed, so cleanup and probes after it never stand in for the cause.
+    The engine's reason for that stage follows the command's lines."""
     def __init__(self):
         self.lock = threading.Lock()
         self.last = None
         self.stages = {}
+        self.reasons = {}
+        self.last_reason = None
+
+    def explain(self, stage, lines):
+        """Raises on anything but a stage id and at most REASON_LINES strings."""
+        if (type(stage) is not int or not FAILURE_STAGE_MIN <= stage <= FAILURE_STAGE_MAX
+                or type(lines) is not list or len(lines) > REASON_LINES
+                or any(type(line) is not str for line in lines)):
+            raise RuntimeError('invalid reason')
+        kept = [line for line in (redact_line(cut_raw(raw.replace('\n', ' ')))[:TAIL_CHARS] for raw in lines) if line]
+        with self.lock:
+            self.reasons[stage] = kept
+            self.last_reason = (stage, kept)
 
     def note(self, command, stage, tail):
         tool = os.path.basename(command) if isinstance(command, str) else ''
@@ -266,12 +286,24 @@ class FailureRecord:
         """known: running is the engine's stage at failure (None: no stage
         had started, so the last command before the first stage counts).
         Unknown (no session record): the last failed command."""
-        with self.lock:last, stages = self.last, dict(self.stages)
-        if known and running is not None:last = stages.get(running)
-        elif known and last is not None and last[1] is not None:last = None
-        if last is None:return None
+        with self.lock:
+            last, stages = self.last, dict(self.stages)
+            reasons, last_reason = dict(self.reasons), self.last_reason
+        if known and running is not None:
+            last = stages.get(running)
+            reason = (running, reasons[running]) if running in reasons else None
+        else:
+            if known and last is not None and last[1] is not None:last = None
+            # No stage record: the engine's latest reason still names the cause.
+            reason = last_reason
+        # A command of another stage than the engine's reason is not its cause.
+        if reason is not None and last is not None and last[1] not in (None, reason[0]):last = None
+        if last is None and reason is None:return None
+        if last is None:return {'tool':ENGINE_TOOL,'stage':reason[0],'lines':list(reason[1])}
         tool, stage, tail = last
-        return {'tool':tool,'stage':stage,'lines':tail.lines() if tail is not None else []}
+        lines = tail.lines() if tail is not None else []
+        if reason is not None:lines = (lines + reason[1])[-TAIL_LINES:]
+        return {'tool':tool,'stage':stage,'lines':lines}
 
 
 def running_stage(recorder):
@@ -546,6 +578,116 @@ def protected_write(command, args):
     return shrink_write(command, args) or table_write(command, args)
 
 
+# Phase 2a / F (LUKS): the passphrase arrives once, from the helper, on the pipe named by KEY_FD_ENV (only in
+# --backend mode). It stays in one bytearray of the supervisor; the engine never sees it. Only these two argv
+# shapes get it on stdin (op `keyed-command`), on a partition of the validated target disk; `forget-key` and the
+# end of the run zero it. The mapper name is the installer's own (`ro-luks-<GPT number>`), never user text.
+KEY_FD_ENV = 'RO_INSTALLER_KEY_FD'
+KEY_FD = re.compile(r'[3-9]|[1-9][0-9]{1,3}')
+KEY_MIN, KEY_MAX = 8, 512
+CRYPTSETUP = '/usr/sbin/cryptsetup'
+KEY_NODE = re.compile(r'/dev/[A-Za-z0-9_-]{1,64}')
+KEY_MAPPER = re.compile(r'ro-luks-[1-9][0-9]{0,3}')
+LUKS_FORMAT = ('luksFormat', '--type', 'luks2', '--batch-mode', '--key-file=-')
+LUKS_OPEN = ('open', '--type', 'luks2', '--key-file=-')
+
+
+def keyed_node(command, args):
+    """The partition node of an allowed keyed cryptsetup call, else None."""
+    if command != CRYPTSETUP or not isinstance(args, list):
+        return None
+    if len(args) == len(LUKS_FORMAT) + 1 and tuple(args[:-1]) == LUKS_FORMAT and KEY_NODE.fullmatch(args[-1]):
+        return args[-1]
+    if (len(args) == len(LUKS_OPEN) + 2 and tuple(args[:-2]) == LUKS_OPEN and KEY_NODE.fullmatch(args[-2])
+            and KEY_MAPPER.fullmatch(args[-1])):
+        return args[-2]
+    return None
+
+
+def partition_of(node, disk):
+    """True when `node` is a partition (sysfs) of the block device `disk`."""
+    try:
+        part = os.path.realpath('/sys/class/block/' + os.path.basename(node))
+        parent = os.path.realpath('/sys/class/block/' + os.path.basename(disk))
+        return (os.path.isfile(part + '/partition') and os.path.dirname(part) == parent
+                and os.path.basename(node) == os.path.basename(part))
+    except (OSError, ValueError):
+        return False
+
+
+def valid_key(view):
+    return KEY_MIN <= len(view) <= KEY_MAX and all(0x20 <= b <= 0x7e for b in view)
+
+
+def read_key(value):
+    """The passphrase from the helper's pipe as a bytearray (read straight into one buffer, then closed), or
+    ValueError. The buffer of a refused key is zeroed."""
+    if not isinstance(value, str) or not KEY_FD.fullmatch(value):
+        raise ValueError('invalid key descriptor')
+    fd = int(value)
+    buffer = bytearray(KEY_MAX + 1)
+    used = 0
+    try:
+        os.set_blocking(fd, True)
+        while used <= KEY_MAX:
+            with memoryview(buffer) as view:
+                count = os.readv(fd, [view[used:]])
+            if not count:
+                break
+            used += count
+        with memoryview(buffer) as view:
+            if not valid_key(view[:used]):
+                raise ValueError('invalid key')
+        return buffer[:used]
+    finally:
+        buffer[:] = bytes(len(buffer))
+        os.close(fd)
+
+
+def leftover_mappers(disk, sysfs='/sys/block', mountinfo='/proc/self/mountinfo', part_of=None):
+    """Phase 2a / F review 4: names of this installer's LUKS mappers (`ro-luks-<n>`) that are still active on a
+    partition of `disk`, are not mounted in this namespace and have no holder: what the engine's cleanup could not
+    close (a crash, or an `open` cut by its timeout). Anything doubtful is left alone."""
+    part_of = part_of or partition_of
+    try:
+        with open(mountinfo, encoding='utf-8', errors='replace') as handle:
+            mounted = {line.split()[2] for line in handle if len(line.split()) > 2}
+        names = []
+        for entry in sorted(os.listdir(sysfs)):
+            base = os.path.join(sysfs, entry)
+            try:
+                with open(os.path.join(base, 'dm', 'name')) as handle:
+                    name = handle.read().strip()
+                with open(os.path.join(base, 'dev')) as handle:
+                    number = handle.read().strip()
+                slaves, holders = os.listdir(os.path.join(base, 'slaves')), os.listdir(os.path.join(base, 'holders'))
+            except OSError:
+                continue
+            if (KEY_MAPPER.fullmatch(name) and len(slaves) == 1 and not holders and number not in mounted
+                    and part_of('/dev/' + slaves[0], disk)):
+                names.append(name)
+        return names
+    except OSError:
+        return []
+
+
+def close_leftover_mappers(disk, runner=subprocess.run):
+    """Closes what leftover_mappers names (no keys needed); failures are only warned."""
+    for name in leftover_mappers(disk):
+        try:
+            done = runner([CRYPTSETUP, 'close', name], env=ROOT_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=60, check=False)
+            if done.returncode != 0:
+                warn('LUKS_MAPPER_LEFT_OPEN')
+        except (OSError, subprocess.TimeoutExpired):
+            warn('LUKS_MAPPER_LEFT_OPEN')
+
+
+def clear_key(key):
+    if key is not None:
+        key[:] = bytes(len(key))
+
+
 def refuse_write_fields(command, args, request):
     """A protected write runs to completion: no timeout, ever; no stdin either, except the table writer's approval."""
     if protected_write(command, args) and (request['timeoutMs'] is not None
@@ -688,6 +830,24 @@ def kill_owned_children(exclude=(),reap=True):
     return killed
 
 
+# A descendant still exiting when its command returns is no leak: bash does not
+# wait for `< <(...)`, dracut leaves a finished cat (VM run 1208141: stage 8
+# -125 after 141 ms). Up to this long, exited orphans are reaped and looked at
+# again; whatever still runs afterwards is killed and the command fails.
+LEAK_GRACE_SECONDS=1.0
+
+
+def settle_owned_children(exclude=(),grace=None):
+    """Wait up to the grace for owned descendants to exit; returns at once when
+    there are none. Never kills: kill_owned_children decides afterwards."""
+    deadline=time.monotonic()+(LEAK_GRACE_SECONDS if grace is None else grace)
+    while True:
+        reap_exited_orphans(exclude)
+        if not descendants(os.getpid())-set(exclude)-WRITES.protected():return
+        if time.monotonic()>=deadline:return
+        time.sleep(.02)
+
+
 def live_descendants(lock,exclude=()):
     # Descendants other than exited orphans. Without the serial lock a command
     # is running, so descendants exist anyway: skip reaping and fail closed.
@@ -725,8 +885,9 @@ TARGET_UNREADABLE_CODES = frozenset({'SYSTEM_ERROR', 'AMBIGUOUS_TOPOLOGY', 'DEVI
 
 
 class Supervisor:
-    def __init__(self, gate, lease, before, namespace, directory, recorder=None):
+    def __init__(self, gate, lease, before, namespace, directory, recorder=None, key=None):
         self.recorder = recorder
+        self.key = key  # Phase 2a / F: bytearray or None; zeroed by forget-key and at the end of run()
         self.gate, self.lease = gate, lease
         self.before, self.namespace = before, namespace
         self.directory = directory
@@ -789,6 +950,12 @@ class Supervisor:
                 op = request.get('op')
                 # The recorder has its own lock. Behind self.serial an event would
                 # wait for a running command (the copy takes minutes) and be lost.
+                if op == 'reason':
+                    if set(request) != {'op', 'stage', 'lines'}:
+                        raise RuntimeError('invalid operation')
+                    self.failures.explain(request['stage'], request['lines'])
+                    emit({'recorded':True})
+                    return
                 if op in ('observe', 'outcome'):
                     field = 'event' if op == 'observe' else 'outcome'
                     if set(request) != {'op', field}:
@@ -823,6 +990,11 @@ class Supervisor:
                         emit({'idle':descendants(os.getpid()) == {self.engine.pid}})
                     elif op == 'command':
                         self.command(request, emit)
+                    elif op == 'keyed-command':
+                        self.keyed_command(request, emit)
+                    elif op == 'forget-key' and set(request) == {'op'}:
+                        self.forget_key()
+                        emit({'forgotten':True})
                     else:
                         raise RuntimeError('invalid operation')
             except Exception:
@@ -833,9 +1005,25 @@ class Supervisor:
             finally:
                 stream.close()
 
-    def command(self, request, emit):
+    def forget_key(self):
+        key, self.key = self.key, None
+        clear_key(key)
+
+    def keyed_command(self, request, emit):
+        """An allowed cryptsetup call on a partition of the target disk, the held passphrase on its stdin."""
+        if set(request) != {'op','command','args','timeoutMs'} or self.key is None or self.expected is None:
+            raise RuntimeError('invalid keyed command')
+        node = keyed_node(request['command'], request['args'])
+        if node is None or not partition_of(node, self.expected.path):
+            raise RuntimeError('invalid keyed command')
+        self.command({'op':'command','command':request['command'],'args':request['args'],'stdin':None,
+                      'timeoutMs':request['timeoutMs']}, emit, key=self.key)
+
+    def command(self, request, emit, key=None):
         if set(request) != {'op','command','args','stdin','timeoutMs'}:
             raise RuntimeError('invalid command')
+        if key is None and keyed_node(request['command'], request['args']) is not None:
+            raise RuntimeError('keyed command without its channel')
         command, args = request['command'], request['args']
         if (not isinstance(command,str) or not command or '\0' in command or
                 not isinstance(args,list) or not all(isinstance(a,str) and '\0' not in a for a in args) or
@@ -850,7 +1038,7 @@ class Supervisor:
         tail = Tail()
         measured=time.monotonic_ns()
         try:
-            process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None else subprocess.DEVNULL,
+            process = track(subprocess.Popen([command,*args], stdin=subprocess.PIPE if request['stdin'] is not None or key is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ROOT_ENV, close_fds=True, pass_fds=(self.lease,),
                 text=True,encoding='utf-8',errors='replace'))
         except OSError:
@@ -886,7 +1074,14 @@ class Supervisor:
         for thread in pumps:thread.start()
         try:
             if process.stdin is not None:
-                try:process.stdin.write(request['stdin'])
+                try:
+                    if key is not None:
+                        # Straight from the held buffer into the pipe (no Python-level copy); a short write is a
+                        # failed command (cryptsetup then reads a wrong, shorter key and the step fails closed).
+                        with memoryview(key) as view:
+                            if os.write(process.stdin.fileno(), view) != len(view):
+                                raise OSError('short key write')
+                    else:process.stdin.write(request['stdin'])
                 finally:process.stdin.close()
             try:
                 status=process.wait(timeout=None if request['timeoutMs'] is None else request['timeoutMs']/1000)
@@ -898,6 +1093,7 @@ class Supervisor:
                 # A CLI that died early may leave its resize running.
                 if WRITES.protected():status=-125
                 WRITES.wait_processes()
+            settle_owned_children(exclude=(self.engine.pid,))
             if kill_owned_children(exclude=(self.engine.pid,)):
                 status=-125
             for thread in pumps:thread.join()
@@ -969,7 +1165,24 @@ class Supervisor:
                 try:os.waitpid(-1,0)
                 except ChildProcessError:break
             if previous is not None:signal.signal(signal.SIGTERM,previous)
+            self.forget_key()
+            # Review 4: nothing of the engine runs any more; its mounts are gone with it or still listed (then kept).
+            if self.expected is not None:
+                try:close_leftover_mappers(self.expected.path)
+                except Exception:warn('LUKS_MAPPER_LEFT_OPEN')
         return 9 if leaked else status
+
+
+def harden_process():
+    """Phase 2a / F review 2: no core file ever (it could hold a passphrase) and not dumpable (no ptrace or
+    /proc/<pid>/mem read by another process of the same user). True when both took effect."""
+    try:
+        import ctypes
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        return ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) == 0  # PR_SET_DUMPABLE, 0
+    except Exception:
+        return False
 
 
 def main():
@@ -989,6 +1202,12 @@ def main():
             argv=(candidate,)
         except OSError:
             return 9
+    key=None
+    hardened=harden_process()
+    if mode=='--backend' and KEY_FD_ENV in os.environ:
+        if not hardened:return 9
+        try:key=read_key(os.environ[KEY_FD_ENV])
+        except (OSError,ValueError):return 9
     gate=helper_module()
     env=dict(ROOT_ENV)
     if mode=='--auto':
@@ -1018,7 +1237,8 @@ def main():
                 with power_inhibitor():
                     directory=tempfile.mkdtemp(prefix='session-',dir=gate.LOCK_DIRECTORY)
                     try:
-                        session=Supervisor(gate,lease,before,namespace,directory,recorder=recorder)
+                        session=Supervisor(gate,lease,before,namespace,directory,recorder=recorder,key=key)
+                        key=None
                         env[SESSION_ENV]=session.path
                         result=session.run(argv,env)
                     finally:
@@ -1044,6 +1264,8 @@ def main():
         warn('SESSION_INITIALIZATION_FAILED')
         result=9
     finally:
+        clear_key(key)
+        if session is not None:session.forget_key()
         publish_report(recorder,result,mode,mode_report,error)
     return result
 

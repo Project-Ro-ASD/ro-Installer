@@ -50,7 +50,8 @@ V2_SIGNATURE = r'[A-Za-z0-9_+.-]{1,20}'
 # Refusal codes of the helper's v2 manual admission ("Manual plan refused: <code>[ <number>]"); the Dart
 # model (lib/models/manual_v2_validation.dart) has the same list, a test compares them.
 V2_ADMISSION_REFUSALS = ('below_keep_floor', 'busy', 'cannot_shrink', 'dirty', 'erase_systems', 'esp_space', 'esp_unusable',
-                         'fs_mismatch', 'grow_not_free', 'hibernated', 'live', 'lvm_raid', 'nothing_to_erase', 'occupied_esp', 'other_os',
+                         'fs_mismatch', 'grow_not_free', 'hibernated', 'kept_features', 'kept_in_use', 'kept_not_empty',
+                         'kept_resized', 'kept_uuid_duplicate', 'live', 'lvm_raid', 'nothing_to_erase', 'occupied_esp', 'other_os',
                          'resize_tool', 'shares_boot_dir', 'swap_active', 'unreadable', 'unreadable_esp')
 V2_RAW_SPAN = 1048576         # 'other' disks: the first and last MiB are fingerprinted
 V2_MAX_OWNED_SLOTS = 128      # owned slots of one proof spec (64 removed + 64 created numbers at most)
@@ -296,35 +297,6 @@ def manual_choice(value):
     return dict(value)
 
 
-def manual_intent_choices(value, expected):
-    if (not isinstance(value,dict) or set(value)!={'schemaVersion','layoutVersion','mode','device','tableFingerprint','fileSystem','diskSwap','subvolumes',*ROLES}
-            or type(value['schemaVersion']) is not int or value['schemaVersion']!=1
-            or type(value['layoutVersion']) is not int or value['layoutVersion']!=LAYOUT_VERSION
-            or value['mode']!='manual' or value['fileSystem']!='btrfs' or value['diskSwap'] is not False
-            or identity(value['device'])!=identity(expected)
-            or not isinstance(value['tableFingerprint'],str) or not re.fullmatch('[0-9a-f]{64}',value['tableFingerprint'])
-            or value['subvolumes']!={'root':'/','home':'/home','var_log':'/var/log','var_cache':'/var/cache','var_tmp':'/var/tmp'}):
-        raise ValueError('Invalid manual intent')
-    choices={}
-    for role in ROLES:
-        row=value[role]
-        fields={'source','number','startSector','endSector','typeGuid','fileSystem','mountPoint','formatOnInstall'}
-        if not isinstance(row,dict):raise ValueError('Invalid manual binding')
-        if row.get('source')=='existing':fields|={'partitionGuid','attributesHex'}
-        if set(row)!=fields or type(row['formatOnInstall']) is not bool:raise ValueError('Invalid manual binding')
-        integer(row['number'],1,4096);start=integer(row['startSector'],0,MAX_BYTES);integer(row['endSector'],start,MAX_BYTES)
-        if (row['typeGuid']!=ROLE_TYPES[role] or row['fileSystem']!=ROLE_FILESYSTEMS[role] or row['mountPoint']!=ROLE_MOUNTS[role]
-                or (role!='esp' or row['source']=='create') and row['formatOnInstall'] is not True):
-            raise ValueError('Unsupported manual binding')
-        if row['source']=='existing':
-            guid(row['partitionGuid'])
-            if row['attributesHex']!='0000000000000000':raise ValueError('Unsupported attributes')
-            choices[role]=manual_choice({'source':'existing','number':row['number'],'formatOnInstall':row['formatOnInstall']})
-        else:
-            choices[role]=manual_choice({'source':row['source'],'startSector':row['startSector'],'endSector':row['endSector']})
-    return choices
-
-
 def manual_plan(snapshot, choices, *, esp_floor=True, esp_any_attributes=False):
     s = normalize_snapshot(snapshot)
     if not isinstance(choices, dict) or set(choices) != set(ROLES):
@@ -513,6 +485,9 @@ def replace_intent_choices(value, expected):
 
 
 BASIC_DATA_TYPE = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+# Rows the manual candidate probe describes (worker, helper and Dart ManualCandidate.candidateTypes): the role types plus
+# Basic data, whose unsigned rows may be plain dm-crypt/VeraCrypt (phase 2a / G).
+MANUAL_CANDIDATE_TYPES = (ESP_TYPE, LINUX_TYPE, BASIC_DATA_TYPE)
 SHRINK_FACT_KEYS = {'deviceBytes', 'volumeBytes', 'clusterBytes', 'minimumBytes', 'state', 'inspectionFingerprint'}
 SHRUNK_KEYS = {'number', 'partitionGuid', 'startSector', 'oldEndSector', 'newEndSector', 'targetBytes', 'resume',
                'roBytes', 'inspectionFingerprint', 'fileSystem'}
@@ -798,6 +773,19 @@ V2_OPTION_CONFLICTS = (('noatime', 'relatime', 'strictatime'), ('discard', 'nodi
 V2_OPTION_FORBIDDEN = {'/': ('noauto', 'nodev', 'noexec', 'nofail', 'nosuid', 'ro', 'x-systemd.automount'),
                        '/boot': ('noauto', 'ro', 'x-systemd.automount'), '/boot/efi': ('noauto', 'ro', 'x-systemd.automount'),
                        '/var': ('noauto', 'ro', 'x-systemd.automount')}
+# Phase 2a / E: the optional `subvolumes` list of a new Btrfs root (absent = the standard list). `root` is mounted at /;
+# a subvolume may stay unmounted (null). Names and compression are closed sets. Compression is the subvolume root's
+# `compression` property (algorithm only; Btrfs has no per-subvolume level; `none` = compression off). The handoff
+# carries names only, so a standard name exists only at its standard mount point (G/E review E2, E3).
+V2_SUBVOLUME_NAME = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}'
+V2_SUBVOLUME_COMPRESS = r'zstd|lzo|zlib|none'
+V2_STANDARD_SUBVOLUMES = {'root': '/', 'home': '/home', 'var_log': '/var/log', 'var_cache': '/var/cache', 'var_tmp': '/var/tmp'}
+V2_SUBVOLUMES_LIMIT = 16
+V2_SUBVOLUME_RESERVED = ('/boot', '/boot/efi')
+# Phase 2a / F: `encrypt` (optional, create/format only) = LUKS2 under a new btrfs/ext4/xfs file system that is mounted
+# (never /boot, the ESP, swap or an unmounted row); an encrypted / needs a separate (never encrypted) /boot.
+V2_OPTIONAL_KEYS = {'encrypt'}
+V2_ENCRYPT_FILESYSTEMS = ('btrfs', 'ext4', 'xfs')
 
 
 class ManualPlanError(ValueError):
@@ -903,7 +891,7 @@ def _v2_operation(op):
     kind = op.get('kind')
     if not isinstance(kind, str) or kind not in V2_KEYS:
         raise ManualPlanError('kind')
-    if set(op) != V2_KEYS[kind]:
+    if set(op) - (V2_OPTIONAL_KEYS if kind in ('create', 'format') else set()) != V2_KEYS[kind]:
         raise ManualPlanError('shape')
     out = {'kind': kind}
     if kind == 'create':
@@ -932,12 +920,45 @@ def _v2_operation(op):
     out['mountOptions'] = _v2_options(op['mountOptions'], fs, mount)
     if kind == 'keep' and mount is None:
         raise ManualPlanError('noop')  # an unmounted, unchanged partition is simply not listed
+    if 'encrypt' in op:  # Phase 2a / F: LUKS2 on a new file system; absent = false (canonical form omits false)
+        if type(op['encrypt']) is not bool or op['encrypt'] and (fs not in V2_ENCRYPT_FILESYSTEMS or mount in (None, '/boot')):
+            raise ManualPlanError('encrypt')
+        if op['encrypt']:
+            out['encrypt'] = True
     return out
+
+
+def _v2_subvolumes(value):
+    """Canonical subvolume list: `root` first, then by name; ManualPlanError('subvolumes') otherwise."""
+    if not isinstance(value, list) or not 1 <= len(value) <= V2_SUBVOLUMES_LIMIT:
+        raise ManualPlanError('subvolumes')
+    out = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {'name', 'mountPoint', 'compress'}:
+            raise ManualPlanError('subvolumes')
+        name, compress = item['name'], item['compress']
+        if not isinstance(name, str) or not re.fullmatch(V2_SUBVOLUME_NAME, name):
+            raise ManualPlanError('subvolumes')
+        if compress is not None and (not isinstance(compress, str) or not re.fullmatch(V2_SUBVOLUME_COMPRESS, compress)):
+            raise ManualPlanError('subvolumes')
+        try:
+            mount = _v2_mount(item['mountPoint'])
+        except ManualPlanError:
+            raise ManualPlanError('subvolumes') from None
+        if mount == 'swap' or mount in V2_SUBVOLUME_RESERVED or (mount == '/') != (name == 'root'):
+            raise ManualPlanError('subvolumes')
+        if name in V2_STANDARD_SUBVOLUMES and mount != V2_STANDARD_SUBVOLUMES[name]:
+            raise ManualPlanError('subvolumes')
+        out.append({'name': name, 'mountPoint': mount, 'compress': compress})
+    names = [v['name'] for v in out]; mounts = [v['mountPoint'] for v in out if v['mountPoint'] is not None]
+    if 'root' not in names or len(set(names)) != len(names) or len(set(mounts)) != len(mounts):
+        raise ManualPlanError('subvolumes')
+    return sorted(out, key=lambda v: (v['name'] != 'root', v['name']))
 
 
 def manual_request_v2(value):
     """Canonical form of a v2 manual request (without its snapshot), or ManualPlanError."""
-    if (not isinstance(value, dict) or set(value) != {'schemaVersion', 'mode', 'newTable', 'operations'}
+    if (not isinstance(value, dict) or set(value) - {'subvolumes'} != {'schemaVersion', 'mode', 'newTable', 'operations'}
             or type(value['schemaVersion']) is not int or value['schemaVersion'] != 2 or value['mode'] != 'manual'
             or type(value['newTable']) is not bool or not isinstance(value['operations'], list)):
         raise ManualPlanError('shape')
@@ -953,7 +974,10 @@ def manual_request_v2(value):
         raise ManualPlanError('duplicate_slot')
     if len(set(starts)) != len(starts):
         raise ManualPlanError('overlap')
-    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': value['newTable'], 'operations': ops}
+    out = {'schemaVersion': 2, 'mode': 'manual', 'newTable': value['newTable'], 'operations': ops}
+    if 'subvolumes' in value:
+        out['subvolumes'] = _v2_subvolumes(value['subvolumes'])
+    return out
 
 
 def _v2_type(flags, fs):
@@ -1029,6 +1053,8 @@ def manual_plan_v2(snapshot, request):
         row.update({key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions')})
         if op['kind'] == 'format':
             row.update({key: op[key] for key in ('label', 'gptName', 'flags', 'reservedPercent')})
+            if op.get('encrypt'):
+                row['encrypt'] = True
         rows.append(row)
     if req['newTable']:
         removed = [dict(p) for p in sorted(s['partitions'], key=lambda p: p['number'])]
@@ -1044,6 +1070,8 @@ def manual_plan_v2(snapshot, request):
         created.append({'operation': 'create', 'number': None, 'startSector': start, 'endSector': end, 'typeGuid': type_guid,
                         'attributesHex': attributes, **{key: op[key] for key in ('fileSystem', 'mountPoint', 'mountOptions', 'label',
                                                                                  'gptName', 'flags', 'reservedPercent')}})
+        if op.get('encrypt'):
+            created[-1]['encrypt'] = True
     untouched = [] if req['newTable'] else [p for p in s['partitions'] if p['number'] not in touched]
     final = sorted([(r['startSector'], r['endSector']) for r in rows + created]
                    + [(p['startSector'], p['endSector']) for p in untouched])
@@ -1064,8 +1092,6 @@ def manual_plan_v2(snapshot, request):
         raise ManualPlanError('no_root')
     if '/boot/efi' not in mounts:
         raise ManualPlanError('no_esp')
-    if next(r['fileSystem'] for r in rows + created if r['mountPoint'] == '/') == 'xfs' and '/boot' not in mounts:
-        raise ManualPlanError('boot_required')
     # G4: a kept ESP is mounted only as the ESP (another system's loaders never at a writable data path).
     if any(r['operation'] == 'keep' and r['typeGuid'] == ESP_TYPE and r['mountPoint'] not in (None, '/boot/efi') for r in rows):
         raise ManualPlanError('esp_mount')
@@ -1074,9 +1100,22 @@ def manual_plan_v2(snapshot, request):
     kept = [r['mountPoint'] for r in rows if r['operation'] in ('keep', 'resize') and r['mountPoint'] not in (None, 'swap', '/', '/boot')]
     if any(m.startswith(k + '/') for k in kept for m in mounts):
         raise ManualPlanError('below_kept')
-    return {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
-            'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
-            'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
+    # Phase 2a / F: GRUB reads the kernels from an unencrypted /boot; an encrypted / never holds them.
+    if any(r['mountPoint'] == '/' and r.get('encrypt') for r in rows + created) and '/boot' not in mounts:
+        raise ManualPlanError('encrypt_boot')
+    result = {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
+              'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
+              'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
+    if 'subvolumes' in req:  # Phase 2a / E: only a new (created or formatted) Btrfs root; never below a partition's mount
+        root = next(r for r in rows + created if r['mountPoint'] == '/')
+        if root['fileSystem'] != 'btrfs' or root['operation'] not in ('create', 'format'):
+            raise ManualPlanError('subvolumes_root')
+        parts = [m for m in mounts if m != '/']
+        if any(v['mountPoint'] not in (None, '/') and any(v['mountPoint'] == p or v['mountPoint'].startswith(p + '/') for p in parts)
+               for v in req['subvolumes']):
+            raise ManualPlanError('subvolume_mount')
+        result['subvolumes'] = [dict(v) for v in req['subvolumes']]
+    return result
 
 
 # ---- Manual v2 probe and preservation proof ----
@@ -1282,8 +1321,11 @@ def request_from_plan_v2(plan):
             op['sizeMiB']=length//spm
         if kind not in V2_KEYS or kind=='delete':raise ValueError('Unknown plan operation')
         op.update({key:r[key] for key in V2_KEYS[kind]-set(op)})
+        if kind in ('create','format') and 'encrypt' in r:op['encrypt']=r['encrypt']
         ops.append(op)
-    return {'schemaVersion':2,'mode':'manual','newTable':plan['newTable'],'operations':ops}
+    request={'schemaVersion':2,'mode':'manual','newTable':plan['newTable'],'operations':ops}
+    if 'subvolumes' in plan:request['subvolumes']=plan['subvolumes']
+    return request
 
 
 def proof_spec_v2(snapshot, plan, allocation):

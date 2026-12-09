@@ -116,6 +116,12 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
   late int _mib;
   bool _fsTouched = false, _sizeTouched = false, _flagsTouched = false;
 
+  /// Phase 2a / E: one (name, mount) controller pair per subvolume row, by a
+  /// stable row id (rows can be deleted from the middle).
+  final _svIds = <int>[];
+  final _svCtrl = <int, (TextEditingController, TextEditingController)>{};
+  var _svNext = 0;
+
   @override
   void initState() {
     super.initState();
@@ -129,6 +135,10 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
   void dispose() {
     for (final c in [_custom, _size, _label, _gpt, _options, _reserved]) {
       c.dispose();
+    }
+    for (final (a, b) in _svCtrl.values) {
+      a.dispose();
+      b.dispose();
     }
     super.dispose();
   }
@@ -181,6 +191,9 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
     }
     final b = _bounds;
     if (b != null && (_mib < b.$1 || _mib > b.$2)) return 'm2_panel_err_size';
+    if (draft.subvolumesEditable(p) && draft.subvolumeProblems(p).isNotEmpty) {
+      return 'm2_panel_err_subvol';
+    }
     return null;
   }
 
@@ -307,6 +320,11 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
     ),
   );
 
+  /// The subvolume rows' fields: as [_field], a little lower.
+  InputDecoration _svField(String hint) => _field(hint).copyWith(
+    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+  );
+
   Widget _mountSection() {
     final onlyEfi = _protected;
     final isNone = p.mount == null;
@@ -426,7 +444,13 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
               key: const ValueKey('m2-format-note'),
             )
           else if (p.mount != null &&
-              const {'/', '/boot', '/var', '/tmp'}.contains(p.mount))
+              ManualPlanV2Rules.emptyProofMountPoints.contains(p.mount))
+            // Phase 2a / D: only an empty partition is admitted there.
+            _note(
+              t('m2_panel_kept_empty_note', {'mount': p.mount!}),
+              key: const ValueKey('m2-kept-note'),
+            )
+          else if (p.mount == '/tmp')
             _note(
               t('m2_panel_kept_system_note', {'mount': p.mount!}),
               key: const ValueKey('m2-kept-note'),
@@ -473,6 +497,231 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                     'fs': manualV2FsText(p.existingFs ?? ''),
                   }),
           ),
+        ],
+      ),
+    );
+  }
+
+  // ---- LUKS encryption (phase 2a / F) ----
+
+  /// For a new Btrfs/ext4/XFS file system with a mount point other than
+  /// /boot. Disabled ("test aşamasında") unless the build has LUKS.
+  Widget _encryptSection() {
+    if (!draft.encryptable(p)) return const SizedBox.shrink();
+    final on = draft.luksEnabled;
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          RoMorphCheckbox(
+            key: const ValueKey('m2-encrypt'),
+            value: on && p.encrypt,
+            enabled: on,
+            label: t('m2_panel_encrypt'),
+            onChanged: (v) {
+              p.encrypt = v;
+              _refresh();
+            },
+          ),
+          _help(
+            t(on ? 'm2_panel_encrypt_help' : 'm2_panel_encrypt_off'),
+            key: const ValueKey('m2-encrypt-help'),
+          ),
+          // Review 7: encryption is no wipe of what was there before.
+          if (on && p.encrypt)
+            _note(
+              t('m2_panel_encrypt_old'),
+              key: const ValueKey('m2-encrypt-old'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  // ---- Btrfs subvolumes (phase 2a / E) ----
+
+  /// Controllers for every row of the shown list (made on first sight).
+  void _svSync(List<DraftSubvolume> list) {
+    while (_svIds.length < list.length) {
+      final v = list[_svIds.length];
+      final id = _svNext++;
+      _svIds.add(id);
+      _svCtrl[id] = (
+        TextEditingController(text: v.name),
+        TextEditingController(text: v.mount ?? ''),
+      );
+    }
+  }
+
+  void _svDrop(int index) {
+    final id = _svIds.removeAt(index);
+    final (a, b) = _svCtrl.remove(id)!;
+    a.dispose();
+    b.dispose();
+  }
+
+  Widget _subvolumeSection() {
+    if (!draft.subvolumesEditable(p)) return const SizedBox.shrink();
+    final list = draft.subvolumesOf(p);
+    _svSync(list);
+    final problems = draft.subvolumeProblems(p);
+    final edited = p.subvolumes != null;
+    Widget row(int i) {
+      final v = list[i];
+      final (name, mount) = _svCtrl[_svIds[i]]!;
+      final root = i == 0 && v.name == 'root';
+      final problem = problems[i];
+      return Padding(
+        key: ValueKey('m2-sv-row-$i'),
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                SizedBox(
+                  width: 112,
+                  child: root
+                      ? Padding(
+                          padding: const EdgeInsetsDirectional.only(start: 14),
+                          child: Text(
+                            'root',
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              color: RoColors.muted,
+                            ),
+                          ),
+                        )
+                      : TextField(
+                          key: ValueKey('m2-sv-name-$i'),
+                          controller: name,
+                          decoration: _svField(t('m2_sv_name_hint')),
+                          style: const TextStyle(fontFamily: 'monospace'),
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          onChanged: (text) {
+                            draft.editSubvolumes(p)[i].name = text.trim();
+                            setState(() {});
+                          },
+                        ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: root
+                      ? Text(
+                          ltr('/'),
+                          style: const TextStyle(
+                            fontFamily: 'monospace',
+                            color: RoColors.muted,
+                          ),
+                        )
+                      : TextField(
+                          key: ValueKey('m2-sv-mount-$i'),
+                          controller: mount,
+                          decoration: _svField(t('m2_sv_mount_hint')),
+                          style: const TextStyle(fontFamily: 'monospace'),
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          onChanged: (text) {
+                            draft.editSubvolumes(p)[i].mount = text;
+                            setState(() {});
+                          },
+                        ),
+                ),
+                const SizedBox(width: 6),
+                DropdownButton<String?>(
+                  key: ValueKey('m2-sv-compress-$i'),
+                  value: manualV2SubvolumeCompressions.contains(v.compress)
+                      ? v.compress
+                      : null,
+                  isDense: true,
+                  underline: const SizedBox.shrink(),
+                  hint: Text(t('m2_sv_compress')),
+                  items: [
+                    for (final c in manualV2SubvolumeCompressions)
+                      DropdownMenuItem(
+                        value: c,
+                        child: Text(switch (c) {
+                          null => t('m2_sv_compress_inherit'),
+                          'none' => t('m2_sv_compress_none'),
+                          _ => c,
+                        }, style: const TextStyle(fontSize: 13)),
+                      ),
+                  ],
+                  onChanged: (c) {
+                    draft.editSubvolumes(p)[i].compress = c;
+                    setState(() {});
+                  },
+                ),
+                SizedBox(
+                  width: 40,
+                  child: root
+                      ? null
+                      : IconButton(
+                          key: ValueKey('m2-sv-delete-$i'),
+                          tooltip: t('m2_sv_delete'),
+                          iconSize: 18,
+                          onPressed: () {
+                            draft.editSubvolumes(p).removeAt(i);
+                            _svDrop(i);
+                            setState(() {});
+                          },
+                          icon: const Icon(Icons.close_rounded),
+                        ),
+                ),
+              ],
+            ),
+            if (problem != null)
+              _help(
+                t(problem),
+                key: ValueKey('m2-sv-err-$i'),
+                color: RoColors.danger,
+              ),
+          ],
+        ),
+      );
+    }
+
+    return Padding(
+      key: const ValueKey('m2-subvolumes'),
+      padding: const EdgeInsets.only(top: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _label0(t('m2_sv_title')),
+          for (var i = 0; i < list.length; i++) row(i),
+          Wrap(
+            spacing: 8,
+            children: [
+              TextButton.icon(
+                key: const ValueKey('m2-sv-add'),
+                onPressed: list.length >= ManualPlanV2Rules.subvolumesLimit
+                    ? null
+                    : () {
+                        draft
+                            .editSubvolumes(p)
+                            .add(DraftSubvolume('', '', null));
+                        setState(() {});
+                      },
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: Text(t('m2_sv_add')),
+              ),
+              if (edited)
+                TextButton(
+                  key: const ValueKey('m2-sv-reset'),
+                  onPressed: () {
+                    p.subvolumes = null;
+                    while (_svIds.isNotEmpty) {
+                      _svDrop(0);
+                    }
+                    setState(() {});
+                  },
+                  child: Text(t('m2_sv_reset')),
+                ),
+            ],
+          ),
+          _help(t('m2_sv_help')),
         ],
       ),
     );
@@ -799,6 +1048,8 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                       _mountSection(),
                       _formatSection(),
                       _fsSection(),
+                      _encryptSection(),
+                      _subvolumeSection(),
                       _sizeSection(),
                       _flagsSection(),
                       _advanced(),

@@ -1,10 +1,7 @@
-import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ro_installer/l10n/installer_translation_catalog.dart';
 import 'package:ro_installer/models/detected_systems.dart';
-import 'package:ro_installer/models/manual_installation_plan.dart';
 import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/disk_service.dart';
 import 'package:ro_installer/services/helper_client.dart';
@@ -13,7 +10,6 @@ import 'package:ro_installer/state/installer_state.dart';
 import 'package:ro_installer/ui/flow/approval.dart';
 import 'package:ro_installer/ui/flow/disk_flow_controller.dart';
 import 'package:ro_installer/ui/flow/summary_view.dart';
-import 'package:ro_installer/widgets/manual_plan_editor.dart';
 import 'package:ro_installer/widgets/replace_partition_picker.dart';
 import 'package:ro_installer/widgets/shrink_partition_picker.dart';
 
@@ -62,39 +58,6 @@ void main() {
   Future<({InstallerState state, DiskFlowController flow})> free() async {
     final t = await make(m.MethodClient(), 'free_space');
     expect(await t.flow.scanFreeSpace(), isNull);
-    return t;
-  }
-
-  Future<({InstallerState state, DiskFlowController flow})> manual({
-    required bool formatKept,
-  }) async {
-    final t = await free();
-    final f = t.state.selectedFreeSpacePlan!;
-    t.state.updatePartitionMethod('manual');
-    final plan = formatKept
-        ? ManualInstallationPlan.fromJson(
-            jsonDecode(
-              File(
-                'test/fixtures/manual_installation_plan_v1.json',
-              ).readAsStringSync(),
-            ),
-          )
-        : ManualInstallationPlan.build(
-            snapshot: f.snapshot,
-            esp: ManualPartitionChoice.create(
-              startSector: f.espStart,
-              endSector: f.espEnd,
-            ),
-            boot: ManualPartitionChoice.create(
-              startSector: f.bootStart,
-              endSector: f.bootEnd,
-            ),
-            root: ManualPartitionChoice.create(
-              startSector: f.rootStart,
-              endSector: f.rootEnd,
-            ),
-          );
-    expect(t.state.selectManualPlan(plan), isTrue);
     return t;
   }
 
@@ -212,21 +175,6 @@ void main() {
       final fr = await free();
       expect(summaryFor(fr.state, fr.flow)!.intro, isNull);
     });
-
-    test('manual', () async {
-      final t = await manual(formatKept: true);
-      final plan = t.state.selectedManualPlan!;
-      final v = summaryFor(t.state, t.flow)!;
-      expect(texts(v), [
-        plan.snapshot.device.path,
-        'EFI: ${manualRoleLine(t.state, plan, plan.esp)}',
-        '/boot: ${manualRoleLine(t.state, plan, plan.boot)}',
-        'Root: ${manualRoleLine(t.state, plan, plan.root)}',
-        ...manualPlanWarnings(plan).map(t.state.t),
-      ]);
-      expect(v.actionKey, 'manual_install');
-      expect(v.planRef, same(plan));
-    });
   });
 
   group('tick per method', () {
@@ -245,16 +193,6 @@ void main() {
     test('replace asks the replace tick', () async {
       final t = await replace();
       expect(summaryFor(t.state, t.flow)!.tick, SummaryTick.replace);
-    });
-    test('manual with only new partitions asks nothing', () async {
-      final t = await manual(formatKept: false);
-      final v = summaryFor(t.state, t.flow)!;
-      expect(v.tick, isNull);
-      expect(v.actionKey, 'summary_action_install');
-    });
-    test('manual formatting a kept partition asks to erase', () async {
-      final t = await manual(formatKept: true);
-      expect(summaryFor(t.state, t.flow)!.tick, SummaryTick.erase);
     });
   });
 
@@ -341,19 +279,10 @@ void main() {
       final ssel = s.flow.shrink!;
       expect(sv.matches(ShrinkApproval(ssel, ssel.plan)), isTrue);
 
-      final mn = await manual(formatKept: true);
-      final mv = summaryFor(mn.state, mn.flow)!;
-      expect(mv.matches(ManualApproval(mn.state.selectedManualPlan!)), isTrue);
-
       // Another plan object, even an equal one, is not what was shown.
       final other = await free();
       expect(
         fv.matches(FreeSpaceApproval(other.state.selectedFreeSpacePlan!)),
-        isFalse,
-      );
-      final otherManual = await manual(formatKept: true);
-      expect(
-        mv.matches(ManualApproval(otherManual.state.selectedManualPlan!)),
         isFalse,
       );
       final otherReplace = await replace();

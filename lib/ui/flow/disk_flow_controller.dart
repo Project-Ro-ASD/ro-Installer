@@ -13,7 +13,6 @@ import '../../widgets/replace_partition_picker.dart';
 import '../../widgets/shrink_partition_picker.dart';
 import '../disk/disk_layout.dart';
 import 'approval.dart';
-import 'manual_flow.dart';
 import 'manual_v2_flow.dart';
 import 'replace_flow.dart';
 import 'shrink_flow.dart';
@@ -49,7 +48,6 @@ class DiskFlowController extends ChangeNotifier {
        _diskService = diskService {
     shrinkFlow = ShrinkFlow(this);
     replaceFlow = ReplaceFlow(this);
-    manualFlow = ManualFlow(this);
     manualV2Flow = ManualV2Flow(this);
     _flowMethod = state.partitionMethod;
     _flowDisk = state.selectedDisk;
@@ -64,9 +62,6 @@ class DiskFlowController extends ChangeNotifier {
   /// The replace partition question: its scan and the validated choice.
   late final ReplaceFlow replaceFlow;
 
-  /// The manual question: its scan and the role targets.
-  late final ManualFlow manualFlow;
-
   /// The manual v2 screen's scan, draft and admission.
   late final ManualV2Flow manualV2Flow;
 
@@ -76,7 +71,6 @@ class DiskFlowController extends ChangeNotifier {
   List<MethodFlow> get _methodFlows => [
     shrinkFlow,
     replaceFlow,
-    manualFlow,
     manualV2Flow,
   ];
   late String _flowMethod, _flowDisk;
@@ -405,7 +399,6 @@ class DiskFlowController extends ChangeNotifier {
           _systems == null ||
           _scanningFree ||
           (state.partitionMethod == 'manual' &&
-              state.selectedManualPlan == null &&
               state.selectedManualV2 == null) ||
           (state.partitionMethod == 'free_space' &&
               state.selectedFreeSpacePlan == null) ||
@@ -425,7 +418,6 @@ class DiskFlowController extends ChangeNotifier {
           _systems == null ||
           _scanningFree ||
           (state.partitionMethod == 'manual' &&
-              state.selectedManualPlan == null &&
               state.selectedManualV2?.validation == null) ||
           (state.partitionMethod == 'free_space' &&
               state.selectedFreeSpacePlan == null) ||
@@ -487,7 +479,7 @@ class DiskFlowController extends ChangeNotifier {
     }
     switch (state.partitionMethod) {
       case 'manual':
-        return _confirmManual(scan, approve);
+        return _confirmManualV2(scan, approve);
       case 'free_space':
         return _confirmFreeSpace(scan, approve);
       case 'replace':
@@ -595,46 +587,6 @@ class DiskFlowController extends ChangeNotifier {
       return const ConfirmResult(ConfirmOutcome.confirmed);
     }
     return const ConfirmResult(ConfirmOutcome.stale);
-  }
-
-  Future<ConfirmResult> _confirmManual(
-    DetectedSystems scan,
-    ApprovalPrompt approve,
-  ) async {
-    if (state.selectedManualV2 != null) {
-      return _confirmManualV2(scan, approve);
-    }
-    final plan = state.selectedManualPlan;
-    if (plan == null || _isConfirming) {
-      return const ConfirmResult(ConfirmOutcome.notReady);
-    }
-    final revision = state.diskSelectionRevision;
-    isConfirming = true;
-    try {
-      await helperV2.validateManualPlan(plan);
-      if (_disposed ||
-          revision != state.diskSelectionRevision ||
-          !identical(plan, state.selectedManualPlan)) {
-        return const ConfirmResult(ConfirmOutcome.stale);
-      }
-      final accepted = await approve(ManualApproval(plan));
-      if (_disposed) return const ConfirmResult(ConfirmOutcome.stale);
-      if (!accepted) return const ConfirmResult(ConfirmOutcome.declined);
-      if (identical(scan, _systems) &&
-          state.confirmManualPlan(plan, revision)) {
-        state.confirmedSystemsFingerprint = scan.fingerprint;
-        state.nextStep();
-        return const ConfirmResult(ConfirmOutcome.confirmed);
-      }
-      return const ConfirmResult(ConfirmOutcome.stale);
-    } on HelperException catch (error) {
-      if (!_disposed && revision == state.diskSelectionRevision) {
-        return ConfirmResult(ConfirmOutcome.failed, error);
-      }
-      return const ConfirmResult(ConfirmOutcome.stale);
-    } finally {
-      if (!_disposed) isConfirming = false;
-    }
   }
 
   Future<ConfirmResult> _confirmReplace(

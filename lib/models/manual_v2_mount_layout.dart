@@ -33,6 +33,7 @@ final class ManualV2Mount {
     required this.options,
     required this.kept,
     required this.protectedEsp,
+    this.compress,
   });
 
   /// The path in the installed system: '/', '/home', '/boot/efi', ...
@@ -46,6 +47,12 @@ final class ManualV2Mount {
 
   /// The root Btrfs subvolume this mount shows; null for a plan row.
   final String? subvolume;
+
+  /// Phase 2a / E: the subvolume's own compression, set and checked only as
+  /// the `compression` property of its root (`zstd`, `lzo`, `zlib`, `none`);
+  /// null = none set. Never a mount option: Btrfs takes `compress=` per file
+  /// system, so the mount and fstab line keep the root row's options.
+  final String? compress;
 
   /// The `-o` tokens: the plan's canonical options without the boot-only
   /// ones, `ro` when the plan says so or for NTFS (only ever kept), else
@@ -74,8 +81,13 @@ final class ManualV2Mount {
   };
 
   /// The mode the mounted root gets: fresh Linux file systems only (a new
-  /// one is 0755 or 0700 by mkfs/umask); null = left as it is.
-  String? get rootMode => kept || readOnly || !_unixModes.contains(fileSystem)
+  /// one is 0755 or 0700 by mkfs/umask), and (Phase 2a / D) a kept one at
+  /// /, /boot or /var, which the helper proved empty and the copy fills like
+  /// a new one; null = left as it is.
+  String? get rootMode =>
+      (kept && !ManualPlanV2Rules.emptyProofMountPoints.contains(mountPoint)) ||
+          readOnly ||
+          !_unixModes.contains(fileSystem)
       ? null
       : mountPoint == '/tmp' || mountPoint == '/var/tmp'
       ? '1777'
@@ -102,21 +114,29 @@ final class ManualV2Mount {
 /// /home drops `home`, a separate /var drops `var_log`, `var_cache`,
 /// `var_tmp`, a custom /var/log drops `var_log`); `root` always stays. An
 /// ext4 or XFS root (Task 7) has no subvolumes: it is mounted whole at /mnt
-/// like any other row. Swap rows are never mounted.
+/// like any other row. Swap rows are never mounted. Phase 2a / E: a plan
+/// with its own `subvolumes` list (a new Btrfs root only) gets exactly that
+/// list instead; a subvolume without a mount point is created, not mounted.
 final class ManualV2MountLayout {
   ManualV2MountLayout._(
     List<ManualV2Mount> mounts,
-    Map<String, String> subvolumes,
+    Map<String, String?> subvolumes,
+    Map<String, String> compression,
     this.rootNumber,
     this.rootKept,
   ) : mounts = List.unmodifiable(mounts),
-      subvolumes = Map.unmodifiable(subvolumes);
+      subvolumes = Map.unmodifiable(subvolumes),
+      compression = Map.unmodifiable(compression);
 
   final List<ManualV2Mount> mounts;
 
-  /// Root subvolumes to create (name -> mount point), in
-  /// [StandardStorageLayout.subvolumes] order.
-  final Map<String, String> subvolumes;
+  /// Root subvolumes to create (name -> mount point, null = not mounted),
+  /// `root` first: [StandardStorageLayout.subvolumes] order, or the plan's
+  /// canonical list.
+  final Map<String, String?> subvolumes;
+
+  /// Subvolumes with their own compression (name -> `compress` value).
+  final Map<String, String> compression;
   final int rootNumber;
 
   /// The root partition keeps its data (its top level is user-controlled;
@@ -157,29 +177,47 @@ final class ManualV2MountLayout {
     if (!const {'btrfs', 'ext4', 'xfs'}.contains(root.fileSystem)) {
       throw const FormatException('Unsupported root file system');
     }
-    bool covered(String path) => points.any(
-      (p) => p != '/' && (path == p || path.startsWith('$p/')),
-    );
+    bool covered(String path) =>
+        points.any((p) => p != '/' && (path == p || path.startsWith('$p/')));
     // Subvolumes only on a Btrfs root; an ext4 or XFS root is one plain mount.
-    final subvolumes = root.fileSystem != 'btrfs'
-        ? const <String, String>{}
+    final edited = plan.subvolumes;
+    if (edited != null &&
+        (root.fileSystem != 'btrfs' ||
+            _kept(root) ||
+            edited.first.name != 'root' ||
+            edited.first.mountPoint != '/')) {
+      throw const FormatException('Subvolumes need a new Btrfs root');
+    }
+    final Map<String, String?> subvolumes = root.fileSystem != 'btrfs'
+        ? const <String, String?>{}
+        : edited != null
+        ? {for (final v in edited) v.name: v.mountPoint}
         : {
             for (final MapEntry(key: name, value: path)
                 in StandardStorageLayout.subvolumes.entries)
               if (path == '/' || !covered(path)) name: path,
           };
+    if (edited != null) checkSubvolumeMounts(edited, points);
+    final compression = {
+      for (final v in edited ?? const <ManualV2Subvolume>[])
+        if (v.compress != null) v.name: v.compress!,
+    };
     final rootOptions = _runtime(root.source.mountOptions);
     final mounts = [
       for (final MapEntry(key: name, value: path) in subvolumes.entries)
-        ManualV2Mount._(
-          mountPoint: path,
-          number: root.number,
-          fileSystem: 'btrfs',
-          subvolume: name,
-          options: _sorted([...rootOptions, 'rw', 'subvol=$name']),
-          kept: false,
-          protectedEsp: false,
-        ),
+        if (path != null)
+          ManualV2Mount._(
+            mountPoint: path,
+            number: root.number,
+            fileSystem: 'btrfs',
+            subvolume: name,
+            // The root row's options: a `compress=` here would not be the
+            // subvolume's own (Btrfs applies it file-system wide).
+            options: _sorted([...rootOptions, 'rw', 'subvol=$name']),
+            kept: false,
+            protectedEsp: false,
+            compress: compression[name],
+          ),
       for (final row in rows)
         if (row != root || subvolumes.isEmpty)
           ManualV2Mount._(
@@ -214,7 +252,50 @@ final class ManualV2MountLayout {
         throw const FormatException('Mount point below a read-only mount');
       }
     }
-    return ManualV2MountLayout._(mounts, subvolumes, root.number, _kept(root));
+    return ManualV2MountLayout._(
+      mounts,
+      subvolumes,
+      compression,
+      root.number,
+      _kept(root),
+    );
+  }
+
+  /// G/E review E5, defence in depth (a resolved plan already refuses
+  /// these): an edited list's mount points are canonical, unique, `/` only
+  /// and always for `root`, never swap, /boot or /boot/efi, never equal to
+  /// or below a partition mount point in [partitionMounts] other than `/`.
+  /// Throws [FormatException].
+  static void checkSubvolumeMounts(
+    List<ManualV2Subvolume> edited,
+    Set<String> partitionMounts,
+  ) {
+    final seen = <String>{};
+    for (final v in edited) {
+      final point = v.mountPoint;
+      if (point == null) {
+        if (v.name == 'root') {
+          throw const FormatException('Invalid subvolume mount in the plan');
+        }
+        continue;
+      }
+      bool canonical;
+      try {
+        canonical = canonicalMountPoint(point) == point;
+      } on FormatException {
+        canonical = false;
+      }
+      if (!canonical ||
+          point == 'swap' ||
+          (point == '/') != (v.name == 'root') ||
+          ManualPlanV2Rules.subvolumeReserved.contains(point) ||
+          partitionMounts.any(
+            (p) => p != '/' && (point == p || point.startsWith('$p/')),
+          ) ||
+          !seen.add(point)) {
+        throw const FormatException('Invalid subvolume mount in the plan');
+      }
+    }
   }
 
   static bool _kept(ManualPlanV2Partition row) =>
@@ -240,10 +321,62 @@ final _majorMinor = RegExp(r'^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$');
 /// (`ro_installer_partition.py --mounts`): each mounted slot's node and
 /// MAJ:MIN, after the whole program ran.
 final class ManualV2BoundMounts {
-  ManualV2BoundMounts._(this.layout, this.disk, this._nodes);
+  ManualV2BoundMounts._(
+    this.layout,
+    this.disk,
+    this._nodes,
+    this.reusesEspFedora, [
+    Map<int, (String, String)>? partitions,
+  ]) : _partitions = partitions ?? _nodes;
   final ManualV2MountLayout layout;
   final String disk;
   final Map<int, (String, String)> _nodes;
+
+  /// The writer's partition nodes (for an encrypted row: the LUKS
+  /// partition under its mapper).
+  final Map<int, (String, String)> _partitions;
+
+  /// Phase 2a / F: the partition node and MAJ:MIN of slot [number] (equal to
+  /// [node]/[majorMinor] unless the row is encrypted).
+  String partitionNode(int number) => _partitions[number]!.$1;
+  String partitionMajorMinor(int number) => _partitions[number]!.$2;
+
+  /// Phase 2a / F: the same binding with each encrypted slot's mount node
+  /// replaced by its opened mapper (`/dev/mapper/ro-luks-<number>`, its
+  /// MAJ:MIN as `lsblk` proved the mapper sits on exactly that partition).
+  /// Only slots of the layout, each once, distinct MAJ:MIN.
+  ManualV2BoundMounts withMappers(Map<int, String> mappers) {
+    if (!identical(_partitions, _nodes)) {
+      throw const FormatException('Mappers are already bound');
+    }
+    final nodes = Map.of(_nodes);
+    for (final MapEntry(key: number, value: mm) in mappers.entries) {
+      if (!nodes.containsKey(number) || !_majorMinor.hasMatch(mm)) {
+        throw const FormatException('Invalid mapper binding');
+      }
+      nodes[number] = ('/dev/mapper/ro-luks-$number', mm);
+    }
+    if ({for (final v in nodes.values) v.$2}.length != nodes.length ||
+        nodes.values.any(
+          (v) =>
+              _nodes.values.any((o) => o.$2 == v.$2) &&
+              !_nodes.values.contains(v),
+        )) {
+      throw const FormatException('Mapper shares a device');
+    }
+    return ManualV2BoundMounts._(
+      layout,
+      disk,
+      Map.unmodifiable(nodes),
+      reusesEspFedora,
+      _nodes,
+    );
+  }
+
+  /// D2 (the approval's `reusesEspFedora`): the protected ESP may take over an
+  /// existing plain `EFI/fedora` directory, which the helper proved belongs to
+  /// a system this plan erases. False: an existing one is refused.
+  final bool reusesEspFedora;
 
   String node(ManualV2Mount m) => _nodes[m.number]!.$1;
   String majorMinor(ManualV2Mount m) => _nodes[m.number]!.$2;
@@ -261,13 +394,18 @@ final class ManualV2BoundMounts {
 
   /// [answer] is the writer's `{step, mounts: [{number, node, majorMinor}]}`
   /// for [step] (the program's length): exactly the layout's slots, by
-  /// number, each a distinct partition node of [disk].
+  /// number, each a distinct partition node of [disk]. [reusesEspFedora] is
+  /// the approved D2 verdict; it needs a kept (protected) ESP.
   factory ManualV2BoundMounts.bind(
     ManualV2MountLayout layout,
     String disk,
     int step,
-    Object? answer,
-  ) {
+    Object? answer, {
+    required bool reusesEspFedora,
+  }) {
+    if (reusesEspFedora && !layout.reusesEsp) {
+      throw const FormatException('EFI/fedora reuse without a kept ESP');
+    }
     if (answer is! Map<String, dynamic> ||
         !exactFields(answer, {'step', 'mounts'}) ||
         answer['step'] != step ||
@@ -303,6 +441,11 @@ final class ManualV2BoundMounts {
         {for (final v in nodes.values) v.$2}.length != nodes.length) {
       throw const FormatException('Mount nodes are not the plan\'s');
     }
-    return ManualV2BoundMounts._(layout, disk, Map.unmodifiable(nodes));
+    return ManualV2BoundMounts._(
+      layout,
+      disk,
+      Map.unmodifiable(nodes),
+      reusesEspFedora,
+    );
   }
 }

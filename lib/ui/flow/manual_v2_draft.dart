@@ -2,7 +2,9 @@ import '../../models/gpt_disk_snapshot.dart';
 import '../../models/manual_candidate.dart';
 import '../../models/manual_installation_plan.dart';
 import '../../models/manual_plan_v2.dart';
+import '../../models/manual_v2_luks.dart';
 import '../../models/prepared_mount_capacity.dart';
+import '../../models/standard_storage_layout.dart';
 
 /// GPT names and labels are disk content: control, bidi and zero-width
 /// characters and lone surrogates are dropped before anything is shown (and
@@ -44,20 +46,24 @@ String sanitizeDiskText(String text, {int max = 36}) {
 
 const _mib = 1024 * 1024;
 
-/// The sizes the install's preflight demands (root >= 40 GiB measured with
-/// the payload, /boot about 2 GiB). The user wants them re-measured on a VM
-/// later: this is the one place to change, "Öneri ile doldur" and the
-/// blocking requirement both read it.
-const manualV2RootFloorMiB = 40 * 1024;
+/// The sizes the install's preflight demands, measured on a VM install
+/// (Phase 2a / H, progress.md): root >= 15 GiB (payload 8.28 GB uncompressed,
+/// +30 % and the preflight's own budget, [StandardStorageLayout]); /boot 2 GiB
+/// is both the default and the floor (the preflight's /boot budget for three
+/// kernels is about 1.5 GiB, rounded up to a whole GiB). "Öneri ile doldur"
+/// and the blocking requirement both read them.
+const manualV2RootFloorMiB =
+    StandardStorageLayout.manualV2MinimumRootBytes ~/ _mib;
 const manualV2BootMiB = 2 * 1024;
 
 /// Final fixes G2: what the copy puts on a separately mounted, newly made
 /// file system, as the preflight budgets it (payload + 20 % + 16 KiB per
-/// entry + [manualV2CopiedReserveMiB]). Estimates for the live image until
-/// the VM re-measure; the preflight measures the real payload per mount
-/// before the first write. Paths not listed receive (almost) nothing and need
-/// the reserve only.
-const manualV2CopiedMiB = {'/var': 4 * 1024, '/opt': 1024};
+/// entry + [manualV2CopiedReserveMiB]). Phase 2a / H: /var measured 131 MB
+/// after an install (+ 20 % + entries + reserve is about 260 MiB), so 512 MiB;
+/// /opt is not measured and keeps its estimate. The preflight measures the
+/// real payload per mount before the first write. Paths not listed receive
+/// (almost) nothing and need the reserve only.
+const manualV2CopiedMiB = {'/var': 512, '/opt': 1024};
 const manualV2CopiedReserveMiB = PreparedMountCapacity.reserveBytes ~/ _mib;
 
 /// Mount points that never receive the main copy's files into a file system
@@ -93,6 +99,32 @@ List<String> fileSystemsFor(String? mount) => mount == null
 
 /// One partition of the draft: an existing slot (maybe marked deleted,
 /// formatted or resized) or a new one.
+/// Phase 2a / E: one editable Btrfs subvolume of a new root. [mount] is the
+/// text the user typed (empty or null: created, not mounted); [compress] is
+/// null (the root row's options) or one of [manualV2SubvolumeCompressions].
+final class DraftSubvolume {
+  DraftSubvolume(this.name, this.mount, this.compress);
+  String name;
+  String? mount, compress;
+  DraftSubvolume copy() => DraftSubvolume(name, mount, compress);
+  Map<String, dynamic> get json => {
+    'name': name,
+    'mountPoint': (mount ?? '').trim().isEmpty ? null : mount!.trim(),
+    'compress': compress,
+  };
+}
+
+/// The compression choices the edit sheet offers: the model's whole
+/// allowlist (an algorithm only, Btrfs has no per-subvolume level; `none` =
+/// off) and null = as the root row.
+const manualV2SubvolumeCompressions = <String?>[
+  null,
+  'zstd',
+  'lzo',
+  'zlib',
+  'none',
+];
+
 final class DraftPart {
   DraftPart._({
     required this.id,
@@ -142,6 +174,14 @@ final class DraftPart {
   List<String> options = [];
   int reserved = 5;
 
+  /// Phase 2a / E: the root's own subvolume list (null = the standard one).
+  /// Sent only while this part is a new Btrfs root.
+  List<DraftSubvolume>? subvolumes;
+
+  /// Phase 2a / F: LUKS2 under the new file system. Sent only while the part
+  /// can be encrypted ([ManualV2Draft.encryptable]) and the build has LUKS.
+  bool encrypt = false;
+
   bool get isEsp => typeGuid == ManualInstallationPlan.espTypeGuid;
   bool get formatted => isNew || format;
   String? get finalFs => formatted ? fs : existingFs;
@@ -183,7 +223,9 @@ final class DraftPart {
       ..label = label
       ..gptName = gptName
       ..options = [...options]
-      ..reserved = reserved;
+      ..reserved = reserved
+      ..subvolumes = subvolumes?.map((v) => v.copy()).toList()
+      ..encrypt = encrypt;
   }
 }
 
@@ -228,12 +270,17 @@ class ManualV2Draft {
     required this.snapshot,
     Map<int, ManualCandidate> candidates = const {},
     Set<int> foreignEsps = const {},
+    this.luksEnabled = manualV2LuksImplemented,
   }) : _candidates = candidates,
        _foreign = foreignEsps {
     _load();
   }
 
   final DiskTableSnapshot snapshot;
+
+  /// Phase 2a / F: the build has LUKS (`RO_MANUAL_V2_LUKS`); off, no row is
+  /// ever sent encrypted and the UI toggle is disabled ("test aşamasında").
+  final bool luksEnabled;
   final Map<int, ManualCandidate> _candidates;
   final Set<int> _foreign;
   final _parts = <DraftPart>[];
@@ -273,7 +320,12 @@ class ManualV2Draft {
 
   String? _guessFs(GptPartitionSnapshot p) {
     final candidate = _candidates[p.number];
-    if (candidate != null) {
+    // Basic data was not probed before phase 2a / G: keep the NTFS guess
+    // unless the probe saw something (or nothing at all).
+    if (candidate != null &&
+        (p.typeGuid != ManualInstallationPlan.basicDataTypeGuid ||
+            candidate.state == ManualCandidateState.known ||
+            candidate.state == ManualCandidateState.unrecognized)) {
       return candidate.state == ManualCandidateState.known
           ? candidate.fileSystem
           : null;
@@ -610,7 +662,9 @@ class ManualV2Draft {
       ..label = scratch.label
       ..gptName = scratch.gptName
       ..options = [...scratch.options]
-      ..reserved = scratch.reserved;
+      ..reserved = scratch.reserved
+      ..subvolumes = scratch.subvolumes?.map((v) => v.copy()).toList()
+      ..encrypt = scratch.encrypt;
     if (target.isNew) target.endSector = endOf(target);
     version++;
     return target;
@@ -765,6 +819,7 @@ class ManualV2Draft {
         'gptName': p.gptName.isEmpty ? null : p.gptName,
         'flags': p.flags.toList(),
         'reservedPercent': p.fs == 'ext4' ? p.reserved : null,
+        if (encrypts(p)) 'encrypt': true,
       };
     }
     if (p.deleted) return {'kind': 'delete', 'number': p.number};
@@ -779,6 +834,7 @@ class ManualV2Draft {
         'gptName': p.gptName.isEmpty ? null : p.gptName,
         'flags': p.flags.toList(),
         'reservedPercent': p.fs == 'ext4' ? p.reserved : null,
+        if (encrypts(p)) 'encrypt': true,
       };
     }
     if (p.sizeMiB != null) {
@@ -803,15 +859,128 @@ class ManualV2Draft {
     return null;
   }
 
-  Map<String, dynamic> get requestJson => {
-    'schemaVersion': 2,
-    'mode': 'manual',
-    'newTable': newTable,
-    'operations': [
-      for (final p in _parts)
-        if (!(newTable && !p.isNew)) ?_op(p),
-    ],
+  Map<String, dynamic> get requestJson {
+    final root = _final.where((p) => p.mount == '/').firstOrNull;
+    final list = root != null && subvolumesEditable(root)
+        ? root.subvolumes
+        : null;
+    return {
+      'schemaVersion': 2,
+      'mode': 'manual',
+      'newTable': newTable,
+      'operations': [
+        for (final p in _parts)
+          if (!(newTable && !p.isNew)) ?_op(p),
+      ],
+      if (list != null) 'subvolumes': [for (final v in list) v.json],
+    };
+  }
+
+  // ---- LUKS encryption (phase 2a / F) ----
+
+  /// A part that can be encrypted: a new (created or formatted) Btrfs, ext4
+  /// or XFS file system with a mount point other than /boot (the ESP and
+  /// swap have other file systems; encrypted swap is not offered).
+  bool encryptable(DraftPart p) =>
+      p.formatted &&
+      ManualPlanV2Rules.encryptFileSystems.contains(p.fs) &&
+      p.mount != null &&
+      p.mount != '/boot';
+
+  /// [p] is sent encrypted.
+  bool encrypts(DraftPart p) => luksEnabled && p.encrypt && encryptable(p);
+
+  /// Mount points of the parts that are sent encrypted (none: no passphrase
+  /// is asked).
+  List<String> get encryptedMounts => [
+    for (final p in _final)
+      if (!(newTable && !p.isNew) && encrypts(p)) p.mount!,
+  ];
+
+  // ---- Btrfs subvolumes (phase 2a / E) ----
+
+  /// The subvolume list is editable for a new (created or formatted) Btrfs
+  /// root only; a kept root keeps the standard list (and is refused anyway).
+  bool subvolumesEditable(DraftPart p) =>
+      p.mount == '/' && p.formatted && p.fs == 'btrfs';
+
+  /// Mount points of the other partitions of the draft (not [p], not swap).
+  Set<String> _partitionMounts(DraftPart p) => {
+    for (final o in _final)
+      if (o.id != p.id && o.mount != null && o.mount != 'swap') o.mount!,
   };
+
+  /// What the install creates without an edited list: the standard
+  /// subvolumes minus those a partition's mount point covers.
+  List<DraftSubvolume> standardSubvolumes(DraftPart p) {
+    final mounts = _partitionMounts(p)..remove('/');
+    return [
+      for (final MapEntry(key: name, value: path)
+          in StandardStorageLayout.subvolumes.entries)
+        if (path == '/' ||
+            !mounts.any((m) => path == m || path.startsWith('$m/')))
+          DraftSubvolume(name, path, null),
+    ];
+  }
+
+  List<DraftSubvolume> subvolumesOf(DraftPart p) =>
+      p.subvolumes ?? standardSubvolumes(p);
+
+  /// [p]'s own list, made from the standard one on the first edit.
+  List<DraftSubvolume> editSubvolumes(DraftPart p) =>
+      p.subvolumes ??= standardSubvolumes(p);
+
+  void resetSubvolumes(DraftPart p) {
+    p.subvolumes = null;
+    version++;
+  }
+
+  /// Row index -> i18n key of what is wrong with it (the model refuses the
+  /// whole list; this says which row). `root` (row 0) is fixed.
+  Map<int, String> subvolumeProblems(DraftPart p) {
+    final list = subvolumesOf(p);
+    final parts = _partitionMounts(p)..remove('/');
+    final names = <String>{}, mounts = <String>{};
+    final out = <int, String>{};
+    for (var i = 0; i < list.length; i++) {
+      final v = list[i];
+      final isRoot = v.name == 'root' && i == 0;
+      if (!isRoot &&
+          (v.name == 'root' ||
+              !RegExp(
+                '^(?:${ManualPlanV2Rules.subvolumeName})\$',
+              ).hasMatch(v.name) ||
+              names.contains(v.name))) {
+        out[i] = 'm2_sv_err_name';
+      }
+      names.add(v.name);
+      if (isRoot) continue;
+      String? mount;
+      try {
+        mount = canonicalMountPoint((v.mount ?? '').trim());
+      } on ManualPlanV2Error {
+        out[i] ??= 'm2_sv_err_mount';
+        continue;
+      }
+      // G/E review E3: the handoff carries names only, so a standard name
+      // lives only at its standard mount point (never elsewhere/unmounted).
+      final standard = ManualPlanV2Rules.standardSubvolumes[v.name];
+      if (standard != null && standard != mount) {
+        out[i] ??= 'm2_sv_err_std';
+        continue;
+      }
+      if (mount == null) continue;
+      if (mount == '/' ||
+          mount == 'swap' ||
+          ManualPlanV2Rules.subvolumeReserved.contains(mount) ||
+          !mounts.add(mount)) {
+        out[i] ??= 'm2_sv_err_mount';
+      } else if (parts.any((m) => mount == m || mount!.startsWith('$m/'))) {
+        out[i] ??= 'm2_sv_err_part';
+      }
+    }
+    return out;
+  }
 
   /// The resolved plan, or the model's error code in [error].
   ({ManualPlanV2? plan, String? error}) build() {
@@ -826,6 +995,37 @@ class ManualV2Draft {
   }
 
   // ---- requirements ----
+
+  /// Existing Linux data / Basic data partitions on which the probe found no
+  /// signature at all (blkid empty): plain dm-crypt and VeraCrypt have no
+  /// header and look exactly like that (phase 2a / G). Unknown or busy rows are
+  /// not "no signature".
+  Set<int> get unsignedNumbers => {
+    if (snapshot is GptDiskSnapshot)
+      for (final p in (snapshot as GptDiskSnapshot).partitions)
+        if ((p.typeGuid == ManualInstallationPlan.rootTypeGuid ||
+                p.typeGuid == ManualInstallationPlan.basicDataTypeGuid) &&
+            _candidates[p.number]?.state == ManualCandidateState.unrecognized)
+          p.number,
+  };
+
+  /// [unsignedNumbers] the draft deletes or formats (a new table erases them
+  /// all), in number order: the non-blocking dm-crypt/VeraCrypt warning.
+  List<int> get unsignedErased {
+    final kept = {
+      for (final p in _final)
+        if (!p.isNew && !p.format) p.number!,
+    };
+    return [
+      for (final n in unsignedNumbers)
+        if (!kept.contains(n)) n,
+    ]..sort();
+  }
+
+  String _partName(int number) {
+    final disk = snapshot.device.path;
+    return '$disk${RegExp(r'[0-9]$').hasMatch(disk) ? 'p' : ''}$number';
+  }
 
   /// Numbers of existing partitions the draft keeps (unformatted, maybe
   /// resized) at a mount point other than /boot/efi: the only rows the helper
@@ -847,7 +1047,11 @@ class ManualV2Draft {
   ];
 
   /// The requirement box: blocking errors, soft warnings and passed checks.
-  List<Req> requirements({String? buildError}) {
+  List<Req> requirements({
+    String? buildError,
+    String passphrase = '',
+    String passphraseAgain = '',
+  }) {
     final items = <Req>[];
     void add(ReqLevel l, String k, [Map<String, String> p = const {}]) =>
         items.add(Req(l, k, p));
@@ -898,23 +1102,75 @@ class ManualV2Draft {
             'need': '$need',
             'mount': small.mount ?? '',
           });
-    if (root != null && _fsOf(root) == 'xfs' && !byMount.containsKey('/boot')) {
-      add(ReqLevel.err, 'm2_req_boot_xfs_err');
-    }
     if (buildError != null &&
         !const {
           'no_root',
           'no_esp',
           'duplicate_mount',
           'below_minimum',
-          'boot_required',
           'below_kept',
           'esp_mount',
+          'subvolumes',
+          'subvolume_mount',
+          'subvolumes_root',
+          'encrypt_boot',
         }.contains(buildError)) {
       add(ReqLevel.err, 'm2_req_build_err', {'code': buildError});
     }
-    // Phase 1: no separate /boot and a root below the preflight floor
-    // block (the install would refuse them after the dialog).
+    // Phase 2a / F: what encryption needs: a separate, plain /boot under an
+    // encrypted root, and one passphrase (twice, printable ASCII, >= 8).
+    final encrypted = encryptedMounts;
+    if (encrypted.isNotEmpty) {
+      add(ReqLevel.ok, 'm2_req_luks_ok', {'mounts': encrypted.join(', ')});
+      if (buildError == 'encrypt_boot' ||
+          encrypted.contains('/') && !byMount.containsKey('/boot')) {
+        add(ReqLevel.err, 'm2_req_luks_boot_err');
+      }
+      if (!ManualV2Luks.validPassphrase(passphrase)) {
+        add(ReqLevel.err, 'm2_req_luks_pass_err', {
+          'min': '${ManualV2Luks.minimumLength}',
+        });
+      } else if (passphrase != passphraseAgain) {
+        add(ReqLevel.err, 'm2_req_luks_match_err');
+      } else if (ManualV2Luks.weakPassphrase(passphrase)) {
+        add(ReqLevel.warn, 'm2_req_luks_weak_warn');
+      }
+    }
+    // Phase 2a / E: the root's own subvolume list.
+    if (buildError == 'subvolume_mount' && root != null) {
+      final parts = _partitionMounts(root)..remove('/');
+      add(ReqLevel.err, 'm2_req_subvolmount_err', {
+        'mounts': [
+          for (final v in subvolumesOf(root))
+            if (v.json['mountPoint'] case final String m
+                when m != '/' &&
+                    parts.any((p) => m == p || m.startsWith('$p/')))
+              m,
+        ].join(', '),
+      });
+    } else if (buildError == 'subvolumes' || buildError == 'subvolumes_root') {
+      add(ReqLevel.err, 'm2_req_subvol_err');
+    }
+    if (root != null && subvolumesEditable(root) && root.subvolumes != null) {
+      // Btrfs Manager and roll-back expect the standard names at their
+      // standard places: a missing one is only a warning (a moved one is
+      // refused by the model, G/E review E3).
+      final own = {for (final v in root.subvolumes!) v.name};
+      final missing = [
+        for (final v in standardSubvolumes(root))
+          if (v.name != 'root' && !own.contains(v.name)) v.name,
+      ];
+      if (missing.isNotEmpty) {
+        add(ReqLevel.warn, 'm2_req_subvol_warn', {'names': missing.join(', ')});
+      }
+    }
+    // A root below the preflight floor blocks (the install would refuse it
+    // after the dialog). Phase 2a / C: without a separate /boot the kernels
+    // live on the root, which then holds the /boot budget too (the
+    // preflight adds both), and the missing /boot is only a warning.
+    final separateBoot = byMount.containsKey('/boot');
+    final rootFloorMiB =
+        manualV2RootFloorMiB + (separateBoot ? 0 : manualV2BootMiB);
     if (root == null) {
       add(ReqLevel.idle, 'm2_req_btrfs_idle');
       add(ReqLevel.idle, 'm2_req_rootfloor_idle', {
@@ -925,17 +1181,22 @@ class ManualV2Draft {
       _fsOf(root) == 'btrfs'
           ? add(ReqLevel.ok, 'm2_req_btrfs_ok')
           : add(ReqLevel.warn, 'm2_req_btrfs_warn');
-      sizeOf(root) < manualV2RootFloorMiB * _mib
+      sizeOf(root) < rootFloorMiB * _mib
           ? add(ReqLevel.err, 'm2_req_rootfloor_err', {
               'bytes': gb(sizeOf(root)),
-              'need': '${manualV2RootFloorMiB ~/ 1024}',
+              'need': '${rootFloorMiB ~/ 1024}',
             })
           : add(ReqLevel.ok, 'm2_req_rootfloor_ok', {
-              'need': '${manualV2RootFloorMiB ~/ 1024}',
+              'need': '${rootFloorMiB ~/ 1024}',
             });
-      byMount.containsKey('/boot')
+      separateBoot
           ? add(ReqLevel.ok, 'm2_req_boot_ok')
-          : add(ReqLevel.err, 'm2_req_boot_err');
+          : add(ReqLevel.warn, 'm2_req_boot_warn');
+      // Review decision (a): the install keeps the boot menu visible for a
+      // Btrfs root without a separate /boot (StageContext.bootMenuHiddenApplied).
+      if (!separateBoot && _fsOf(root) == 'btrfs') {
+        add(ReqLevel.warn, 'm2_req_bootmenu_warn');
+      }
     }
     if (efi == null) {
       add(ReqLevel.idle, 'm2_req_espfree_idle');
@@ -944,8 +1205,10 @@ class ManualV2Draft {
     } else {
       add(ReqLevel.ok, 'm2_req_espfree_ok');
     }
-    // An existing partition kept unformatted: blocking as /, /boot or /var
-    // (phase 1), a warning elsewhere.
+    // An existing partition kept unformatted as /, /boot or /var: Phase 2a /
+    // D, a warning (the helper admits it only when it proves it empty); a
+    // resized one there stays blocking (manualV2TargetProblem kept_system).
+    // Elsewhere (/tmp, /usr, /etc) a warning as before.
     List<DraftPart> keptAt(Set<String> mounts) => [
       for (final p in parts)
         if (!p.isNew &&
@@ -956,10 +1219,21 @@ class ManualV2Draft {
     ];
     String listOf(List<DraftPart> l) =>
         [for (final p in l) '${p.number} → ${p.mount}'].join(', ');
-    final blocked = keptAt(const {'/', '/boot', '/var'});
+    final system = keptAt(ManualPlanV2Rules.emptyProofMountPoints);
+    final blocked = [
+      for (final p in system)
+        if (p.sizeMiB != null) p,
+    ];
+    final empty = [
+      for (final p in system)
+        if (p.sizeMiB == null) p,
+    ];
     final warned = keptAt(const {'/tmp', '/usr', '/etc'});
     if (blocked.isNotEmpty) {
       add(ReqLevel.err, 'm2_req_kept_err', {'parts': listOf(blocked)});
+    }
+    if (empty.isNotEmpty) {
+      add(ReqLevel.warn, 'm2_req_keptsys_warn', {'parts': listOf(empty)});
     }
     // G4 (plan rule esp_mount): a kept EFI partition only as /boot/efi.
     final espElsewhere = [
@@ -1013,7 +1287,13 @@ class ManualV2Draft {
         break;
       }
     }
-    warned.isEmpty && blocked.isEmpty
+    final unsigned = unsignedErased;
+    if (unsigned.isNotEmpty) {
+      add(ReqLevel.warn, 'm2_req_nosig_warn', {
+        'parts': unsigned.map(_partName).join(', '),
+      });
+    }
+    warned.isEmpty && system.isEmpty
         ? add(ReqLevel.ok, 'm2_req_kept_ok')
         : warned.isEmpty
         ? null

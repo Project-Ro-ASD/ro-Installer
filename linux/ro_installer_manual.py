@@ -74,7 +74,6 @@ spec = importlib.util.spec_from_file_location('ro_manual_gpt', Path(__file__).wi
 gpt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gpt)
 probe_device = gpt.probe_device
-manual_plan = gpt.manual_plan
 
 
 def ntfs_module():
@@ -316,7 +315,7 @@ def probe_candidates(path, expected):
     snapshot = probe_device(path, expected)
     rows = []
     for part in sorted(snapshot['partitions'], key=lambda row: row['number']):
-        if part['typeGuid'] in gpt.ROLE_TYPES.values() and part['attributesHex'] == '0' * 16:
+        if part['typeGuid'] in gpt.MANUAL_CANDIDATE_TYPES and part['attributesHex'] == '0' * 16:
             late = time.monotonic() > deadline
             rows.append({'number': part['number'], 'state': 'unknown', 'fileSystem': None, 'label': None, 'usable': False}
                         if late else describe_candidate(snapshot, part))
@@ -1210,8 +1209,26 @@ def leftover_bytes(root, directory, cluster):
             os.close(fd)
 
 
-def read_esp_evidence(snapshot, part, directories, deadline):
-    """Mount the ESP read-only, measure the Ro-ASD budget, read each folder's stub and size."""
+def esp_folder_present(root, directory):
+    """Whether EFI/<directory> exists on the ESP open at fd `root` in any form (any spelling, a directory, a file,
+    empty or not). A lookup that fails (ambiguous names, EFI not a directory, too many entries) counts as present."""
+    systems = systems_module()
+    try:
+        efi = systems._child_at(root, 'efi')
+        if efi is None:
+            return False
+        fd = os.open(efi, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+        try:
+            return systems._child_at(fd, directory.lower()) is not None
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return True
+
+
+def read_esp_evidence(snapshot, part, directories, deadline, presence=False):
+    """Mount the ESP read-only, measure the Ro-ASD budget, read each folder's stub and size (and, with presence,
+    whether the folder exists at all: esp_folder_present)."""
     if deadline - time.monotonic() < MOUNT_TIMEOUT + READ_BUDGET + UMOUNT_TIMEOUT:
         raise ValueError('No time left to read the ESP')
     path, number = partition_descriptor(snapshot, part)
@@ -1232,6 +1249,8 @@ def read_esp_evidence(snapshot, part, directories, deadline):
                 found = systems.stub_target(target, directory)
                 rows.append({'directory': directory, 'stub': None if found is None else {'kind': found[0], 'uuid': found[1]},
                              'bytes': leftover_bytes(fd, directory, budget['clusterBytes'])})
+                if presence:
+                    rows[-1]['present'] = esp_folder_present(fd, directory)
         finally:
             os.close(fd)
         return {'availableBytes': budget['availableBytes'], 'requiredBytes': budget['requiredBytes'], 'directories': rows}
@@ -1272,20 +1291,6 @@ def probe_replace_evidence(path, expected, request):
     return {'tableFingerprint': snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
 
 
-def probe_manual(path, expected, choices, *, admission=False):
-    snapshot = probe_device(path, expected)
-    plan = manual_plan(snapshot, choices)
-    for role in gpt.ROLES:
-        binding = plan[role]
-        if binding['source'] == 'existing':
-            fs = probe_filesystem(snapshot, binding, admission=True) if admission else probe_filesystem(snapshot, binding)
-            if fs not in ROLE_SIGNATURES[role]:
-                raise ValueError('Filesystem does not match selected role')
-    if probe_device(path, expected) != snapshot:
-        raise ValueError('GPT changed during filesystem eligibility probe')
-    return {'snapshot': snapshot, 'plan': plan}
-
-
 def probe_layout(path, expected, slots, *, shrunk=None):
     """Preservation proof of everything but `slots`; with `shrunk`, that slot (one of
     them) is masked only in its endSector, so a fourth slot is allowed."""
@@ -1308,7 +1313,8 @@ def probe_layout(path, expected, slots, *, shrunk=None):
 MANUAL_V2_TIMEOUT = 60
 MANUAL_V2_HARD_LIMIT = 120
 MANUAL_V2_OUTPUT_LIMIT = 32768
-V2_ROW_KEYS = ('number', 'role', 'state', 'fileSystem', 'system', 'bootFiles', 'espLoaders', 'swapHibernated', 'swapUnknown')
+V2_ROW_KEYS = ('number', 'role', 'state', 'fileSystem', 'system', 'bootFiles', 'espLoaders', 'swapHibernated', 'swapUnknown',
+               'emptyFreeBytes', 'keptProblem')
 V2_ROW_STATES = ('ok', 'none', 'busy', 'live', 'swap_active', 'unreadable', 'hibernated')
 V2_ESP_KEYS = ('number', 'usable', 'availableBytes', 'requiredBytes', 'fedora')
 BOOT_DIRECTORIES = ('grub', 'grub2', 'loader')
@@ -1318,6 +1324,10 @@ BOOT_DIRECTORIES = ('grub', 'grub2', 'loader')
 V2_UNSIGNED_EMPTY_TYPES = (gpt.LINUX_TYPE, gpt.SWAP_TYPE, gpt.BASIC_DATA_TYPE, gpt.ESP_TYPE)
 V2_ZERO_SPAN = 1048576
 BOOT_FILE_PREFIXES = ('vmlinuz', 'initrd', 'initramfs')
+# Phase 2a / D: a partition kept unformatted at one of these mount points (the copy's targets) must be proven empty.
+EMPTY_PROOF_MOUNTS = ('/', '/boot', '/var')
+EMPTY_FILE_SYSTEMS = ('ext4', 'xfs', 'btrfs')
+EMPTY_CHECK_TIMEOUT = 20
 
 
 def admission_slots_v2(snapshot, plan):
@@ -1355,9 +1365,123 @@ def boot_files(root):
     return None
 
 
+# Görev D review 3: what a kept /, /boot or /var may carry. ext4: exactly the features Fedora's own mke2fs.conf sets for ext4 (what
+# every new /boot of this installer has and GRUB 2.12 reads) or a subset (older defaults); anything else (casefold,
+# encrypt, inline_data, large_dir, ea_inode, meta_bg, mmp, quota, project, verity, ...) is refused, unknown included.
+# Inodes of 256 bytes at least (128-byte inodes have no room for extra timestamps). XFS: v5 with ftype only.
+EXT4_KEPT_FEATURES = frozenset({'has_journal', 'ext_attr', 'resize_inode', 'dir_index', 'orphan_file', 'filetype', 'extent',
+                                '64bit', 'flex_bg', 'metadata_csum_seed', 'sparse_super', 'large_file', 'huge_file',
+                                'dir_nlink', 'extra_isize', 'metadata_csum', 'uninit_bg'})
+EXT4_KEPT_MIN_INODE = 256
+XFS_INCOMPAT_FTYPE = 0x1
+# FS_IOC_GETFLAGS and the top directory flags a kept file system may not carry (immutable, append-only, casefold).
+FS_IOC_GETFLAGS = 0x80086601
+KEPT_TOP_FLAGS = 0x10 | 0x20 | 0x40000000
+# Why a kept /, /boot or /var is not proven (the helper's refusal: kept_not_empty, kept_uuid_duplicate, kept_features).
+KEPT_PROBLEMS = ('content', 'unclean', 'uuid', 'features')
+
+
+def ext4_kept_features(fd):
+    """None when the ext4 on `fd` has only EXT4_KEPT_FEATURES and inodes of 256 bytes or more, else 'features'
+    (dumpe2fs -h, read only; an unreadable header raises)."""
+    linuxfs = linuxfs_module()
+    status, raw = linuxfs.run_tool((linuxfs.DUMPE2FS, '-h', linuxfs.node(fd)), fd, timeout=EMPTY_CHECK_TIMEOUT)
+    text = raw.decode('utf-8', errors='strict')
+    features = re.findall(r'^Filesystem features:[ \t]*([^\n]*)$', text, re.M)
+    inode = re.findall(r'^Inode size:[ \t]*([0-9]{1,6})$', text, re.M)
+    if status != 0 or len(features) != 1 or len(inode) != 1:
+        raise ValueError('ext4 header unreadable')
+    names = set(features[0].split())
+    return None if names <= EXT4_KEPT_FEATURES and int(inode[0]) >= EXT4_KEPT_MIN_INODE else 'features'
+
+
+def xfs_kept_features(raw):
+    """None for a v5 XFS super block with ftype, else 'features'."""
+    version = struct.unpack_from('>H', raw, 100)[0] & 0xf
+    incompat = struct.unpack_from('>I', raw, 216)[0]
+    return None if version == 5 and incompat & XFS_INCOMPAT_FTYPE else 'features'
+
+
+def empty_clean(kind, fd, path, fields):
+    """Phase 2a / D, on the exclusively opened partition before its read-only mount: None when the kept file system
+    needs no journal or log replay (a replay at the install's read-write mount could bring back what the read-only
+    view did not show), its file-system UUID exists on this partition only (fstab, GRUB and stage 8 name it by UUID)
+    and its features are allowed; else why not: 'uuid' (the UUID is on another device too), 'features' (see
+    EXT4_KEPT_FEATURES / xfs_kept_features), 'unclean' (anything else, doubt included).
+    ext4: dumpe2fs -h clean (no needs_recovery or orphans, state clean, no errors, journal empty, no external
+    journal); Btrfs: dump-super verifies, one device, no log tree; XFS: the super block and xfs_repair -n (a dirty
+    log fails it). Read only."""
+    uuid = fields.get('UUID', '')
+    if kind not in EMPTY_FILE_SYSTEMS or not RAW_UUID.fullmatch(uuid):
+        return 'unclean'
+    found = devices_with('UUID', uuid)
+    if found is None or path not in found:
+        return 'unclean'
+    if found != [path]:
+        return 'uuid'
+    linuxfs = linuxfs_module()
+    try:
+        if kind == 'ext4':
+            linuxfs.ext4_header(fd)
+            return ext4_kept_features(fd)
+        if kind == 'btrfs':
+            linuxfs.btrfs_super(fd)
+            return None
+        raw, _ = linuxfs.xfs_superblock(fd)
+        if xfs_kept_features(raw) is not None:
+            return 'features'
+        return None if linuxfs.xfs_clean(fd, EMPTY_CHECK_TIMEOUT)[0] == 'clean' else 'unclean'
+    except Exception:
+        return 'unclean'
+
+
+def top_flags(fd):
+    """The inode flags (FS_IOC_GETFLAGS) of an open directory."""
+    return struct.unpack('=i', fcntl.ioctl(fd, FS_IOC_GETFLAGS, bytes(8))[:4])[0]
+
+
+def empty_free_bytes(target, kind):
+    """Phase 2a / D: (free bytes, None) of a read-only mounted file system whose top level holds nothing but an empty
+    lost+found directory, else (None, 'content'); (None, 'features') when its top directory is immutable, append-only
+    or case-folded (review 3; flags that cannot be read count the same). Btrfs: the mount must show the top level
+    (default subvolume 5; every other subvolume would be an entry there). Hidden names count; a lost+found that is a
+    link or not empty counts as content."""
+    if kind == 'btrfs':
+        rows = mount_rows(target)
+        if not rows or len(rows[-1]) < 4 or rows[-1][3] != '/':
+            return None, 'content'
+    root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with os.scandir(root) as entries:
+            names = [entry.name for _, entry in zip(range(2), entries)]
+        if names not in ([], ['lost+found']):
+            return None, 'content'
+        if names:
+            found = open_directory(root, 'lost+found')
+            try:
+                with os.scandir(found) as entries:
+                    if next(iter(entries), None) is not None:
+                        return None, 'content'
+            finally:
+                os.close(found)
+        try:
+            if top_flags(root) & KEPT_TOP_FLAGS:
+                return None, 'features'
+        except OSError:
+            return None, 'features'
+        fs = os.fstatvfs(root)
+        free = fs.f_bavail * fs.f_frsize
+        return (free, None) if 0 <= free <= gpt.MAX_BYTES else (None, 'unclean')
+    finally:
+        os.close(root)
+
+
 def read_admission_tree(target, kind, row, until=None):
-    """read_tree plus the boot files at the top level and, on FAT, the EFI loaders an ESP scan would find."""
+    """read_tree plus the boot files at the top level and, on FAT, the EFI loaders an ESP scan would find; with an
+    'emptyFreeBytes' key (Phase 2a / D) also the empty proof."""
     read_tree(target, kind, row, until)
+    if 'emptyFreeBytes' in row:
+        row['emptyFreeBytes'], row['keptProblem'] = empty_free_bytes(target, kind)
     root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         row['bootFiles'] = boot_files(root)
@@ -1374,7 +1498,8 @@ def read_admission_tree(target, kind, row, until=None):
 
 def v2_row(number, role):
     return {'number': number, 'role': role, 'state': 'unreadable', 'fileSystem': None, 'system': None, 'bootFiles': None,
-            'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False}
+            'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False, 'emptyFreeBytes': None,
+            'keptProblem': None}
 
 
 def partition_ends_zero(fd, size):
@@ -1390,8 +1515,11 @@ def partition_ends_zero(fd, size):
     return True
 
 
-def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
-    """What one touched partition holds. Never raises for one partition: what cannot be told is 'unreadable'."""
+def inspect_v2_row(snapshot, part, role, deadline, live, swaps, prove_empty=False):
+    """What one touched partition holds. Never raises for one partition: what cannot be told is 'unreadable'.
+    prove_empty (Phase 2a / D, a row kept at /, /boot or /var): emptyFreeBytes is the free space when empty_clean
+    held on the exclusive descriptor and the read-only mount shows an empty top level, else None, and keptProblem
+    says why (KEPT_PROBLEMS; None while proven or unreadable)."""
     row = v2_row(part['number'], role)
     if time.monotonic() > deadline:
         return row
@@ -1401,7 +1529,7 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
             return dict(row, state='live')
         if device in swaps:
             return dict(row, state='swap_active')
-        with opened_partition(snapshot, part) as (_, fd, inherited):
+        with opened_partition(snapshot, part) as (opened, fd, inherited):
             try:
                 fields = blkid_fields(run_probe('signature', fd, inherited)); unsigned = False
             except NoSignature:
@@ -1427,7 +1555,11 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
                 except ValueError:
                     return row
                 return dict(row, state='ok')
+            problem = empty_clean(kind, fd, opened, fields) if prove_empty else None
+            clean = prove_empty and problem is None
         detail = dict(new_detail(), bootFiles=None, espLoaders=[])
+        if clean:
+            detail['emptyFreeBytes'] = None; detail['keptProblem'] = None
         reason = mount_and_read(snapshot, part, path, device, kind, detail, deadline, reader=read_admission_tree)
         if reason == 'hibernated':
             return dict(row, state='hibernated')
@@ -1435,7 +1567,9 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps):
             return row
         return dict(row, state='ok', system=None if detail['system'] is None else detail['system']['kind'],
                     bootFiles=detail['bootFiles'], espLoaders=detail['espLoaders'],
-                    swapHibernated=detail['swapHibernated'], swapUnknown=detail['swapUnknown'])
+                    swapHibernated=detail['swapHibernated'], swapUnknown=detail['swapUnknown'],
+                    emptyFreeBytes=detail.get('emptyFreeBytes') if clean else None,
+                    keptProblem=None if not prove_empty else detail.get('keptProblem') if clean else problem)
     except OSError as error:
         return dict(row, state='busy') if error.errno == errno.EBUSY else row
     except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
@@ -1452,10 +1586,12 @@ def kept_esp_v2(snapshot, part, deadline):
     except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):
         pass
     try:
-        evidence = read_esp_evidence(snapshot, part, [systems_module().RO_ASD_DIR], deadline)
+        evidence = read_esp_evidence(snapshot, part, [systems_module().RO_ASD_DIR], deadline, presence=True)
         folder = evidence['directories'][0]
+        # Any EFI/fedora at all (empty, zero-byte files, unmeasurable) is occupied: the mount session refuses an
+        # existing one unless D2 proved it, so admission must see it before any write (review of Görev B).
         result.update(availableBytes=evidence['availableBytes'], requiredBytes=evidence['requiredBytes'],
-                      fedora=folder['stub'] is not None or folder['bytes'] > 0)
+                      fedora=folder['stub'] is not None or folder['bytes'] > 0 or folder.get('present', True) is not False)
     except (OSError, ValueError, subprocess.TimeoutExpired, UnicodeDecodeError, IndexError):
         pass
     return result
@@ -1467,7 +1603,9 @@ def probe_manual_v2(path, expected, request):
     snapshot = gpt.probe_device_v2(path, expected)
     plan = gpt.manual_plan_v2(snapshot, request)
     live, swaps = live_devices(), swap_devices()
-    rows = [inspect_v2_row(snapshot, part, role, deadline, live, swaps) for part, role in admission_slots_v2(snapshot, plan)]
+    prove = {r['number'] for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] in EMPTY_PROOF_MOUNTS}
+    rows = [inspect_v2_row(snapshot, part, role, deadline, live, swaps, prove_empty=part['number'] in prove)
+            for part, role in admission_slots_v2(snapshot, plan)]
     esp = next((r for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi'), None)
     if esp is not None:
         esp = kept_esp_v2(snapshot, next(p for p in snapshot['partitions'] if p['number'] == esp['number']), deadline)
@@ -1602,8 +1740,6 @@ def main():
             available=gpt.integer(int(sys.argv[2]),512*1048576,gpt.MAX_BYTES)
             budget=source_budget(EFI_SOURCE,1048576)
             result={**budget,'availableBytes':available,'sufficient':available>=budget['requiredBytes']}
-        elif len(sys.argv)==5 and sys.argv[1]=='--admit':
-            result=probe_manual(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),admission=True)
         elif len(sys.argv)==5 and sys.argv[1]=='--admit-v2':
             result=probe_manual_v2(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
         elif len(sys.argv)==4 and sys.argv[1]=='--candidates':
@@ -1622,8 +1758,6 @@ def main():
                 if not re.fullmatch('[1-9][0-9]{0,3}',sys.argv[5]) or int(sys.argv[5])>4096:return 2
                 shrunk=int(sys.argv[5])
             result=probe_layout(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),shrunk=shrunk)
-        elif len(sys.argv)==4:
-            result=probe_manual(sys.argv[1],json.loads(sys.argv[2]),json.loads(sys.argv[3]))
         else:
             return 2
         raw = json.dumps(result, separators=(',', ':'))

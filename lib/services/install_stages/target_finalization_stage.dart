@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../../models/standard_storage_layout.dart';
 import '../../models/installer_handoff.dart';
 import '../command_runner.dart';
+import 'fstab_verification.dart';
 import 'manual_v2_identities.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
@@ -102,7 +103,7 @@ rm -f /var/lib/sddm/state.conf
 rm -rf /var/lib/sddm/.cache /var/lib/sddm/.config /var/lib/sddm/.local
 ''';
 
-const _plasmaLauncherCleanupScript = r'''
+const plasmaLauncherCleanupScript = r'''
 set -e
 
 desktop_id_exists() {
@@ -159,9 +160,9 @@ sanitize_launcher_file() {
   rm -f "$tmp"
 }
 
-while IFS= read -r file; do
-  sanitize_launcher_file "$file"
-done < <(
+# A command substitution, never a process substitution: bash waits for this
+# one, so nothing of the script outlives it (the session counts that a leak).
+launcher_files="$(
   find \
     /etc/xdg \
     /etc/skel \
@@ -169,7 +170,12 @@ done < <(
     /root \
     -path '*/.config/plasma-org.kde.plasma.desktop-appletsrc' \
     -type f 2>/dev/null || true
-)
+)"
+if [ -n "$launcher_files" ]; then
+  while IFS= read -r file; do
+    sanitize_launcher_file "$file"
+  done <<< "$launcher_files"
+fi
 
 rm -f /home/*/.cache/icon-cache.kcache /home/*/.cache/ksycoca* 2>/dev/null || true
 ''';
@@ -204,9 +210,9 @@ final plasmaLauncherCleanupScriptV2 =
     keptTreeShellFilter +
     replaceOnceInScript(
       replaceOnceInScript(
-        _plasmaLauncherCleanupScript,
-        '  sanitize_launcher_file "\$file"\n',
-        '  under_kept "\$file" || sanitize_launcher_file "\$file"\n',
+        plasmaLauncherCleanupScript,
+        '    sanitize_launcher_file "\$file"\n',
+        '    under_kept "\$file" || sanitize_launcher_file "\$file"\n',
       ),
       'rm -f /home/*/.cache/icon-cache.kcache /home/*/.cache/ksycoca* '
           '2>/dev/null || true\n',
@@ -355,7 +361,7 @@ class TargetFinalizationStage {
         'ro-installer-launchers',
         ...ctx.manualV2Target!.copyExcludedMountPoints,
       ] else
-        _plasmaLauncherCleanupScript,
+        plasmaLauncherCleanupScript,
     ], 'Plasma launcher kalıntıları temizlenemedi.');
     if (failure != null) return failure;
 
@@ -395,12 +401,20 @@ class TargetFinalizationStage {
     }
     failure = await _writeTargetFile(ctx, '/mnt/etc/fstab', fstab);
     if (failure != null) return failure;
-    failure = await _requireCommand(ctx, 'findmnt', [
-      '--verify',
-      '--tab-file',
-      '/mnt/etc/fstab',
-    ], '/etc/fstab doğrulanamadı.');
-    if (failure != null) return failure;
+    if (!await verifyTargetFstab(ctx, v2: v2)) {
+      const message = '/etc/fstab doğrulanamadı.';
+      ctx.log('HATA: $message');
+      return StageResult.fail(message);
+    }
+    // Phase 2a / F: the encrypted rows' LUKS devices (only when there are any;
+    // otherwise /etc/crypttab stays the copied one).
+    if (v2) {
+      final crypttab = ctx.manualV2Target!.crypttab(ctx.manualV2Identities!);
+      if (crypttab != null) {
+        failure = await _writeTargetFile(ctx, '/mnt/etc/crypttab', crypttab);
+        if (failure != null) return failure;
+      }
+    }
 
     failure = await _requireCommand(ctx, 'mkdir', [
       '-p',
