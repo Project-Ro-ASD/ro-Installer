@@ -773,9 +773,12 @@ V2_OPTION_FORBIDDEN = {'/': ('noauto', 'nodev', 'noexec', 'nofail', 'nosuid', 'r
                        '/boot': ('noauto', 'ro', 'x-systemd.automount'), '/boot/efi': ('noauto', 'ro', 'x-systemd.automount'),
                        '/var': ('noauto', 'ro', 'x-systemd.automount')}
 # Phase 2a / E: the optional `subvolumes` list of a new Btrfs root (absent = the standard list). `root` is mounted at /;
-# a subvolume may stay unmounted (null). Names and compression are closed sets.
+# a subvolume may stay unmounted (null). Names and compression are closed sets. Compression is the subvolume root's
+# `compression` property (algorithm only; Btrfs has no per-subvolume level; `none` = compression off). The handoff
+# carries names only, so a standard name exists only at its standard mount point (G/E review E2, E3).
 V2_SUBVOLUME_NAME = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}'
-V2_SUBVOLUME_COMPRESS = r'zstd(?::(?:[1-9]|1[0-5]))?|lzo|zlib'
+V2_SUBVOLUME_COMPRESS = r'zstd|lzo|zlib|none'
+V2_STANDARD_SUBVOLUMES = {'root': '/', 'home': '/home', 'var_log': '/var/log', 'var_cache': '/var/cache', 'var_tmp': '/var/tmp'}
 V2_SUBVOLUMES_LIMIT = 16
 V2_SUBVOLUME_RESERVED = ('/boot', '/boot/efi')
 
@@ -933,6 +936,8 @@ def _v2_subvolumes(value):
         except ManualPlanError:
             raise ManualPlanError('subvolumes') from None
         if mount == 'swap' or mount in V2_SUBVOLUME_RESERVED or (mount == '/') != (name == 'root'):
+            raise ManualPlanError('subvolumes')
+        if name in V2_STANDARD_SUBVOLUMES and mount != V2_STANDARD_SUBVOLUMES[name]:
             raise ManualPlanError('subvolumes')
         out.append({'name': name, 'mountPoint': mount, 'compress': compress})
     names = [v['name'] for v in out]; mounts = [v['mountPoint'] for v in out if v['mountPoint'] is not None]

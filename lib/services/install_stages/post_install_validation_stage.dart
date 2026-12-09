@@ -1010,7 +1010,7 @@ class PostInstallValidationStage {
           m.target,
           'compression',
         ]);
-        final want = 'compression=${compress.split(':').first}';
+        final want = 'compression=$compress';
         if (!property.started ||
             property.exitCode != 0 ||
             property.stdout.trim() != want) {

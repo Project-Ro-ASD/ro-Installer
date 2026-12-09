@@ -595,6 +595,43 @@ void main() {
       expect(d.subvolumeProblems(scratch), {5: 'm2_sv_err_mount'});
     });
 
+    test('G/E review E3: a standard name only at its standard mount point; '
+        'a missing one only warns', () {
+      final d = filled();
+      final scratch = d.scratchOf(rootOf(d));
+      final list = d.editSubvolumes(scratch);
+      list.firstWhere((v) => v.name == 'var_log').mount = '/var/logs';
+      list.firstWhere((v) => v.name == 'var_cache').mount = '';
+      expect(d.subvolumeProblems(scratch), {
+        2: 'm2_sv_err_std',
+        3: 'm2_sv_err_std',
+      });
+      d.commit(scratch);
+      expect(d.build().error, 'subvolumes');
+      expect(req(d, 'm2_req_subvol_err')!.level, ReqLevel.err);
+      final again = d.scratchOf(rootOf(d));
+      final fixed = d.editSubvolumes(again);
+      fixed.firstWhere((v) => v.name == 'var_log').mount = '/var/log';
+      fixed.removeWhere((v) => v.name == 'var_cache');
+      fixed.add(DraftSubvolume('logs2', '/var/logs', null));
+      expect(d.subvolumeProblems(again), isEmpty);
+      d.commit(again);
+      expect(d.build().error, isNull);
+      expect(req(d, 'm2_req_subvol_warn')!.params['names'], 'var_cache');
+    });
+
+    test('G/E review E2: the sheet offers algorithms only and off', () {
+      expect(manualV2SubvolumeCompressions, [null, 'zstd', 'lzo', 'zlib', 'none']);
+      final d = filled();
+      final scratch = d.scratchOf(rootOf(d));
+      d.editSubvolumes(scratch).add(DraftSubvolume('cold', '/srv/cold', 'none'));
+      d.commit(scratch);
+      expect(
+        d.build().plan!.subvolumes!.firstWhere((v) => v.name == 'cold').compress,
+        'none',
+      );
+    });
+
     test('a subvolume where a partition mounts is blocking', () {
       final d = filled();
       final scratch = d.scratchOf(rootOf(d));

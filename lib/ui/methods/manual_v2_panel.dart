@@ -600,7 +600,11 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                       DropdownMenuItem(
                         value: c,
                         child: Text(
-                          c ?? t('m2_sv_compress_inherit'),
+                          switch (c) {
+                            null => t('m2_sv_compress_inherit'),
+                            'none' => t('m2_sv_compress_none'),
+                            _ => c,
+                          },
                           style: const TextStyle(fontSize: 13),
                         ),
                       ),

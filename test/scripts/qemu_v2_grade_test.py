@@ -269,6 +269,7 @@ class SubvolumePlan(unittest.TestCase):
             self.assertNotIn('home', names.split())
             self.assertIn({'name': 'data', 'mountPoint': '/srv/data', 'compress': 'zstd'}, spec['subvolumes'])
             self.assertIn({'name': 'scratch', 'mountPoint': None, 'compress': None}, spec['subvolumes'])
+            self.assertIn({'name': 'var_tmp', 'mountPoint': '/var/tmp', 'compress': 'none'}, spec['subvolumes'])
             subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
             self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
             snapshot = {'schemaVersion': 2, 'partitionTable': 'other', 'logicalSectorBytes': 512, 'partitions': [],

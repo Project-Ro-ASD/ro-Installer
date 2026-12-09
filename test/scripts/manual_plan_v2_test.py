@@ -407,7 +407,7 @@ class Subvolumes(unittest.TestCase):
         self.assertEqual(gpt.manual_plan_v2(split(v)[0], gpt.request_from_plan_v2(resolved)), resolved)
 
     def test_every_allowed_compression_and_an_empty_mount_point(self):
-        for compress in [None, 'zstd', 'lzo', 'zlib'] + ['zstd:%d' % n for n in range(1, 16)]:
+        for compress in [None, 'zstd', 'lzo', 'zlib', 'none']:
             with self.subTest(compress=compress):
                 v = self.with_list([subvolume('root', '/', compress), subvolume('x', '', compress)])
                 self.assertEqual(plan(v)['subvolumes'], [subvolume('root', '/', compress), subvolume('x', None, compress)])
@@ -432,7 +432,14 @@ class Subvolumes(unittest.TestCase):
             *[('subvolumes', lambda v, n=n: v['subvolumes'][2].update(name=n))
               for n in ('', '.', '..', '.hidden', '-x', 'a b', 'a/b', 'ü', long_name, 5, None, 'x\n')],
             *[('subvolumes', lambda v, c=c: v['subvolumes'][2].update(compress=c))
-              for c in ('', 'zstd:0', 'zstd:16', 'zstd:01', 'zlib:3', 'lzo:1', 'no', 'ZSTD', 'zstd ', 5, True)],
+              for c in ('', 'zstd:0', 'zstd:1', 'zstd:3', 'zstd:15', 'zstd:16', 'zstd:01', 'zlib:3', 'lzo:1', 'no', 'None',
+                        'off', 'ZSTD', 'zstd ', 5, True)],
+            # G/E review E3: the handoff carries names only, so a standard name lives only at its standard mount point.
+            *[('subvolumes', lambda v, name=name, m=m: v['subvolumes'].append(subvolume(name, m)))
+              for name, m in (('home', '/srv/home'), ('home', None), ('var_cache', '/var/cache2'), ('var_cache', None),
+                              ('var_tmp', '/tmp'), ('var_tmp', '/var/tmp/x'))],
+            ('subvolumes', lambda v: v['subvolumes'][0].update(mountPoint='/var/logs')),
+            ('subvolumes', lambda v: v['subvolumes'][0].update(mountPoint=None)),
             *[('subvolumes', lambda v, m=m: v['subvolumes'][2].update(mountPoint=m))
               for m in ('swap', 'srv', '/usr', '/usr/x', '/boot', '/boot/efi', '/', '/srv/../etc', '/.x', 5, False)],
             ('subvolumes', lambda v: v['subvolumes'].pop(1)),

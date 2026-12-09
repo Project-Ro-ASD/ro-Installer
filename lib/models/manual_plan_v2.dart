@@ -2,6 +2,7 @@ import '../services/helper_protocol.dart';
 import 'approved_full_disk_plan.dart';
 import 'gpt_disk_snapshot.dart';
 import 'manual_installation_plan.dart';
+import 'standard_storage_layout.dart';
 
 /// Manual plan v2 (schemaVersion 2): a user-defined layout.
 ///
@@ -234,9 +235,16 @@ abstract final class ManualPlanV2Rules {
 
   /// Phase 2a / E: the optional `subvolumes` list of a new Btrfs root
   /// (absent = `StandardStorageLayout.subvolumes` minus those a partition
-  /// mount covers). The helper's V2_SUBVOLUME_* constants.
+  /// mount covers). The helper's V2_SUBVOLUME_* constants. Compression is
+  /// the subvolume root's `compression` property: an algorithm only (Btrfs
+  /// has no per-subvolume level), `none` = off.
   static const subvolumeName = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}';
-  static const subvolumeCompress = r'zstd(?::(?:[1-9]|1[0-5]))?|lzo|zlib';
+  static const subvolumeCompress = r'zstd|lzo|zlib|none';
+
+  /// The standard names and their only mount points (the helper's
+  /// V2_STANDARD_SUBVOLUMES): the handoff carries names only, so a standard
+  /// name elsewhere (or unmounted) would mislead Btrfs Manager / roll-back.
+  static const standardSubvolumes = StandardStorageLayout.subvolumes;
   static const subvolumesLimit = 16;
   static const subvolumeReserved = ['/boot', '/boot/efi'];
 }
@@ -384,7 +392,8 @@ List<String> canonicalMountOptions(
 
 /// One Btrfs subvolume of a new root (Phase 2a / E): created in the top
 /// level, mounted at [mountPoint] (null: created, not mounted), new files
-/// compressed with [compress] (null: the root row's options).
+/// compressed with [compress] (its root's `compression` property; null: the
+/// root row's mount options, which Btrfs applies to the whole file system).
 final class ManualV2Subvolume {
   const ManualV2Subvolume(this.name, this.mountPoint, this.compress);
   final String name;
@@ -424,7 +433,9 @@ List<ManualV2Subvolume> canonicalSubvolumes(Object? value) {
     }
     if (mount == 'swap' ||
         _R.subvolumeReserved.contains(mount) ||
-        (mount == '/') != (name == 'root')) {
+        (mount == '/') != (name == 'root') ||
+        (_R.standardSubvolumes.containsKey(name) &&
+            _R.standardSubvolumes[name] != mount)) {
       throw error;
     }
     out.add(ManualV2Subvolume(name, mount, compress as String?));

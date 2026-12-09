@@ -513,14 +513,15 @@ void main() {
         'btrfs property set -t inode /mnt/scratch compression lzo',
         'btrfs subvolume create /mnt/users',
         'btrfs subvolume create /mnt/var_log',
+        'btrfs property set -t inode /mnt/var_log compression none',
       ]);
       final root = 'compress=zstd:1,noatime,rw';
       expect(calls(g).where((c) => c.startsWith('mount -t btrfs')), [
         'mount -t btrfs -o subvolid=5 /dev/vda6 /mnt',
         'mount -t btrfs -o $root,subvol=root /dev/vda6 /mnt',
         'mount -t btrfs -o $root,subvol=users /dev/vda6 /mnt/home',
-        'mount -t btrfs -o compress=zstd,noatime,rw,subvol=data /dev/vda6 '
-            '/mnt/srv/data',
+        // G/E review E1: the root row's options, never the subvolume's own.
+        'mount -t btrfs -o $root,subvol=data /dev/vda6 /mnt/srv/data',
         'mount -t btrfs -o $root,subvol=var_log /dev/vda6 /mnt/var/log',
       ]);
       expect(mountTargets(g), isNot(contains('/mnt/scratch')));

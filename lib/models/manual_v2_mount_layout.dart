@@ -48,8 +48,10 @@ final class ManualV2Mount {
   /// The root Btrfs subvolume this mount shows; null for a plan row.
   final String? subvolume;
 
-  /// Phase 2a / E: the subvolume's own compression (`compress=` here and in
-  /// fstab, the `compression` property on its root); null = the root row's.
+  /// Phase 2a / E: the subvolume's own compression, set and checked only as
+  /// the `compression` property of its root (`zstd`, `lzo`, `zlib`, `none`);
+  /// null = none set. Never a mount option: Btrfs takes `compress=` per file
+  /// system, so the mount and fstab line keep the root row's options.
   final String? compress;
 
   /// The `-o` tokens: the plan's canonical options without the boot-only
@@ -190,6 +192,7 @@ final class ManualV2MountLayout {
                 in StandardStorageLayout.subvolumes.entries)
               if (path == '/' || !covered(path)) name: path,
           };
+    if (edited != null) checkSubvolumeMounts(edited, points);
     final compression = {
       for (final v in edited ?? const <ManualV2Subvolume>[])
         if (v.compress != null) v.name: v.compress!,
@@ -203,11 +206,9 @@ final class ManualV2MountLayout {
             number: root.number,
             fileSystem: 'btrfs',
             subvolume: name,
-            options: _sorted([
-              ...withCompression(rootOptions, compression[name]),
-              'rw',
-              'subvol=$name',
-            ]),
+            // The root row's options: a `compress=` here would not be the
+            // subvolume's own (Btrfs applies it file-system wide).
+            options: _sorted([...rootOptions, 'rw', 'subvol=$name']),
             kept: false,
             protectedEsp: false,
             compress: compression[name],
@@ -255,17 +256,42 @@ final class ManualV2MountLayout {
     );
   }
 
-  /// [options] with [compress] instead of their own `compress`/
-  /// `compress-force` token; unchanged when [compress] is null.
-  static List<String> withCompression(List<String> options, String? compress) =>
-      compress == null
-      ? options
-      : [
-          for (final o in options)
-            if (!o.startsWith('compress=') && !o.startsWith('compress-force='))
-              o,
-          'compress=$compress',
-        ];
+  /// G/E review E5, defence in depth (a resolved plan already refuses
+  /// these): an edited list's mount points are canonical, unique, `/` only
+  /// and always for `root`, never swap, /boot or /boot/efi, never equal to
+  /// or below a partition mount point in [partitionMounts] other than `/`.
+  /// Throws [FormatException].
+  static void checkSubvolumeMounts(
+    List<ManualV2Subvolume> edited,
+    Set<String> partitionMounts,
+  ) {
+    final seen = <String>{};
+    for (final v in edited) {
+      final point = v.mountPoint;
+      if (point == null) {
+        if (v.name == 'root') {
+          throw const FormatException('Invalid subvolume mount in the plan');
+        }
+        continue;
+      }
+      bool canonical;
+      try {
+        canonical = canonicalMountPoint(point) == point;
+      } on FormatException {
+        canonical = false;
+      }
+      if (!canonical ||
+          point == 'swap' ||
+          (point == '/') != (v.name == 'root') ||
+          ManualPlanV2Rules.subvolumeReserved.contains(point) ||
+          partitionMounts.any(
+            (p) => p != '/' && (point == p || point.startsWith('$p/')),
+          ) ||
+          !seen.add(point)) {
+        throw const FormatException('Invalid subvolume mount in the plan');
+      }
+    }
+  }
 
   static bool _kept(ManualPlanV2Partition row) =>
       row.operation == ManualV2Kind.keep ||

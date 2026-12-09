@@ -247,7 +247,7 @@ class Target extends CommandRunner {
       return answer(
         command,
         args,
-        compress == null ? '' : 'compression=${compress.split(':').first}\n',
+        compress == null ? '' : 'compression=$compress\n',
       );
     }
     if (command == 'stat') return answer(command, args, '755\n');
@@ -856,7 +856,10 @@ echo "$cmdline"
           for (final c in t.calls)
             if (c.$1 == 'btrfs' && c.$2.first == 'property') c.$2.join(' '),
         ],
-        ['property get -t inode /mnt/srv/data compression'],
+        [
+          'property get -t inode /mnt/srv/data compression',
+          'property get -t inode /mnt/var/log compression',
+        ],
       );
       expect(
         [
@@ -875,14 +878,16 @@ echo "$cmdline"
       );
     });
     for (final entry in {
-      'no compression property': '',
-      'another algorithm': 'compression=lzo\n',
-      'two lines': 'compression=zstd\ncompression=zstd\n',
+      'no compression property': ('/mnt/srv/data', ''),
+      'another algorithm': ('/mnt/srv/data', 'compression=lzo\n'),
+      'two lines': ('/mnt/srv/data', 'compression=zstd\ncompression=zstd\n'),
+      'compression not off': ('/mnt/var/log', ''),
+      'compression off as no': ('/mnt/var/log', 'compression=no\n'),
     }.entries) {
       test('refused (subvolumes): ${entry.key}', () async {
         final t = Target(approvalOf('subvolumes'));
         final ctx = await finished(t);
-        t.properties['/mnt/srv/data'] = entry.value;
+        t.properties[entry.value.$1] = entry.value.$2;
         expect(
           (await const PostInstallValidationStage().execute(ctx)).success,
           false,

@@ -109,17 +109,15 @@ final class DraftSubvolume {
   };
 }
 
-/// The compression choices the edit sheet offers (a subset of the model's
-/// allowlist; null = as the root row).
+/// The compression choices the edit sheet offers: the model's whole
+/// allowlist (an algorithm only, Btrfs has no per-subvolume level; `none` =
+/// off) and null = as the root row.
 const manualV2SubvolumeCompressions = <String?>[
   null,
   'zstd',
-  'zstd:1',
-  'zstd:3',
-  'zstd:9',
-  'zstd:15',
   'lzo',
   'zlib',
+  'none',
 ];
 
 final class DraftPart {
@@ -925,6 +923,13 @@ class ManualV2Draft {
         out[i] ??= 'm2_sv_err_mount';
         continue;
       }
+      // G/E review E3: the handoff carries names only, so a standard name
+      // lives only at its standard mount point (never elsewhere/unmounted).
+      final standard = ManualPlanV2Rules.standardSubvolumes[v.name];
+      if (standard != null && standard != mount) {
+        out[i] ??= 'm2_sv_err_std';
+        continue;
+      }
       if (mount == null) continue;
       if (mount == '/' ||
           mount == 'swap' ||
@@ -1085,13 +1090,12 @@ class ManualV2Draft {
     }
     if (root != null && subvolumesEditable(root) && root.subvolumes != null) {
       // Btrfs Manager and roll-back expect the standard names at their
-      // standard places: a missing or moved one is only a warning.
-      final own = {for (final v in root.subvolumes!) v.name: v.json};
+      // standard places: a missing one is only a warning (a moved one is
+      // refused by the model, G/E review E3).
+      final own = {for (final v in root.subvolumes!) v.name};
       final missing = [
         for (final v in standardSubvolumes(root))
-          if (v.name != 'root' &&
-              own[v.name]?['mountPoint'] != v.json['mountPoint'])
-            v.name,
+          if (v.name != 'root' && !own.contains(v.name)) v.name,
       ];
       if (missing.isNotEmpty) {
         add(ReqLevel.warn, 'm2_req_subvol_warn', {'names': missing.join(', ')});

@@ -26,12 +26,13 @@ BTRFS_NO_BOOT_OPS = [ESP_KEEP, create(164864, 43008, 'btrfs', '/', mountOptions=
                      create(207872, 2048, 'swap', 'swap')]
 EXT4_NO_BOOT_OPS = [ESP_KEEP, create(164864, 43008, 'ext4', '/', mountOptions=['noatime'])]
 XFS_NO_BOOT_OPS = [ESP_KEEP, create(164864, 43008, 'xfs', '/')]
-# Phase 2a / E: an edited subvolume list on a new Btrfs root (renamed home, a compressed /srv/data, one unmounted).
+# Phase 2a / E: an edited subvolume list on a new Btrfs root (renamed home, a compressed /srv/data, one unmounted,
+# var_log with compression off).
 SUBVOLUME_OPS = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'),
                  create(165888, 40960, 'btrfs', '/', mountOptions=['compress=zstd:1', 'noatime']), create(206848, 2048, 'swap', 'swap')]
 SUBVOLUMES = [{'name': 'root', 'mountPoint': '/', 'compress': None}, {'name': 'users', 'mountPoint': '/home', 'compress': None},
               {'name': 'data', 'mountPoint': '/srv/data', 'compress': 'zstd'}, {'name': 'scratch', 'mountPoint': None, 'compress': 'lzo'},
-              {'name': 'var_log', 'mountPoint': '/var/log', 'compress': None}]
+              {'name': 'var_log', 'mountPoint': '/var/log', 'compress': 'none'}]
 
 
 

@@ -97,6 +97,40 @@ void main() {
     expect(tester.widget<FilledButton>(key('m2-save')).onPressed, isNotNull);
   });
 
+  testWidgets('G/E review E2/E3: compression offers algorithms and off; a '
+      'moved standard name is named and blocks Save', (tester) async {
+    final state = await rootSheet(tester);
+    await tapKey(tester, 'm2-sv-compress-4');
+    for (final label in [
+      state.t('m2_sv_compress_inherit'),
+      'zstd',
+      'lzo',
+      'zlib',
+      state.t('m2_sv_compress_none'),
+    ]) {
+      expect(find.text(label), findsWidgets, reason: label);
+    }
+    expect(find.textContaining('zstd:'), findsNothing);
+    await tester.tap(find.text(state.t('m2_sv_compress_none')).last);
+    await tester.pumpAndSettle();
+    await tester.enterText(key('m2-sv-mount-2'), '/var/logs'); // var_log
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<Text>(key('m2-sv-err-2')).data,
+      contains(state.t('m2_sv_err_std')),
+    );
+    expect(tester.widget<FilledButton>(key('m2-save')).onPressed, isNull);
+    await tester.enterText(key('m2-sv-mount-2'), '/var/log');
+    await tester.pumpAndSettle();
+    expect(key('m2-sv-err-2'), findsNothing);
+    await saveSheet(tester);
+    final plan = state.selectedManualV2!.plan;
+    expect(
+      plan.subvolumes!.firstWhere((v) => v.name == 'var_tmp').compress,
+      'none',
+    );
+  });
+
   testWidgets('only a new Btrfs root has the list', (tester) async {
     await rootSheet(tester);
     await tapKey(tester, 'm2-fs-ext4');
@@ -184,6 +218,26 @@ void main() {
           contains('root → /, data → /srv/data (zstd), scratch → —'),
           reason: lang,
         );
+      }
+      // G/E review E2: compression off is named in the reader's language.
+      final cold = d.scratchOf(d.parts.firstWhere((p) => p.mount == '/'));
+      d.editSubvolumes(cold).add(DraftSubvolume('cold', '/srv/cold', 'none'));
+      d.commit(cold);
+      final off = ManualV2Selection(d.build().plan!);
+      for (final lang in v2Locales) {
+        final state = InstallerState(translations: catalog)
+          ..selectedLanguage = lang
+          ..selectedDisk = '/dev/vda';
+        final line = manualV2Lines(
+          state,
+          off,
+        ).singleWhere((l) => l.text.contains('/srv/cold'));
+        expect(
+          line.text,
+          contains('cold → /srv/cold (${state.t('m2_sv_compress_none')})'),
+          reason: lang,
+        );
+        expect(state.t('m2_sv_compress_none'), isNot('m2_sv_compress_none'));
       }
       d.resetSubvolumes(d.parts.firstWhere((p) => p.mount == '/'));
       final state = InstallerState(translations: catalog)

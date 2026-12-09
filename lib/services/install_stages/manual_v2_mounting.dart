@@ -88,7 +88,8 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
       }
       // Phase 2a / E: Btrfs applies `compress=` per file system (the first
       // mount's wins), so a subvolume's own compression is its root
-      // directory's `compression` property, inherited by every new file.
+      // directory's `compression` property, inherited by every new file
+      // (`none`: compression off, btrfs-progs >= 5.18 / kernel >= 5.14).
       final compress = layout.compression[name];
       if (compress != null &&
           !await run('btrfs', [
@@ -98,7 +99,7 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
             'inode',
             '/mnt/$name',
             'compression',
-            compress.split(':').first,
+            compress,
           ])) {
         return StageResult.fail(
           'Btrfs alt birimi sıkıştırması ayarlanamadı: $name',

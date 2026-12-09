@@ -74,9 +74,10 @@ set -Eeuo pipefail
 #       hidden menu
 #   u13 as u12 with an XFS root (xfs.ko in every initramfs; GRUB reads /boot on the XFS root)
 #   u14 blank disk, new table: ESP, ext4 /boot, Btrfs root with an edited subvolume list (phase 2a / E; campaign
-#       label m13): home removed, var_cache renamed to cache, an added data at /srv/data with compress=zstd and an
-#       unmounted scratch; the install passes, the top-level subvolumes are exactly the planned ones, data's
-#       compression property is zstd, fstab has exactly the planned subvolume lines (findmnt options recorded)
+#       label m13): home removed, var_cache renamed to cache, an added data at /srv/data with compress zstd, var_tmp
+#       with compression off (none) and an unmounted scratch; the install passes, the top-level subvolumes are exactly
+#       the planned ones, data's compression property is zstd and var_tmp's none, fstab has exactly the planned
+#       subvolume lines with the root row's options and no compress= anywhere (findmnt options recorded)
 # Pre-existing partitions are hashed before and after (the reused ESP differs; in the
 # r and s scenarios the replaced or shrunk slot is left out and the ESP files are compared one by one).
 # Extra knobs for unattended campaigns, all optional environment variables:
@@ -322,13 +323,15 @@ case "${SCENARIO}:${U_CASE}" in
   u11:*) U_NOBOOT=1; U_MENU=visible; U_MOUNTS="/:btrfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
   u12:*) U_NOBOOT=1; U_ROOT=ext4; U_MOUNTS="/:ext4 /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
   u13:*) U_NOBOOT=1; U_ROOT=xfs; U_MOUNTS="/:xfs /boot/efi:vfat"; U_FSTAB_ABSENT=(' /boot +') ;;
-  # u14: exactly the planned subvolume lines; the root row has no compress, data its own (zstd).
+  # u14: exactly the planned subvolume lines, each with the root row's options (no compress): a subvolume's own
+  # compression is only its root directory's property (G/E review E1).
   u14:*) U_MOUNTS="${U_MOUNTS} /srv/data:btrfs /var/log:btrfs /var/cache:btrfs /var/tmp:btrfs"
-        U_FSTAB_RE=('^UUID=[^ ]+ +/srv/data +btrfs +defaults,compress=zstd,noatime,subvol=data +0 0$'
+        U_FSTAB_RE=('^UUID=[^ ]+ +/srv/data +btrfs +defaults,noatime,subvol=data +0 0$'
+                    '^UUID=[^ ]+ +/var/tmp +btrfs +defaults,noatime,subvol=var_tmp +0 0$'
                     '^UUID=[^ ]+ +/var/cache +btrfs +defaults,noatime,subvol=cache +0 0$'
                     '^UUID=[^ ]+ +/ +btrfs +defaults,noatime,subvol=root +0 0$')
-        U_FSTAB_ABSENT=(' /home +' 'subvol=home' 'subvol=scratch' 'subvol=var_cache')
-        U_SUBVOLUMES='[{"name":"root","mountPoint":"/","compress":null},{"name":"data","mountPoint":"/srv/data","compress":"zstd"},{"name":"scratch","mountPoint":null,"compress":null},{"name":"var_log","mountPoint":"/var/log","compress":null},{"name":"cache","mountPoint":"/var/cache","compress":null},{"name":"var_tmp","mountPoint":"/var/tmp","compress":null}]'
+        U_FSTAB_ABSENT=(' /home +' 'subvol=home' 'subvol=scratch' 'subvol=var_cache' 'compress')
+        U_SUBVOLUMES='[{"name":"root","mountPoint":"/","compress":null},{"name":"data","mountPoint":"/srv/data","compress":"zstd"},{"name":"scratch","mountPoint":null,"compress":null},{"name":"var_log","mountPoint":"/var/log","compress":null},{"name":"cache","mountPoint":"/var/cache","compress":null},{"name":"var_tmp","mountPoint":"/var/tmp","compress":"none"}]'
         U_SUBVOLUME_NAMES='cache data root scratch var_log var_tmp' ;;
 esac
 
@@ -2148,17 +2151,20 @@ v2_inspect() {
       else record FAIL "u10: EFI/fedora/grub.cfg does not name the new /boot (u10-stub-${label}.txt)"; fi ;;
     u14:*)
       # Top-level subvolumes (top level 5) only: systemd may add nested ones (var/lib/machines) below root.
-      guest_to "${RUN_DIR}/u14-subvolumes-${label}.txt" 60 "btrfs subvolume list /; echo '### property'; btrfs property get -t inode /srv/data compression; echo '### findmnt'; findmnt -rn -o TARGET,FSROOT,OPTIONS -t btrfs" || true
+      guest_to "${RUN_DIR}/u14-subvolumes-${label}.txt" 60 "btrfs subvolume list /; echo '### property'; btrfs property get -t inode /srv/data compression; echo '### property off'; btrfs property get -t inode /var/tmp compression; echo '### findmnt'; findmnt -rn -o TARGET,FSROOT,OPTIONS -t btrfs" || true
       local names; names="$(awk '/^### property/ { exit } / top level 5 path / { print $NF }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | sort | tr '\n' ' ' | sed 's/ $//')"
       [[ ${names} == "${U_SUBVOLUME_NAMES}" ]] && record PASS "u14: the top-level subvolumes are exactly the planned ones (${names})" ||
         record FAIL "u14: top-level subvolumes '${names}', expected '${U_SUBVOLUME_NAMES}' (u14-subvolumes-${label}.txt)"
       grep -aqx 'compression=zstd' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /srv/data (subvolume data) has compression=zstd" ||
         record FAIL "u14: /srv/data has no compression=zstd property (u14-subvolumes-${label}.txt)"
+      grep -aqx 'compression=none' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /var/tmp (subvolume var_tmp) has compression=none" ||
+        record FAIL "u14: /var/tmp has no compression=none property (u14-subvolumes-${label}.txt)"
       grep -aqE '^/srv/data /data ' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record PASS "u14: /srv/data shows the data subvolume (FSROOT /data)" ||
         record FAIL "u14: /srv/data is not the data subvolume (u14-subvolumes-${label}.txt)"
       grep -aqE '^/home ' "${RUN_DIR}/u14-subvolumes-${label}.txt" && record FAIL "u14: something is mounted at /home although home was removed" ||
         record PASS "u14: nothing mounted at /home (home removed from the list)"
-      # Btrfs applies compress= per file system (the first mount's wins): recorded, not graded (Karar bekliyor, Görev E).
+      # Btrfs applies compress= per file system (the first mount's wins): no subvolume line carries one (G/E review E1);
+      # the options are recorded, not graded.
       record INFO "u14: findmnt options / = $(awk '$1 == "/" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1); /srv/data = $(awk '$1 == "/srv/data" { print $3 }' "${RUN_DIR}/u14-subvolumes-${label}.txt" | head -n 1)" ;;
     u9:4k)
       [[ "$(tail -n 1 "${RUN_DIR}/lsblk-${label}.txt" | tr -d '\r\0 ')" == 4096 ]] && record PASS "u9 4k: the installed system sees 4096-byte logical sectors" || record FAIL "u9 4k: the guest does not see 4096-byte sectors (lsblk-${label}.txt)" ;;

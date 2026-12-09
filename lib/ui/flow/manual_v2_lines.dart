@@ -154,7 +154,11 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
           'list': [
             for (final v in subvolumes)
               '${v.name} → ${v.mountPoint ?? '—'}'
-                  '${v.compress == null ? '' : ' (${v.compress})'}',
+                  '${switch (v.compress) {
+                    null => '',
+                    'none' => ' (${s.t('m2_sv_compress_none')})',
+                    final c => ' ($c)',
+                  }}',
           ].join(', '),
         }),
       ),

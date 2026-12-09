@@ -607,7 +607,7 @@ class Caps(unittest.TestCase):
         plan = {'schemaVersion': 2, 'mode': 'manual', 'device': self.DEV, 'tableFingerprint': 'a' * 64, 'logicalSectorBytes': 4096,
                 'newTable': True, 'firstUsableSector': gpt.MAX_BYTES, 'lastUsableSector': gpt.MAX_BYTES,
                 'partitions': [row] * gpt.V2_MAX_PARTITIONS, 'removed': [srow] * gpt.V2_MAX_PARTITIONS,
-                'subvolumes': [{'name': 'x' * 32, 'mountPoint': mount, 'compress': 'zstd:15'}] * gpt.V2_SUBVOLUMES_LIMIT}
+                'subvolumes': [{'name': 'x' * 32, 'mountPoint': mount, 'compress': 'zstd'}] * gpt.V2_SUBVOLUMES_LIMIT}
         op = {'kind': 'create', 'startMiB': gpt.V2_MAX_MIB, 'sizeMiB': gpt.V2_MAX_MIB, 'fileSystem': 'btrfs', 'mountPoint': mount,
               'label': 'x' * 64, 'mountOptions': options, 'gptName': 'x' * 36, 'flags': ['boot', 'hidden', 'msftdata'], 'reservedPercent': 50}
         canonical = {'schemaVersion': 2, 'mode': 'manual', 'newTable': False, 'operations': [op] * gpt.V2_MAX_OPERATIONS,

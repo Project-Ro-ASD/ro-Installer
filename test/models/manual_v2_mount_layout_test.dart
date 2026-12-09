@@ -579,8 +579,9 @@ void main() {
         '/var/log',
       ]);
       final data = layout.mounts.firstWhere((m) => m.subvolume == 'data');
-      // compress replaces the root row's compress token on this mount only.
-      expect(data.options, ['compress=zstd', 'rw', 'subvol=data']);
+      // G/E review E1: the root row's options (Btrfs takes `compress=` per
+      // file system); the subvolume's own compression is only its property.
+      expect(data.options, ['compress=zstd:1', 'rw', 'subvol=data']);
       expect(data.compress, 'zstd');
       expect(data.rootMode, '0755');
       final log = layout.mounts.firstWhere((m) => m.subvolume == 'var_log');
@@ -614,6 +615,40 @@ void main() {
         '/boot',
         '/boot/efi',
       ]);
+    });
+
+    test('G/E review E5: subvolume mount points are re-checked against '
+        'partition mount points and each other', () {
+      ManualV2Subvolume v(String name, String? mount) =>
+          ManualV2Subvolume(name, mount, null);
+      const parts = {'/', '/boot', '/boot/efi', '/home', '/srv'};
+      ManualV2MountLayout.checkSubvolumeMounts([
+        v('root', '/'),
+        v('data', '/data'),
+        v('x', null),
+        v('homes', '/homes'),
+      ], parts);
+      for (final bad in [
+        [v('root', '/'), v('a', '/home')],
+        [v('root', '/'), v('a', '/home/x')],
+        [v('root', '/'), v('a', '/srv')],
+        [v('root', '/'), v('a', '/boot')],
+        [v('root', '/'), v('a', '/boot/efi/x')],
+        [v('root', '/'), v('a', '/data'), v('b', '/data')],
+        [v('root', '/'), v('a', '/')],
+        [v('root', null)],
+        [v('root', '/x')],
+        [v('root', '/'), v('a', 'swap')],
+        [v('root', '/'), v('a', '/data/')],
+        [v('root', '/'), v('a', '/srv/../etc')],
+        [v('root', '/'), v('a', 'data')],
+      ]) {
+        expect(
+          () => ManualV2MountLayout.checkSubvolumeMounts(bad, parts),
+          throwsFormatException,
+          reason: '${[for (final x in bad) '${x.name}:${x.mountPoint}']}',
+        );
+      }
     });
 
     test('a subvolume at /tmp is the target /tmp (no scratch tmpfs)', () {

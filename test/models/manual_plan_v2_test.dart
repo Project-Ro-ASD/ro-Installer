@@ -891,17 +891,37 @@ final subvolumeRejections = <(String, void Function(Map<String, dynamic>))>[
   for (final compress in <Object?>[
     '',
     'zstd:0',
+    'zstd:1',
+    'zstd:3',
+    'zstd:15',
     'zstd:16',
     'zstd:01',
     'zlib:3',
     'lzo:1',
     'no',
+    'None',
+    'off',
     'ZSTD',
     'zstd ',
     5,
     true,
   ])
     ('subvolumes', (v) => (v['subvolumes'] as List)[2]['compress'] = compress),
+  // G/E review E3: a standard name lives only at its standard mount point.
+  for (final (name, mount) in const [
+    ('home', '/srv/home'),
+    ('home', null),
+    ('var_cache', '/var/cache2'),
+    ('var_cache', null),
+    ('var_tmp', '/tmp'),
+    ('var_tmp', '/var/tmp/x'),
+  ])
+    (
+      'subvolumes',
+      (v) => (v['subvolumes'] as List).add(subvolume(name, mount)),
+    ),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[0]['mountPoint'] = '/var/logs'),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[0]['mountPoint'] = null),
   for (final mount in <Object?>[
     'swap',
     'srv',
@@ -964,7 +984,7 @@ final subvolumeAcceptances = <void Function(Map<String, dynamic>)>[
     'zstd',
     'lzo',
     'zlib',
-    for (var n = 1; n <= 15; n++) 'zstd:$n',
+    'none',
   ])
     (v) => v['subvolumes'] = [
       subvolume('root', '/', compress),
@@ -975,20 +995,32 @@ final subvolumeAcceptances = <void Function(Map<String, dynamic>)>[
     for (var n = 0; n < 15; n++) subvolume('s_$n.${'a' * 20}', '/srv/s$n'),
   ],
   (v) => (v['subvolumes'] as List)[2]['mountPoint'] = '/homes',
-  (v) => (v['subvolumes'] as List).add(subvolume('tmp', '/tmp', 'zstd:15')),
+  (v) => (v['subvolumes'] as List).add(subvolume('tmp', '/tmp', 'none')),
+  (v) => (v['subvolumes'] as List).add(subvolume('var_cache', '/var/cache')),
 ];
 
 /// Seeded random edits of [subvolumeList] (valid and invalid).
 List<Map<String, dynamic>> subvolumeFuzz(int count) {
   final random = Random(20261209);
   T pick<T>(List<T> list) => list[random.nextInt(list.length)];
-  const names = ['root', 'home', 'var_log', 'data', '.x', 'a b', 'Z9_.-', ''];
+  const names = [
+    'root',
+    'home',
+    'var_log',
+    'var_tmp',
+    'data',
+    '.x',
+    'a b',
+    'Z9_.-',
+    '',
+  ];
   const mounts = [
     '/',
     '/home',
     '/home/x',
     '/srv/data',
     '/var/log',
+    '/var/tmp',
     '/boot',
     '/tmp',
     null,
@@ -996,7 +1028,16 @@ List<Map<String, dynamic>> subvolumeFuzz(int count) {
     'swap',
     '/srv/data/',
   ];
-  const compress = [null, 'zstd', 'zstd:9', 'zstd:16', 'lzo', 'zlib', 'no'];
+  const compress = [
+    null,
+    'zstd',
+    'zstd:9',
+    'zstd:16',
+    'lzo',
+    'zlib',
+    'no',
+    'none',
+  ];
   final cases = <Map<String, dynamic>>[];
   for (var i = 0; i < count; i++) {
     final list = subvolumeList();
