@@ -598,6 +598,60 @@ class TableWriter(Base):
             writer.table_step(program, k, device, runner=Runner(device), base=self.base, attempts=1)
         self.assertEqual(device.digest(), before)
 
+    def test_shrunk_volume_reread_drops_whole_pages_around_the_super_block(self):
+        # Phase 2a G1: posix_fadvise(DONTNEED) drops whole pages only; the 512-byte NTFS boot sector at 0 and the ext4
+        # super block at 1024 cover no whole 4 KiB page, so the dropped range is widened to page boundaries.
+        btrfs_ops = [ESP_KEEP, resize(2, 20480, 'btrfs', '/srv'), create(20993, 18432, 'btrfs', '/'), create(39425, 1024, 'ext4', '/boot')]
+        for ops, number, fs in ((MULTI_OPS, 2, 'ext4'), (MULTI_OPS, 3, 'ntfs'), (btrfs_ops, 2, 'btrfs')):
+            case = Case(multi_disk(), ops)
+            k = next(k for k, s in enumerate(case.steps) if s['kind'] == 'entry' and s['number'] == number)
+            device = self.device_for(case); runner = Runner(device); program = case.program()
+            for j in range(k):
+                if case.steps[j]['kind'] in gpt.V2_TABLE_STEPS:
+                    writer.table_step(program, j, device, runner=runner, base=self.base, attempts=1)
+            advised, read = [], []
+            real_pread = os.pread
+            def pread(fd, length, offset):
+                read.append((offset, length)); return real_pread(fd, length, offset)
+            def fadvise(fd, offset, length, advice):
+                self.assertEqual(advice, os.POSIX_FADV_DONTNEED); advised.append((offset, length))
+            fd = os.open(device.image, os.O_RDONLY)
+            try:
+                with mock.patch.object(writer.os, 'posix_fadvise', fadvise), mock.patch.object(writer.os, 'pread', pread):
+                    writer.shrunk_volume_fits(program, k, fd)
+            finally:
+                os.close(fd)
+            with self.subTest(fs=fs):
+                self.assertEqual(len(advised), len(read))
+                self.assertGreaterEqual(writer.FADVISE_PAGE, 4096)
+                for (first, length), (offset, size) in zip(advised, read):
+                    self.assertEqual((first % writer.FADVISE_PAGE, length % writer.FADVISE_PAGE), (0, 0))
+                    self.assertTrue(length > 0 and first <= offset and offset + size <= first + length, (first, length, offset, size))
+                    self.assertLess(offset - first, writer.FADVISE_PAGE)
+                    self.assertLess(first + length - (offset + size), writer.FADVISE_PAGE)
+
+    def test_a_refusal_stays_unchanged_when_the_held_descriptor_check_fails_too(self):
+        # Phase 2a G2: on a refusal the held descriptor is closed, which runs exclusive()'s after-body identity check;
+        # an error there must not escape as a plain error (reported as 'after a write'): nothing was written.
+        case = Case(multi_disk(), MULTI_OPS); device = self.device_for(case); program = case.program()
+        k = next(k for k, s in enumerate(case.steps) if s['kind'] == 'entry')
+        for j in range(k):
+            if case.steps[j]['kind'] in gpt.V2_TABLE_STEPS:
+                writer.table_step(program, j, device, runner=Runner(device), base=self.base, attempts=1)
+        write_shrunk_volumes(case, device.image, lambda s: 2 * s['targetBytes'])
+        @contextlib.contextmanager
+        def held():
+            fd = os.open(device.image, os.O_RDWR | os.O_CLOEXEC); device.held.append(fd)
+            try:
+                yield fd
+                raise ValueError('Disk identity changed')
+            finally:
+                os.close(fd)
+        before = device.digest(); runner = Runner(device)
+        with mock.patch.object(device, 'exclusive', held), self.assertRaisesRegex(writer.Unchanged, 'does not fit'):
+            writer.table_step(program, k, device, runner=runner, base=self.base, attempts=1)
+        self.assertEqual(([w for t, w, _ in runner.calls if t == 'sfdisk'], device.digest()), (['image'], before))
+
     def test_run_never_kills_a_write_without_timeout(self):
         with mock.patch.object(writer.subprocess, 'Popen') as popen:
             popen.return_value.communicate.return_value = ('', '')
@@ -706,6 +760,29 @@ class ShrunkVolume(unittest.TestCase):
             fs = 'ntfs'; fresh(64 * MIB)
             subprocess.run(['mkntfs', '-q', '-F', '-Q', '-s', '512', '-p', '0', '-H', '0', '-S', '0', image], **quiet)
             self.assertEqual(extent(), 64 * MIB)
+
+
+    @unittest.skipUnless(shutil.which('mkntfs') and os.path.exists(ntfs.NTFSRESIZE), 'ntfs-3g tools are not installed')
+    def test_real_ntfsresize_leaves_a_volume_that_fits_its_target(self):
+        # Phase 2a G3: the shrink CLI's own ntfsresize call (run_resize: -P --size T on /proc/self/fd/N, answered 'y',
+        # no sudo, an image file) leaves a volume whose extent (backup boot sector included) fits T, so the F6 check
+        # cannot refuse every real NTFS shrink.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = os.path.join(tmp, 'ntfs.img')
+            for target in (40 * MIB, 33 * MIB):  # a fresh volume each time (ntfsresize leaves a scheduled check)
+                with open(image, 'wb') as stream:
+                    stream.truncate(64 * MIB)
+                subprocess.run(['mkntfs', '-q', '-F', '-Q', '-s', '512', '-p', '0', '-H', '0', '-S', '0', image],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                fd = os.open(image, os.O_RDONLY); log = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    self.assertEqual(ntfs.run_resize(fd, target, log_fd=log), 0)
+                    extent = writer.volume_extent('ntfs', lambda at, length: os.pread(fd, length, at), 512)
+                finally:
+                    os.close(fd); os.close(log)
+                with self.subTest(target=target):
+                    self.assertLessEqual(extent, target)
+                    self.assertEqual(extent, gpt.fs_volume_bytes('ntfs', target, 512, 4096))
 
 
 class Approval(unittest.TestCase):

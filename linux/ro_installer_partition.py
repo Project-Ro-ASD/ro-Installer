@@ -219,6 +219,10 @@ def volume_extent(fs, read, sector):
     return extent
 
 
+# posix_fadvise(DONTNEED) drops whole pages only (Phase 2a G1); 4 KiB at least, larger where the kernel's page is.
+FADVISE_PAGE = max(4096, os.sysconf('SC_PAGE_SIZE'))
+
+
 def shrunk_volume_fits(program, k, fd):
     """Table step k rewrites the entry of a slot an earlier step shrank: the file system there, re-read from the disk
     (cached pages of the range dropped first), must end inside the new entry. Any other step: nothing to check."""
@@ -234,7 +238,11 @@ def shrunk_volume_fits(program, k, fd):
     start, size = before['startSector'] * program.sector, (after['endSector'] - after['startSector'] + 1) * program.sector
 
     def read(offset, length):
-        os.posix_fadvise(fd, start + offset, length, os.POSIX_FADV_DONTNEED)
+        # DONTNEED drops whole pages only: widen the range to page boundaries (a 512-byte NTFS boot sector or the
+        # ext4 super block at 1024 covers no whole page; the bytes around it are clean cache, dropping them is harmless).
+        first = (start + offset) // FADVISE_PAGE * FADVISE_PAGE
+        end = -(-(start + offset + length) // FADVISE_PAGE) * FADVISE_PAGE
+        os.posix_fadvise(fd, first, end - first, os.POSIX_FADV_DONTNEED)
         return os.pread(fd, length, start + offset)
     if volume_extent(shrink['fileSystem'], read, program.sector) > size:
         raise ValueError('The shrunk file system does not fit the new entry')
@@ -335,7 +343,10 @@ def table_step(program, k, disk, *, runner=run, base=RUN_DIRECTORY, attempts=PRO
         fd = held.enter_context(disk.exclusive())
         shrunk_volume_fits(program, k, fd)
     except Exception as error:
-        held.close()
+        try:
+            held.close()  # exclusive()'s after-body identity check runs here; nothing was written either way
+        except Exception:
+            pass
         raise Unchanged(str(error)) from None
     with held:
         target = '/proc/self/fd/%d' % fd
