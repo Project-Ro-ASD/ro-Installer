@@ -499,6 +499,34 @@ void main() {
       );
     }
 
+    test('Phase 2a / E: exactly the edited subvolumes, their compression '
+        'property, only the mounted ones mounted', () async {
+      final g = V2Graph(approvalOf('subvolumes'));
+      final s = await ready(g);
+      final result = await const MountingStage().execute(contextFor(g, s));
+      expect(result.success, isTrue, reason: result.message);
+      expect(calls(g).where((c) => c.startsWith('btrfs ')).toList(), [
+        'btrfs subvolume create /mnt/root',
+        'btrfs subvolume create /mnt/data',
+        'btrfs property set -t inode /mnt/data compression zstd',
+        'btrfs subvolume create /mnt/scratch',
+        'btrfs property set -t inode /mnt/scratch compression lzo',
+        'btrfs subvolume create /mnt/users',
+        'btrfs subvolume create /mnt/var_log',
+      ]);
+      final root = 'compress=zstd:1,noatime,rw';
+      expect(calls(g).where((c) => c.startsWith('mount -t btrfs')), [
+        'mount -t btrfs -o subvolid=5 /dev/vda6 /mnt',
+        'mount -t btrfs -o $root,subvol=root /dev/vda6 /mnt',
+        'mount -t btrfs -o $root,subvol=users /dev/vda6 /mnt/home',
+        'mount -t btrfs -o compress=zstd,noatime,rw,subvol=data /dev/vda6 '
+            '/mnt/srv/data',
+        'mount -t btrfs -o $root,subvol=var_log /dev/vda6 /mnt/var/log',
+      ]);
+      expect(mountTargets(g), isNot(contains('/mnt/scratch')));
+      expect((await s.cleanup()).success, isTrue);
+    });
+
     test('an ext4 root beside a Btrfs /home: both plain mounts', () async {
       final g = V2Graph(approvalOf('ext4Root'));
       final s = await ready(g);

@@ -519,4 +519,113 @@ void main() {
       }
     });
   });
+
+  group('Phase 2a / E: Btrfs subvolumes of a new root', () {
+    ManualV2Draft filled() {
+      final d = windowsDraft();
+      expect(d.fillRecommended(), FillResult.filled);
+      return d;
+    }
+
+    DraftPart rootOf(ManualV2Draft d) =>
+        d.parts.firstWhere((p) => !p.deleted && p.mount == '/');
+
+    test('untouched: no list on the wire, the standard list shown', () {
+      final d = filled();
+      final root = rootOf(d);
+      expect(d.subvolumesEditable(root), isTrue);
+      expect(d.requestJson.containsKey('subvolumes'), isFalse);
+      expect(
+        [for (final v in d.subvolumesOf(root)) v.name],
+        ['root', 'home', 'var_log', 'var_cache', 'var_tmp'],
+      );
+    });
+
+    test('an edited list is sent and canonicalised by the model', () {
+      final d = filled();
+      final scratch = d.scratchOf(rootOf(d));
+      final list = d.editSubvolumes(scratch);
+      list.removeWhere((v) => v.name == 'home');
+      list.add(DraftSubvolume('data', '/srv/data', 'zstd'));
+      list.add(DraftSubvolume('scratch', null, null));
+      d.commit(scratch);
+      final plan = d.build().plan!;
+      expect(
+        [for (final v in plan.subvolumes!) v.name],
+        ['root', 'data', 'scratch', 'var_cache', 'var_log', 'var_tmp'],
+      );
+      expect(req(d, 'm2_req_subvol_warn')!.params['names'], 'home');
+      expect(req(d, 'm2_req_subvol_warn')!.level, ReqLevel.warn);
+      d.resetSubvolumes(rootOf(d));
+      expect(d.requestJson.containsKey('subvolumes'), isFalse);
+      expect(req(d, 'm2_req_subvol_warn'), isNull);
+    });
+
+    test('a separate /home leaves home out of the standard list, without a '
+        'warning', () {
+      final d = filled();
+      d.commit(d.scratchOf(d.byNumber(3)!)..mount = '/home');
+      final root = rootOf(d);
+      expect([
+        for (final v in d.subvolumesOf(root)) v.name,
+      ], isNot(contains('home')));
+      final scratch = d.scratchOf(root);
+      d.editSubvolumes(scratch).add(DraftSubvolume('x', null, null));
+      d.commit(scratch);
+      expect(d.build().error, isNull);
+      expect(req(d, 'm2_req_subvol_warn'), isNull);
+    });
+
+    test('problems are named per row and block the request', () {
+      final d = filled();
+      final scratch = d.scratchOf(rootOf(d));
+      final list = d.editSubvolumes(scratch);
+      list.add(DraftSubvolume('.bad', null, null));
+      list.add(DraftSubvolume('home', '/x', null));
+      list.add(DraftSubvolume('logs', '/var/log', null));
+      list.add(DraftSubvolume('boot', '/boot', null));
+      expect(d.subvolumeProblems(scratch), {
+        5: 'm2_sv_err_name',
+        6: 'm2_sv_err_name',
+        7: 'm2_sv_err_mount',
+        8: 'm2_sv_err_mount',
+      });
+      list.removeRange(5, 9);
+      list.add(DraftSubvolume('efi', '/boot/efi/x', null));
+      expect(d.subvolumeProblems(scratch), {5: 'm2_sv_err_mount'});
+    });
+
+    test('a subvolume where a partition mounts is blocking', () {
+      final d = filled();
+      final scratch = d.scratchOf(rootOf(d));
+      d.editSubvolumes(scratch);
+      d.commit(scratch);
+      d.commit(d.scratchOf(d.byNumber(3)!)..mount = '/home');
+      expect(d.build().error, 'subvolume_mount');
+      final r = req(d, 'm2_req_subvolmount_err')!;
+      expect((r.level, r.params['mounts']), (ReqLevel.err, '/home'));
+      expect(req(d, 'm2_req_build_err'), isNull);
+      expect(d.subvolumeProblems(rootOf(d)), {1: 'm2_sv_err_part'});
+    });
+
+    test('only a new Btrfs root: a kept, ext4 or XFS root sends nothing', () {
+      final d = filled();
+      final root = rootOf(d);
+      final scratch = d.scratchOf(root);
+      d.editSubvolumes(scratch).add(DraftSubvolume('x', null, 'lzo'));
+      d.commit(scratch);
+      expect(d.requestJson.containsKey('subvolumes'), isTrue);
+      final ext4 = d.scratchOf(root)..fs = 'ext4';
+      d.commit(ext4);
+      expect(d.subvolumesEditable(rootOf(d)), isFalse);
+      expect(d.requestJson.containsKey('subvolumes'), isFalse);
+      expect(d.build().error, isNull);
+      d.commit(d.scratchOf(rootOf(d))..fs = 'btrfs');
+      // The edited list comes back with the Btrfs root.
+      expect(
+        (d.requestJson['subvolumes'] as List).map((v) => v['name']),
+        contains('x'),
+      );
+    });
+  });
 }

@@ -3,6 +3,7 @@ import '../../models/manual_candidate.dart';
 import '../../models/manual_installation_plan.dart';
 import '../../models/manual_plan_v2.dart';
 import '../../models/prepared_mount_capacity.dart';
+import '../../models/standard_storage_layout.dart';
 
 /// GPT names and labels are disk content: control, bidi and zero-width
 /// characters and lone surrogates are dropped before anything is shown (and
@@ -93,6 +94,34 @@ List<String> fileSystemsFor(String? mount) => mount == null
 
 /// One partition of the draft: an existing slot (maybe marked deleted,
 /// formatted or resized) or a new one.
+/// Phase 2a / E: one editable Btrfs subvolume of a new root. [mount] is the
+/// text the user typed (empty or null: created, not mounted); [compress] is
+/// null (the root row's options) or one of [manualV2SubvolumeCompressions].
+final class DraftSubvolume {
+  DraftSubvolume(this.name, this.mount, this.compress);
+  String name;
+  String? mount, compress;
+  DraftSubvolume copy() => DraftSubvolume(name, mount, compress);
+  Map<String, dynamic> get json => {
+    'name': name,
+    'mountPoint': (mount ?? '').trim().isEmpty ? null : mount!.trim(),
+    'compress': compress,
+  };
+}
+
+/// The compression choices the edit sheet offers (a subset of the model's
+/// allowlist; null = as the root row).
+const manualV2SubvolumeCompressions = <String?>[
+  null,
+  'zstd',
+  'zstd:1',
+  'zstd:3',
+  'zstd:9',
+  'zstd:15',
+  'lzo',
+  'zlib',
+];
+
 final class DraftPart {
   DraftPart._({
     required this.id,
@@ -142,6 +171,10 @@ final class DraftPart {
   List<String> options = [];
   int reserved = 5;
 
+  /// Phase 2a / E: the root's own subvolume list (null = the standard one).
+  /// Sent only while this part is a new Btrfs root.
+  List<DraftSubvolume>? subvolumes;
+
   bool get isEsp => typeGuid == ManualInstallationPlan.espTypeGuid;
   bool get formatted => isNew || format;
   String? get finalFs => formatted ? fs : existingFs;
@@ -183,7 +216,8 @@ final class DraftPart {
       ..label = label
       ..gptName = gptName
       ..options = [...options]
-      ..reserved = reserved;
+      ..reserved = reserved
+      ..subvolumes = subvolumes?.map((v) => v.copy()).toList();
   }
 }
 
@@ -615,7 +649,8 @@ class ManualV2Draft {
       ..label = scratch.label
       ..gptName = scratch.gptName
       ..options = [...scratch.options]
-      ..reserved = scratch.reserved;
+      ..reserved = scratch.reserved
+      ..subvolumes = scratch.subvolumes?.map((v) => v.copy()).toList();
     if (target.isNew) target.endSector = endOf(target);
     version++;
     return target;
@@ -808,15 +843,100 @@ class ManualV2Draft {
     return null;
   }
 
-  Map<String, dynamic> get requestJson => {
-    'schemaVersion': 2,
-    'mode': 'manual',
-    'newTable': newTable,
-    'operations': [
-      for (final p in _parts)
-        if (!(newTable && !p.isNew)) ?_op(p),
-    ],
+  Map<String, dynamic> get requestJson {
+    final root = _final.where((p) => p.mount == '/').firstOrNull;
+    final list = root != null && subvolumesEditable(root)
+        ? root.subvolumes
+        : null;
+    return {
+      'schemaVersion': 2,
+      'mode': 'manual',
+      'newTable': newTable,
+      'operations': [
+        for (final p in _parts)
+          if (!(newTable && !p.isNew)) ?_op(p),
+      ],
+      if (list != null) 'subvolumes': [for (final v in list) v.json],
+    };
+  }
+
+  // ---- Btrfs subvolumes (phase 2a / E) ----
+
+  /// The subvolume list is editable for a new (created or formatted) Btrfs
+  /// root only; a kept root keeps the standard list (and is refused anyway).
+  bool subvolumesEditable(DraftPart p) =>
+      p.mount == '/' && p.formatted && p.fs == 'btrfs';
+
+  /// Mount points of the other partitions of the draft (not [p], not swap).
+  Set<String> _partitionMounts(DraftPart p) => {
+    for (final o in _final)
+      if (o.id != p.id && o.mount != null && o.mount != 'swap') o.mount!,
   };
+
+  /// What the install creates without an edited list: the standard
+  /// subvolumes minus those a partition's mount point covers.
+  List<DraftSubvolume> standardSubvolumes(DraftPart p) {
+    final mounts = _partitionMounts(p)..remove('/');
+    return [
+      for (final MapEntry(key: name, value: path)
+          in StandardStorageLayout.subvolumes.entries)
+        if (path == '/' ||
+            !mounts.any((m) => path == m || path.startsWith('$m/')))
+          DraftSubvolume(name, path, null),
+    ];
+  }
+
+  List<DraftSubvolume> subvolumesOf(DraftPart p) =>
+      p.subvolumes ?? standardSubvolumes(p);
+
+  /// [p]'s own list, made from the standard one on the first edit.
+  List<DraftSubvolume> editSubvolumes(DraftPart p) =>
+      p.subvolumes ??= standardSubvolumes(p);
+
+  void resetSubvolumes(DraftPart p) {
+    p.subvolumes = null;
+    version++;
+  }
+
+  /// Row index -> i18n key of what is wrong with it (the model refuses the
+  /// whole list; this says which row). `root` (row 0) is fixed.
+  Map<int, String> subvolumeProblems(DraftPart p) {
+    final list = subvolumesOf(p);
+    final parts = _partitionMounts(p)..remove('/');
+    final names = <String>{}, mounts = <String>{};
+    final out = <int, String>{};
+    for (var i = 0; i < list.length; i++) {
+      final v = list[i];
+      final isRoot = v.name == 'root' && i == 0;
+      if (!isRoot &&
+          (v.name == 'root' ||
+              !RegExp(
+                '^(?:${ManualPlanV2Rules.subvolumeName})\$',
+              ).hasMatch(v.name) ||
+              names.contains(v.name))) {
+        out[i] = 'm2_sv_err_name';
+      }
+      names.add(v.name);
+      if (isRoot) continue;
+      String? mount;
+      try {
+        mount = canonicalMountPoint((v.mount ?? '').trim());
+      } on ManualPlanV2Error {
+        out[i] ??= 'm2_sv_err_mount';
+        continue;
+      }
+      if (mount == null) continue;
+      if (mount == '/' ||
+          mount == 'swap' ||
+          ManualPlanV2Rules.subvolumeReserved.contains(mount) ||
+          !mounts.add(mount)) {
+        out[i] ??= 'm2_sv_err_mount';
+      } else if (parts.any((m) => mount == m || mount!.startsWith('$m/'))) {
+        out[i] ??= 'm2_sv_err_part';
+      }
+    }
+    return out;
+  }
 
   /// The resolved plan, or the model's error code in [error].
   ({ManualPlanV2? plan, String? error}) build() {
@@ -942,8 +1062,40 @@ class ManualV2Draft {
           'below_minimum',
           'below_kept',
           'esp_mount',
+          'subvolumes',
+          'subvolume_mount',
+          'subvolumes_root',
         }.contains(buildError)) {
       add(ReqLevel.err, 'm2_req_build_err', {'code': buildError});
+    }
+    // Phase 2a / E: the root's own subvolume list.
+    if (buildError == 'subvolume_mount' && root != null) {
+      final parts = _partitionMounts(root)..remove('/');
+      add(ReqLevel.err, 'm2_req_subvolmount_err', {
+        'mounts': [
+          for (final v in subvolumesOf(root))
+            if (v.json['mountPoint'] case final String m
+                when m != '/' &&
+                    parts.any((p) => m == p || m.startsWith('$p/')))
+              m,
+        ].join(', '),
+      });
+    } else if (buildError == 'subvolumes' || buildError == 'subvolumes_root') {
+      add(ReqLevel.err, 'm2_req_subvol_err');
+    }
+    if (root != null && subvolumesEditable(root) && root.subvolumes != null) {
+      // Btrfs Manager and roll-back expect the standard names at their
+      // standard places: a missing or moved one is only a warning.
+      final own = {for (final v in root.subvolumes!) v.name: v.json};
+      final missing = [
+        for (final v in standardSubvolumes(root))
+          if (v.name != 'root' &&
+              own[v.name]?['mountPoint'] != v.json['mountPoint'])
+            v.name,
+      ];
+      if (missing.isNotEmpty) {
+        add(ReqLevel.warn, 'm2_req_subvol_warn', {'names': missing.join(', ')});
+      }
     }
     // A root below the preflight floor blocks (the install would refuse it
     // after the dialog). Phase 2a / C: without a separate /boot the kernels

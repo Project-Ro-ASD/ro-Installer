@@ -816,6 +816,26 @@ class PostInstallValidationStage {
         ctx.log('HATA: ${m.mountPoint} bağlaması plana uymuyor.');
         return null;
       }
+      // Phase 2a / E: a subvolume's own compression is its root directory's
+      // `compression` property (the `compress=` option is per file system).
+      final compress = m.compress;
+      if (compress != null) {
+        final property = await ctx.commandRunner.run('btrfs', [
+          'property',
+          'get',
+          '-t',
+          'inode',
+          m.target,
+          'compression',
+        ]);
+        if (!property.started ||
+            property.exitCode != 0 ||
+            property.stdout.trim() !=
+                'compression=${compress.split(':').first}') {
+          ctx.log('HATA: ${m.mountPoint} sıkıştırması plana uymuyor.');
+          return null;
+        }
+      }
     }
     return ids;
   }

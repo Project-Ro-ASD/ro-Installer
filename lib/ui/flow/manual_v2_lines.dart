@@ -143,6 +143,23 @@ List<SummaryLine> manualV2Lines(InstallerState s, ManualV2Selection selection) {
         break;
     }
   }
+  // Phase 2a / E: the root's own subvolume list (the standard one is not
+  // repeated here).
+  final subvolumes = plan.subvolumes;
+  if (subvolumes != null) {
+    lines.add(
+      SummaryLine(
+        SummaryTone.ro,
+        s.t('m2_sum_subvols', {
+          'list': [
+            for (final v in subvolumes)
+              '${v.name} → ${v.mountPoint ?? '—'}'
+                  '${v.compress == null ? '' : ' (${v.compress})'}',
+          ].join(', '),
+        }),
+      ),
+    );
+  }
   // D2: the old system's EFI/fedora on the kept ESP is rewritten in place.
   if (selection.reusesEspFedora) {
     final esp = plan.partitions.where(

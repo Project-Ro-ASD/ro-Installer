@@ -56,6 +56,9 @@ class Target extends CommandRunner {
 
   /// node -> wipefs TYPE lines.
   final signatures = <String, String>{};
+
+  /// mount target -> `btrfs property get -t inode <target> compression`.
+  final properties = <String, String>{};
   final failing = <String>{};
   String rootMount = 'btrfs /root';
   String? rootUuid;
@@ -222,6 +225,19 @@ class Target extends CommandRunner {
     }
     if (command == 'chroot' && args.contains('-qa')) {
       return answer(command, args, 'bash\n');
+    }
+    if (command == 'btrfs' && args.take(2).join(' ') == 'property get') {
+      final target = args[4];
+      if (properties.containsKey(target)) {
+        return answer(command, args, properties[target]!);
+      }
+      final m = layout.mounts.where((m) => m.target == target).firstOrNull;
+      final compress = m?.compress;
+      return answer(
+        command,
+        args,
+        compress == null ? '' : 'compression=${compress.split(':').first}\n',
+      );
     }
     if (command == 'stat') return answer(command, args, '755\n');
     return answer(command, args, '');
@@ -716,7 +732,7 @@ echo "$cmdline"
 
   group('stage 8', () {
     // newTable: a formatted ESP, as every VM campaign 1 install had.
-    for (final name in ['mixed', 'kept', 'separate', 'newTable']) {
+    for (final name in ['mixed', 'kept', 'separate', 'newTable', 'subvolumes']) {
       test('a healthy $name target validates', () async {
         final t = Target(approvalOf(name));
         final ctx = await finished(t);
@@ -804,6 +820,62 @@ echo "$cmdline"
         );
       });
     }
+    // Phase 2a / E: a subvolume's own compression is its root's property.
+    test('an edited subvolume list: findmnt per mounted subvolume and the '
+        'compression property', () async {
+      final t = Target(approvalOf('subvolumes'));
+      final ctx = await finished(t);
+      expect(
+        (await const PostInstallValidationStage().execute(ctx)).success,
+        true,
+      );
+      expect(
+        [
+          for (final c in t.calls)
+            if (c.$1 == 'btrfs' && c.$2.first == 'property') c.$2.join(' '),
+        ],
+        ['property get -t inode /mnt/srv/data compression'],
+      );
+      expect(
+        [
+          for (final c in t.calls)
+            if (c.$1 == 'findmnt' && c.$2.contains('FSTYPE,UUID,FSROOT,SOURCE'))
+              c.$2.last,
+        ],
+        [
+          '/mnt',
+          '/mnt/boot',
+          '/mnt/home',
+          '/mnt/boot/efi',
+          '/mnt/srv/data',
+          '/mnt/var/log',
+        ],
+      );
+    });
+    for (final entry in {
+      'no compression property': '',
+      'another algorithm': 'compression=lzo\n',
+      'two lines': 'compression=zstd\ncompression=zstd\n',
+    }.entries) {
+      test('refused (subvolumes): ${entry.key}', () async {
+        final t = Target(approvalOf('subvolumes'));
+        final ctx = await finished(t);
+        t.properties['/mnt/srv/data'] = entry.value;
+        expect(
+          (await const PostInstallValidationStage().execute(ctx)).success,
+          false,
+        );
+      });
+    }
+    test('refused (subvolumes): the unmounted one shows up mounted', () async {
+      final t = Target(approvalOf('subvolumes'));
+      final ctx = await finished(t);
+      t.mounts['/mnt/srv/data'] = 'btrfs ${uuid(6)} /scratch /dev/vda6[/scratch]';
+      expect(
+        (await const PostInstallValidationStage().execute(ctx)).success,
+        false,
+      );
+    });
     for (final entry in failures.entries) {
       test('refused: ${entry.key}', () async {
         final t = Target(approvalOf('mixed'));

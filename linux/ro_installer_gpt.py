@@ -772,6 +772,12 @@ V2_OPTION_CONFLICTS = (('noatime', 'relatime', 'strictatime'), ('discard', 'nodi
 V2_OPTION_FORBIDDEN = {'/': ('noauto', 'nodev', 'noexec', 'nofail', 'nosuid', 'ro', 'x-systemd.automount'),
                        '/boot': ('noauto', 'ro', 'x-systemd.automount'), '/boot/efi': ('noauto', 'ro', 'x-systemd.automount'),
                        '/var': ('noauto', 'ro', 'x-systemd.automount')}
+# Phase 2a / E: the optional `subvolumes` list of a new Btrfs root (absent = the standard list). `root` is mounted at /;
+# a subvolume may stay unmounted (null). Names and compression are closed sets.
+V2_SUBVOLUME_NAME = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}'
+V2_SUBVOLUME_COMPRESS = r'zstd(?::(?:[1-9]|1[0-5]))?|lzo|zlib'
+V2_SUBVOLUMES_LIMIT = 16
+V2_SUBVOLUME_RESERVED = ('/boot', '/boot/efi')
 
 
 class ManualPlanError(ValueError):
@@ -909,9 +915,35 @@ def _v2_operation(op):
     return out
 
 
+def _v2_subvolumes(value):
+    """Canonical subvolume list: `root` first, then by name; ManualPlanError('subvolumes') otherwise."""
+    if not isinstance(value, list) or not 1 <= len(value) <= V2_SUBVOLUMES_LIMIT:
+        raise ManualPlanError('subvolumes')
+    out = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {'name', 'mountPoint', 'compress'}:
+            raise ManualPlanError('subvolumes')
+        name, compress = item['name'], item['compress']
+        if not isinstance(name, str) or not re.fullmatch(V2_SUBVOLUME_NAME, name):
+            raise ManualPlanError('subvolumes')
+        if compress is not None and (not isinstance(compress, str) or not re.fullmatch(V2_SUBVOLUME_COMPRESS, compress)):
+            raise ManualPlanError('subvolumes')
+        try:
+            mount = _v2_mount(item['mountPoint'])
+        except ManualPlanError:
+            raise ManualPlanError('subvolumes') from None
+        if mount == 'swap' or mount in V2_SUBVOLUME_RESERVED or (mount == '/') != (name == 'root'):
+            raise ManualPlanError('subvolumes')
+        out.append({'name': name, 'mountPoint': mount, 'compress': compress})
+    names = [v['name'] for v in out]; mounts = [v['mountPoint'] for v in out if v['mountPoint'] is not None]
+    if 'root' not in names or len(set(names)) != len(names) or len(set(mounts)) != len(mounts):
+        raise ManualPlanError('subvolumes')
+    return sorted(out, key=lambda v: (v['name'] != 'root', v['name']))
+
+
 def manual_request_v2(value):
     """Canonical form of a v2 manual request (without its snapshot), or ManualPlanError."""
-    if (not isinstance(value, dict) or set(value) != {'schemaVersion', 'mode', 'newTable', 'operations'}
+    if (not isinstance(value, dict) or set(value) - {'subvolumes'} != {'schemaVersion', 'mode', 'newTable', 'operations'}
             or type(value['schemaVersion']) is not int or value['schemaVersion'] != 2 or value['mode'] != 'manual'
             or type(value['newTable']) is not bool or not isinstance(value['operations'], list)):
         raise ManualPlanError('shape')
@@ -927,7 +959,10 @@ def manual_request_v2(value):
         raise ManualPlanError('duplicate_slot')
     if len(set(starts)) != len(starts):
         raise ManualPlanError('overlap')
-    return {'schemaVersion': 2, 'mode': 'manual', 'newTable': value['newTable'], 'operations': ops}
+    out = {'schemaVersion': 2, 'mode': 'manual', 'newTable': value['newTable'], 'operations': ops}
+    if 'subvolumes' in value:
+        out['subvolumes'] = _v2_subvolumes(value['subvolumes'])
+    return out
 
 
 def _v2_type(flags, fs):
@@ -1046,9 +1081,19 @@ def manual_plan_v2(snapshot, request):
     kept = [r['mountPoint'] for r in rows if r['operation'] in ('keep', 'resize') and r['mountPoint'] not in (None, 'swap', '/', '/boot')]
     if any(m.startswith(k + '/') for k in kept for m in mounts):
         raise ManualPlanError('below_kept')
-    return {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
-            'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
-            'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
+    result = {'schemaVersion': 2, 'mode': 'manual', 'device': dict(s['device']), 'tableFingerprint': s['tableFingerprint'],
+              'logicalSectorBytes': sector, 'newTable': req['newTable'], 'firstUsableSector': first, 'lastUsableSector': last,
+              'partitions': sorted(rows + created, key=lambda r: r['startSector']), 'removed': removed}
+    if 'subvolumes' in req:  # Phase 2a / E: only a new (created or formatted) Btrfs root; never below a partition's mount
+        root = next(r for r in rows + created if r['mountPoint'] == '/')
+        if root['fileSystem'] != 'btrfs' or root['operation'] not in ('create', 'format'):
+            raise ManualPlanError('subvolumes_root')
+        parts = [m for m in mounts if m != '/']
+        if any(v['mountPoint'] not in (None, '/') and any(v['mountPoint'] == p or v['mountPoint'].startswith(p + '/') for p in parts)
+               for v in req['subvolumes']):
+            raise ManualPlanError('subvolume_mount')
+        result['subvolumes'] = [dict(v) for v in req['subvolumes']]
+    return result
 
 
 # ---- Manual v2 probe and preservation proof ----
@@ -1255,7 +1300,9 @@ def request_from_plan_v2(plan):
         if kind not in V2_KEYS or kind=='delete':raise ValueError('Unknown plan operation')
         op.update({key:r[key] for key in V2_KEYS[kind]-set(op)})
         ops.append(op)
-    return {'schemaVersion':2,'mode':'manual','newTable':plan['newTable'],'operations':ops}
+    request={'schemaVersion':2,'mode':'manual','newTable':plan['newTable'],'operations':ops}
+    if 'subvolumes' in plan:request['subvolumes']=plan['subvolumes']
+    return request
 
 
 def proof_spec_v2(snapshot, plan, allocation):

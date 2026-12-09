@@ -33,6 +33,7 @@ final class ManualV2Mount {
     required this.options,
     required this.kept,
     required this.protectedEsp,
+    this.compress,
   });
 
   /// The path in the installed system: '/', '/home', '/boot/efi', ...
@@ -46,6 +47,10 @@ final class ManualV2Mount {
 
   /// The root Btrfs subvolume this mount shows; null for a plan row.
   final String? subvolume;
+
+  /// Phase 2a / E: the subvolume's own compression (`compress=` here and in
+  /// fstab, the `compression` property on its root); null = the root row's.
+  final String? compress;
 
   /// The `-o` tokens: the plan's canonical options without the boot-only
   /// ones, `ro` when the plan says so or for NTFS (only ever kept), else
@@ -102,21 +107,29 @@ final class ManualV2Mount {
 /// /home drops `home`, a separate /var drops `var_log`, `var_cache`,
 /// `var_tmp`, a custom /var/log drops `var_log`); `root` always stays. An
 /// ext4 or XFS root (Task 7) has no subvolumes: it is mounted whole at /mnt
-/// like any other row. Swap rows are never mounted.
+/// like any other row. Swap rows are never mounted. Phase 2a / E: a plan
+/// with its own `subvolumes` list (a new Btrfs root only) gets exactly that
+/// list instead; a subvolume without a mount point is created, not mounted.
 final class ManualV2MountLayout {
   ManualV2MountLayout._(
     List<ManualV2Mount> mounts,
-    Map<String, String> subvolumes,
+    Map<String, String?> subvolumes,
+    Map<String, String> compression,
     this.rootNumber,
     this.rootKept,
   ) : mounts = List.unmodifiable(mounts),
-      subvolumes = Map.unmodifiable(subvolumes);
+      subvolumes = Map.unmodifiable(subvolumes),
+      compression = Map.unmodifiable(compression);
 
   final List<ManualV2Mount> mounts;
 
-  /// Root subvolumes to create (name -> mount point), in
-  /// [StandardStorageLayout.subvolumes] order.
-  final Map<String, String> subvolumes;
+  /// Root subvolumes to create (name -> mount point, null = not mounted),
+  /// `root` first: [StandardStorageLayout.subvolumes] order, or the plan's
+  /// canonical list.
+  final Map<String, String?> subvolumes;
+
+  /// Subvolumes with their own compression (name -> `compress` value).
+  final Map<String, String> compression;
   final int rootNumber;
 
   /// The root partition keeps its data (its top level is user-controlled;
@@ -160,25 +173,45 @@ final class ManualV2MountLayout {
     bool covered(String path) =>
         points.any((p) => p != '/' && (path == p || path.startsWith('$p/')));
     // Subvolumes only on a Btrfs root; an ext4 or XFS root is one plain mount.
-    final subvolumes = root.fileSystem != 'btrfs'
-        ? const <String, String>{}
+    final edited = plan.subvolumes;
+    if (edited != null &&
+        (root.fileSystem != 'btrfs' ||
+            _kept(root) ||
+            edited.first.name != 'root' ||
+            edited.first.mountPoint != '/')) {
+      throw const FormatException('Subvolumes need a new Btrfs root');
+    }
+    final Map<String, String?> subvolumes = root.fileSystem != 'btrfs'
+        ? const <String, String?>{}
+        : edited != null
+        ? {for (final v in edited) v.name: v.mountPoint}
         : {
             for (final MapEntry(key: name, value: path)
                 in StandardStorageLayout.subvolumes.entries)
               if (path == '/' || !covered(path)) name: path,
           };
+    final compression = {
+      for (final v in edited ?? const <ManualV2Subvolume>[])
+        if (v.compress != null) v.name: v.compress!,
+    };
     final rootOptions = _runtime(root.source.mountOptions);
     final mounts = [
       for (final MapEntry(key: name, value: path) in subvolumes.entries)
-        ManualV2Mount._(
-          mountPoint: path,
-          number: root.number,
-          fileSystem: 'btrfs',
-          subvolume: name,
-          options: _sorted([...rootOptions, 'rw', 'subvol=$name']),
-          kept: false,
-          protectedEsp: false,
-        ),
+        if (path != null)
+          ManualV2Mount._(
+            mountPoint: path,
+            number: root.number,
+            fileSystem: 'btrfs',
+            subvolume: name,
+            options: _sorted([
+              ...withCompression(rootOptions, compression[name]),
+              'rw',
+              'subvol=$name',
+            ]),
+            kept: false,
+            protectedEsp: false,
+            compress: compression[name],
+          ),
       for (final row in rows)
         if (row != root || subvolumes.isEmpty)
           ManualV2Mount._(
@@ -213,8 +246,26 @@ final class ManualV2MountLayout {
         throw const FormatException('Mount point below a read-only mount');
       }
     }
-    return ManualV2MountLayout._(mounts, subvolumes, root.number, _kept(root));
+    return ManualV2MountLayout._(
+      mounts,
+      subvolumes,
+      compression,
+      root.number,
+      _kept(root),
+    );
   }
+
+  /// [options] with [compress] instead of their own `compress`/
+  /// `compress-force` token; unchanged when [compress] is null.
+  static List<String> withCompression(List<String> options, String? compress) =>
+      compress == null
+      ? options
+      : [
+          for (final o in options)
+            if (!o.startsWith('compress=') && !o.startsWith('compress-force='))
+              o,
+          'compress=$compress',
+        ];
 
   static bool _kept(ManualPlanV2Partition row) =>
       row.operation == ManualV2Kind.keep ||

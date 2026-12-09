@@ -811,6 +811,216 @@ extension<T> on T {
   }
 }
 
+/// Phase 2a / E: a subvolume list entry.
+Map<String, dynamic> subvolume(
+  Object? name, [
+  Object? mount,
+  Object? compress,
+]) => {'name': name, 'mountPoint': mount, 'compress': compress};
+
+List<Map<String, dynamic>> subvolumeList() => [
+  subvolume('var_log', '/var/log'),
+  subvolume('root', '/'),
+  subvolume('data', '/srv/data/', 'zstd'),
+  subvolume('scratch', null, 'lzo'),
+];
+
+Map<String, dynamic> withSubvolumes([List<Map<String, dynamic>>? list]) =>
+    fixtureV2()..['subvolumes'] = copy<List<dynamic>>(list ?? subvolumeList());
+
+/// The root as an existing slot (3, the NTFS one): formatted or kept.
+void rootOnSlot3(Map<String, dynamic> v, String kind) {
+  final ops = v['operations'] as List;
+  ops.removeWhere(
+    (o) =>
+        o['mountPoint'] == '/' || o['mountPoint'] == '/boot' || o['number'] == 3,
+  );
+  ops.add(
+    kind == 'keep'
+        ? {
+            'kind': 'keep',
+            'number': 3,
+            'fileSystem': 'btrfs',
+            'mountPoint': '/',
+            'mountOptions': <String>[],
+          }
+        : {
+            'kind': 'format',
+            'number': 3,
+            'fileSystem': 'btrfs',
+            'mountPoint': '/',
+            'label': null,
+            'mountOptions': <String>[],
+            'gptName': null,
+            'flags': <String>[],
+            'reservedPercent': null,
+          },
+  );
+}
+
+/// Mutations of [withSubvolumes] with the code both sides reject them with.
+final subvolumeRejections = <(String, void Function(Map<String, dynamic>))>[
+  ('subvolumes', (v) => v['subvolumes'] = null),
+  ('subvolumes', (v) => v['subvolumes'] = 'root'),
+  ('subvolumes', (v) => v['subvolumes'] = []),
+  (
+    'subvolumes',
+    (v) => v['subvolumes'] = [
+      subvolume('root', '/'),
+      for (var n = 0; n < 16; n++) subvolume('s$n'),
+    ],
+  ),
+  ('subvolumes', (v) => (v['subvolumes'] as List).add(['x'])),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[0]['extra'] = 1),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[0].remove('compress')),
+  for (final name in <Object?>[
+    '',
+    '.',
+    '..',
+    '.hidden',
+    '-x',
+    'a b',
+    'a/b',
+    'ü',
+    'a' * 33,
+    5,
+    null,
+    'x\n',
+  ])
+    ('subvolumes', (v) => (v['subvolumes'] as List)[2]['name'] = name),
+  for (final compress in <Object?>[
+    '',
+    'zstd:0',
+    'zstd:16',
+    'zstd:01',
+    'zlib:3',
+    'lzo:1',
+    'no',
+    'ZSTD',
+    'zstd ',
+    5,
+    true,
+  ])
+    ('subvolumes', (v) => (v['subvolumes'] as List)[2]['compress'] = compress),
+  for (final mount in <Object?>[
+    'swap',
+    'srv',
+    '/usr',
+    '/usr/x',
+    '/boot',
+    '/boot/efi',
+    '/',
+    '/srv/../etc',
+    '/.x',
+    5,
+    false,
+  ])
+    ('subvolumes', (v) => (v['subvolumes'] as List)[2]['mountPoint'] = mount),
+  ('subvolumes', (v) => (v['subvolumes'] as List).removeAt(1)),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[1]['mountPoint'] = '/root'),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[1]['mountPoint'] = null),
+  ('subvolumes', (v) => (v['subvolumes'] as List)[1]['name'] = 'rootfs'),
+  (
+    'subvolumes',
+    (v) => (v['subvolumes'] as List).add(subvolume('data', '/srv/other')),
+  ),
+  (
+    'subvolumes',
+    (v) => (v['subvolumes'] as List).add(subvolume('other', '/srv//data')),
+  ),
+  (
+    'subvolume_mount',
+    (v) => (v['subvolumes'] as List)[2]['mountPoint'] = '/home',
+  ),
+  (
+    'subvolume_mount',
+    (v) => (v['subvolumes'] as List)[2]['mountPoint'] = '/home/data',
+  ),
+  (
+    'subvolumes_root',
+    (v) => op(v, mount: '/')
+      ..['fileSystem'] = 'xfs'
+      ..['label'] = null
+      ..['mountOptions'] = <String>[],
+  ),
+  (
+    'subvolumes_root',
+    (v) => op(v, mount: '/')
+      ..['fileSystem'] = 'ext4'
+      ..['label'] = null
+      ..['mountOptions'] = <String>[]
+      ..['reservedPercent'] = 5,
+  ),
+  ('subvolumes_root', (v) => rootOnSlot3(v, 'keep')),
+];
+
+/// Accepted subvolume variants (each on [withSubvolumes]).
+final subvolumeAcceptances = <void Function(Map<String, dynamic>)>[
+  (_) {},
+  (v) => rootOnSlot3(v, 'format'),
+  (v) => v['subvolumes'] = [subvolume('root', '/')],
+  for (final compress in [
+    null,
+    'zstd',
+    'lzo',
+    'zlib',
+    for (var n = 1; n <= 15; n++) 'zstd:$n',
+  ])
+    (v) => v['subvolumes'] = [
+      subvolume('root', '/', compress),
+      subvolume('x', '', compress),
+    ],
+  (v) => v['subvolumes'] = [
+    subvolume('root', '/'),
+    for (var n = 0; n < 15; n++) subvolume('s_$n.${'a' * 20}', '/srv/s$n'),
+  ],
+  (v) => (v['subvolumes'] as List)[2]['mountPoint'] = '/homes',
+  (v) => (v['subvolumes'] as List).add(subvolume('tmp', '/tmp', 'zstd:15')),
+];
+
+/// Seeded random edits of [subvolumeList] (valid and invalid).
+List<Map<String, dynamic>> subvolumeFuzz(int count) {
+  final random = Random(20261209);
+  T pick<T>(List<T> list) => list[random.nextInt(list.length)];
+  const names = ['root', 'home', 'var_log', 'data', '.x', 'a b', 'Z9_.-', ''];
+  const mounts = [
+    '/',
+    '/home',
+    '/home/x',
+    '/srv/data',
+    '/var/log',
+    '/boot',
+    '/tmp',
+    null,
+    '',
+    'swap',
+    '/srv/data/',
+  ];
+  const compress = [null, 'zstd', 'zstd:9', 'zstd:16', 'lzo', 'zlib', 'no'];
+  final cases = <Map<String, dynamic>>[];
+  for (var i = 0; i < count; i++) {
+    final list = subvolumeList();
+    for (var n = 1 + random.nextInt(3); n > 0; n--) {
+      final choice = random.nextInt(4);
+      if (choice == 0) {
+        list.add(subvolume(pick(names), pick(mounts), pick(compress)));
+      } else if (choice == 1 && list.isNotEmpty) {
+        list.removeAt(random.nextInt(list.length));
+      } else if (list.isNotEmpty) {
+        final entry = list[random.nextInt(list.length)];
+        final key = pick(['name', 'mountPoint', 'compress']);
+        entry[key] = key == 'name'
+            ? pick(names)
+            : key == 'mountPoint'
+            ? pick(mounts)
+            : pick(compress);
+      }
+    }
+    cases.add(withSubvolumes(list));
+  }
+  return cases;
+}
+
 void main() {
   test('v2 snapshots: names, the other form and the 64-entry cap', () async {
     final v2 = withNames(fixtureV2());
@@ -1159,4 +1369,81 @@ void main() {
       throwsFormatException,
     );
   });
+
+  group('Phase 2a / E: subvolume lists', () {
+    test('an absent list keeps requests and plans byte-identical', () {
+      final plan = ManualPlanV2.fromJson(fixtureV2());
+      expect(plan.intentJson, resolvedV2());
+      expect(plan.intentJson.containsKey('subvolumes'), isFalse);
+      expect(plan.request.json.containsKey('subvolumes'), isFalse);
+      expect(plan.subvolumes, isNull);
+    });
+
+    test('a list is canonical: root first, then by name', () {
+      final expected = [
+        subvolume('root', '/'),
+        subvolume('data', '/srv/data', 'zstd'),
+        subvolume('scratch', null, 'lzo'),
+        subvolume('var_log', '/var/log'),
+      ];
+      final plan = ManualPlanV2.fromJson(withSubvolumes());
+      expect(plan.request.json['subvolumes'], expected);
+      expect(plan.intentJson['subvolumes'], expected);
+      expect(
+        Map.of(plan.intentJson)..remove('subvolumes'),
+        resolvedV2(),
+      );
+      expect([for (final s in plan.subvolumes!) s.name], [
+        'root',
+        'data',
+        'scratch',
+        'var_log',
+      ]);
+      expect(
+        ManualPlanV2.fromJson(withSubvolumes(expected)).intentJson,
+        plan.intentJson,
+      );
+      expect(ManualPlanV2.fromJson(plan.json).intentJson, plan.intentJson);
+    });
+
+    test('every rejection carries its code', () {
+      for (final (expected, mutate) in subvolumeRejections) {
+        final v = withSubvolumes();
+        mutate(v);
+        expect(codeOf(v), expected, reason: jsonEncode(v['subvolumes']));
+      }
+      for (final mutate in subvolumeAcceptances) {
+        final v = withSubvolumes();
+        mutate(v);
+        expect(codeOf(v), isNull, reason: jsonEncode(v['subvolumes']));
+      }
+    });
+
+    test('Python and Dart agree on subvolume lists', () async {
+      final cases = <Map<String, dynamic>>[
+        for (final sector in [512, 4096]) ...[
+          for (final mutate in subvolumeAcceptances)
+            withSector(withSubvolumes(), sector)..also(mutate),
+          for (final (_, mutate) in subvolumeRejections)
+            withSector(withSubvolumes(), sector)..also(mutate),
+        ],
+        ...subvolumeFuzz(300),
+      ];
+      final expected = cases.map(dartResult).toList();
+      final actual = await pythonResults(cases);
+      var accepted = 0;
+      final codes = <String>{};
+      for (var i = 0; i < cases.length; i++) {
+        expect(actual[i], expected[i], reason: jsonEncode(cases[i]['subvolumes']));
+        if (expected[i]['plan'].containsKey('ok')) accepted++;
+        codes.add('${expected[i]['plan']['error']}');
+      }
+      expect(accepted, greaterThan(40));
+      expect(
+        codes,
+        containsAll(['subvolumes', 'subvolume_mount', 'subvolumes_root']),
+      );
+    });
+  });
+
 }

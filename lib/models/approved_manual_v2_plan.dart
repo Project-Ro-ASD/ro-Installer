@@ -372,5 +372,6 @@ Map<String, dynamic> requestFromIntent(Map<String, dynamic> intent) {
     'mode': 'manual',
     'newTable': newTable,
     'operations': operations,
+    if (intent.containsKey('subvolumes')) 'subvolumes': intent['subvolumes'],
   };
 }

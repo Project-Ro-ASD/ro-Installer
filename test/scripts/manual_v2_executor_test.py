@@ -67,9 +67,9 @@ def shrinks_for(plan, fingerprint='a' * 64):
 class Case:
     """An approved plan on a synthetic disk and its program."""
 
-    def __init__(self, disk, ops, new_table=False):
+    def __init__(self, disk, ops, new_table=False, subvolumes=None):
         self.disk = disk
-        self.approved = proof_test.Approved(disk, ops, new_table, guid_of(1000) if new_table else None)
+        self.approved = proof_test.Approved(disk, ops, new_table, guid_of(1000) if new_table else None, subvolumes)
         self.snapshot, self.plan, self.alloc, self.spec = (self.approved.snapshot, self.approved.plan, self.approved.alloc,
                                                            self.approved.spec)
         self.steps = gpt.executor_steps_v2(self.snapshot, self.plan, self.alloc, shrinks_for(self.plan))
@@ -281,6 +281,23 @@ class ProofSpecRebuildsThePlan(unittest.TestCase):
         plan = copy.deepcopy(table.plan); plan['partitions'][0]['startSector'] = 1
         with self.assertRaises(ValueError):
             gpt._proof_spec_v2(table.snapshot, plan, table.alloc)
+
+    def test_an_edited_subvolume_list_travels_with_the_plan(self):
+        # Phase 2a / E: the list is part of the resolved plan; the spec, program and writer ignore it otherwise.
+        ops = [ESP_KEEP, create(164864, 1024, 'ext4', '/boot'), create(165888, 40960, 'btrfs', '/')]
+        listed = [{'name': 'root', 'mountPoint': '/', 'compress': None}, {'name': 'data', 'mountPoint': '/srv', 'compress': 'zstd'}]
+        edited, plain = Case(fixture_disk(), ops, subvolumes=listed), Case(fixture_disk(), ops)
+        self.assertEqual(edited.plan['subvolumes'], listed)
+        self.assertEqual({k: v for k, v in edited.plan.items() if k != 'subvolumes'}, plain.plan)
+        self.assertEqual((edited.spec, edited.steps), (plain.spec, plain.steps))
+        self.assertEqual(gpt.request_from_plan_v2(edited.plan)['subvolumes'], listed)
+        edited.program()
+        # A non-canonical list is no resolution of any request (another valid list is another plan: the approval binds it).
+        for change in (lambda p: p['subvolumes'].reverse(), lambda p: p.update(subvolumes=[]),
+                       lambda p: p['subvolumes'][1].update(mountPoint='/srv/')):
+            plan = copy.deepcopy(edited.plan); change(plan)
+            with self.subTest(plan['subvolumes']), self.assertRaisesRegex(ValueError, 'Plan does not belong to this snapshot'):
+                gpt.proof_spec_v2(edited.snapshot, plan, edited.alloc)
 
     def test_owned_slot_beyond_the_entry_array_is_refused(self):
         disk = fixture_disk(); spec = {'schemaVersion': 2, 'newTable': False,

@@ -231,6 +231,14 @@ abstract final class ManualPlanV2Rules {
     '/boot/efi': ['noauto', 'ro', 'x-systemd.automount'],
     '/var': ['noauto', 'ro', 'x-systemd.automount'],
   };
+
+  /// Phase 2a / E: the optional `subvolumes` list of a new Btrfs root
+  /// (absent = `StandardStorageLayout.subvolumes` minus those a partition
+  /// mount covers). The helper's V2_SUBVOLUME_* constants.
+  static const subvolumeName = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}';
+  static const subvolumeCompress = r'zstd(?::(?:[1-9]|1[0-5]))?|lzo|zlib';
+  static const subvolumesLimit = 16;
+  static const subvolumeReserved = ['/boot', '/boot/efi'];
 }
 
 typedef _R = ManualPlanV2Rules;
@@ -374,6 +382,71 @@ List<String> canonicalMountOptions(
   return tokens;
 }
 
+/// One Btrfs subvolume of a new root (Phase 2a / E): created in the top
+/// level, mounted at [mountPoint] (null: created, not mounted), new files
+/// compressed with [compress] (null: the root row's options).
+final class ManualV2Subvolume {
+  const ManualV2Subvolume(this.name, this.mountPoint, this.compress);
+  final String name;
+  final String? mountPoint, compress;
+
+  Map<String, dynamic> get json => {
+    'name': name,
+    'mountPoint': mountPoint,
+    'compress': compress,
+  };
+}
+
+/// Canonical subvolume list: `root` (at `/`, only it) first, then by name;
+/// unique names and mount points. [ManualPlanV2Error] `subvolumes` otherwise.
+List<ManualV2Subvolume> canonicalSubvolumes(Object? value) {
+  const error = ManualPlanV2Error('subvolumes');
+  if (value is! List || value.isEmpty || value.length > _R.subvolumesLimit) {
+    throw error;
+  }
+  final out = <ManualV2Subvolume>[];
+  for (final item in value) {
+    if (item is! Map<String, dynamic> ||
+        !exactFields(item, {'name', 'mountPoint', 'compress'})) {
+      throw error;
+    }
+    final name = item['name'], compress = item['compress'];
+    if (name is! String || !_full(_R.subvolumeName, name)) throw error;
+    if (compress != null &&
+        (compress is! String || !_full(_R.subvolumeCompress, compress))) {
+      throw error;
+    }
+    final String? mount;
+    try {
+      mount = canonicalMountPoint(item['mountPoint']);
+    } on ManualPlanV2Error {
+      throw error;
+    }
+    if (mount == 'swap' ||
+        _R.subvolumeReserved.contains(mount) ||
+        (mount == '/') != (name == 'root')) {
+      throw error;
+    }
+    out.add(ManualV2Subvolume(name, mount, compress as String?));
+  }
+  final names = [for (final v in out) v.name];
+  final mounts = [
+    for (final v in out)
+      if (v.mountPoint != null) v.mountPoint!,
+  ];
+  if (!names.contains('root') ||
+      names.toSet().length != names.length ||
+      mounts.toSet().length != mounts.length) {
+    throw error;
+  }
+  out.sort(
+    (a, b) => (a.name == 'root') != (b.name == 'root')
+        ? (a.name == 'root' ? -1 : 1)
+        : a.name.compareTo(b.name),
+  );
+  return List.unmodifiable(out);
+}
+
 /// Splits the UI's comma-separated option text into tokens for
 /// [canonicalMountOptions]. UI convenience only; not part of the wire.
 List<String> mountOptionsFromText(String text) => [
@@ -487,20 +560,25 @@ final class ManualV2Operation {
 
 /// The canonical v2 request: what the UI sends, without its snapshot.
 final class ManualPlanV2Request {
-  ManualPlanV2Request._(this.newTable, List<ManualV2Operation> operations)
-    : operations = List.unmodifiable(operations);
+  ManualPlanV2Request._(
+    this.newTable,
+    List<ManualV2Operation> operations,
+    this.subvolumes,
+  ) : operations = List.unmodifiable(operations);
   final bool newTable;
+
+  /// Phase 2a / E: the root's subvolume list; null = the standard one.
+  final List<ManualV2Subvolume>? subvolumes;
 
   /// Existing slots by number, then new partitions by start.
   final List<ManualV2Operation> operations;
 
   factory ManualPlanV2Request.fromJson(Object? value) {
+    const keys = {'schemaVersion', 'mode', 'newTable', 'operations'};
     if (value is! Map<String, dynamic> ||
         !exactFields(value, {
-          'schemaVersion',
-          'mode',
-          'newTable',
-          'operations',
+          ...keys,
+          if (value.containsKey('subvolumes')) 'subvolumes',
         }) ||
         value['schemaVersion'] is! int ||
         value['schemaVersion'] != 2 ||
@@ -538,7 +616,13 @@ final class ManualPlanV2Request {
     if (starts.toSet().length != starts.length) {
       throw const ManualPlanV2Error('overlap');
     }
-    return ManualPlanV2Request._(value['newTable'] as bool, ops);
+    return ManualPlanV2Request._(
+      value['newTable'] as bool,
+      ops,
+      value.containsKey('subvolumes')
+          ? canonicalSubvolumes(value['subvolumes'])
+          : null,
+    );
   }
 
   Map<String, dynamic> get json => {
@@ -546,6 +630,7 @@ final class ManualPlanV2Request {
     'mode': 'manual',
     'newTable': newTable,
     'operations': [for (final o in operations) o.json],
+    if (subvolumes != null) 'subvolumes': [for (final v in subvolumes!) v.json],
   };
 }
 
@@ -638,6 +723,9 @@ final class ManualPlanV2 {
   /// Deleted entries (all of them for a new table), by number.
   final List<GptPartitionSnapshot> removed;
   bool get newTable => request.newTable;
+
+  /// Phase 2a / E: the new Btrfs root's own subvolume list; null = standard.
+  List<ManualV2Subvolume>? get subvolumes => request.subvolumes;
 
   factory ManualPlanV2.build({
     required Object? snapshot,
@@ -834,6 +922,28 @@ final class ManualPlanV2 {
     if (kept.any((k) => mounts.any((m) => m.startsWith('$k/')))) {
       throw const ManualPlanV2Error('below_kept');
     }
+    // Phase 2a / E: only a new (created or formatted) Btrfs root has an
+    // editable list; no subvolume at or below a partition's mount point.
+    final subvolumes = req.subvolumes;
+    if (subvolumes != null) {
+      final root = rows.firstWhere((r) => r.mountPoint == '/');
+      if (root.fileSystem != 'btrfs' ||
+          (root.operation != ManualV2Kind.create &&
+              root.operation != ManualV2Kind.format)) {
+        throw const ManualPlanV2Error('subvolumes_root');
+      }
+      final parts = mounts.where((m) => m != '/');
+      if (subvolumes.any(
+        (v) =>
+            v.mountPoint != null &&
+            v.mountPoint != '/' &&
+            parts.any(
+              (p) => v.mountPoint == p || v.mountPoint!.startsWith('$p/'),
+            ),
+      )) {
+        throw const ManualPlanV2Error('subvolume_mount');
+      }
+    }
     rows.sort((a, b) => a.startSector.compareTo(b.startSector));
     return ManualPlanV2._(s, req, first, last, rows, removed);
   }
@@ -864,6 +974,7 @@ final class ManualPlanV2 {
     'lastUsableSector': lastUsableSector,
     'partitions': [for (final p in partitions) p.json],
     'removed': [for (final p in removed) p.json],
+    if (subvolumes != null) 'subvolumes': [for (final v in subvolumes!) v.json],
   };
 
   Map<String, dynamic> get json => {...request.json, 'snapshot': snapshot.json};

@@ -10,7 +10,8 @@ import 'stage_result.dart';
 /// start/size/diskseq, O_EXCL, the planned file system signature).
 ///
 /// Btrfs root: its top level (subvolid=5) is mounted once to create the
-/// layout's subvolumes, then unmounted (an ext4 or XFS root has none). Then
+/// layout's subvolumes (and set the `compression` property of those with
+/// their own, Phase 2a / E), then unmounted (an ext4 or XFS root has none). Then
 /// each mount in order (`/` first, shallower before deeper): the mount point is found or created by the
 /// writer's `--mount-point` walker (never through a symlink; an existing one
 /// must be empty), the session mounts only the exact allowlisted argv and
@@ -84,6 +85,24 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
     for (final name in layout.subvolumes.keys) {
       if (!await run('btrfs', ['subvolume', 'create', '/mnt/$name'])) {
         return StageResult.fail('Btrfs alt birimi oluşturulamadı: $name');
+      }
+      // Phase 2a / E: Btrfs applies `compress=` per file system (the first
+      // mount's wins), so a subvolume's own compression is its root
+      // directory's `compression` property, inherited by every new file.
+      final compress = layout.compression[name];
+      if (compress != null &&
+          !await run('btrfs', [
+            'property',
+            'set',
+            '-t',
+            'inode',
+            '/mnt/$name',
+            'compression',
+            compress.split(':').first,
+          ])) {
+        return StageResult.fail(
+          'Btrfs alt birimi sıkıştırması ayarlanamadı: $name',
+        );
       }
     }
     if (!await session.unmount('/mnt')) {

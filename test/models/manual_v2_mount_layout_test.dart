@@ -7,7 +7,11 @@ import 'package:test/test.dart';
 
 /// The Windows fixture disk (ESP 1, MSR 2, NTFS 3, recovery 4, free from
 /// 164864 MiB) with the given operations.
-ManualPlanV2 plan(List<Map<String, dynamic>> ops, {bool newTable = false}) {
+ManualPlanV2 plan(
+  List<Map<String, dynamic>> ops, {
+  bool newTable = false,
+  List<Map<String, dynamic>>? subvolumes,
+}) {
   final value =
       jsonDecode(
             File(
@@ -17,6 +21,7 @@ ManualPlanV2 plan(List<Map<String, dynamic>> ops, {bool newTable = false}) {
           as Map<String, dynamic>;
   value['operations'] = ops;
   value['newTable'] = newTable;
+  if (subvolumes != null) value['subvolumes'] = subvolumes;
   return ManualPlanV2.fromJson(value);
 }
 
@@ -536,4 +541,91 @@ void main() {
       );
     });
   });
+
+  group('Phase 2a / E: an edited subvolume list', () {
+    Map<String, dynamic> sv(String name, String? mount, [String? c]) => {
+      'name': name,
+      'mountPoint': mount,
+      'compress': c,
+    };
+    final edited = [
+      sv('root', '/'),
+      sv('var_log', '/var/log'),
+      sv('data', '/srv/data', 'zstd'),
+      sv('scratch', null, 'lzo'),
+    ];
+
+    test('creates exactly the list, root first, mounts only those with a '
+        'mount point', () {
+      final layout = ManualV2MountLayout.fromPlan(
+        plan([
+          espKeep,
+          boot,
+          create(165888, 40960, 'btrfs', '/', options: ['compress=zstd:1']),
+        ], subvolumes: edited),
+      );
+      expect(layout.subvolumes, {
+        'root': '/',
+        'data': '/srv/data',
+        'scratch': null,
+        'var_log': '/var/log',
+      });
+      expect(layout.compression, {'data': 'zstd', 'scratch': 'lzo'});
+      expect([for (final m in layout.mounts) m.mountPoint], [
+        '/',
+        '/boot',
+        '/boot/efi',
+        '/srv/data',
+        '/var/log',
+      ]);
+      final data = layout.mounts.firstWhere((m) => m.subvolume == 'data');
+      // compress replaces the root row's compress token on this mount only.
+      expect(data.options, ['compress=zstd', 'rw', 'subvol=data']);
+      expect(data.compress, 'zstd');
+      expect(data.rootMode, '0755');
+      final log = layout.mounts.firstWhere((m) => m.subvolume == 'var_log');
+      expect(log.options, ['compress=zstd:1', 'rw', 'subvol=var_log']);
+      expect(log.compress, isNull);
+      expect(layout.mounts.first.options, [
+        'compress=zstd:1',
+        'rw',
+        'subvol=root',
+      ]);
+    });
+
+    test('a removed default stays removed; the default list is unchanged '
+        'without one', () {
+      final standard = ManualV2MountLayout.fromPlan(withRoot([]));
+      expect(standard.subvolumes, {
+        'root': '/',
+        'home': '/home',
+        'var_log': '/var/log',
+        'var_cache': '/var/cache',
+        'var_tmp': '/var/tmp',
+      });
+      expect(standard.compression, isEmpty);
+      expect(standard.mounts.every((m) => m.compress == null), isTrue);
+      final only = ManualV2MountLayout.fromPlan(
+        plan([espKeep, boot, root], subvolumes: [sv('root', '/')]),
+      );
+      expect(only.subvolumes, {'root': '/'});
+      expect([for (final m in only.mounts) m.mountPoint], [
+        '/',
+        '/boot',
+        '/boot/efi',
+      ]);
+    });
+
+    test('a subvolume at /tmp is the target /tmp (no scratch tmpfs)', () {
+      final layout = ManualV2MountLayout.fromPlan(
+        plan([espKeep, boot, root], subvolumes: [sv('root', '/'), sv('t', '/tmp')]),
+      );
+      expect(layout.ownsTmp, isTrue);
+      expect(
+        layout.mounts.firstWhere((m) => m.subvolume == 't').rootMode,
+        '1777',
+      );
+    });
+  });
+
 }
