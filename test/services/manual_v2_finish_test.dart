@@ -97,7 +97,10 @@ class Target extends CommandRunner {
     command: command,
     args: args,
     exitCode: code,
-    stdout: stdout,
+    // Both production runners hand back trimmed output
+    // (BoundedCommandOutput.value): `cat` of a file loses its final newline
+    // (VM campaigns 1 and 2: stage 8's fstab comparison failed on it).
+    stdout: stdout.trim(),
     stderr: '',
     started: true,
   );
@@ -156,6 +159,14 @@ class Target extends CommandRunner {
                 ? 'vfat\nvfat\nvfat\n'
                 : '${row(n).fileSystem}\n'),
       );
+    }
+    if (command == 'sh' && args.length == 4 && args[1] == exactFileReadScript) {
+      // The markers keep the file's own edges through the runner's trim.
+      final path = args.last;
+      if (!files.containsKey(path) && !writes.containsKey(path)) {
+        return answer(command, args, '<', 1);
+      }
+      return answer(command, args, '<${files[path] ?? writes[path]}>');
     }
     if (command == 'cat') {
       final path = args.single;
@@ -257,6 +268,7 @@ StageContext contextFor(
   bool bind = true,
   bool supported = true,
   bool hidden = false,
+  List<String>? logs,
 }) {
   final approved = target.approved;
   final ctx = StageContext(
@@ -267,7 +279,7 @@ StageContext contextFor(
       'selectedLanguage': 'tr',
       '_approvedManualV2Plan': approved.json,
     },
-    log: (_) {},
+    log: (line) => logs?.add(line),
     onProgress: (_, _) {},
     commandRunner: target,
     runCmd:
@@ -315,8 +327,12 @@ Map<int, ManualV2Identity> expectedIds(Target t) => {
 };
 
 /// Stage 6 then 7 on a healthy target; returns the context for stage 8.
-Future<StageContext> finished(Target t, {bool hidden = false}) async {
-  final ctx = contextFor(t, hidden: hidden);
+Future<StageContext> finished(
+  Target t, {
+  bool hidden = false,
+  List<String>? logs,
+}) async {
+  final ctx = contextFor(t, hidden: hidden, logs: logs);
   final finalization = await const TargetFinalizationStage().execute(ctx);
   expect(finalization.success, true, reason: finalization.message);
   t.files['/mnt/etc/default/grub'] = 'GRUB_DISABLE_OS_PROBER=true\n';
@@ -732,7 +748,13 @@ echo "$cmdline"
 
   group('stage 8', () {
     // newTable: a formatted ESP, as every VM campaign 1 install had.
-    for (final name in ['mixed', 'kept', 'separate', 'newTable', 'subvolumes']) {
+    for (final name in [
+      'mixed',
+      'kept',
+      'separate',
+      'newTable',
+      'subvolumes',
+    ]) {
       test('a healthy $name target validates', () async {
         final t = Target(approvalOf(name));
         final ctx = await finished(t);
@@ -870,12 +892,200 @@ echo "$cmdline"
     test('refused (subvolumes): the unmounted one shows up mounted', () async {
       final t = Target(approvalOf('subvolumes'));
       final ctx = await finished(t);
-      t.mounts['/mnt/srv/data'] = 'btrfs ${uuid(6)} /scratch /dev/vda6[/scratch]';
+      t.mounts['/mnt/srv/data'] =
+          'btrfs ${uuid(6)} /scratch /dev/vda6[/scratch]';
       expect(
         (await const PostInstallValidationStage().execute(ctx)).success,
         false,
       );
     });
+    // VM campaigns 1 and 2 (u1, u2): stage 8 ended with only "bağlama/fstab
+    // sözleşmesi tutarsız". Every mismatch now names itself in a HATA line,
+    // which InstallService sends out as the failure reason.
+    group('names the mismatch', () {
+      Future<List<String>> errors(
+        String name,
+        void Function(Target, StageContext) breakIt,
+      ) async {
+        final t = Target(approvalOf(name));
+        final logs = <String>[];
+        final ctx = await finished(t, logs: logs);
+        logs.clear();
+        breakIt(t, ctx);
+        final result = await const PostInstallValidationStage().execute(ctx);
+        expect(result.success, false);
+        return [
+          for (final l in logs)
+            if (l.startsWith('HATA:')) l,
+        ];
+      }
+
+      test('fstab without its final newline', () async {
+        final lines = await errors(
+          'mixed',
+          (t, _) => t.files['/mnt/etc/fstab'] = t.writes['/mnt/etc/fstab']!
+              .trimRight(),
+        );
+        expect(lines, [contains('fstab yalnızca sonundaki')]);
+      });
+      test('fstab options of one line', () async {
+        final lines = await errors('mixed', (t, _) {
+          t.files['/mnt/etc/fstab'] = t.writes['/mnt/etc/fstab']!.replaceFirst(
+            ' /boot ext4 defaults ',
+            ' /boot ext4 defaults,noatime ',
+          );
+        });
+        expect(lines.first, contains('(/boot) seçenekler farklı'));
+        expect(lines.first, contains('okunan defaults,noatime'));
+      });
+      test('fstab source by PARTUUID instead of UUID', () async {
+        final lines = await errors('mixed', (t, _) {
+          final text = t.writes['/mnt/etc/fstab']!;
+          t.files['/mnt/etc/fstab'] = text.replaceFirst(
+            'UUID=${uuid(5)} ',
+            'PARTUUID=${t.guidOf(5)} ',
+          );
+        });
+        expect(lines.first, contains('(/boot) kaynak farklı'));
+        expect(lines.first, contains('beklenen UUID=…'));
+        expect(lines.first, contains('okunan PARTUUID=…'));
+        expect(lines.first, isNot(contains(uuid(5))));
+      });
+      test('an identity that cannot be read again', () async {
+        final lines = await errors(
+          'mixed',
+          (t, _) => t.probe['/dev/vda7'] =
+              'UUID=${uuid(7)}\nTYPE=ext4\nPART_ENTRY_UUID=${t.guidOf(7)}\n',
+        );
+        expect(lines.first, contains('/home kimliği okunamadı'));
+        expect(lines.first, contains('TYPE ext4, beklenen xfs'));
+      });
+      test('an identity that changed since stage 6', () async {
+        final lines = await errors('mixed', (t, ctx) {
+          final written = ctx.manualV2Identities!;
+          ctx.manualV2Identities = {
+            ...written,
+            5: ManualV2Identity('/dev/vda5', 'OLD-UUID', t.guidOf(5)),
+          };
+        });
+        expect(lines, [contains('/boot kimliği aşama 6')]);
+        expect(lines.single, contains('UUID'));
+      });
+      test('findmnt: wrong UUID, subvolume, source, two rows', () async {
+        expect(
+          (await errors(
+            'mixed',
+            (t, _) => t.mounts['/mnt/boot'] = 'ext4 ${uuid(9)} / /dev/vda5',
+          )).single,
+          allOf(contains('/boot bağlaması'), contains('UUID farklı')),
+        );
+        expect(
+          (await errors(
+            'mixed',
+            (t, _) => t.mounts['/mnt/var/log'] =
+                'btrfs ${uuid(6)} /var_cache /dev/vda6[/var_cache]',
+          )).single,
+          contains('FSROOT beklenen /var_log, okunan /var_cache'),
+        );
+        expect(
+          (await errors(
+            'mixed',
+            (t, _) => t.mounts['/mnt/home'] = 'xfs ${uuid(7)} / /dev/vda9',
+          )).single,
+          contains(
+            'SOURCE beklenen /dev/vda7 veya /dev/vda7[/], okunan /dev/vda9',
+          ),
+        );
+        expect(
+          (await errors(
+            'mixed',
+            (t, _) => t.mounts['/mnt/boot'] =
+                'ext4 ${uuid(5)} / /dev/vda5\next4 ${uuid(5)} / /dev/vda5',
+          )).single,
+          contains('2 satır'),
+        );
+      });
+      test('compression property', () async {
+        final lines = await errors(
+          'subvolumes',
+          (t, _) => t.properties['/mnt/srv/data'] = 'compression=lzo\n',
+        );
+        expect(
+          lines.single,
+          contains('beklenen compression=zstd, okunan compression=lzo'),
+        );
+      });
+      test('install metadata', () async {
+        final lines = await errors(
+          'mixed',
+          (t, _) => t.files['/mnt$installMetadataPath'] = jsonEncode(
+            installMetadata(mode: 'manual'),
+          ),
+        );
+        expect(lines.single, contains('metadata v2 alanları farklı'));
+        expect(lines.single, contains('layout_schema_version'));
+      });
+      test('an old signature', () async {
+        final lines = await errors(
+          'mixed',
+          (t, _) => t.signatures['/dev/vda6'] = 'btrfs\nntfs\n',
+        );
+        expect(lines.single, contains('(btrfs ntfs; beklenen yalnızca btrfs'));
+      });
+    });
+    test('fstabDifferences: equal, a missing and an extra line', () {
+      const fstab =
+          '# h\nUUID=a / ext4 defaults 1 1\nUUID=b /boot ext4 defaults 1 2\n';
+      expect(fstabDifferences(fstab, fstab), isEmpty);
+      expect(fstabDifferences(fstab, null), [
+        'HATA: /mnt/etc/fstab okunamadı.',
+      ]);
+      expect(fstabDifferences(fstab, '# h\nUUID=a / ext4 defaults 1 1\n'), [
+        contains('satır sayısı farklı: beklenen 4, okunan 3'),
+        contains('satır 3 (/boot) eksik: /boot ext4 defaults 1 2'),
+      ]);
+      expect(fstabDifferences(fstab, '${fstab}UUID=c /x xfs defaults 0 0\n'), [
+        contains('satır sayısı'),
+        contains('satır 4 (/x) fazla'),
+      ]);
+      expect(
+        fstabDifferences(fstab, fstab.replaceFirst(' / ext4', '  / ext4')),
+        [contains('satır 2 (/) yalnızca boşluklarda farklı')],
+      );
+    });
+    test(
+      'the exact read keeps the file\'s edges through a real runner',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('ro-exact-read');
+        try {
+          final file = File('${dir.path}/fstab');
+          const content = '  # leading blanks\nUUID=x / ext4 defaults 1 1\n\n';
+          await file.writeAsString(content);
+          final runner = RealCommandRunner();
+          final plain = await runner.run('cat', [file.path]);
+          // What stage 8 compared before: the runner trims.
+          expect(plain.stdout, isNot(content));
+          final exact = await runner.run('sh', [
+            '-c',
+            exactFileReadScript,
+            'exact-read',
+            file.path,
+          ]);
+          expect(exact.exitCode, 0);
+          expect(exactFileContent(exact.stdout), content);
+          final missing = await runner.run('sh', [
+            '-c',
+            exactFileReadScript,
+            'exact-read',
+            '${dir.path}/none',
+          ]);
+          expect(missing.exitCode, isNot(0));
+          expect(exactFileContent(missing.stdout), isNull);
+        } finally {
+          await dir.delete(recursive: true);
+        }
+      },
+    );
     for (final entry in failures.entries) {
       test('refused: ${entry.key}', () async {
         final t = Target(approvalOf('mixed'));

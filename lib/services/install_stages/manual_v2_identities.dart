@@ -22,7 +22,16 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
 ) async {
   final target = ctx.manualV2Target;
   final bound = ctx.manualV2Mounts;
-  if (target == null || bound == null) return null;
+  if (target == null || bound == null) {
+    ctx.log('HATA: Kimlik okuması için onaylı v2 bağlama düzeni yok.');
+    return null;
+  }
+  // Every refusal names its row and reason (stage 8's failure detail).
+  Map<int, ManualV2Identity>? refuse(String point, String why) {
+    ctx.log('HATA: $point kimliği okunamadı: $why.');
+    return null;
+  }
+
   if (ctx.isMock) {
     return {
       for (final r in target.rows)
@@ -34,6 +43,8 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
     };
   }
   final disk = bound.disk;
+  // Why the last blkid -t search gave no list (exit code or shape).
+  var searchProblem = '';
   try {
     Future<List<String>?> devices(String token) async {
       final result = await ctx.commandRunner.run('blkid', [
@@ -44,7 +55,13 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
         '-t',
         token,
       ], timeout: const Duration(seconds: 30));
-      if (!result.started || result.exitCode != 0) return null;
+      if (!result.started || result.exitCode != 0) {
+        searchProblem = result.started
+            ? 'çıkış ${result.exitCode}${result.exitCode == 2 ? ', aygıt yok' : ''}'
+            : 'başlamadı';
+        return null;
+      }
+      searchProblem = 'beklenmeyen çıktı';
       final lines = result.stdout
           .split('\n')
           .map((l) => l.trim())
@@ -56,13 +73,20 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
     final identities = <int, ManualV2Identity>{};
     for (final row in target.rows) {
       final String node;
+      final point = row.mountPoint;
       final byGuid = await devices('PARTUUID=${row.partitionGuid}');
-      if (byGuid == null) return null;
+      if (byGuid == null) {
+        return refuse(point, 'blkid PARTUUID araması: $searchProblem');
+      }
       if (row.mountPoint == 'swap') {
         if (byGuid.length != 1 ||
             !byGuid.single.startsWith(disk) ||
             byGuid.single == disk) {
-          return null;
+          return refuse(
+            point,
+            'PARTUUID ${byGuid.length} aygıtta (${byGuid.take(3).join(' ')}), '
+            'tek bir $disk bölümü bekleniyordu',
+          );
         }
         node = byGuid.single;
       } else {
@@ -76,24 +100,48 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
         'export',
         node,
       ], timeout: const Duration(seconds: 30));
-      if (!probe.started || probe.exitCode != 0) return null;
+      if (!probe.started || probe.exitCode != 0) {
+        return refuse(point, 'blkid -p $node çıkış ${probe.exitCode}');
+      }
       final fields = <String, String>{};
       for (final line in probe.stdout.split('\n')) {
         final eq = line.indexOf('=');
         if (eq <= 0) continue;
         final key = line.substring(0, eq);
-        if (fields.containsKey(key)) return null;
+        if (fields.containsKey(key)) {
+          return refuse(point, 'blkid -p $node $key iki kez yazdı');
+        }
         fields[key] = line.substring(eq + 1).trim();
       }
       final uuid = fields['UUID'];
-      if (fields['TYPE'] != row.blkidType ||
-          fields['PART_ENTRY_UUID']?.toLowerCase() != row.partitionGuid ||
-          uuid == null ||
-          !_uuid.hasMatch(uuid)) {
-        return null;
+      if (fields['TYPE'] != row.blkidType) {
+        return refuse(
+          point,
+          '$node TYPE ${fields['TYPE'] ?? '(yok)'}, beklenen ${row.blkidType}',
+        );
+      }
+      if (fields['PART_ENTRY_UUID']?.toLowerCase() != row.partitionGuid) {
+        return refuse(
+          point,
+          fields['PART_ENTRY_UUID'] == null
+              ? '$node PART_ENTRY_UUID yok'
+              : '$node PART_ENTRY_UUID plandakinden farklı',
+        );
+      }
+      if (uuid == null || !_uuid.hasMatch(uuid)) {
+        return refuse(point, '$node UUID yok veya geçersiz');
       }
       final byUuid = await devices('UUID=$uuid');
-      if (byUuid == null || !byUuid.contains(node)) return null;
+      if (byUuid == null) {
+        return refuse(point, 'blkid UUID araması: $searchProblem');
+      }
+      if (!byUuid.contains(node)) {
+        return refuse(
+          point,
+          'UUID araması $node düğümünü bulmadı '
+          '(${byUuid.take(3).join(' ')})',
+        );
+      }
       if (byUuid.length == 1) {
         identities[row.number] = ManualV2Identity(
           node,
@@ -125,7 +173,9 @@ Future<Map<int, ManualV2Identity>?> readManualV2Identities(
       }
     }
     return identities;
-  } on Object {
+  } on Object catch (error) {
+    // Never the exception text (it may quote command output).
+    ctx.log('HATA: Kimlikler okunurken hata: ${error.runtimeType}.');
     return null;
   }
 }

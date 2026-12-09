@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../models/approved_full_disk_plan.dart' show samePlanValue;
 import '../../models/installer_handoff.dart';
 import '../../models/manual_v2_target.dart';
 import 'bootloader_stage.dart'
@@ -419,6 +420,173 @@ final String postInstallGrubStubValidationScriptInRoot = () {
       .replaceFirst(from, '  want[2] = "set prefix=(\$dev)" grub_dir\n');
 }();
 
+/// Prints `<`, the file `$1` byte for byte, then `>`. Both production
+/// command runners hand back trimmed output (`BoundedCommandOutput.value`),
+/// so a plain `cat` loses the file's final newline and any leading or
+/// trailing blank: VM campaigns 1 and 2 failed stage 8's byte comparison of
+/// /etc/fstab on exactly that. The markers survive the trim.
+const exactFileReadScript = "printf '<' && cat -- \"\$1\" && printf '>'";
+
+/// The file content between [exactFileReadScript]'s markers, or null.
+String? exactFileContent(String stdout) =>
+    stdout.length >= 2 && stdout.startsWith('<') && stdout.endsWith('>')
+    ? stdout.substring(1, stdout.length - 1)
+    : null;
+
+String _clip(String value, [int max = 80]) =>
+    value.length <= max ? value : '${value.substring(0, max)}…';
+
+/// How an fstab source names a file system, without the value: UUIDs and
+/// PARTUUIDs are masked in the failure detail anyway, so the kind and length
+/// tell the two apart.
+String _sourceKind(String source) {
+  final eq = source.indexOf('=');
+  return eq > 0
+      ? '${source.substring(0, eq + 1)}… (${source.length - eq - 1} karakter)'
+      : _clip(source);
+}
+
+/// Manual v2, stage 8: where the read /etc/fstab ([actual]) differs from
+/// the generated one ([expected]), as at most three `HATA:` lines naming the
+/// line, its mount point and the field (expected vs. read). Empty when they
+/// are byte-equal.
+List<String> fstabDifferences(String expected, String? actual) {
+  if (actual == null) return ['HATA: /mnt/etc/fstab okunamadı.'];
+  if (actual == expected) return const [];
+  final want = expected.split('\n'), got = actual.split('\n');
+  final problems = <String>[];
+  if (actual.trimRight() == expected.trimRight()) {
+    problems.add(
+      'HATA: fstab yalnızca sonundaki boşluk/satır sonunda farklı '
+      '(beklenen ${expected.length} bayt, okunan ${actual.length} bayt).',
+    );
+    return problems;
+  }
+  if (want.length != got.length) {
+    problems.add(
+      'HATA: fstab satır sayısı farklı: beklenen ${want.length}, '
+      'okunan ${got.length}.',
+    );
+  }
+  const names = ['kaynak', 'yol', 'tür', 'seçenekler', 'dump', 'pass'];
+  for (var i = 0; i < want.length || i < got.length; i++) {
+    // An empty line (the end of the file) counts as no line.
+    final w = i < want.length && want[i].isNotEmpty ? want[i] : null;
+    final g = i < got.length && got[i].isNotEmpty ? got[i] : null;
+    if (w == g) continue;
+    final wf = w?.split(' ') ?? const <String>[];
+    final gf = g?.trim().split(RegExp(r'\s+')) ?? const <String>[];
+    final point = wf.length > 1 ? wf[1] : (gf.length > 1 ? gf[1] : '?');
+    final at = 'HATA: fstab satır ${i + 1} ($point)';
+    if (w == null || g == null) {
+      problems.add(
+        w == null
+            ? '$at fazla: ${_clip(gf.skip(1).join(' '))}'
+            : '$at eksik: ${_clip(wf.skip(1).join(' '))}',
+      );
+    } else if (wf.join(' ') == gf.join(' ')) {
+      problems.add('$at yalnızca boşluklarda farklı.');
+    } else if (wf.length != gf.length) {
+      problems.add(
+        '$at alan sayısı farklı: beklenen ${wf.length}, okunan ${gf.length} '
+        '(${_clip(gf.skip(1).join(' '))}).',
+      );
+    } else {
+      for (var f = 0; f < wf.length; f++) {
+        if (wf[f] == gf[f]) continue;
+        final name = f < names.length ? names[f] : '${f + 1}. alan';
+        problems.add(
+          f == 0
+              ? '$at $name farklı: beklenen ${_sourceKind(wf[f])}, '
+                    'okunan ${_sourceKind(gf[f])}.'
+              : '$at $name farklı: beklenen ${_clip(wf[f])}, '
+                    'okunan ${_clip(gf[f])}.',
+        );
+        break;
+      }
+    }
+    if (problems.length >= 3) break;
+  }
+  return problems.take(3).toList();
+}
+
+/// Manual v2, stage 8: the identities read again against the ones stage 6
+/// wrote fstab from, as `HATA:` lines naming the row and the field (at most
+/// three). Empty when they are equal.
+List<String> identityDifferences(
+  ManualV2Target target,
+  Map<int, ManualV2Identity> written,
+  Map<int, ManualV2Identity> read,
+) {
+  String point(int n) =>
+      target.rows.where((r) => r.number == n).firstOrNull?.mountPoint ?? '#$n';
+  final problems = <String>[];
+  for (final n in {...written.keys, ...read.keys}.toList()..sort()) {
+    final w = written[n], r = read[n];
+    if (w == r) continue;
+    final at = 'HATA: ${point(n)} kimliği aşama 6\'dakinden farklı';
+    if (w == null || r == null) {
+      problems.add('$at: ${w == null ? 'yeni' : 'artık okunamıyor'}.');
+    } else if (w.node != r.node) {
+      problems.add('$at: düğüm ${w.node} yerine ${r.node}.');
+    } else if (w.uuid != r.uuid) {
+      problems.add('$at: dosya sistemi UUID\'si değişti.');
+    } else if (w.partitionGuid != r.partitionGuid) {
+      problems.add('$at: PARTUUID değişti.');
+    } else {
+      problems.add(
+        '$at: fstab kaynağı ${w.byPartition ? 'PARTUUID' : 'UUID'} yerine '
+        '${r.byPartition ? 'PARTUUID' : 'UUID'}.',
+      );
+    }
+  }
+  if (problems.length > 3) {
+    return [
+      ...problems.take(2),
+      'HATA: … ve ${problems.length - 2} kimlik daha.',
+    ];
+  }
+  return problems;
+}
+
+/// Manual v2, stage 8: why one `findmnt -rn -o FSTYPE,UUID,FSROOT,SOURCE`
+/// row differs from the plan, field by field; null when it matches.
+String? findmntRowProblem(
+  String output, {
+  required String type,
+  required String uuid,
+  required String fsRoot,
+  required String node,
+}) {
+  final lines = output
+      .split('\n')
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+  if (lines.length != 1) {
+    return '${lines.length} satır (${_clip(lines.join(' | '), 120)})';
+  }
+  final fields = lines.single.split(RegExp(r'\s+'));
+  if (fields.length != 4) {
+    return '${fields.length} alan, 4 bekleniyordu (${_clip(lines.single, 120)})';
+  }
+  if (fields[0] != type) {
+    return 'FSTYPE beklenen $type, okunan ${_clip(fields[0])}';
+  }
+  if (fields[1] != uuid) {
+    return 'UUID farklı (beklenen ${uuid.length}, okunan '
+        '${fields[1].length} karakter)';
+  }
+  if (fields[2] != fsRoot) {
+    return 'FSROOT beklenen $fsRoot, okunan ${_clip(fields[2])}';
+  }
+  if (fields[3] != node && fields[3] != '$node[$fsRoot]') {
+    return 'SOURCE beklenen $node veya $node[$fsRoot], okunan '
+        '${_clip(fields[3])}';
+  }
+  return null;
+}
+
 /// `wipefs --output TYPE` of a new file system shows nothing but its own
 /// signature. libblkid reports a FAT file system once per magic it checks
 /// (boot sector type string, jump byte, 0x55AA: three lines, all `vfat`);
@@ -779,22 +947,34 @@ class PostInstallValidationStage {
   /// from (stage 6), fstab must be exactly the generated one, and every
   /// allowlisted mount must show its planned file system, UUID and subvolume
   /// (and, for a whole non-Btrfs file system, its proven node). Null on any
-  /// mismatch.
+  /// mismatch, after a `HATA:` line naming it (the failure reason channel
+  /// carries those lines out of the session).
   Future<Map<int, ManualV2Identity>?> _validateManualV2Storage(
     StageContext ctx,
     ManualV2Target target,
   ) async {
     final written = ctx.manualV2Identities;
+    if (written == null) {
+      ctx.log('HATA: Aşama 6\'nın okuduğu kimlikler yok.');
+      return null;
+    }
     final ids = await readManualV2Identities(ctx);
-    if (written == null ||
-        ids == null ||
-        ids.length != written.length ||
-        ids.entries.any((e) => written[e.key] != e.value)) {
+    if (ids == null) {
+      ctx.log('HATA: Kimlikler aşama 8\'de yeniden okunamadı.');
+      return null;
+    }
+    final changed = identityDifferences(target, written, ids);
+    if (changed.isNotEmpty) {
+      changed.forEach(ctx.log);
       return null;
     }
     if (ctx.isMock) return ids;
-    final fstab = await _readFile(ctx, '/mnt/etc/fstab');
-    if (fstab != target.fstab(ids)) return null;
+    final fstab = await _readFileExact(ctx, '/mnt/etc/fstab');
+    final differences = fstabDifferences(target.fstab(ids), fstab);
+    if (differences.isNotEmpty) {
+      differences.forEach(ctx.log);
+      return null;
+    }
     for (final m in target.layout.mounts) {
       final result = await ctx.commandRunner.run('findmnt', [
         '-rn',
@@ -803,17 +983,19 @@ class PostInstallValidationStage {
         '--mountpoint',
         m.target,
       ]);
-      final fields = result.stdout.trim().split(RegExp(r'\s+'));
       final id = ids[m.number]!;
       final root = m.subvolume == null ? '/' : '/${m.subvolume}';
-      if (!result.started ||
-          result.exitCode != 0 ||
-          fields.length != 4 ||
-          fields[0] != m.type ||
-          fields[1] != id.uuid ||
-          fields[2] != root ||
-          (fields[3] != id.node && fields[3] != '${id.node}[$root]')) {
-        ctx.log('HATA: ${m.mountPoint} bağlaması plana uymuyor.');
+      final problem = !result.started || result.exitCode != 0
+          ? 'findmnt çıkış kodu ${result.started ? result.exitCode : 'başlamadı'}'
+          : findmntRowProblem(
+              result.stdout,
+              type: m.type,
+              uuid: id.uuid,
+              fsRoot: root,
+              node: id.node,
+            );
+      if (problem != null) {
+        ctx.log('HATA: ${m.mountPoint} bağlaması plana uymuyor: $problem.');
         return null;
       }
       // Phase 2a / E: a subvolume's own compression is its root directory's
@@ -828,11 +1010,15 @@ class PostInstallValidationStage {
           m.target,
           'compression',
         ]);
+        final want = 'compression=${compress.split(':').first}';
         if (!property.started ||
             property.exitCode != 0 ||
-            property.stdout.trim() !=
-                'compression=${compress.split(':').first}') {
-          ctx.log('HATA: ${m.mountPoint} sıkıştırması plana uymuyor.');
+            property.stdout.trim() != want) {
+          ctx.log(
+            'HATA: ${m.mountPoint} sıkıştırması plana uymuyor: beklenen '
+            '$want, okunan ${_clip(property.stdout.trim())} '
+            '(çıkış ${property.exitCode}).',
+          );
           return null;
         }
       }
@@ -861,7 +1047,11 @@ class PostInstallValidationStage {
       if (!result.started ||
           result.exitCode != 0 ||
           !showsOnlyOwnSignature(types, type)) {
-        ctx.log('HATA: $device üzerinde ${types.length} imza bulundu.');
+        ctx.log(
+          'HATA: $device üzerinde ${types.length} imza bulundu '
+          '(${_clip(types.join(' '))}; beklenen yalnızca $type, '
+          'çıkış ${result.exitCode}).',
+        );
         return StageResult.fail(
           'Yeni bölümlerde eski dosya sistemi imzası kalmış.',
         );
@@ -873,6 +1063,19 @@ class PostInstallValidationStage {
   Future<String?> _readFile(StageContext ctx, String path) async {
     final result = await ctx.commandRunner.run('cat', [path]);
     return result.started && result.exitCode == 0 ? result.stdout : null;
+  }
+
+  /// [path] byte for byte (see [exactFileReadScript]), or null.
+  Future<String?> _readFileExact(StageContext ctx, String path) async {
+    final result = await ctx.commandRunner.run('sh', [
+      '-c',
+      exactFileReadScript,
+      'exact-read',
+      path,
+    ]);
+    return result.started && result.exitCode == 0
+        ? exactFileContent(result.stdout)
+        : null;
   }
 
   Future<StageResult?> _requireCommand(
@@ -917,19 +1120,43 @@ class PostInstallValidationStage {
       for (final path in [installerSeedPath, installMetadataPath]) {
         final result = await ctx.commandRunner.run('cat', ['/mnt$path']);
         if (!result.started || result.exitCode != 0) {
+          ctx.log('HATA: $path okunamadı (çıkış ${result.exitCode}).');
           return StageResult.fail(
             'Firstboot seed veya install metadata okunamadı.',
           );
         }
-        values.add(jsonDecode(result.stdout));
+        try {
+          values.add(jsonDecode(result.stdout));
+        } on FormatException {
+          // Parse errors can include source excerpts; never log them.
+          ctx.log('HATA: $path geçerli JSON değil.');
+          rethrow;
+        }
       }
+      final expected = ctx.manualV2Target?.metadata();
       if (isValidInstallerHandoff(
         values[0],
         values[1],
         expectedMode: ctx.state['partitionMethod'] ?? 'full',
-        expectedMetadata: ctx.manualV2Target?.metadata(),
+        expectedMetadata: expected,
       )) {
         return null;
+      }
+      final metadata = values[1];
+      if (expected != null && metadata is Map) {
+        // Manual v2: name the keys whose values differ (never the values).
+        final keys = {
+          ...expected.keys,
+          ...metadata.keys.map((k) => '$k'),
+        }.where((k) => !samePlanValue(expected[k], metadata[k])).toList();
+        if (keys.isNotEmpty) {
+          ctx.log(
+            'HATA: install metadata v2 alanları farklı: '
+            '${_clip(keys.join(', '), 160)}.',
+          );
+        } else {
+          ctx.log('HATA: firstboot seed sözleşmesi geçersiz.');
+        }
       }
     } catch (_) {
       // JSON parse errors can include source excerpts; never log them.
