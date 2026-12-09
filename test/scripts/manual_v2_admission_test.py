@@ -296,7 +296,7 @@ class EvidenceWorker(unittest.TestCase):
                           ({'number': 5, 'startSector': 409600, 'endSector': 409607}, 'erase')])
 
     def inspect(self, *, signature=b'TYPE=ext4\nUSAGE=filesystem\n', mount=None, tree=None, live=(), swaps=(), opened=None, suspend=False,
-                type_guid=None, ends=None, prove_empty=False, clean=None, role='erase'):
+                type_guid=None, ends=None, prove_empty=False, clean=None, role='erase', problem='unclean'):
         snapshot = linux_disk().v2(); part = dict(snapshot['partitions'][1])
         if type_guid is not None:
             part['typeGuid'] = type_guid
@@ -330,7 +330,8 @@ class EvidenceWorker(unittest.TestCase):
                 return mount
             row.update(usedBytes=1, **(tree or {}))
             return None
-        clean_check = mock.Mock(side_effect=AssertionError('no empty proof asked') if clean is None else None, return_value=clean)
+        clean_check = mock.Mock(side_effect=AssertionError('no empty proof asked') if clean is None else None,
+                                return_value=None if clean else problem)
         with mock.patch.object(worker, 'partition_descriptor', return_value=('/dev/vda2', '252:2')), \
                 mock.patch.object(worker, 'opened_partition', return_value=Opened()), mock.patch.object(worker, 'run_probe', side_effect=probe), \
                 mock.patch.object(worker, 'mount_and_read', side_effect=mounted), mock.patch.object(worker, 'require_single_btrfs'), \
@@ -404,33 +405,42 @@ class EvidenceWorker(unittest.TestCase):
         # Phase 2a / D: a kept /, /boot or /var: the clean check on the exclusive descriptor, then the read-only mount's view.
         base = worker.v2_row(2, 'keep')
         signature = b'TYPE=ext4\nUUID=0f0e0d0c-0b0a-4908-8706-050403020100\n'
-        self.assertEqual(self.inspect(signature=signature, role='keep', prove_empty=True, clean=True, tree={'emptyFreeBytes': 7 * GIB}),
+        self.assertEqual(self.inspect(signature=signature, role='keep', prove_empty=True, clean=True,
+                                      tree={'emptyFreeBytes': 7 * GIB, 'keptProblem': None}),
                          dict(base, state='ok', fileSystem='ext4', emptyFreeBytes=7 * GIB))
-        # Not clean (journal to replay, UUID twice...): the mount view is never asked, nothing proven.
-        self.assertEqual(self.inspect(signature=signature, role='keep', prove_empty=True, clean=False, tree={'emptyFreeBytes': 7 * GIB}),
-                         dict(base, state='ok', fileSystem='ext4'))
-        # The mount view found content (None), or the mount failed: nothing proven.
-        self.assertEqual(self.inspect(signature=signature, role='keep', prove_empty=True, clean=True, tree={'emptyFreeBytes': None}),
-                         dict(base, state='ok', fileSystem='ext4'))
+        # Not clean (journal to replay, UUID twice, features): the mount view is never asked; the reason travels.
+        for problem in ('unclean', 'uuid', 'features'):
+            self.assertEqual(self.inspect(signature=signature, role='keep', prove_empty=True, clean=False, problem=problem,
+                                          tree={'emptyFreeBytes': 7 * GIB}),
+                             dict(base, state='ok', fileSystem='ext4', keptProblem=problem))
+        # The mount view found content or a flagged top directory: nothing proven, its reason; a failed mount: unreadable.
+        for problem in ('content', 'features'):
+            self.assertEqual(self.inspect(signature=signature, role='keep', prove_empty=True, clean=True,
+                                          tree={'emptyFreeBytes': None, 'keptProblem': problem}),
+                             dict(base, state='ok', fileSystem='ext4', keptProblem=problem))
         self.assertEqual(self.inspect(signature=signature, role='keep', prove_empty=True, clean=True, mount='unreadable'),
                          dict(base, fileSystem='ext4'))
         # Without the request nothing is checked (every other row).
-        self.assertEqual(self.inspect(signature=signature, role='keep', tree={'emptyFreeBytes': 7 * GIB}),
+        self.assertEqual(self.inspect(signature=signature, role='keep', tree={'emptyFreeBytes': 7 * GIB, 'keptProblem': 'content'}),
                          dict(base, state='ok', fileSystem='ext4'))
         # Swap and unreadable kinds never reach the proof.
         self.assertEqual(self.inspect(signature=b'TYPE=swap\n', role='keep', prove_empty=True), dict(base, state='ok', fileSystem='swap'))
         self.assertEqual(self.inspect(signature=b'TYPE=crypto_LUKS\n', role='keep', prove_empty=True), dict(base, fileSystem='crypto_LUKS'))
 
     def test_empty_free_bytes_reads_only_an_empty_top_level(self):
-        def view(build, kind='ext4', root='/'):
+        def view(build, kind='ext4', root='/', flags=0):
             with tempfile.TemporaryDirectory() as td:
                 build(Path(td))
-                with mock.patch.object(worker, 'mount_rows', return_value=[['1', '2', '0:1', root, td]]):
+                with mock.patch.object(worker, 'mount_rows', return_value=[['1', '2', '0:1', root, td]]), \
+                        mock.patch.object(worker, 'top_flags', **({'side_effect': flags} if isinstance(flags, Exception)
+                                                                   else {'return_value': flags})):
                     return worker.empty_free_bytes(td, kind)
         free = lambda: (lambda st: st.f_bavail * st.f_frsize)(os.statvfs(tempfile.gettempdir()))
-        self.assertGreater(view(lambda r: None), 0)
-        self.assertGreater(view(lambda r: (r / 'lost+found').mkdir()), 0)
-        self.assertAlmostEqual(view(lambda r: (r / 'lost+found').mkdir()), free(), delta=64 * MIB)
+        self.assertGreater(view(lambda r: None)[0], 0)
+        self.assertIsNone(view(lambda r: None)[1])
+        found, problem = view(lambda r: (r / 'lost+found').mkdir())
+        self.assertAlmostEqual(found, free(), delta=64 * MIB)
+        self.assertIsNone(problem)
         content = {
             'a file': lambda r: (r / 'etc').write_text('x'),
             'a hidden file': lambda r: (r / '.keep').write_text(''),
@@ -446,13 +456,30 @@ class EvidenceWorker(unittest.TestCase):
         for name, build in content.items():
             with self.subTest(name):
                 try:
-                    self.assertIsNone(view(build))
+                    self.assertEqual(view(build), (None, 'content'))
                 except OSError:
                     pass  # a link opened with O_NOFOLLOW fails: unreadable, never empty
         # Btrfs: only the top level (default subvolume 5) proves there are no other subvolumes.
-        self.assertGreater(view(lambda r: None, 'btrfs'), 0)
-        self.assertIsNone(view(lambda r: None, 'btrfs', '/root'))
-        self.assertIsNone(view(lambda r: None, 'btrfs', '/@'))
+        self.assertGreater(view(lambda r: None, 'btrfs')[0], 0)
+        self.assertEqual(view(lambda r: None, 'btrfs', '/root'), (None, 'content'))
+        self.assertEqual(view(lambda r: None, 'btrfs', '/@'), (None, 'content'))
+        # Review 3: an immutable, append-only or case-folded top directory, or flags that cannot be read.
+        for flags in (0x10, 0x20, 0x40000000, 0x10 | 0x80000, OSError(25, 'ENOTTY')):
+            with self.subTest(flags=flags):
+                self.assertEqual(view(lambda r: (r / 'lost+found').mkdir(), flags=flags), (None, 'features'))
+        self.assertGreater(view(lambda r: None, flags=0x80000)[0], 0)  # extents flag: harmless
+
+    def test_top_flags_reads_the_directory_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            fd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    flags = worker.top_flags(fd)
+                except OSError:
+                    self.skipTest('no FS_IOC_GETFLAGS on this file system')
+                self.assertEqual(flags & worker.KEPT_TOP_FLAGS, 0)
+            finally:
+                os.close(fd)
 
     def image(self, fs, size, *args):
         tool = shutil.which('mkfs.' + fs)
@@ -479,46 +506,74 @@ class EvidenceWorker(unittest.TestCase):
             os.close(fd)
 
     def test_empty_clean_on_real_file_systems(self):
-        # Read only, no mount, no replay: dumpe2fs -h / dump-super / xfs_repair -n on fresh images.
+        # Read only, no mount, no replay: dumpe2fs -h / dump-super / xfs_repair -n on fresh images. None = proven clean.
         ext4 = self.image('ext4', 64 * MIB, '-q', '-F')
-        self.assertIs(self.clean(ext4, 'ext4'), True)
-        self.assertIs(self.clean(ext4, 'xfs'), False)  # the claimed kind must be the probed one
-        self.assertIs(self.clean(ext4, 'vfat'), False)
-        self.assertIs(self.clean(ext4, 'ext4', devices=[ext4, '/dev/sdz1']), False)  # cloned UUID
-        self.assertIs(self.clean(ext4, 'ext4', devices=[]), False)
-        self.assertIs(self.clean(ext4, 'ext4', devices=['/dev/other']), False)
+        self.assertIsNone(self.clean(ext4, 'ext4'))
+        self.assertEqual(self.clean(ext4, 'xfs'), 'unclean')  # the claimed kind must be the probed one
+        self.assertEqual(self.clean(ext4, 'vfat'), 'unclean')
+        self.assertEqual(self.clean(ext4, 'ext4', devices=[ext4, '/dev/sdz1']), 'uuid')  # cloned UUID (review 4)
+        self.assertEqual(self.clean(ext4, 'ext4', devices=['/dev/sdz1', ext4]), 'uuid')
+        self.assertEqual(self.clean(ext4, 'ext4', devices=[]), 'unclean')
+        self.assertEqual(self.clean(ext4, 'ext4', devices=['/dev/other']), 'unclean')
         with mock.patch.object(worker, 'devices_with', return_value=None):
             fd = os.open(ext4, os.O_RDONLY)
             try:
-                self.assertIs(worker.empty_clean('ext4', fd, ext4, {'UUID': '0f0e0d0c-0b0a-4908-8706-050403020100'}), False)
-                self.assertIs(worker.empty_clean('ext4', fd, ext4, {}), False)  # no UUID at all
+                self.assertEqual(worker.empty_clean('ext4', fd, ext4, {'UUID': '0f0e0d0c-0b0a-4908-8706-050403020100'}), 'unclean')
+                self.assertEqual(worker.empty_clean('ext4', fd, ext4, {}), 'unclean')  # no UUID at all
             finally:
                 os.close(fd)
         if shutil.which('debugfs'):
             # A journal that needs recovery (what a crash leaves): never proven, the install's rw mount would replay it.
             subprocess.run(['debugfs', '-w', '-R', 'feature needs_recovery', ext4], check=True, capture_output=True)
-            self.assertIs(self.clean(ext4, 'ext4'), False)
+            self.assertEqual(self.clean(ext4, 'ext4'), 'unclean')
             dirty = self.image('ext4', 64 * MIB, '-q', '-F')
             subprocess.run(['debugfs', '-w', '-R', 'ssv state 0', dirty], check=True, capture_output=True)
-            self.assertIs(self.clean(dirty, 'ext4'), False)
+            self.assertEqual(self.clean(dirty, 'ext4'), 'unclean')
+        # Review 3: features outside Fedora's mkfs.ext4 defaults, 128-byte inodes; older defaults (a subset) pass.
+        for args in (['-O', 'casefold'], ['-O', 'inline_data'], ['-O', 'encrypt'], ['-O', 'large_dir'], ['-O', 'quota'],
+                     ['-I', '128']):
+            with self.subTest(args=args):
+                self.assertEqual(self.clean(self.image('ext4', 64 * MIB, '-q', '-F', *args), 'ext4'), 'features')
+        self.assertIsNone(self.clean(self.image('ext4', 64 * MIB, '-q', '-F', '-O', '^orphan_file,^metadata_csum_seed'), 'ext4'))
         xfs = self.image('xfs', 320 * MIB, '-q', '-f')
-        self.assertIs(self.clean(xfs, 'xfs'), True)
+        self.assertIsNone(self.clean(xfs, 'xfs'))
+        self.assertEqual(self.clean(self.image('xfs', 320 * MIB, '-q', '-f', '-m', 'crc=0', '-n', 'ftype=0'), 'xfs'), 'features')
         def patched(**attrs):
             module = worker.linuxfs_module()
             for name, value in attrs.items():
                 setattr(module, name, value)
             return mock.patch.object(worker, 'linuxfs_module', return_value=module)
         with patched(xfs_clean=mock.Mock(return_value=('unclean', 'dirty log'))):
-            self.assertIs(self.clean(xfs, 'xfs'), False)
+            self.assertEqual(self.clean(xfs, 'xfs'), 'unclean')
         with patched(xfs_clean=mock.Mock(return_value=('timeout', ''))):
-            self.assertIs(self.clean(xfs, 'xfs'), False)
+            self.assertEqual(self.clean(xfs, 'xfs'), 'unclean')
         btrfs = self.image('btrfs', 128 * MIB, '-q', '-f')
-        self.assertIs(self.clean(btrfs, 'btrfs'), True)
+        self.assertIsNone(self.clean(btrfs, 'btrfs'))
         refusal = worker.linuxfs_module().LinuxFsRefusal
         with patched(btrfs_super=mock.Mock(side_effect=refusal('dirty', 'Btrfs has a log tree to replay'))):
-            self.assertIs(self.clean(btrfs, 'btrfs'), False)
+            self.assertEqual(self.clean(btrfs, 'btrfs'), 'unclean')
         with patched(ext4_header=mock.Mock(side_effect=OSError('read error'))):
-            self.assertIs(self.clean(self.image('ext4', 64 * MIB, '-q', '-F'), 'ext4'), False)
+            self.assertEqual(self.clean(self.image('ext4', 64 * MIB, '-q', '-F'), 'ext4'), 'unclean')
+
+    def test_kept_feature_parsers(self):
+        raw = bytearray(512); raw[:4] = b'XFSB'
+        for version, incompat, want in ((5, 1, None), (5, 0, 'features'), (4, 1, 'features'), (5, 0xf, None)):
+            struct.pack_into('>H', raw, 100, 0xb4a0 | version); struct.pack_into('>I', raw, 216, incompat)
+            self.assertEqual(worker.xfs_kept_features(bytes(raw)), want, (version, incompat))
+        def header(features, inode='256', status=0):
+            module = worker.linuxfs_module()
+            module.run_tool = mock.Mock(return_value=(status, ('Filesystem features:      %s\nInode size:\t          %s\n'
+                                                                % (features, inode)).encode()))
+            with mock.patch.object(worker, 'linuxfs_module', return_value=module):
+                return worker.ext4_kept_features(7)
+        self.assertIsNone(header(' '.join(sorted(worker.EXT4_KEPT_FEATURES))))
+        self.assertIsNone(header('has_journal extent'))
+        self.assertEqual(header('has_journal extent casefold'), 'features')
+        self.assertEqual(header('has_journal something_new'), 'features')
+        self.assertEqual(header('has_journal extent', '128'), 'features')
+        for bad in (dict(status=1), dict(inode='x')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                header('has_journal', **bad)
 
     def test_probe_asks_the_empty_proof_only_for_kept_system_rows(self):
         disk = linux_disk(); snapshot = disk.v2()
@@ -831,9 +886,24 @@ class Admission(Fixture):
                     self.refused('Manual plan refused: other_os 2', system, keep(mount))
         # Other kept mount points need no proof (unchanged), and get none from the worker.
         self.assertIn('plan', self.validate(V2System(linux_disk()), keep('/srv')))
-        # A resized partition at / is not proven here (the Dart side refuses it: kept_system).
+        # Review 2: a resized partition at /, /boot or /var is refused here too (was: left to Dart's kept_system), before
+        # any resize facts are read; at a data mount point it stays a resize.
+        for mount in ('/', '/boot', '/var'):
+            with self.subTest(resized=mount):
+                system = V2System(linux_disk()); system.fs[2] = 'ext4'; system.facts[2] = ext4_facts(part_bytes(system.disk.v2(), 2))
+                system.rows[2] = {'emptyFreeBytes': GIB}
+                ops = [ESP_KEEP, resize(2, 40000, 'ext4', mount),
+                       create(143880, 2048, 'ext4', '/boot') if mount == '/' else create(143880, 40000, 'btrfs', '/')]
+                self.refused('Manual plan refused: kept_resized 2', system, ops)
+                self.assertNotIn(('facts', 2), system.calls)
         system = V2System(linux_disk()); system.fs[2] = 'ext4'; system.facts[2] = ext4_facts(part_bytes(system.disk.v2(), 2))
-        self.assertIn('plan', self.validate(system, [ESP_KEEP, resize(2, 40000, 'ext4', '/'), create(143880, 2048, 'ext4', '/boot')]))
+        self.assertIn('plan', self.validate(system, [ESP_KEEP, resize(2, 40000, 'ext4', '/srv'), create(143880, 40000, 'btrfs', '/')]))
+        # Reviews 3/4: the worker's reason picks the refusal; content, unclean or no reason is kept_not_empty.
+        for problem, code in (('uuid', 'kept_uuid_duplicate'), ('features', 'kept_features'), ('content', 'kept_not_empty'),
+                              ('unclean', 'kept_not_empty'), (None, 'kept_not_empty')):
+            with self.subTest(problem=problem):
+                system = V2System(linux_disk()); system.rows[2] = {'keptProblem': problem}
+                self.refused('Manual plan refused: %s 2' % code, system, keep('/'))
 
     def test_kept_fat_with_efi_loaders_only_as_the_esp(self):
         # Final fixes G4: the plan refuses a kept ESP-type partition anywhere but /boot/efi (esp_mount); a FAT data
@@ -925,13 +995,15 @@ class Admission(Fixture):
         system = V2System(linux_disk())
         # Partition 2 cannot grow over partition 3: the plan's overlap rule.
         self.refused('Manual plan invalid: overlap', system, [ESP_KEEP, resize(2, 81920, 'ext4', '/'), HOME_KEEP])
-        # Defence in depth: a plan claiming such a grow is refused by the helper's own range check.
-        snapshot = system.disk.v2(); plan = gpt.manual_plan_v2(snapshot, manual_request([ESP_KEEP, resize(2, 30720, 'ext4', '/'), HOME_KEEP]))
+        # Defence in depth: a plan claiming such a grow is refused by the helper's own range check. (Görev D review 2:
+        # at /srv, since a resized / is now kept_resized before any range check.)
+        ops = [ESP_KEEP, resize(2, 30720, 'ext4', '/srv'), HOME_KEEP, create(143880, 40000, 'btrfs', '/')]
+        snapshot = system.disk.v2(); plan = gpt.manual_plan_v2(snapshot, manual_request(ops))
         row = next(r for r in plan['partitions'] if r['number'] == 2)
         row.update(oldEndSector=row['endSector'] - 2048, endSector=84936703 + 4096)
         system.rows[2] = {'fileSystem': 'ext4'}
         with mock.patch.object(helper, 'manual_v2_plan', return_value=plan):
-            self.refused('Manual plan refused: grow_not_free 2', system, [ESP_KEEP, resize(2, 30720, 'ext4', '/'), HOME_KEEP])
+            self.refused('Manual plan refused: grow_not_free 2', system, ops)
 
     def test_xfs_never_shrinks(self):
         system = V2System(linux_disk())
@@ -1175,6 +1247,8 @@ class Admission(Fixture):
         self.assertEqual(helper.normalize_manual_v2_evidence(good, snapshot, slots), good)
         proven = copy.deepcopy(good); proven['rows'][2]['emptyFreeBytes'] = 0
         self.assertEqual(helper.normalize_manual_v2_evidence(proven, snapshot, slots), proven)
+        unproven = copy.deepcopy(good); unproven['rows'][2]['keptProblem'] = 'features'
+        self.assertEqual(helper.normalize_manual_v2_evidence(unproven, snapshot, slots), unproven)
         for mutate in (lambda v: v['rows'].pop(), lambda v: v['rows'][0].update(number=2), lambda v: v['rows'][1].update(role='keep'),
                        lambda v: v['rows'][0].update(state='mounted'), lambda v: v['rows'][0].update(system='mac'),
                        lambda v: v['rows'][0].update(espLoaders=['windows', 'linux']), lambda v: v['rows'][1].update(system='linux'),
@@ -1186,7 +1260,12 @@ class Admission(Fixture):
                        lambda v: v['rows'][2].update(emptyFreeBytes=True),
                        lambda v: v['rows'][2].update(emptyFreeBytes=-1), lambda v: v['rows'][2].update(emptyFreeBytes=gpt.MAX_BYTES + 1),
                        lambda v: v['rows'][2].update(emptyFreeBytes=5, state='unreadable', fileSystem=None),
-                       lambda v: v['rows'][2].pop('emptyFreeBytes')):
+                       lambda v: v['rows'][2].pop('emptyFreeBytes'),
+                       # Review 3/4: a reason only on an unproven, readable kept row, one of the worker's.
+                       lambda v: v['rows'][2].update(keptProblem='other'), lambda v: v['rows'][2].update(keptProblem='uuid', emptyFreeBytes=5),
+                       lambda v: v['rows'][1].update(state='ok', fileSystem='ext4', keptProblem='uuid'),
+                       lambda v: v['rows'][2].update(keptProblem='uuid', state='unreadable', fileSystem=None),
+                       lambda v: v['rows'][2].pop('keptProblem')):
             broken = copy.deepcopy(good); mutate(broken)
             with self.assertRaises(ValueError):
                 helper.normalize_manual_v2_evidence(broken, snapshot, slots)
@@ -1287,28 +1366,46 @@ class Install(Fixture):
                 self.readmit(dataclasses.replace(request, confirmed_plan=dict(request.confirmed_plan, keptFreeBytes=kept)), system, device)
             self.assertEqual(caught.exception.code, 'DEVICE_CHANGED')
 
-    def test_an_old_menu_entry_of_an_emptied_partition_leaves_the_menu(self):
-        # Phase 2a / D with D1: an EFI/ubuntu stub naming the kept-empty root's unique UUID loads nothing any more.
-        root_uuid = '0b6c3f4e-1111-4222-8333-444455556666'
+    def test_a_kept_empty_partition_another_system_still_boots_from_is_refused(self):
+        # Review 5: an EFI/ubuntu stub naming the kept-empty root's unique UUID or PARTUUID: refused (kept_in_use), at
+        # validation, install and the ready gate; a stub naming nothing of it, Windows, or no scanned system: admitted.
+        root_uuid = '0b6c3f4e-1111-4222-8333-444455556666'; root_guid = '66666666-6666-4666-8666-666666666666'
         ubuntu = esp_system(kind='linux', directory='ubuntu'); windows = esp_system(kind='windows', directory='Microsoft')
         scan = scan_with([ubuntu, windows])
         ops = [ESP_KEEP, {'kind': 'keep', 'number': 2, 'fileSystem': 'ext4', 'mountPoint': '/', 'mountOptions': []}, HOME_KEEP,
                create(143880, 2048, 'ext4', '/boot')]
-        def install(unique=True):
-            system = V2System(linux_disk()); system.rows[2] = {'emptyFreeBytes': 38 * GIB}
-            system.identities[2] = {'fsUuid': root_uuid, 'fsUnique': unique, 'partUnique': True}
-            system.stubs[(1, 'ubuntu')] = {'kind': 'fs', 'uuid': root_uuid}
-            backend = mock.Mock(return_value={'installed': True})
-            self.run_handle(install_request(system.disk, ops, scan=scan), system, scan, backend)
-            return [row['loaderPath'] for row in backend.call_args.args[0].retained_systems]
-        self.assertEqual(install(), [windows['loaderPath']])
-        self.assertEqual(install(False), [ubuntu['loaderPath'], windows['loaderPath']])
-        # Without an emptied partition nothing is read for D1 on this plan (only kept rows, nothing erased).
-        system = V2System(linux_disk())
-        self.assertEqual(helper.manual_v2_erased_loaders(system, system.device(), system.disk.v2(),
-                                                         gpt.manual_plan_v2(system.disk.v2(), manual_request(ops)), scan, DEVICE['path']),
-                         frozenset())
-        self.assertEqual(system.calls, [])
+        def system(stub=None, unique=True):
+            s = V2System(linux_disk()); s.rows[2] = {'emptyFreeBytes': 38 * GIB}
+            s.identities[2] = {'fsUuid': root_uuid, 'fsUnique': unique, 'partUnique': True}
+            if stub is not None:
+                s.stubs[(1, 'ubuntu')] = stub
+            return s
+        for stub in ({'kind': 'fs', 'uuid': root_uuid}, {'kind': 'part', 'uuid': root_guid}):
+            with self.subTest(stub=stub):
+                named = system(stub)
+                self.refused('Manual plan refused: kept_in_use 2', named, ops, scan=scan)
+                self.assertIn(('replace-evidence', 2, None, ()), named.calls)
+                with self.assertRaises(helper.HelperError) as caught:
+                    self.run_handle(install_request(named.disk, ops, scan=scan), named, scan)
+                self.assertEqual(caught.exception.message, 'Manual plan refused: kept_in_use 2')
+        other = system({'kind': 'fs', 'uuid': '1' * 8 + '-1111-4111-8111-' + '1' * 12})
+        self.assertIn('plan', self.validate(other, ops, scan=scan))
+        self.assertIn('plan', self.validate(system(), ops, scan=scan))
+        quiet = system(); self.assertIn('plan', self.validate(quiet, ops))
+        self.assertNotIn('replace-evidence', [c[0] for c in quiet.calls if isinstance(c, tuple)])
+        # Doubt is refused: failing evidence, an unreadable ESP of this disk.
+        failing = system(); failing.evidence_fails = True
+        self.refused('Manual plan refused: kept_in_use 2', failing, ops, scan=scan)
+        self.refused('Manual plan refused: kept_in_use 2', system(), ops, scan=scan_with([ubuntu], [{'disk': DEVICE['path'], 'partitionNumber': 1}]))
+        # Another disk's systems are not read (and do not refuse).
+        self.assertIn('plan', self.validate(system(), ops, scan=scan_with([esp_system(kind='linux', directory='debian', disk='/dev/sdz',
+                                                                                       guid='99999999-9999-4999-8999-999999999999')])))
+        # The ready gate sees a stub that appeared after the approval.
+        late = system(); request, device = self.approved(late, ops, scan=scan)
+        late.stubs[(1, 'ubuntu')] = {'kind': 'fs', 'uuid': root_uuid}
+        with self.assertRaises(helper.HelperError) as caught:
+            self.readmit(request, late, device, scan)
+        self.assertEqual(caught.exception.message, 'Manual plan refused: kept_in_use 2')
 
     def approved(self, system, ops, new_table=False, erase=False, scan=None):
         validated = self.validate(system, ops, new_table, True, scan) if erase else {'erasedSystems': (), 'reusesEspFedora': False}

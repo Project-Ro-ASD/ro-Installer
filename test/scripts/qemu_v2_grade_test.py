@@ -286,29 +286,42 @@ class KeptEmptyRootPlan(unittest.TestCase):
     resolves with the helper's planner (what --prepare-only checks); the file variant is graded as a refusal."""
 
     @unittest.skipUnless(shutil.which('sfdisk'), 'sfdisk missing')
-    def test_u15_plan_keeps_the_old_ext4_as_root(self):
+    def test_u15_plans_keep_the_old_file_system(self):
         script = (ROOT / 'scripts/test-qemu-boot-menu.sh').read_text()
         start = script.index('\nu_plan() {') + 1
         defs = '\n'.join([re.search(r'^u_op_boot\(\) \{.*\}$', script, re.M).group(0),
+                          re.search(r'^u_op_root\(\) \{.*\}$', script, re.M).group(0),
                           script[start:script.index('\n}\n', start) + 2]])
-        line = re.search(r'^ +u15:\*\) (u_plan .*?) ;;$', script, re.M | re.S).group(1)
-        with tempfile.TemporaryDirectory() as tmp:
-            plan, image = Path(tmp) / 'v2-plan.json', Path(tmp) / 'disk.img'
-            subprocess.run(['bash', '-c', defs + '\nU_SUBVOLUMES=\nf="$1"\n' + line, 'u-plan', str(plan)], check=True)
-            ops = json.loads(plan.read_text())['operations']
-            self.assertEqual(ops[0], {'kind': 'keep', 'number': 1, 'fileSystem': 'ext4', 'mountPoint': '/', 'mountOptions': ['noatime']})
-            self.assertEqual(sorted(o['mountPoint'] for o in ops), ['/', '/boot', '/boot/efi'])
-            subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
-            subprocess.run(['sfdisk', '--quiet', '--no-reread', '--no-tell-kernel', str(image)], check=True,
-                           input='label: gpt\nstart=2048, size=56G, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="old-root"\n', text=True)
-            self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
-        # The variants: empty installs (u_finish, the old UUID in fstab), file is refused (kept_not_empty 1, disk unchanged).
+        for case, fs, at, size in (('u15:\\*', 'ext4', '/', '56G'), ('u15:\\*', 'xfs', '/', '56G'),
+                                   ('u15:\\*', 'btrfs', '/', '56G'), ('u15:boot', 'ext4', '/boot', '3G')):
+            line = re.search(r'^ +%s\) (u_plan .*?) ;;$' % case, script, re.M | re.S).group(1)
+            with self.subTest(fs=fs, at=at), tempfile.TemporaryDirectory() as tmp:
+                plan, image = Path(tmp) / 'v2-plan.json', Path(tmp) / 'disk.img'
+                subprocess.run(['bash', '-c', defs + '\nU_SUBVOLUMES=\nU15_FS=%s\nbtrfs_opts=\'["noatime"]\'\nf="$1"\n' % fs + line,
+                                'u-plan', str(plan)], check=True)
+                ops = json.loads(plan.read_text())['operations']
+                self.assertEqual(ops[0], {'kind': 'keep', 'number': 1, 'fileSystem': fs, 'mountPoint': at,
+                                          'mountOptions': ['noatime'] if at == '/' else []})
+                self.assertEqual(sorted(o['mountPoint'] for o in ops), ['/', '/boot', '/boot/efi'])
+                subprocess.run(['truncate', '-s', '64G', str(image)], check=True)
+                subprocess.run(['sfdisk', '--quiet', '--no-reread', '--no-tell-kernel', str(image)], check=True,
+                               input='label: gpt\nstart=2048, size=%s, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="old"\n' % size,
+                               text=True)
+                self.assertEqual(grade.main(['plan', str(image), '--plan', str(plan)]), 0)
+        # Variants: installing ones end in u_finish (old UUID in fstab, owner 0:0 graded); file and dirty are refused
+        # (kept_not_empty 1) with the disk unchanged.
         self.assertIn('u15:|u15:empty) U_CASE=empty ;;', script)
-        self.assertIn('u15:file) U_ROOT=ext4; U_DRIVER_EXTRA="--expect-refusal kept_not_empty:1" ;;', script)
-        self.assertIn("file) code='kept_not_empty number=1' ;;", script)
-        self.assertRegex(script, r'U_FSTAB_RE=\("\^UUID=\$\{U15_ROOT_UUID\} \+/ \+ext4 \+defaults,noatime \+1 1')
+        self.assertIn('u15:file|u15:dirty|u15:xfs|u15:btrfs|u15:boot) ;;', script)
+        self.assertIn('u15:file|u15:dirty) U_ROOT=ext4; U_DRIVER_EXTRA="--expect-refusal kept_not_empty:1" ;;', script)
+        self.assertIn("file|dirty) code='kept_not_empty number=1' ;;", script)
+        self.assertIn("debugfs -w -R 'feature needs_recovery'", script[script.index('make_u15_disk() {'):])
+        for fs, tail in (('ext4', '1 1'), ('xfs', '0 0')):
+            self.assertIn('U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +%s +defaults,noatime +%s\\$")' % (fs, tail), script)
+        self.assertIn('U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/ +btrfs +defaults,noatime,subvol=root +0 0\\$")', script)
+        self.assertIn('U_FSTAB_RE=("^UUID=${U15_ROOT_UUID} +/boot +ext4 +defaults +1 2\\$")', script)
+        self.assertIn("stat -c 'owner %u %g' ${U15_AT}", script)
         self.assertIn('u[1-79]|u1[0-4]) u_finish', script)
-        self.assertIn('if [[ ${U_CASE} == empty ]]; then u_finish', script)
+        self.assertIn('if [[ ! ${U_CASE} =~ ^(file|dirty)$ ]]; then u_finish', script)
 
 
 def local_self_references(script):

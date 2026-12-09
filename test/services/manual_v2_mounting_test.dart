@@ -7,6 +7,7 @@ import 'package:ro_installer/services/command_runner.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/install_stages.dart';
 import 'package:ro_installer/services/install_stages/manual_v2_execution.dart';
+import 'package:ro_installer/services/install_stages/manual_v2_mounting.dart';
 import 'package:ro_installer/services/mount_session.dart';
 import 'package:test/test.dart';
 
@@ -33,6 +34,9 @@ class V2Graph extends MountGraph {
 
   /// Mount points whose walker refuses (a symlink, a non-empty directory).
   final refusedMountPoints = <String>{};
+
+  /// Mount targets whose kept-empty re-check finds content (Görev D review 1).
+  final nonEmptyKept = <String>{};
 
   /// D2: what the kept ESP already holds at EFI/fedora: nothing (null), a
   /// plain directory ('dir') or a symlink ('link').
@@ -150,6 +154,13 @@ class V2Graph extends MountGraph {
         }),
         stderr: '',
       );
+    }
+    if (command == 'sh' &&
+        args.length == 4 &&
+        args[2] == 'ro-installer-kept-empty') {
+      commandLog.add(RecordedCommand(command: command, args: args));
+      expect(args[1], manualV2KeptEmptyCheckScript);
+      return _result(command, args, nonEmptyKept.contains(args[3]) ? 1 : 0);
     }
     if (command == 'test' && args.last.startsWith(stage)) {
       commandLog.add(RecordedCommand(command: command, args: args));
@@ -544,7 +555,152 @@ void main() {
       expect(calls(g), contains('chmod 0755 /mnt'));
       expect(calls(g), contains('chmod 0755 /mnt/var'));
       expect(calls(g).where((c) => c.startsWith('btrfs')), isEmpty);
+      // Review 1: each kept mount is re-checked right after its mount, before
+      // its chmod and before any mount point is made inside it.
+      final list = calls(g);
+      int at(String c) => list.indexWhere((l) => l.startsWith(c));
+      for (final target in ['/mnt', '/mnt/var']) {
+        final check = list.indexOf(
+          'sh -c $manualV2KeptEmptyCheckScript ro-installer-kept-empty $target',
+        );
+        expect(
+          check,
+          greaterThan(at('mount -t ${target == '/mnt' ? 'ext4' : 'xfs'}')),
+        );
+        expect(check, lessThan(list.indexOf('chmod 0755 $target')));
+      }
+      expect(
+        list.indexOf(
+          'sh -c $manualV2KeptEmptyCheckScript ro-installer-kept-empty /mnt',
+        ),
+        lessThan(list.indexOf('writer --mount-point /mnt/boot')),
+      );
+      expect(
+        list.where((c) => c.contains('ro-installer-kept-empty /mnt/boot')),
+        isEmpty,
+        reason: 'the new /boot is not checked',
+      );
       expect((await s.cleanup()).success, isTrue);
+    });
+
+    for (final target in ['/mnt', '/mnt/var']) {
+      test('Phase 2a / D review 1: a kept $target that is no longer empty '
+          'stops stage 4 before its chmod and any mount below it', () async {
+        final g = V2Graph(approvalOf('keptRoot'))..nonEmptyKept.add(target);
+        final s = await ready(g);
+        final result = await const MountingStage().execute(contextFor(g, s));
+        expect(result.success, isFalse);
+        expect(calls(g), isNot(contains('chmod 0755 $target')));
+        if (target == '/mnt') {
+          expect(
+            calls(g).where((c) => c.startsWith('writer --mount-point')),
+            isEmpty,
+          );
+        }
+        expect((await s.cleanup()).success, isTrue);
+      });
+    }
+
+    test('Phase 2a / D review 1: a kept Btrfs root is re-checked before its '
+        'subvolumes are created', () async {
+      final g = V2Graph(approvalOf('keptBtrfsRoot'));
+      final s = await ready(g);
+      expect(
+        (await const MountingStage().execute(contextFor(g, s))).success,
+        isTrue,
+      );
+      final list = calls(g);
+      final check = list.indexOf(
+        'sh -c $manualV2KeptEmptyCheckScript ro-installer-kept-empty /mnt',
+      );
+      expect(
+        check,
+        greaterThan(
+          list.indexOf('mount -t btrfs -o subvolid=5 /dev/vda2 /mnt'),
+        ),
+      );
+      expect(check, lessThan(list.indexOf('btrfs subvolume create /mnt/root')));
+      final full = V2Graph(approvalOf('keptBtrfsRoot'))
+        ..nonEmptyKept.add('/mnt');
+      final fs = await ready(full);
+      expect(
+        (await const MountingStage().execute(contextFor(full, fs))).success,
+        isFalse,
+      );
+      expect(
+        calls(full).where((c) => c.startsWith('btrfs subvolume')),
+        isEmpty,
+      );
+      expect((await fs.cleanup()).success, isTrue);
+    });
+
+    test('Phase 2a / D review 1: the re-check script (real shell)', () async {
+      Future<int> check(void Function(Directory d) build) async {
+        final d = await Directory.systemTemp.createTemp('kept-empty');
+        try {
+          build(d);
+          final r = await Process.run('sh', [
+            '-c',
+            manualV2KeptEmptyCheckScript,
+            'ro-installer-kept-empty',
+            d.path,
+          ]);
+          return r.exitCode;
+        } finally {
+          await d.delete(recursive: true);
+        }
+      }
+
+      expect(await check((_) {}), 0);
+      expect(
+        await check((d) => Directory('${d.path}/lost+found').createSync()),
+        0,
+      );
+      for (final entry in <String, void Function(Directory)>{
+        'a file': (d) => File('${d.path}/etc').writeAsStringSync('x'),
+        'a hidden file': (d) => File('${d.path}/.x').writeAsStringSync(''),
+        'beside lost+found': (d) {
+          Directory('${d.path}/lost+found').createSync();
+          Directory('${d.path}/boot').createSync();
+        },
+        'inside lost+found': (d) =>
+            File('${d.path}/lost+found/#12').createSync(recursive: true),
+        'hidden inside lost+found': (d) =>
+            File('${d.path}/lost+found/.x').createSync(recursive: true),
+        'lost+found a file': (d) =>
+            File('${d.path}/lost+found').writeAsStringSync(''),
+        // A link to an empty directory elsewhere: ls would follow it.
+        'lost+found a link': (d) => Link('${d.path}/lost+found').createSync(
+          Directory.systemTemp.createTempSync('kept-elsewhere').path,
+        ),
+        'a name with a newline': (d) =>
+            File('${d.path}/lost+found\nx').writeAsStringSync(''),
+      }.entries) {
+        expect(await check(entry.value), isNot(0), reason: entry.key);
+      }
+      expect(
+        (await Process.run('sh', [
+          '-c',
+          manualV2KeptEmptyCheckScript,
+          'ro-installer-kept-empty',
+          '/nonexistent-ro-kept',
+        ])).exitCode,
+        isNot(0),
+      );
+    });
+
+    test('Phase 2a / D review 1: no other plan runs the re-check', () async {
+      for (final name in ['mixed', 'kept', 'ext4Root', 'separate']) {
+        final g = V2Graph(approvalOf(name));
+        final s = await ready(g);
+        await const MountingStage().execute(contextFor(g, s));
+        expect(
+          calls(g).where((c) => c.contains('ro-installer-kept-empty')),
+          isEmpty,
+          reason: name,
+        );
+        await s.cleanup();
+      }
     });
 
     test('Phase 2a / D: a kept empty Btrfs root gets the standard subvolumes '

@@ -1,3 +1,4 @@
+import '../../models/manual_plan_v2.dart';
 import '../../models/manual_v2_mount_layout.dart';
 import '../mount_session.dart';
 import 'manual_v2_execution.dart';
@@ -18,6 +19,22 @@ import 'stage_result.dart';
 /// checks the kernel's record, and a fresh Linux file system's root gets its
 /// mode. A kept ESP goes through the protected mount (read-only base,
 /// writable EFI/fedora). Swap is never activated. The first failure stops.
+/// Görev D review 1: the top level of a mounted directory holds nothing or
+/// exactly an empty `lost+found` directory (not a link); `$1` is the mount
+/// target. Hidden names count (`ls -A`); a name with a newline never matches.
+/// Exit 0 when empty, else 1.
+const manualV2KeptEmptyCheckScript = r'''
+out=$(ls -A -- "$1") || exit 1
+case "$out" in
+  '') exit 0 ;;
+  lost+found) ;;
+  *) exit 1 ;;
+esac
+[ -d "$1/lost+found" ] && [ ! -L "$1/lost+found" ] || exit 1
+inner=$(ls -A -- "$1/lost+found") || exit 1
+[ -z "$inner" ]
+''';
+
 Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
   final approved = ctx.approvedManualV2Plan;
   if (approved == null || !ctx.approvedStateMatches) {
@@ -73,6 +90,17 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
     ['-I', manualV2PartitionWriter, '--mount-point', target, mode],
   );
 
+  // Görev D review 1: a partition kept at /, /boot or /var was proven empty
+  // at the ready gate; right after its read-write mount (before any mount
+  // point, chmod or copy goes into it) it must still be (a desktop automount
+  // or a user could have written to it since).
+  Future<bool> stillEmpty(String target) => run('sh', [
+    '-c',
+    manualV2KeptEmptyCheckScript,
+    'ro-installer-kept-empty',
+    target,
+  ]);
+
   if (!await run('mkdir', ['-p', '/mnt'])) {
     return StageResult.fail('Kök bölümün üst düzeyi bağlanamadı.');
   }
@@ -81,6 +109,10 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
   if (layout.subvolumes.isNotEmpty) {
     if (!await session.mount(bound.topLevelArgv)) {
       return StageResult.fail('Kök bölümün üst düzeyi bağlanamadı.');
+    }
+    if (layout.rootKept && !await stillEmpty('/mnt')) {
+      ctx.log('HATA: Korunan kök bölüm artık boş değil.');
+      return StageResult.fail('Korunan kök bölüm artık boş değil.');
     }
     for (final name in layout.subvolumes.keys) {
       if (!await run('btrfs', ['subvolume', 'create', '/mnt/$name'])) {
@@ -132,6 +164,14 @@ Future<StageResult> mountApprovedManualV2(StageContext ctx) async {
     }
     if (!await session.mount(bound.argv(m))) {
       return StageResult.fail('Bağlanamadı: ${m.mountPoint}');
+    }
+    if (m.kept &&
+        ManualPlanV2Rules.emptyProofMountPoints.contains(m.mountPoint) &&
+        !await stillEmpty(m.target)) {
+      ctx.log('HATA: Korunan ${m.mountPoint} bölümü artık boş değil.');
+      return StageResult.fail(
+        'Korunan ${m.mountPoint} bölümü artık boş değil.',
+      );
     }
     final mode = m.rootMode;
     // The session runs with umask 077 and the copy does not always set the

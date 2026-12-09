@@ -1314,7 +1314,7 @@ MANUAL_V2_TIMEOUT = 60
 MANUAL_V2_HARD_LIMIT = 120
 MANUAL_V2_OUTPUT_LIMIT = 32768
 V2_ROW_KEYS = ('number', 'role', 'state', 'fileSystem', 'system', 'bootFiles', 'espLoaders', 'swapHibernated', 'swapUnknown',
-               'emptyFreeBytes')
+               'emptyFreeBytes', 'keptProblem')
 V2_ROW_STATES = ('ok', 'none', 'busy', 'live', 'swap_active', 'unreadable', 'hibernated')
 V2_ESP_KEYS = ('number', 'usable', 'availableBytes', 'requiredBytes', 'fedora')
 BOOT_DIRECTORIES = ('grub', 'grub2', 'loader')
@@ -1365,57 +1365,113 @@ def boot_files(root):
     return None
 
 
+# Görev D review 3: what a kept /, /boot or /var may carry. ext4: exactly the features Fedora's own mke2fs.conf sets for ext4 (what
+# every new /boot of this installer has and GRUB 2.12 reads) or a subset (older defaults); anything else (casefold,
+# encrypt, inline_data, large_dir, ea_inode, meta_bg, mmp, quota, project, verity, ...) is refused, unknown included.
+# Inodes of 256 bytes at least (128-byte inodes have no room for extra timestamps). XFS: v5 with ftype only.
+EXT4_KEPT_FEATURES = frozenset({'has_journal', 'ext_attr', 'resize_inode', 'dir_index', 'orphan_file', 'filetype', 'extent',
+                                '64bit', 'flex_bg', 'metadata_csum_seed', 'sparse_super', 'large_file', 'huge_file',
+                                'dir_nlink', 'extra_isize', 'metadata_csum', 'uninit_bg'})
+EXT4_KEPT_MIN_INODE = 256
+XFS_INCOMPAT_FTYPE = 0x1
+# FS_IOC_GETFLAGS and the top directory flags a kept file system may not carry (immutable, append-only, casefold).
+FS_IOC_GETFLAGS = 0x80086601
+KEPT_TOP_FLAGS = 0x10 | 0x20 | 0x40000000
+# Why a kept /, /boot or /var is not proven (the helper's refusal: kept_not_empty, kept_uuid_duplicate, kept_features).
+KEPT_PROBLEMS = ('content', 'unclean', 'uuid', 'features')
+
+
+def ext4_kept_features(fd):
+    """None when the ext4 on `fd` has only EXT4_KEPT_FEATURES and inodes of 256 bytes or more, else 'features'
+    (dumpe2fs -h, read only; an unreadable header raises)."""
+    linuxfs = linuxfs_module()
+    status, raw = linuxfs.run_tool((linuxfs.DUMPE2FS, '-h', linuxfs.node(fd)), fd, timeout=EMPTY_CHECK_TIMEOUT)
+    text = raw.decode('utf-8', errors='strict')
+    features = re.findall(r'^Filesystem features:[ \t]*([^\n]*)$', text, re.M)
+    inode = re.findall(r'^Inode size:[ \t]*([0-9]{1,6})$', text, re.M)
+    if status != 0 or len(features) != 1 or len(inode) != 1:
+        raise ValueError('ext4 header unreadable')
+    names = set(features[0].split())
+    return None if names <= EXT4_KEPT_FEATURES and int(inode[0]) >= EXT4_KEPT_MIN_INODE else 'features'
+
+
+def xfs_kept_features(raw):
+    """None for a v5 XFS super block with ftype, else 'features'."""
+    version = struct.unpack_from('>H', raw, 100)[0] & 0xf
+    incompat = struct.unpack_from('>I', raw, 216)[0]
+    return None if version == 5 and incompat & XFS_INCOMPAT_FTYPE else 'features'
+
+
 def empty_clean(kind, fd, path, fields):
-    """Phase 2a / D, on the exclusively opened partition before its read-only mount: the kept file system needs no
-    journal or log replay (a replay at the install's read-write mount could bring back what the read-only view did
-    not show) and its file-system UUID exists on this partition only (fstab, GRUB and stage 8 name it by UUID).
+    """Phase 2a / D, on the exclusively opened partition before its read-only mount: None when the kept file system
+    needs no journal or log replay (a replay at the install's read-write mount could bring back what the read-only
+    view did not show), its file-system UUID exists on this partition only (fstab, GRUB and stage 8 name it by UUID)
+    and its features are allowed; else why not: 'uuid' (the UUID is on another device too), 'features' (see
+    EXT4_KEPT_FEATURES / xfs_kept_features), 'unclean' (anything else, doubt included).
     ext4: dumpe2fs -h clean (no needs_recovery or orphans, state clean, no errors, journal empty, no external
     journal); Btrfs: dump-super verifies, one device, no log tree; XFS: the super block and xfs_repair -n (a dirty
-    log fails it). Read only; any doubt is False."""
+    log fails it). Read only."""
     uuid = fields.get('UUID', '')
-    if kind not in EMPTY_FILE_SYSTEMS or not RAW_UUID.fullmatch(uuid) or devices_with('UUID', uuid) != [path]:
-        return False
+    if kind not in EMPTY_FILE_SYSTEMS or not RAW_UUID.fullmatch(uuid):
+        return 'unclean'
+    found = devices_with('UUID', uuid)
+    if found is None or path not in found:
+        return 'unclean'
+    if found != [path]:
+        return 'uuid'
     linuxfs = linuxfs_module()
     try:
         if kind == 'ext4':
             linuxfs.ext4_header(fd)
-        elif kind == 'btrfs':
+            return ext4_kept_features(fd)
+        if kind == 'btrfs':
             linuxfs.btrfs_super(fd)
-        else:
-            linuxfs.xfs_superblock(fd)
-            if linuxfs.xfs_clean(fd, EMPTY_CHECK_TIMEOUT)[0] != 'clean':
-                return False
+            return None
+        raw, _ = linuxfs.xfs_superblock(fd)
+        if xfs_kept_features(raw) is not None:
+            return 'features'
+        return None if linuxfs.xfs_clean(fd, EMPTY_CHECK_TIMEOUT)[0] == 'clean' else 'unclean'
     except Exception:
-        return False
-    return True
+        return 'unclean'
+
+
+def top_flags(fd):
+    """The inode flags (FS_IOC_GETFLAGS) of an open directory."""
+    return struct.unpack('=i', fcntl.ioctl(fd, FS_IOC_GETFLAGS, bytes(8))[:4])[0]
 
 
 def empty_free_bytes(target, kind):
-    """Phase 2a / D: the free bytes (f_bavail) of a read-only mounted file system whose top level holds nothing but
-    an empty lost+found directory, else None. Btrfs: the mount must show the top level (default subvolume 5;
-    every other subvolume would be an entry there). Hidden names count; a lost+found that is a link or not empty
-    counts as content."""
+    """Phase 2a / D: (free bytes, None) of a read-only mounted file system whose top level holds nothing but an empty
+    lost+found directory, else (None, 'content'); (None, 'features') when its top directory is immutable, append-only
+    or case-folded (review 3; flags that cannot be read count the same). Btrfs: the mount must show the top level
+    (default subvolume 5; every other subvolume would be an entry there). Hidden names count; a lost+found that is a
+    link or not empty counts as content."""
     if kind == 'btrfs':
         rows = mount_rows(target)
         if not rows or len(rows[-1]) < 4 or rows[-1][3] != '/':
-            return None
+            return None, 'content'
     root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         with os.scandir(root) as entries:
             names = [entry.name for _, entry in zip(range(2), entries)]
         if names not in ([], ['lost+found']):
-            return None
+            return None, 'content'
         if names:
             found = open_directory(root, 'lost+found')
             try:
                 with os.scandir(found) as entries:
                     if next(iter(entries), None) is not None:
-                        return None
+                        return None, 'content'
             finally:
                 os.close(found)
+        try:
+            if top_flags(root) & KEPT_TOP_FLAGS:
+                return None, 'features'
+        except OSError:
+            return None, 'features'
         fs = os.fstatvfs(root)
         free = fs.f_bavail * fs.f_frsize
-        return free if 0 <= free <= gpt.MAX_BYTES else None
+        return (free, None) if 0 <= free <= gpt.MAX_BYTES else (None, 'unclean')
     finally:
         os.close(root)
 
@@ -1425,7 +1481,7 @@ def read_admission_tree(target, kind, row, until=None):
     'emptyFreeBytes' key (Phase 2a / D) also the empty proof."""
     read_tree(target, kind, row, until)
     if 'emptyFreeBytes' in row:
-        row['emptyFreeBytes'] = empty_free_bytes(target, kind)
+        row['emptyFreeBytes'], row['keptProblem'] = empty_free_bytes(target, kind)
     root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         row['bootFiles'] = boot_files(root)
@@ -1442,7 +1498,8 @@ def read_admission_tree(target, kind, row, until=None):
 
 def v2_row(number, role):
     return {'number': number, 'role': role, 'state': 'unreadable', 'fileSystem': None, 'system': None, 'bootFiles': None,
-            'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False, 'emptyFreeBytes': None}
+            'espLoaders': [], 'swapHibernated': False, 'swapUnknown': False, 'emptyFreeBytes': None,
+            'keptProblem': None}
 
 
 def partition_ends_zero(fd, size):
@@ -1461,7 +1518,8 @@ def partition_ends_zero(fd, size):
 def inspect_v2_row(snapshot, part, role, deadline, live, swaps, prove_empty=False):
     """What one touched partition holds. Never raises for one partition: what cannot be told is 'unreadable'.
     prove_empty (Phase 2a / D, a row kept at /, /boot or /var): emptyFreeBytes is the free space when empty_clean
-    held on the exclusive descriptor and the read-only mount shows an empty top level, else None."""
+    held on the exclusive descriptor and the read-only mount shows an empty top level, else None, and keptProblem
+    says why (KEPT_PROBLEMS; None while proven or unreadable)."""
     row = v2_row(part['number'], role)
     if time.monotonic() > deadline:
         return row
@@ -1497,10 +1555,11 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps, prove_empty=Fals
                 except ValueError:
                     return row
                 return dict(row, state='ok')
-            clean = prove_empty and empty_clean(kind, fd, opened, fields)
+            problem = empty_clean(kind, fd, opened, fields) if prove_empty else None
+            clean = prove_empty and problem is None
         detail = dict(new_detail(), bootFiles=None, espLoaders=[])
         if clean:
-            detail['emptyFreeBytes'] = None
+            detail['emptyFreeBytes'] = None; detail['keptProblem'] = None
         reason = mount_and_read(snapshot, part, path, device, kind, detail, deadline, reader=read_admission_tree)
         if reason == 'hibernated':
             return dict(row, state='hibernated')
@@ -1509,7 +1568,8 @@ def inspect_v2_row(snapshot, part, role, deadline, live, swaps, prove_empty=Fals
         return dict(row, state='ok', system=None if detail['system'] is None else detail['system']['kind'],
                     bootFiles=detail['bootFiles'], espLoaders=detail['espLoaders'],
                     swapHibernated=detail['swapHibernated'], swapUnknown=detail['swapUnknown'],
-                    emptyFreeBytes=detail.get('emptyFreeBytes') if clean else None)
+                    emptyFreeBytes=detail.get('emptyFreeBytes') if clean else None,
+                    keptProblem=None if not prove_empty else detail.get('keptProblem') if clean else problem)
     except OSError as error:
         return dict(row, state='busy') if error.errno == errno.EBUSY else row
     except (ValueError, subprocess.TimeoutExpired, UnicodeDecodeError):

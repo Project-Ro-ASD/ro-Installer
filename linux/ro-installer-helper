@@ -1276,7 +1276,9 @@ def normalize_manual_v2_evidence(value, snapshot, slots):
                 or type(row['swapHibernated']) is not bool or type(row['swapUnknown']) is not bool
                 or row['state'] != 'ok' and (row['system'] or row['bootFiles'] or row['espLoaders'] or row['swapUnknown'])
                 or row['emptyFreeBytes'] is not None and (type(row['emptyFreeBytes']) is not int or row['state'] != 'ok'
-                                                          or role != 'keep' or not 0 <= row['emptyFreeBytes'] <= gpt_module().MAX_BYTES)):
+                                                          or role != 'keep' or not 0 <= row['emptyFreeBytes'] <= gpt_module().MAX_BYTES)
+                or row['keptProblem'] is not None and (row['keptProblem'] not in worker.KEPT_PROBLEMS or row['state'] != 'ok'
+                                                       or role != 'keep' or row['emptyFreeBytes'] is not None)):
             raise ValueError('Invalid manual evidence row')
     esp = value['esp']
     if esp is not None:
@@ -1312,6 +1314,10 @@ def resize_facts(system, snapshot, part, fs):
 
 # Mount points the installer copies the new system into: a kept (or resized) partition there must not hold an OS.
 MANUAL_V2_COPY_TARGETS = ('/', '/boot', '/var')
+
+
+# Görev D review 3/4: why a kept /, /boot or /var was not proven (worker KEPT_PROBLEMS) -> refusal code.
+MANUAL_V2_KEPT_REFUSALS = {'uuid': 'kept_uuid_duplicate', 'features': 'kept_features'}
 
 
 def manual_v2_read_only(row):
@@ -1379,7 +1385,7 @@ def manual_v2_admission(request, system, device, scan, shrinks=None, empty=None)
         if int(part['attributesHex'], 16) & 1:erase(n, 'unknown', 'other_os')
     # 2. What the touched partitions hold (read-only worker).
     evidence = manual_v2_evidence(system, device, snapshot, request.manual_v2, slots)
-    linux = []; unknown_swap = False
+    linux = []; unknown_swap = False; emptied = []
     for (part, role), row in zip(slots, evidence['rows']):
         n = part['number']; state = row['state']
         if state in ('busy','live','swap_active'):refuse_manual(state, n)
@@ -1396,9 +1402,12 @@ def manual_v2_admission(request, system, device, scan, shrinks=None, empty=None)
             mount = rows_by[n]['mountPoint']
             if mount is not None and (row['system'] or row['bootFiles']) and (
                     mount in MANUAL_V2_COPY_TARGETS or not manual_v2_read_only(rows_by[n])):refuse_manual('other_os', n)
-            # Phase 2a / D: the copy writes the new system into a kept /, /boot or /var: only into a proven empty one.
+            # Phase 2a / D: the copy writes the new system into a kept /, /boot or /var: only into a proven empty one,
+            # never a resized one (review 2: Dart's kept_system refuses it too).
+            if mount in MANUAL_V2_COPY_TARGETS and rows_by[n]['operation'] == 'resize':refuse_manual('kept_resized', n)
             if mount in MANUAL_V2_COPY_TARGETS and rows_by[n]['operation'] == 'keep':
-                if row['emptyFreeBytes'] is None:refuse_manual('kept_not_empty', n)
+                if row['emptyFreeBytes'] is None:refuse_manual(MANUAL_V2_KEPT_REFUSALS.get(row['keptProblem'], 'kept_not_empty'), n)
+                emptied.append(n)
                 if empty is not None:empty[n] = row['emptyFreeBytes']
             # G4: another system's EFI loaders on a kept FAT only as the (protected) ESP.
             if mount not in (None, '/boot/efi') and row['espLoaders']:refuse_manual('occupied_esp', n)
@@ -1413,6 +1422,11 @@ def manual_v2_admission(request, system, device, scan, shrinks=None, empty=None)
     if linux and (evidence['hibernation'] is None or unknown_swap):refuse_manual('unreadable', linux[0])
     if linux and (evidence['hibernation'] or any(row['swapHibernated'] for row in evidence['rows'] if row['fileSystem'] in MANUAL_V2_LINUX)):
         refuse_manual('hibernated', linux[0])
+    # Görev D review 5: another system's GRUB stub still naming a kept-empty partition (its unique UUID or PARTUUID):
+    # that system would load from the new Ro-ASD's file system. Refused; unknown counts as named.
+    if emptied:
+        named = manual_v2_kept_in_use(system, device, snapshot, emptied, scan, disk)
+        if named is not None:refuse_manual('kept_in_use', named)
     # 3. A kept ESP.
     kept = next((r for r in plan['partitions'] if r['operation'] == 'keep' and r['mountPoint'] == '/boot/efi'), None)
     if (kept is None) != (evidence['esp'] is None) or kept is not None and evidence['esp']['number'] != kept['number']:
@@ -1520,16 +1534,44 @@ def manual_v2_fedora_reusable(system, device, snapshot, plan, esp, erased, scan,
     return len(manual_v2_stub_names(stub, identities, guids)) == 1
 
 
-def manual_v2_erased_loaders(system, device, snapshot, plan, scan, disk, emptied=()):
+def manual_v2_kept_in_use(system, device, snapshot, numbers, scan, disk):
+    """Görev D review 5: the first of `numbers` (partitions kept empty at /, /boot or /var) whose file-system UUID or
+    PARTUUID a scanned system's GRUB stub on an ESP of this disk names (D1's read-only proof, manual_v2_stub_names),
+    else None. Doubt (an ESP of this disk the scan could not read, a failing evidence worker, an odd scan row) is
+    `numbers[0]`. ESPs of other disks are not read (the replace evidence worker is bound to this disk)."""
+    if any(row['disk'] == disk for row in scan['unreadable']):return numbers[0]
+    guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
+    folder = systems_module().system_directory
+    by_esp = {}
+    for row in scan['systems']:
+        if row['disk'] != disk:continue
+        if row['partitionNumber'] not in guids:return numbers[0]
+        try:by_esp.setdefault(row['partitionNumber'], set()).add(folder(row))
+        except (ValueError, TypeError, KeyError):return numbers[0]
+    if not by_esp:return None
+    try:
+        identities = manual_v2_erased_identities(system, device, snapshot, numbers)
+        for esp, directories in sorted(by_esp.items()):
+            evidence = replace_evidence(system, device, snapshot, {'replaced': None, 'esp': esp, 'directories': sorted(directories)})
+            for row in evidence['esp']['directories']:
+                named = manual_v2_stub_names(row['stub'], identities, guids)
+                if named:return min(named)
+    except HelperError as error:
+        if error.code == 'DEVICE_CHANGED':raise
+        return numbers[0]
+    return None
+
+
+def manual_v2_erased_loaders(system, device, snapshot, plan, scan, disk):
     """D1: {(ESP number, folder)} of scanned systems on the target disk whose GRUB stub provably starts a
     partition this existing-table plan erases (deleted or formatted): they cannot boot any more, so they leave
     the boot menu. The replace path's proof: the stub (systems.stub_target) names the erased partition's
     file-system UUID or PARTUUID and that identity exists on no other block device (manual_v2_stub_names). A
     system without such a stub (Windows, a loader on another disk, unreadable evidence) stays. Reads only;
-    never writes another ESP or firmware entry. Phase 2a / D: `emptied` (partitions kept at /, /boot or /var and
-    proven empty) count as erased: whatever booted from them is gone and the new system now owns their identity."""
+    never writes another ESP or firmware entry. (A stub naming a partition kept empty at /, /boot or /var never gets
+    here: admission refuses it, kept_in_use.)"""
     if plan['newTable'] or snapshot.get('partitionTable') != 'gpt':return frozenset()
-    erased = sorted(set(manual_v2_erased_numbers(plan)) | set(emptied))
+    erased = manual_v2_erased_numbers(plan)
     guids = {p['number']: p['partitionGuid'] for p in snapshot['partitions']}
     folder = systems_module().system_directory
     by_esp = {}
@@ -2750,7 +2792,7 @@ def handle(request, system, emit=lambda _: None):
                 shrinks={};empty={}
                 initial,intent,_,reuses=manual_v2_admission(request,system,before,scan,shrinks,empty)
                 approval=manual_v2_approval(system,before,initial,intent,shrinks,reuses=reuses,empty=empty)
-                dropped=manual_v2_erased_loaders(system,before,initial,intent,scan,request.disk,sorted(empty))
+                dropped=manual_v2_erased_loaders(system,before,initial,intent,scan,request.disk)
                 effective=dataclasses.replace(request,confirmed_plan=approval,source_snapshot=initial)
                 if validate_device(system,request.disk)!=before:fail('DEVICE_CHANGED','Device changed during manual admission.')
                 # The backend runs the approved program (ro_installer_partition.py for its table steps); its ready
