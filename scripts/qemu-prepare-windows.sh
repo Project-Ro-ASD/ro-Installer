@@ -83,7 +83,7 @@ settle() {
   [[ -d "${tpm}" ]] || fail "missing TPM state ${tpm}"
   for cmd in qemu-system-x86_64 swtpm; do command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."; done
   [[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
-  work="$(mktemp -d)"; sock="${work}/tpm.sock"; serial="${work}/serial.log"; qmp="${work}/qmp.sock"
+  work="$(mktemp -d -p "$(dirname "${img}")")"; sock="${work}/tpm.sock"; serial="${work}/serial.log"; qmp="${work}/qmp.sock"  # beside the image, not /tmp: c.img is C:-sized
   # What Windows 11 was installed with: SATA disk, Secure Boot firmware, but no TPM here.
   # With a TPM, Windows 11 starts automatic device encryption on this boot and C: comes back
   # BitLocker-encrypted ("-FVE-FS-"), which the installer rightly refuses to shrink. Without a
