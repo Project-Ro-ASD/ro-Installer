@@ -39,7 +39,15 @@ if len(ntfs) != 1 or len(rec) != 1 or rec[0]['start'] < ntfs[0]['start'] + ntfs[
     sys.exit('expected one basic data partition followed by one recovery partition')
 if any(p['start'] > rec[0]['start'] for p in parts):
     sys.exit('the recovery partition must be the last one')
-size = gib * 2048 * 1024
+# Windows' own geometry: the NTFS volume fills the partition exactly (boot-sector total
+# sectors + 1 backup sector == partition sectors), and the installer refuses anything else.
+# ntfsresize ends the volume on a cluster boundary, so the partition is sized to make that exact.
+with open(img, 'rb') as f:
+    f.seek(ntfs[0]['start'] * 512)
+    spc = f.read(512)[13]
+if not spc or spc & (spc - 1):
+    sys.exit('C: has no NTFS boot sector with a sane cluster size')
+size = gib * 2048 * 1024 - (spc - 1)
 new_re = (t['lastlba'] + 1 - rec[0]['size']) // 2048 * 2048
 if ntfs[0]['start'] + size > new_re or size <= ntfs[0]['size']:
     sys.exit('GIB does not fit the disk or does not grow C:')
@@ -78,6 +86,13 @@ PY
   # Clear the whole old range first: a sparse write never writes zero blocks.
   fallocate --punch-hole --offset $((nstart * 512)) --length $((nsize * 512)) "${out}"
   dd if="${scratch}" of="${out}" bs=4M oflag=seek_bytes seek=$((nstart * 512)) conv=notrunc,sparse status=none
+  python3 - "${scratch}" "${newsize}" <<'PY' || fail "the grown NTFS does not fill C: exactly (Windows geometry)"
+import struct, sys
+img, sectors = sys.argv[1], int(sys.argv[2])
+with open(img, 'rb') as f:
+    boot = f.read(512); f.seek((sectors - 1) * 512); backup = f.read(512)
+assert boot[3:11] == b'NTFS    ' and struct.unpack_from('<Q', boot, 40)[0] + 1 == sectors and backup == boot
+PY
   rm -f "${scratch}"
   info "grown: ${out}"
 }
