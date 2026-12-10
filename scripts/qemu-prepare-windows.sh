@@ -78,12 +78,15 @@ PY
 }
 
 settle() {
-  local img="$1" vars="$2" tpm="$3" ovmf=/usr/share/edk2/ovmf work sock serial qmp pid waited=0
+  local img="$1" vars="$2" tpm="$3" ovmf=/usr/share/edk2/ovmf work cimg sock serial qmp pid waited=0
   for f in "${img}" "${vars}"; do [[ -f "${f}" ]] || fail "missing ${f}"; done
   [[ -d "${tpm}" ]] || fail "missing TPM state ${tpm}"
   for cmd in qemu-system-x86_64 swtpm; do command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."; done
   [[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
-  work="$(mktemp -d -p "$(dirname "${img}")")"; sock="${work}/tpm.sock"; serial="${work}/serial.log"; qmp="${work}/qmp.sock"  # beside the image, not /tmp: c.img is C:-sized
+  # Sockets need a short path (QEMU: < 108 bytes), so work stays in /tmp; the C:-sized copy
+  # goes beside the image instead (cimg), since /tmp is a small tmpfs.
+  work="$(mktemp -d)"; sock="${work}/tpm.sock"; serial="${work}/serial.log"; qmp="${work}/qmp.sock"
+  cimg="$(dirname "${img}")/settle-c.img"
   # What Windows 11 was installed with: SATA disk, Secure Boot firmware, but no TPM here.
   # With a TPM, Windows 11 starts automatic device encryption on this boot and C: comes back
   # BitLocker-encrypted ("-FVE-FS-"), which the installer rightly refuses to shrink. Without a
@@ -141,11 +144,11 @@ PY
   read -r start size <<< "${volume}"
   [[ ${start:-} =~ ^[0-9]+$ && ${size:-} =~ ^[1-9][0-9]*$ ]] || fail "cannot find C: in ${img} (got '${volume}')."
   info "C: starts at sector ${start}, ${size} sectors"
-  dd if="${img}" of="${work}/c.img" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
-  ntfsresize --info --no-progress-bar "${work}/c.img" < /dev/null > "${work}/info.txt" 2>&1 ||
+  dd if="${img}" of="${cimg}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
+  ntfsresize --info --no-progress-bar "${cimg}" < /dev/null > "${work}/info.txt" 2>&1 ||
     fail "C: is still dirty or inconsistent after the shutdown (${work}/info.txt); run settle again."
   info "Windows shut down cleanly; the volume is clean."
-  rm -rf "${work}"
+  rm -rf "${work}" "${cimg}"
 }
 
 case "${1:-}" in
