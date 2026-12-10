@@ -70,6 +70,11 @@ PY
   dd if="${out}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((nstart * 512)) count=$((nsize * 512)) conv=sparse status=none
   truncate -s $((newsize * 512)) "${scratch}"
   ntfsresize --force --no-progress-bar -s $((newsize * 512)) "${scratch}" < /dev/null
+  # ntfsresize leaves "chkdsk scheduled" set and Windows 11 boots without clearing it, so the
+  # settle check below would always fail. ntfsfix checks $MFT/$MFTMirr and clears that flag;
+  # the Windows boot and clean shutdown that follow are still verified by settle.
+  command -v ntfsfix >/dev/null 2>&1 || fail "ntfsfix not found."
+  ntfsfix -d "${scratch}" < /dev/null
   # Clear the whole old range first: a sparse write never writes zero blocks.
   fallocate --punch-hole --offset $((nstart * 512)) --length $((nsize * 512)) "${out}"
   dd if="${scratch}" of="${out}" bs=4M oflag=seek_bytes seek=$((nstart * 512)) conv=notrunc,sparse status=none
