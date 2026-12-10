@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../services/helper_client.dart';
+import '../../services/install_stages/manual_v2_execution.dart'
+    show manualV2MountingImplemented;
 import '../../state/installer_state.dart';
 import '../../widgets/helper_error_text.dart';
 import '../disk/disk_layout.dart';
@@ -14,7 +16,20 @@ import '../tokens.dart';
 import 'layout_ring.dart';
 import 'systems_block.dart';
 
-const _methods = ['shrink', 'full', 'free_space', 'replace', 'manual'];
+/// Whether "Elle bölümleme" is offered. It follows the manual v2 install gate
+/// ([manualV2MountingImplemented]): while that is off the installer refuses a
+/// manual plan with `UNSUPPORTED_MODE` after the user has built it, so the
+/// option stays hidden. Tests turn it on (`test/flutter_test_config.dart`).
+@visibleForTesting
+bool showManualMethod = manualV2MountingImplemented;
+
+List<String> get _methods => [
+  'shrink',
+  'full',
+  'free_space',
+  'replace',
+  if (showManualMethod) 'manual',
+];
 
 /// "Bu diskte ne yapalım?": the partitioning method.
 class MethodQuestionView extends StatelessWidget {
