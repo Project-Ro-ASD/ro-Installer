@@ -1,67 +1,156 @@
 # Ro-Installer
 
+**English** · [Türkçe](#türkçe)
+
+![Ro-Installer icon](assets/branding/roasd-app-icon.png)
+
 Ro-Installer is the system installer for Ro-ASD, a Fedora KDE based Linux
 distribution. It installs the prepared Ro-Compose filesystem onto a target disk
 and validates the resulting system. Ro-Installer is not a distro builder.
 
-## Release identity and integration readiness
+**Version 3.0.0.** A new interface, a new install engine and a failure report
+that says what went wrong.
 
-The approved source version is `2.5.0+1`, producing
-`ro-installer-2.5.0-1.fc44.x86_64.rpm` and
-`ro-installer-2.5.0-1.fc44.src.rpm` in CI. It includes the merged P0-01 through
-P0-05 reliability and acceptance work. This is source/release preparation;
-`v2.5.0` has not been tagged or published by this change.
+## What it does
 
-Published `v2.4.5` binds commit
-`a402892ad5380bc7b26e4b66ce748d3a911b2446` and predates those P0 changes.
-The new version avoids reusing its `2.4.5-1.fc44` identity for different source
-content. Published tags, releases and artifacts stay immutable. CI artifacts
-remain review fixtures; they do not authorize release or repository publication.
+Pick a disk, answer "what should we do with it?" and the installer does the rest.
+Four ways to install are supported:
 
-The released baseline includes PR #22–24 (privileged helper, user-session GUI and
-fail-closed live/root topology checks) and PR #25, merged on 2026-10-09.
-PR #25 target finalization removes the copied `/etc/plasma-setup-done` marker
-and only the Live user's autologin keys in `/etc/plasmalogin.conf`. It preserves
-other users, sections, session settings and KDE's temporary
-`/etc/plasmalogin.conf.d/99-plasma-setup.conf`. Existing SDDM residue, Live user
-and installer removal remain in place, along with the v1 firstboot seed and
-metadata. The existing target-finalization fixtures execute the production
-cleanup script against temporary files and cover idempotence and preservation.
+| Mode | What happens |
+|---|---|
+| Whole disk | The disk is erased; ESP, `/boot` and a Btrfs root are created. |
+| Free space | Ro-ASD is created only inside an existing GPT free extent. Nothing else is touched. |
+| Replace a partition | Ro-ASD takes the place of one partition you pick and confirm. Every other partition stays byte-identical. |
+| Shrink | An NTFS (typically Windows `C:`), ext4 or single-device Btrfs partition is shrunk to the size you pick, and Ro-ASD goes into the freed tail. |
 
-Acceptance evidence has three separate levels:
+Other systems stay bootable: Windows and Linux loaders found on EFI partitions get
+static GRUB entries, with Secure Boot on or off. The interface is available in 12
+languages (Arabic, Chinese, English, French, German, Italian, Japanese, Persian,
+Portuguese (Brazil), Russian, Spanish, Turkish), including right-to-left layouts.
 
-1. Code checks: the complete Flutter suite, analysis, i18n and
-   `scripts/check-stable.sh`, including the existing Plasma Setup regressions.
-2. Fedora 44 package checks: build Flutter and the Dart backend, inspect RPM
-   payload permissions, install the binary, run the invalid-protocol backend
-   smoke test, match binary/SRPM identity, and generate/check the manifest and
-   `SHA256SUMS`. PR artifacts are verification fixtures, not published releases
-   or release attestations.
-3. Compose ISO GUI/firstboot acceptance: still required in the subsequent
-   Ro-image-compose stage. Green package CI does not prove Plasma Setup runs on
-   a physical computer. No ISO build or QEMU install is required for this PR.
+**Not in 3.0.0:** manual partitioning. It is hidden and refused by the installer while
+it is reworked. LUKS, LVM and RAID are rejected before any disk write.
 
-Pubspec, spec defaults and both displayed UI versions are aligned to 2.5.0.
-After review and separate operator approval of publication, freeze the accepted
-source commit and recheck that `v2.5.0` remains unused. Source-version approval
-alone does not authorize merge, tag creation or publication. Do not recreate or
-move `v2.4.5`. A future approved `v2.5.0` tag triggers
-`.github/workflows/release.yml`, which builds the exact RPM/SRPM pair, binds the
-manifest to the real release ID and run, attests both RPMs, `SHA256SUMS` and
-`component-artifact-manifest-v1.json`, and verifies the four immutable assets.
-The workflow publishes automatically after its checks; pushing the tag is the
-publication action and requires operator approval. Verify that workflow's
-attestations and exact asset digests before Ro-Repo V2 admission. Never reuse
-an existing version or substitute PR fixture metadata for release provenance.
+## Layout and requirements
 
-Integration requires admission of the exact approved release artifact into
-Ro-Repo, a signed immutable snapshot and an ISO input pinned to that snapshot's
-digest and exact NEVRA. A newer Installer checkout cannot update an older ISO.
-Before physical acceptance, verify the installed Live RPM against that chain
-and record namespace acceptance separately. Local namespace PASS does not turn
-CI UNAVAILABLE or an untested ISO/firstboot chain into acceptance.
+- UEFI with a GPT disk. Every mode uses the same layout: a 512 MiB FAT32 ESP (reused
+  when the disk already has one), a 2 GiB ext4 `/boot` and a Btrfs root with five
+  subvolumes. The Btrfs root needs at least 40 GiB.
+- Run it from the Ro-ASD live session; installing needs root through polkit.
+- Fedora 44 is the supported RPM baseline.
 
-## Architecture and Ownership
+## Install and run
+
+```bash
+sudo dnf install ./ro-installer-3.0.0-1.fc44.x86_64.rpm
+ro-installer
+```
+
+The launcher starts the GUI as the current user and the privileged helper through
+polkit. Destructive steps run only after you confirm them explicitly.
+
+## Build and test
+
+```bash
+flutter pub get
+flutter analyze
+flutter test --concurrency=2
+dart run tool/i18n_audit.dart
+bash scripts/check-stable.sh
+scripts/01-build-rpm.sh            # RPM + SRPM
+```
+
+VM test scenarios (QEMU, disposable disks) are in `scripts/test-qemu-boot-menu.sh`.
+
+## Release
+
+A tag `vX.Y.Z` triggers `.github/workflows/release.yml`. The tag, `pubspec.yaml` and
+`ro-installer.spec` must name the same version. The workflow builds the exact RPM and
+SRPM pair on Fedora 44, attests both, and publishes a GitHub release. **Pushing the
+tag is the publication action and needs the maintainer's approval.** Published tags
+and artifacts are immutable; never reuse or move one. Admission to Ro-Repo and the
+beta channel is done separately in Ro-Infrastructure.
+
+---
+
+# Türkçe
+
+[English](#ro-installer)
+
+Ro-Installer, Fedora KDE tabanlı Linux dağıtımı Ro-ASD'nin sistem yükleyicisidir.
+Ro-Compose'un hazırladığı dosya sistemini hedef diske kurar ve sonucu doğrular.
+Dağıtım derleyicisi değildir.
+
+**Sürüm 3.0.0.** Yeni arayüz, yeni kurulum motoru ve neyin ters gittiğini söyleyen
+hata raporu.
+
+## Ne yapar?
+
+Bir disk seç, "bu diskle ne yapalım?" sorusunu yanıtla, gerisini yükleyici yapar.
+Dört kurulum yolu desteklenir:
+
+| Kip | Ne olur |
+|---|---|
+| Tüm disk | Disk silinir; ESP, `/boot` ve Btrfs kök oluşturulur. |
+| Boş alan | Ro-ASD yalnızca mevcut GPT boş alanının içine kurulur. Başka hiçbir şeye dokunulmaz. |
+| Bölümün yerine kur | Ro-ASD, seçip onayladığın tek bir bölümün yerini alır. Diğer bölümler bayt bayt aynı kalır. |
+| Küçült | Bir NTFS (genelde Windows `C:`), ext4 ya da tek aygıtlı Btrfs bölümü seçtiğin boyuta küçültülür, Ro-ASD açılan alana kurulur. |
+
+Diğer sistemler açılabilir kalır: EFI bölümlerinde bulunan Windows ve Linux
+yükleyicileri için sabit GRUB girdileri yazılır; Secure Boot açık ya da kapalı fark
+etmez. Arayüz 12 dildedir (Arapça, Çince, İngilizce, Fransızca, Almanca, İtalyanca,
+Japonca, Farsça, Brezilya Portekizcesi, Rusça, İspanyolca, Türkçe), sağdan sola
+yazılan diller dahil.
+
+**3.0.0'da yok:** elle bölümleme. Yeniden çalışılırken gizli ve yükleyici onu
+reddediyor. LUKS, LVM ve RAID diske yazmadan önce reddedilir.
+
+## Düzen ve gereksinimler
+
+- UEFI ve GPT disk. Her kip aynı düzeni kullanır: 512 MiB FAT32 ESP (diskte zaten
+  varsa yeniden kullanılır), 2 GiB ext4 `/boot` ve beş alt birimli bir Btrfs kök.
+  Btrfs kök en az 40 GiB ister.
+- Ro-ASD canlı oturumundan çalıştırılır; kurulum polkit ile root yetkisi ister.
+- Desteklenen RPM tabanı Fedora 44'tür.
+
+## Kurulum ve çalıştırma
+
+```bash
+sudo dnf install ./ro-installer-3.0.0-1.fc44.x86_64.rpm
+ro-installer
+```
+
+Başlatıcı arayüzü mevcut kullanıcı olarak, ayrıcalıklı yardımcıyı polkit ile açar.
+Yıkıcı adımlar yalnızca açıkça onayladıktan sonra çalışır.
+
+## Derleme ve test
+
+```bash
+flutter pub get
+flutter analyze
+flutter test --concurrency=2
+dart run tool/i18n_audit.dart
+bash scripts/check-stable.sh
+scripts/01-build-rpm.sh            # RPM + SRPM
+```
+
+QEMU sanal makine senaryoları (atılabilir disklerle) `scripts/test-qemu-boot-menu.sh`
+içindedir.
+
+## Sürüm çıkarma
+
+`vX.Y.Z` etiketi `.github/workflows/release.yml` iş akışını tetikler. Etiket,
+`pubspec.yaml` ve `ro-installer.spec` aynı sürümü göstermelidir. İş akışı Fedora 44
+üzerinde RPM ve SRPM çiftini derler, ikisini de onaylar ve GitHub sürümünü yayımlar.
+**Etiketi göndermek yayının kendisidir ve bakımcının onayını ister.** Yayımlanmış
+etiket ve dosyalar değişmezdir; hiçbiri yeniden kullanılmaz ya da taşınmaz. Ro-Repo ve
+beta kanalına kabul Ro-Infrastructure'da ayrıca yapılır.
+
+---
+
+## Engineering reference (English)
+
+### Architecture and Ownership
 
 Ro-Installer owns:
 
@@ -83,7 +172,7 @@ dependency, runtime DNF package installation as product policy, repository
 creation/wiring, COPR configuration, distro identity rewriting, kernel
 selection/channel policy, or replacing Fedora kernels with custom kernels.
 
-## Standard Storage Contract
+### Standard Storage Contract
 
 The production GUI supports full-disk installation and create-only installation
 inside an existing GPT free extent. `GptDiskSnapshot` and
@@ -105,7 +194,7 @@ sector arithmetic and 1 MiB alignment; the existing temporary root-space safety
 floor applies. The legacy free-space executor is replaced by this verified
 create-only path; root-auto profiles remain full-disk only.
 
-### Other systems and the boot menu
+#### Other systems and the boot menu
 
 The helper's read-only `probe-systems` operation mounts every GPT EFI System
 Partition read-only in a private mount namespace and lists known Windows and Linux
@@ -147,7 +236,7 @@ helper proves it from the folder's stub and a unique file system or partition UU
 folders it cannot prove stay, and `EFI/Microsoft`, `EFI/Boot` and Ro-ASD's own
 folder are never touched. A failed cleanup is a warning, not a failed installation.
 
-### Read-only free-space admission (helper v2)
+#### Read-only free-space admission (helper v2)
 
 `probe-free-space` accepts only `{protocolVersion:2, operation, disk}` and returns
 a typed `snapshot`. `validate-free-space-plan` accepts the disk, `expectedDevice`,
@@ -186,7 +275,7 @@ deadline and bounded combined output; exceeding a bound fails rather than
 truncating inventory. Its root-owned package payload is checked alongside the
 helper. A validated proposal alone is not a write authorization.
 
-### Create-only free-space installation (GUI/helper v2)
+#### Create-only free-space installation (GUI/helper v2)
 
 The GUI scans the selected disk, lists eligible extents and confirms a dedicated
 512 MiB FAT32 ESP, 2 GiB ext4 `/boot` and Btrfs root. Selection changes invalidate both the proposal
@@ -219,7 +308,12 @@ entries within the probe limit. The complete private backend frame must fit
 unsupported layouts are rejected rather than repaired. Full-disk behavior and
 its older protocol compatibility remain unchanged.
 
-### Manual storage planning
+> **3.0.0 note.** Manual partitioning is not offered in 3.0.0: the option is
+> hidden in the UI and the installer refuses a manual plan. The manual sections below
+> describe the engine contract that the upcoming manual partitioning work builds on;
+> they may lag the code. Full-disk, free-space, replace and shrink are the supported modes.
+
+#### Manual storage planning
 
 `ManualInstallationPlan` is a pure, immutable planning model used by helper v2
 and the installation engine. The GUI editor selects these typed roles. Legacy
@@ -248,7 +342,7 @@ remain disjoint and fit unused GPT slots. Slots are assigned deterministically
 in the order ESP, boot, root; the post-create inventory must fit the 32-partition probe limit.
 There is no delete, resize, root-preservation, separate-home or disk-swap plan.
 
-### Confirmed full-disk device readiness
+#### Confirmed full-disk device readiness
 
 After partition creation, confirmed full-disk installs run the existing
 `partprobe` and `udevadm settle` steps, then verify readiness instead of sleeping
@@ -264,7 +358,7 @@ before acceptance. This replaces the fixed two-second delay for confirmed full
 installs; legacy full and other storage modes retain their existing readiness
 paths. Hardware performance gains require separate measurement.
 
-### Create-only free-space readiness
+#### Create-only free-space readiness
 
 After create-only free-space partitioning, readiness uses the exact GPT/kernel
 inventory and preservation proof instead of an unconditional two-second delay.
@@ -273,7 +367,7 @@ retries, while readable wrong identities, geometry or metadata fail immediately.
 Whole-device identity and the captured approval are rechecked before accepting
 the layout. Formatting retains its separate fresh-layout checks.
 
-### NTFS shrink
+#### NTFS shrink
 
 "Bir NTFS bölümünü küçült" (shrink an NTFS partition) installs Ro-ASD into the tail of
 an existing, readable NTFS partition (typically Windows `C:`) after shrinking it with
@@ -297,7 +391,7 @@ and a system that boots from the `EFI/fedora` folder are refused with the reason
 scenarios `l1`..`l5` (ext4 with a fake Ubuntu, Btrfs, XFS and dirty-ext4 refusals, power loss
 after the resize) check the result offline with `e2fsck -fn` and `btrfs check --readonly`.
 
-### Read-only manual validation (helper v2)
+#### Read-only manual validation (helper v2)
 
 `validate-manual-plan` accepts `disk`, `expectedDevice`, `tableFingerprint` and
 the two minimal `esp`/`root` choices. It recomputes the compact intent from fresh
@@ -336,7 +430,7 @@ payloads. This read-only result is not approval to format or reuse an ESP. Insta
 admission additionally checks filesystem safety, available space, boot-file
 collisions and ownership, then revalidates at the first-mutation gate.
 
-### Private manual target ownership
+#### Private manual target ownership
 
 `ApprovedManualPlan` defines the private helper-to-backend ownership envelope:
 source snapshot, exact compact intent, helper-allocated GUIDs for new roles only,
@@ -356,7 +450,7 @@ inventory, range, type, GUID, attributes and preservation checks. Public helper
 requests cannot supply this private ownership envelope; installation admission
 constructs it from fresh observations under the installer lease.
 
-### Protected reusable ESP mounts
+#### Protected reusable ESP mounts
 
 The internal mount session can inspect a reusable ESP read-only, bound to the
 exact private manual approval. Source EFI files are traversed without following
@@ -391,7 +485,7 @@ before boot work and final validation. Writes outside the owned ESP subtree
 fail. Installed-system update policy is separate from this installation-time
 mount protection.
 
-### Manual installation (helper v2)
+#### Manual installation (helper v2)
 
 `install-manual` requires `disk`, `expectedDevice`, `confirmDestructive: true`
 and the exact compact `confirmedPlan`. Optional language and copy-progress
@@ -472,7 +566,7 @@ rsync and ACL tools (`rsync`, `acl` on Fedora) on disposable directories.
 They do not mount images or certify FAT32/SELinux/power-loss behavior;
 privileged UID/GID and device-node coverage is reported per environment.
 
-## Implementation Status
+### Implementation Status
 
 The current installation contract uses full-disk Btrfs deployment, narrow target
 finalization, package-neutral prepared-kernel boot setup, technical validation,
@@ -490,7 +584,7 @@ Destructive disk operations remain guarded by storage planning and validation.
 The current stable path rejects LUKS, LVM, RAID, multipath, and nested storage
 topologies before destructive disk writes.
 
-## User-session GUI and Privileged Installation (PR-A2)
+### User-session GUI and Privileged Installation (PR-A2)
 
 The desktop launcher starts `/usr/bin/ro-installer` as the current graphical
 user without changing UID, Wayland/X11, XDG_RUNTIME_DIR or theme environment.
@@ -587,7 +681,7 @@ bundle ELF files retain normal Fedora processing. A real RPM fixture verifies
 the snapshot bytes, and Fedora 44 CI executes the installed backend with an
 invalid protocol request that exits before any disk operation.
 
-### Disk discovery and confirmation
+#### Disk discovery and confirmation
 
 `DiskDiscoveryResult` distinguishes successful empty discovery, command start
 failure, nonzero exit, timeout, incompatible JSON and topology/parsing failure.
@@ -606,7 +700,7 @@ GUI metadata cannot override it. Authorization cancellation (126), denial (127),
 missing pkexec, protocol failure and helper errors are distinct client errors.
 There is no sudo or root-GUI fallback.
 
-### Helper protocol v1
+#### Helper protocol v1
 
 stdin is exactly one UTF-8 JSON object, at most 16 KiB, closed within five
 seconds. Only no arguments or `--protocol=1` are supported. Every shown field is
@@ -661,7 +755,7 @@ conversation timeout; disk enumeration's timeout is separate.
 | 8 | INSTALL_FAILED |
 | 9 | BACKEND_ERROR |
 
-### Confirmed full-disk plan (GUI v2)
+#### Confirmed full-disk plan (GUI v2)
 
 The production GUI snapshots the freshly probed disk identity and the fixed
 full-disk/Btrfs plan before displaying the destructive confirmation. The dialog
@@ -697,7 +791,7 @@ supervisor admission path. The new GUI-plan guarantee applies only when this
 capability is present, and the production GUI always supplies it. No supported
 installation mode is added by this feature.
 
-### Live copy measurements (explicit helper v2 capability)
+#### Live copy measurements (explicit helper v2 capability)
 
 V2 `install-full-disk` and `install-free-space` requests can opt in with
 `includeCopyProgress: true`.
@@ -730,7 +824,7 @@ and `throughput` remain null; live copy counters are not persisted as a
 misleading session-wide transfer total. Automated tests use temporary dirs,
 stub processes and fake runners; they do not install onto disks or boot VMs.
 
-### Backend handshake, scope and cancellation
+#### Backend handshake, scope and cancellation
 
 The helper clears inherited environment, sets cwd `/` and umask 077, and chooses
 all executable paths/argv. Its only child APIs are fixed read-only lsblk and
@@ -816,7 +910,7 @@ is needed. It disappears on entering Install, including before the delayed engin
 start, and never represents cancellation of an already running backend. The full
 storage caption states EFI + Btrfs with ZRAM and no disk swap partition.
 
-### Installed-target cleanup and validation
+#### Installed-target cleanup and validation
 
 Target finalization strictly enumerates the RPM DB before removal and verifies
 absence after removal; an unreadable RPM DB never means successful absence.
@@ -839,7 +933,7 @@ validate its live/root topology and authorization, then perform full install and
 reboot to RO_INSTALLER_VM_BOOT_OK. Package CI does not establish Plasma Setup GUI/firstboot or physical-hardware
 acceptance; that verification belongs to the subsequent Ro-image-compose stage.
 
-## Technology and Repository Layout
+### Technology and Repository Layout
 
 - Flutter and Dart for the Linux desktop application.
 - `lib/`: Flutter UI, installer state, services, storage planning, and stages.
@@ -854,7 +948,7 @@ acceptance; that verification belongs to the subsequent Ro-image-compose stage.
 - `.github/workflows/`: CI automation. Fedora 44 is the current supported RPM packaging/CI
   baseline; that exact Fedora release is not an architectural requirement.
 
-## Testing
+### Testing
 
 Before a pull request, run the code and contract checks that match the changed
 area. The full local acceptance gate is:
@@ -991,7 +1085,7 @@ Storage, bootloader, RPM, and QEMU changes should include the relevant artifact
 or log evidence in the pull request. The existing RPM workflow publishes RPM
 artifacts for review when it runs in GitHub Actions.
 
-## Session records and diagnostic exports
+### Session records and diagnostic exports
 
 Both GUI and root-auto use the existing root session supervisor. It writes
 typed JSONL and atomic summary checkpoints beneath the fixed
@@ -1063,7 +1157,7 @@ process samples, retained memory, bytes and file operations; it is not physical
 installation performance evidence. CI's namespace result remains separately
 PASS/FAIL/UNAVAILABLE; UNAVAILABLE leaves full security acceptance **NO-GO**.
 
-## Contributing
+### Contributing
 
 Pull requests should stay focused and describe the user-visible behavior,
 storage or boot risk, and verification performed. Changes that affect disk

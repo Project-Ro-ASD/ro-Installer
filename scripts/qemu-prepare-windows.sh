@@ -39,7 +39,15 @@ if len(ntfs) != 1 or len(rec) != 1 or rec[0]['start'] < ntfs[0]['start'] + ntfs[
     sys.exit('expected one basic data partition followed by one recovery partition')
 if any(p['start'] > rec[0]['start'] for p in parts):
     sys.exit('the recovery partition must be the last one')
-size = gib * 2048 * 1024
+# Windows' own geometry: the NTFS volume fills the partition exactly (boot-sector total
+# sectors + 1 backup sector == partition sectors), and the installer refuses anything else.
+# ntfsresize ends the volume on a cluster boundary, so the partition is sized to make that exact.
+with open(img, 'rb') as f:
+    f.seek(ntfs[0]['start'] * 512)
+    spc = f.read(512)[13]
+if not spc or spc & (spc - 1):
+    sys.exit('C: has no NTFS boot sector with a sane cluster size')
+size = gib * 2048 * 1024 - (spc - 1)
 new_re = (t['lastlba'] + 1 - rec[0]['size']) // 2048 * 2048
 if ntfs[0]['start'] + size > new_re or size <= ntfs[0]['size']:
     sys.exit('GIB does not fit the disk or does not grow C:')
@@ -70,30 +78,45 @@ PY
   dd if="${out}" of="${scratch}" bs=4M iflag=skip_bytes,count_bytes skip=$((nstart * 512)) count=$((nsize * 512)) conv=sparse status=none
   truncate -s $((newsize * 512)) "${scratch}"
   ntfsresize --force --no-progress-bar -s $((newsize * 512)) "${scratch}" < /dev/null
+  # ntfsresize leaves "chkdsk scheduled" set and Windows 11 boots without clearing it, so the
+  # settle check below would always fail. ntfsfix checks $MFT/$MFTMirr and clears that flag;
+  # the Windows boot and clean shutdown that follow are still verified by settle.
+  command -v ntfsfix >/dev/null 2>&1 || fail "ntfsfix not found."
+  ntfsfix -d "${scratch}" < /dev/null
   # Clear the whole old range first: a sparse write never writes zero blocks.
   fallocate --punch-hole --offset $((nstart * 512)) --length $((nsize * 512)) "${out}"
   dd if="${scratch}" of="${out}" bs=4M oflag=seek_bytes seek=$((nstart * 512)) conv=notrunc,sparse status=none
+  python3 - "${scratch}" "${newsize}" <<'PY' || fail "the grown NTFS does not fill C: exactly (Windows geometry)"
+import struct, sys
+img, sectors = sys.argv[1], int(sys.argv[2])
+with open(img, 'rb') as f:
+    boot = f.read(512); f.seek((sectors - 1) * 512); backup = f.read(512)
+assert boot[3:11] == b'NTFS    ' and struct.unpack_from('<Q', boot, 40)[0] + 1 == sectors and backup == boot
+PY
   rm -f "${scratch}"
   info "grown: ${out}"
 }
 
 settle() {
-  local img="$1" vars="$2" tpm="$3" ovmf=/usr/share/edk2/ovmf work sock serial qmp pid waited=0
+  local img="$1" vars="$2" tpm="$3" ovmf=/usr/share/edk2/ovmf work cimg sock serial qmp pid waited=0
   for f in "${img}" "${vars}"; do [[ -f "${f}" ]] || fail "missing ${f}"; done
   [[ -d "${tpm}" ]] || fail "missing TPM state ${tpm}"
   for cmd in qemu-system-x86_64 swtpm; do command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."; done
   [[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
+  # Sockets need a short path (QEMU: < 108 bytes), so work stays in /tmp; the C:-sized copy
+  # goes beside the image instead (cimg), since /tmp is a small tmpfs.
   work="$(mktemp -d)"; sock="${work}/tpm.sock"; serial="${work}/serial.log"; qmp="${work}/qmp.sock"
-  swtpm socket --tpm2 --tpmstate "dir=${tpm}" --ctrl "type=unixio,path=${sock}" --terminate &
-  sleep 1
-  # What Windows 11 was installed with: SATA disk, TPM 2.0, Secure Boot firmware.
+  cimg="$(dirname "${img}")/settle-c.img"
+  # What Windows 11 was installed with: SATA disk, Secure Boot firmware, but no TPM here.
+  # With a TPM, Windows 11 starts automatic device encryption on this boot and C: comes back
+  # BitLocker-encrypted ("-FVE-FS-"), which the installer rightly refuses to shrink. Without a
+  # TPM, device encryption cannot start. The scenarios still attach the TPM (${tpm} is kept).
   qemu-system-x86_64 -name ro-win-settle -enable-kvm -cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
     -m 4096 -smp 4 -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on -global ICH9-LPC.disable_s3=1 \
     -drive "if=pflash,format=qcow2,readonly=on,file=${ovmf}/OVMF_CODE_4M.secboot.qcow2" \
     -drive "if=pflash,format=qcow2,file=${vars}" \
     -drive "file=${img},format=raw,if=none,id=d0,cache=unsafe" -device ide-hd,drive=d0,bus=ide.0,bootindex=1 \
     -net none -vga std -display none -rtc base=localtime \
-    -chardev "socket,id=t,path=${sock}" -tpmdev emulator,id=tpm0,chardev=t -device tpm-crb,tpmdev=tpm0 \
     -serial "file:${serial}" -qmp "unix:${qmp},server=on,wait=off" > "${work}/qemu.log" 2>&1 &
   pid=$!
   info "Windows booting (chkdsk may run first); serial ${serial}"
@@ -141,11 +164,11 @@ PY
   read -r start size <<< "${volume}"
   [[ ${start:-} =~ ^[0-9]+$ && ${size:-} =~ ^[1-9][0-9]*$ ]] || fail "cannot find C: in ${img} (got '${volume}')."
   info "C: starts at sector ${start}, ${size} sectors"
-  dd if="${img}" of="${work}/c.img" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
-  ntfsresize --info --no-progress-bar "${work}/c.img" < /dev/null > "${work}/info.txt" 2>&1 ||
+  dd if="${img}" of="${cimg}" bs=4M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((size * 512)) conv=sparse status=none
+  ntfsresize --info --no-progress-bar "${cimg}" < /dev/null > "${work}/info.txt" 2>&1 ||
     fail "C: is still dirty or inconsistent after the shutdown (${work}/info.txt); run settle again."
   info "Windows shut down cleanly; the volume is clean."
-  rm -rf "${work}"
+  rm -rf "${work}" "${cimg}"
 }
 
 case "${1:-}" in
