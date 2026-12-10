@@ -16,20 +16,15 @@ import '../tokens.dart';
 import 'layout_ring.dart';
 import 'systems_block.dart';
 
-/// Whether "Elle bölümleme" is offered. It follows the manual v2 install gate
-/// ([manualV2MountingImplemented]): while that is off the installer refuses a
-/// manual plan with `UNSUPPORTED_MODE` after the user has built it, so the
-/// option stays hidden. Tests turn it on (`test/flutter_test_config.dart`).
+/// Whether "Elle bölümleme" can be picked. It follows the manual v2 install
+/// gate ([manualV2MountingImplemented]): while that is off the installer
+/// refuses a manual plan with `UNSUPPORTED_MODE`, so the option is shown dimmed
+/// as "in development" and a tap only explains that. Tests turn it on
+/// (`test/flutter_test_config.dart`).
 @visibleForTesting
 bool showManualMethod = manualV2MountingImplemented;
 
-List<String> get _methods => [
-  'shrink',
-  'full',
-  'free_space',
-  'replace',
-  if (showManualMethod) 'manual',
-];
+const _methods = ['shrink', 'full', 'free_space', 'replace', 'manual'];
 
 /// "Bu diskte ne yapalım?": the partitioning method.
 class MethodQuestionView extends StatelessWidget {
@@ -118,7 +113,7 @@ class MethodQuestionView extends StatelessWidget {
     }
   }
 
-  Widget _body(DiskLayout? layout) {
+  Widget _body(BuildContext context, DiskLayout? layout) {
     final noFree = layout != null && largestFree(layout) == null;
     final enabled = !flow.isConfirming && !busy;
     return Column(
@@ -127,17 +122,24 @@ class MethodQuestionView extends StatelessWidget {
         RehberStagger(
           children: [
             for (final m in _methods)
-              RehberOption(
-                key: ValueKey('method-$m'),
-                leading: Icon(_icons[m], size: 24, color: RoColors.accentSoft),
-                title: _title(m),
-                subtitle: _sub(m, layout).isEmpty ? null : _sub(m, layout),
-                subtitleMaxLines: 2,
-                selected: selected == m,
-                onTap: !enabled || (m == 'free_space' && noFree)
-                    ? null
-                    : () => onPick(m),
-              ),
+              if (m == 'manual' && !showManualMethod)
+                _manualSoon(context, enabled)
+              else
+                RehberOption(
+                  key: ValueKey('method-$m'),
+                  leading: Icon(
+                    _icons[m],
+                    size: 24,
+                    color: RoColors.accentSoft,
+                  ),
+                  title: _title(m),
+                  subtitle: _sub(m, layout).isEmpty ? null : _sub(m, layout),
+                  subtitleMaxLines: 2,
+                  selected: selected == m,
+                  onTap: !enabled || (m == 'free_space' && noFree)
+                      ? null
+                      : () => onPick(m),
+                ),
           ],
         ),
         if (noFreePlans)
@@ -152,6 +154,56 @@ class MethodQuestionView extends StatelessWidget {
         if (error != null)
           _line(helperErrorText(state, error!), RoColors.danger),
       ],
+    );
+  }
+
+  /// "Elle bölümleme" while it is in development: dimmed, never picked; a tap
+  /// explains why.
+  Widget _manualSoon(BuildContext context, bool enabled) => Opacity(
+    opacity: .55,
+    child: RehberOption(
+      key: const ValueKey('method-manual'),
+      leading: const Icon(
+        Icons.construction_rounded,
+        size: 24,
+        color: RoColors.muted,
+      ),
+      title: _title('manual'),
+      subtitle: state.t('method_manual_soon_sub'),
+      subtitleMaxLines: 2,
+      selected: false,
+      onTap: enabled ? () => _explainManualSoon(context) : null,
+    ),
+  );
+
+  void _explainManualSoon(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('method-manual-soon-dialog'),
+        backgroundColor: RoColors.surface,
+        title: Text(
+          state.t('method_manual_soon_title'),
+          style: const TextStyle(
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+            color: RoColors.text,
+          ),
+        ),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Text(
+            state.t('method_manual_soon_body'),
+            style: const TextStyle(fontSize: 15, color: RoColors.text),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(state.t('close')),
+          ),
+        ],
+      ),
     );
   }
 
@@ -240,7 +292,7 @@ class MethodQuestionView extends StatelessWidget {
       answers: answers,
       title: state.t('method_q_title'),
       subtitle: state.t('method_q_sub'),
-      body: _body(layout),
+      body: _body(context, layout),
       ring: ring,
       underRing: under,
       underRingHeight: 320,
