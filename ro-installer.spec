@@ -1,5 +1,5 @@
 Name:           ro-installer
-Version:        %{?app_version}%{!?app_version:3.0.0}
+Version:        %{?app_version}%{!?app_version:3.0.1}
 Release:        %{?app_release}%{!?app_release:1}%{?dist}
 Summary:        Ro-ASD Installer
 License:        MIT
@@ -16,7 +16,7 @@ BuildArch:      x86_64
 BuildRequires:  clang
 BuildRequires:  binutils
 BuildRequires:  dbus-daemon
-BuildRequires:  %{_libdir}/libsystemd.so.0
+BuildRequires:  libsystemd.so.0()(64bit)
 BuildRequires:  cmake
 BuildRequires:  ninja-build
 BuildRequires:  gtk3-devel
@@ -41,7 +41,7 @@ Requires:       gtk3
 Requires:       libX11
 Requires:       polkit
 Requires:       python3
-Requires:       %{_libdir}/libsystemd.so.0
+Requires:       libsystemd.so.0()(64bit)
 Requires:       systemd
 Requires:       util-linux
 Requires:       btrfs-progs
@@ -51,7 +51,7 @@ Requires:       gdisk
 Requires:       %{_sbindir}/sgdisk
 Requires:       parted
 Requires:       %{_sbindir}/ntfsresize
-Requires:       %{_libdir}/libntfs-3g.so.89
+Requires:       libntfs-3g.so.89()(64bit)
 Requires:       rsync
 Requires:       NetworkManager
 Requires:       %{_bindir}/udevadm
@@ -163,6 +163,10 @@ install -Dm644 linux/90-ro-installer-luks.rules \
 %attr(0644,root,root) %{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules
 
 %changelog
+* Thu Dec 10 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.0.1-1
+- Require libsystemd and libntfs-3g by soname instead of by file path, so dnf5
+  resolves them without filelists metadata.
+
 * Wed Dec 09 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.0.0-1
 - New interface and install engine; failure reasons are reported from the guest.
 - Hide manual partitioning until manual v2 is enabled.

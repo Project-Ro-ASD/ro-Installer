@@ -182,7 +182,7 @@ class ReadonlyTests(unittest.TestCase):
         spec=(ROOT/'ro-installer.spec').read_text()
         self.assertIn('install -Dm644 linux/ro_installer_ntfs.py',spec)
         self.assertIn('%attr(0644,root,root) %{_libexecdir}/ro_installer_ntfs.py',spec)
-        self.assertIn('Requires:       %{_libdir}/libntfs-3g.so.89',spec)
+        self.assertIn('Requires:       libntfs-3g.so.89()(64bit)',spec)
 
     def test_cli_framing_and_native_error_silence_in_an_isolated_regular_file_fixture(self):
         # Only the CLI UID/type guard is simulated. Native metadata/limits/tools
