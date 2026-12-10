@@ -84,16 +84,16 @@ settle() {
   for cmd in qemu-system-x86_64 swtpm; do command -v "${cmd}" >/dev/null 2>&1 || fail "${cmd} not found."; done
   [[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM is required (/dev/kvm)."
   work="$(mktemp -d)"; sock="${work}/tpm.sock"; serial="${work}/serial.log"; qmp="${work}/qmp.sock"
-  swtpm socket --tpm2 --tpmstate "dir=${tpm}" --ctrl "type=unixio,path=${sock}" --terminate &
-  sleep 1
-  # What Windows 11 was installed with: SATA disk, TPM 2.0, Secure Boot firmware.
+  # What Windows 11 was installed with: SATA disk, Secure Boot firmware, but no TPM here.
+  # With a TPM, Windows 11 starts automatic device encryption on this boot and C: comes back
+  # BitLocker-encrypted ("-FVE-FS-"), which the installer rightly refuses to shrink. Without a
+  # TPM, device encryption cannot start. The scenarios still attach the TPM (${tpm} is kept).
   qemu-system-x86_64 -name ro-win-settle -enable-kvm -cpu host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time \
     -m 4096 -smp 4 -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on -global ICH9-LPC.disable_s3=1 \
     -drive "if=pflash,format=qcow2,readonly=on,file=${ovmf}/OVMF_CODE_4M.secboot.qcow2" \
     -drive "if=pflash,format=qcow2,file=${vars}" \
     -drive "file=${img},format=raw,if=none,id=d0,cache=unsafe" -device ide-hd,drive=d0,bus=ide.0,bootindex=1 \
     -net none -vga std -display none -rtc base=localtime \
-    -chardev "socket,id=t,path=${sock}" -tpmdev emulator,id=tpm0,chardev=t -device tpm-crb,tpmdev=tpm0 \
     -serial "file:${serial}" -qmp "unix:${qmp},server=on,wait=off" > "${work}/qemu.log" 2>&1 &
   pid=$!
   info "Windows booting (chkdsk may run first); serial ${serial}"
