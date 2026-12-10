@@ -1,5 +1,5 @@
 Name:           ro-installer
-Version:        %{?app_version}%{!?app_version:2.5.0}
+Version:        %{?app_version}%{!?app_version:3.0.0}
 Release:        %{?app_release}%{!?app_release:1}%{?dist}
 Summary:        Ro-ASD Installer
 License:        MIT
@@ -95,6 +95,9 @@ ln -s ../%{_lib}/ro-installer/ro_installer %{buildroot}%{_bindir}/ro_installer
 install -Dm644 linux/ro-installer.desktop \
     %{buildroot}%{_datadir}/applications/ro-installer.desktop
 
+install -d %{buildroot}%{_datadir}/icons
+cp -a linux/icons/hicolor %{buildroot}%{_datadir}/icons/
+
 install -Dm755 linux/ro-installer-launcher.sh \
     %{buildroot}%{_libexecdir}/ro-installer-launcher.sh
 
@@ -142,6 +145,7 @@ install -Dm644 linux/90-ro-installer-luks.rules \
 %{_bindir}/ro-installer
 %{_bindir}/ro_installer
 %{_datadir}/applications/ro-installer.desktop
+%{_datadir}/icons/hicolor/*/apps/ro-installer.png
 %{_libexecdir}/ro-installer-launcher.sh
 %attr(0755,root,root) %{_libexecdir}/ro-installer-backend
 %attr(0755,root,root) %{_libexecdir}/ro-installer-session
@@ -159,6 +163,11 @@ install -Dm644 linux/90-ro-installer-luks.rules \
 %attr(0644,root,root) %{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules
 
 %changelog
+* Wed Dec 09 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.0.0-1
+- New interface and install engine; failure reasons are reported from the guest.
+- Hide manual partitioning until manual v2 is enabled.
+- Add the application icon.
+
 * Sun Nov 01 2026 Semih Murat <arslansemihmurat@gmail.com> - 2.5.0-1
 - Prepare a unique package identity for the merged P0 reliability changes.
 - Align the package and displayed installer versions.

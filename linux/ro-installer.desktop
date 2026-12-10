@@ -10,7 +10,7 @@ Comment[tr]=Ro-ASD işletim sistemini bilgisayarınıza kurun
 # Launcher paketleme asamasinda /usr/libexec altina kurulur.
 # GUI mevcut grafik kullanici oturumunda baslatilir.
 Exec=/usr/libexec/ro-installer-launcher.sh
-Icon=drive-harddisk
+Icon=ro-installer
 Terminal=false
 Categories=System;
 Keywords=install;installer;setup;os;roasd;
