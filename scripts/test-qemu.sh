@@ -48,7 +48,11 @@ Boot-menu acceptance (Faz 1, real helper path via the packaged RPM):
                     install, same checks as t2.
   --scenario t4     t1 system: interrupted boot shows the menu next boot;
                     a normal boot with a desktop session hides it again.
+  --scenario t5     t1 + firmware entry: one "Ro-ASD" UEFI entry, no "Fedora"
+                    entry, also after shim's fallback (BOOTX64.CSV) runs.
                     Runs scripts/test-qemu-boot-menu.sh; --suite is ignored.
+                    RO_ISO_LABEL overrides the live CDLABEL (default: the
+                    ISO's own label).
 
 Options:
   --iso PATH              External Compose test ISO; or set RO_ASD_TEST_ISO.
@@ -276,8 +280,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  ''|t1|t2|t3|t4) ;;
-  *) fail "--scenario must be one of: t1, t2, t3, t4. Got: ${SCENARIO}" ;;
+  ''|t1|t2|t3|t4|t5) ;;
+  *) fail "--scenario must be one of: t1, t2, t3, t4, t5. Got: ${SCENARIO}" ;;
 esac
 
 case "${SUITE}" in

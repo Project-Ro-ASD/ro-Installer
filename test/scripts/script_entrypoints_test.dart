@@ -104,7 +104,7 @@ void main() {
     test('boot-menu acceptance scenarios are wired through the wrapper', () async {
       final help = await Process.run('bash', ['scripts/test-qemu.sh', '--help']);
       expect(help.exitCode, 0);
-      for (final scenario in ['t1', 't2', 't3', 't4']) {
+      for (final scenario in ['t1', 't2', 't3', 't4', 't5']) {
         expect(help.stdout.toString(), contains('--scenario $scenario'));
       }
       final wrapper = File('scripts/test-qemu.sh').readAsStringSync();

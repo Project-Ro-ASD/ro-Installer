@@ -4,6 +4,7 @@ import 'package:test/test.dart';
 import 'package:ro_installer/models/detected_systems.dart';
 import 'package:ro_installer/services/fake_command_runner.dart';
 import 'package:ro_installer/services/install_stages/bootloader_stage.dart';
+import 'package:ro_installer/services/install_stages/firmware_boot_entry.dart';
 import 'package:ro_installer/services/install_stages/kernel_install_config.dart';
 import 'package:ro_installer/services/install_stages/leftover_cleanup.dart';
 import 'package:ro_installer/services/install_stages/other_systems_menu.dart';
@@ -118,6 +119,18 @@ const bootUuidArgs = ['-rn', '-o', 'UUID', '--mountpoint', '/mnt/boot'];
 const editenv = 'chroot /mnt grub2-editenv -';
 const grubenvListArgs = ['/mnt', 'grub2-editenv', '-', 'list'];
 const grubenvCheck = grubenvFileCheck;
+
+const createArgs = [
+  '-c',
+  '-d',
+  '/dev/sda',
+  '-p',
+  '1',
+  '-L',
+  'Ro-ASD',
+  '-l',
+  r'\EFI\fedora\shimx64.efi',
+];
 
 const winGuid = '11111111-2222-3333-4444-555555555555';
 
@@ -624,7 +637,7 @@ void main() {
     test('firmware command failure propagates', () async {
       final fake = FakeCommandRunner();
       mountResponses(fake);
-      fake.addResponseForCommand('efibootmgr', exitCode: 1);
+      fake.addResponse('efibootmgr', createArgs, exitCode: 1);
       expect(
         (await const BootloaderStage().execute(makeContext({}, fake))).success,
         false,
@@ -1208,6 +1221,274 @@ void main() {
         ),
         isEmpty,
       );
+    });
+  });
+
+  group('Ro-ASD firmware entry', () {
+    const guid = '33333333-4444-4555-8666-777777777777';
+    const hd = 'HD(1,GPT,$guid,0x800,0x12c000)';
+    String entry(String number, String label, String path) =>
+        'Boot$number* $label\t$path\n      dp: 04 01 2a 00 / 7f ff 04 00\n';
+    final shim = '$hd/\\EFI\\fedora\\shimx64.efi';
+    final before = [
+      'BootCurrent: 0001\nTimeout: 0 seconds\nBootOrder: 0003,0004,0001\n',
+      entry('0001', 'UEFI QEMU DVD-ROM QM00001 ', 'PciRoot(0x0)/Pci(0x1,0x1)'),
+      entry('0003', 'Fedora', shim),
+      entry(
+        '0004',
+        'Windows Boot Manager',
+        '$hd/\\EFI\\Microsoft\\Boot\\bootmgfw.efi57494e444f5753000100',
+      ),
+    ].join();
+    final after =
+        '$before${entry('0005', 'Ro-ASD', shim)}'
+        'BootOrder: 0005,0003,0004,0001\n';
+
+    test('the entry efibootmgr -c created is found', () {
+      expect(createdRoAsdEntry(before, after, espNumber: 1), '0005');
+      // File() path style, lower-case number and GUID case do not matter.
+      expect(
+        createdRoAsdEntry(
+          '',
+          entry(
+            '000a',
+            'Ro-ASD',
+            'HD(1,GPT,${guid.toUpperCase()},0x800,0x1)'
+                '/File(\\EFI\\FEDORA\\SHIMX64.EFI)',
+          ),
+          espNumber: 1,
+        ),
+        '000A',
+      );
+    });
+
+    test('no created entry unless exactly one new Ro-ASD on this ESP', () {
+      for (final text in [
+        before, // nothing new
+        '$before${entry('0005', 'Fedora', shim)}', // other label
+        '$before${entry('0005', 'Ro-ASD ', shim)}', // not exactly the label
+        '$before${entry('0005', 'Ro-ASD', shim.replaceFirst('HD(1', 'HD(2'))}',
+        '$before${entry('0005', 'Ro-ASD', '$shim 00')}', // load options
+        '$before${entry('0005', 'Ro-ASD', shim.replaceFirst('shimx64', 'grubx64'))}',
+        '$before${entry('0005', 'Ro-ASD', shim)}${entry('0006', 'Ro-ASD', shim)}',
+      ]) {
+        expect(createdRoAsdEntry(before, text, espNumber: 1), isNull);
+      }
+    });
+
+    test('older Fedora and Ro-ASD entries of the same shim are superseded', () {
+      final text = [
+        after,
+        entry('0007', 'Ro-ASD', shim), // an earlier install
+        entry('0008', 'fedora linux', '$hd/File(\\EFI\\Fedora\\shimx64.EFI)'),
+        'Boot0009  Fedora\t$shim\n', // inactive
+        // The same disk reached through a full device path.
+        entry('000A', 'Fedora', 'PciRoot(0x0)/Pci(0x4,0x0)/$shim'),
+      ].join();
+      expect(supersededBootEntries(text, created: '0005'), [
+        '0003',
+        '0007',
+        '0008',
+        '0009',
+        '000A',
+      ]);
+    });
+
+    test('nothing else is ever superseded', () {
+      const otherGuid = '99999999-4444-4555-8666-777777777777';
+      final text = [
+        entry('0005', 'Ro-ASD', shim),
+        // Another ESP (GUID, partition), another file or folder.
+        entry('0010', 'Fedora', shim.replaceFirst(guid, otherGuid)),
+        entry('0011', 'Fedora', shim.replaceFirst('HD(1', 'HD(2')),
+        // The same GUID with another start or size (a cloned disk), and a
+        // label holding a tab, so where it ends is unclear.
+        entry('001D', 'Fedora', shim.replaceFirst('0x800,', '0x1000,')),
+        entry('001E', 'Fedora', shim.replaceFirst('0x12c000', '0x12d000')),
+        entry('001F', 'Fedora', 'x\tPciRoot(0x0)/Pci(0x4,0x0)/$shim'),
+        entry('0012', 'Fedora', '$hd/\\EFI\\fedora\\grubx64.efi'),
+        entry('0013', 'Fedora', '$hd/\\EFI\\fedora2\\shimx64.efi'),
+        entry('0014', 'Fedora', '$hd/\\EFI\\BOOT\\BOOTX64.EFI'),
+        // Other labels on the very same loader, load options, two disks.
+        entry('0015', 'Ubuntu', shim),
+        entry('0016', 'Fedora (rescue)', shim),
+        entry('0017', 'Fedora', '${shim}2d0076'),
+        entry('0018', 'Fedora', '$hd/$shim'),
+        // No tab, no disk node, the path only in the label.
+        'Boot0019* Fedora $shim\n',
+        entry('001A', 'Fedora', 'PciRoot(0x0)/Pci(0x2,0x0)/MAC(5254,1)'),
+        'Boot001B* $shim\tVenHw(1234)\n',
+        'BootCurrent: 0005\n',
+        entry('001C', 'Windows Boot Manager', '$hd/\\EFI\\Microsoft\\x.efi'),
+      ].join();
+      expect(supersededBootEntries(text, created: '0005'), isEmpty);
+      // The reference itself must be one well-formed Ro-ASD shim entry.
+      expect(supersededBootEntries(after, created: '0009'), isEmpty);
+      expect(
+        supersededBootEntries(
+          '$after${entry('0005', 'Ro-ASD', shim)}',
+          created: '0005',
+        ),
+        isEmpty, // listed twice: unclear, so nothing
+      );
+      expect(
+        supersededBootEntries(
+          entry('0005', 'Ro-ASD', 'VenHw(1)') + entry('0003', 'Fedora', shim),
+          created: '0005',
+        ),
+        isEmpty,
+      );
+    });
+
+    StageContext context(FakeCommandRunner fake, List<String> logs) =>
+        StageContext(
+          state: {'selectedDisk': '/dev/sda'},
+          log: logs.add,
+          onProgress: (_, _) {},
+          commandRunner: fake,
+          runCmd:
+              (
+                cmd,
+                args,
+                onLog, {
+                bool isMock = false,
+                List<int> allowedExitCodes = const [0],
+              }) async {
+                final result = await fake.run(cmd, args);
+                return result.started &&
+                    allowedExitCodes.contains(result.exitCode);
+              },
+        );
+
+    test(
+      'stage deletes the superseded entry only after creating its own',
+      () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        fake.addResponse('efibootmgr', ['-v'], stdout: before);
+        fake.addResponse('efibootmgr', ['-v'], stdout: after);
+        final logs = <String>[];
+        final result = await const BootloaderStage().execute(
+          context(fake, logs),
+        );
+        expect(result.success, true, reason: logs.join('\n'));
+        final lines = fake.commandLog
+            .where((c) => c.command == 'efibootmgr')
+            .map((c) => c.args.join(' '))
+            .toList();
+        expect(lines, ['-v', createArgs.join(' '), '-v', '-b 0003 -B']);
+      },
+    );
+
+    for (final fault in ['before', 'after', 'unchanged', 'delete']) {
+      test('$fault: never fatal, deletes nothing unproven', () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        fake.addResponse(
+          'efibootmgr',
+          ['-v'],
+          stdout: before,
+          exitCode: fault == 'before' ? 1 : 0,
+        );
+        fake.addResponse(
+          'efibootmgr',
+          ['-v'],
+          stdout: fault == 'unchanged' ? before : after,
+          exitCode: fault == 'after' ? 1 : 0,
+        );
+        if (fault == 'delete') {
+          fake.addResponse('efibootmgr', ['-b', '0003', '-B'], exitCode: 1);
+        }
+        final logs = <String>[];
+        final result = await const BootloaderStage().execute(
+          context(fake, logs),
+        );
+        expect(result.success, true);
+        expect(fake.wasCalledWith('efibootmgr', createArgs), true);
+        expect(
+          fake.commandLog.where(
+            (c) => c.command == 'efibootmgr' && c.args.contains('-B'),
+          ),
+          hasLength(fault == 'delete' ? 1 : 0),
+        );
+        expect(logs.join('\n'), contains('UYARI'));
+      });
+    }
+
+    test(
+      'the fallback CSV is rewritten after the stub, before NVRAM',
+      () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        expect(
+          (await const BootloaderStage().execute(
+            makeContext({}, fake),
+          )).success,
+          true,
+        );
+        final lines = fake.commandLog.map((c) => c.commandLine).toList();
+        final csv = fake.commandLog.indexWhere(
+          (c) => c.args.contains(fallbackCsvScript('/mnt/boot/efi/EFI/fedora')),
+        );
+        expect(
+          csv,
+          greaterThan(
+            lines.indexWhere((c) => c.contains('EFI/fedora/grub.cfg <<')),
+          ),
+        );
+        expect(
+          csv,
+          lessThan(lines.indexWhere((c) => c.startsWith('efibootmgr'))),
+        );
+      },
+    );
+
+    test(
+      'a CSV that cannot be written is a warning, the entry is still made',
+      () async {
+        final fake = FakeCommandRunner();
+        mountResponses(fake);
+        fake.addResponse('sh', [
+          '-c',
+          fallbackCsvScript('/mnt/boot/efi/EFI/fedora'),
+        ], exitCode: 1);
+        final logs = <String>[];
+        final ctx = makeContext({}, fake);
+        final result = await const BootloaderStage().execute(
+          StageContext(
+            state: ctx.state,
+            log: logs.add,
+            onProgress: (_, _) {},
+            commandRunner: fake,
+            runCmd: ctx.runCmd,
+          ),
+        );
+        expect(result.success, true);
+        expect(logs.join('\n'), contains('UYARI: EFI BOOTX64.CSV'));
+        expect(fake.wasCalledWith('efibootmgr', createArgs), true);
+      },
+    );
+
+    test('CSV script writes UCS-2 LE with BOM, replacing the stock file', () {
+      final dir = Directory.systemTemp.createTempSync('ro-csv-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final target = File('${dir.path}/BOOTX64.CSV')
+        ..writeAsBytesSync([0xFF, 0xFE, 0x46, 0x00]);
+      final run = Process.runSync('sh', ['-c', fallbackCsvScript(dir.path)]);
+      expect(run.exitCode, 0, reason: '${run.stderr}');
+      final bytes = target.readAsBytesSync();
+      expect(bytes, fallbackCsvBytes());
+      expect(bytes.take(2), [0xFF, 0xFE]);
+      final units = [
+        for (var i = 2; i < bytes.length; i += 2) bytes[i] | bytes[i + 1] << 8,
+      ];
+      expect(
+        String.fromCharCodes(units),
+        'shimx64.efi,Ro-ASD,,This is the boot entry for Ro-ASD\n',
+      );
+      expect(dir.listSync().map((e) => e.path.split('/').last), [
+        'BOOTX64.CSV',
+      ]);
     });
   });
 }
