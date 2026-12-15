@@ -574,6 +574,9 @@ start_qemu() {
   (( ! SECURE_BOOT )) || machine=(-machine q35,smm=on
     -global driver=cfi.pflash01,property=secure,value=on -global ICH9-LPC.disable_s3=1)
   local drives=(-drive "file=${DISK1},format=raw,if=virtio,cache=unsafe")
+  # t5 live steps: with a bootindex on the CD only, OVMF deletes the disk's boot options.
+  [[ -z "${DISK_BOOTINDEX:-}" ]] || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
+    -device "virtio-blk-pci,drive=d1,bootindex=${DISK_BOOTINDEX}")
   (( DISK_SECTOR == 512 )) || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
     -device "virtio-blk-pci,drive=d1,logical_block_size=${DISK_SECTOR},physical_block_size=${DISK_SECTOR}")
   # Windows has no virtio driver: its disk stays on SATA, as it was installed.
@@ -1558,7 +1561,8 @@ check_windows_entry() {
 }
 
 t5_entries() {
-  # t5_entries FILE: "<Boot####> <label>" of every entry that starts exactly \EFI\fedora\shimx64.efi.
+  # t5_entries FILE: "<Boot####> <label>" of every entry that starts exactly \EFI\fedora\shimx64.efi
+  # from a GPT partition (not the live medium's CD-ROM entry).
   python3 - "$1" <<'PY'
 import re, sys
 for line in open(sys.argv[1], 'rb').read().decode('utf-8', 'replace').splitlines():
@@ -1569,13 +1573,14 @@ PY
 }
 
 t5_check() {
-  # t5_check LABEL WANT: roasd = one Ro-ASD entry and no Fedora entry for the shim;
-  # fedora = the control: a Fedora entry exists.
+  # t5_check LABEL WANT: roasd = one Ro-ASD entry and no Fedora entry for the installed shim;
+  # fedora = the control: a Fedora entry for it exists. The installed system's qemu-ga is
+  # confined by SELinux: it may read the firmware variables, nothing on the ESP.
   local label="$1" want="$2" file="${RUN_DIR}/nvram-$1.txt" entries roasd fedora
-  guest_to "${file}" 60 "efibootmgr -v; echo '### csv'; iconv -f UTF-16 -t UTF-8 /boot/efi/EFI/fedora/BOOTX64.CSV; echo '### removable'; ls /boot/efi/EFI/BOOT/" ||
-    { record FAIL "${label}: efibootmgr -v failed in the guest"; return 1; }
+  guest_to "${file}" 60 "efibootmgr -v" || { record FAIL "${label}: efibootmgr -v failed in the guest"; return 1; }
   entries="$(t5_entries "${file}")"
-  record INFO "${label}: shim entries: $(printf '%s' "${entries}" | tr '\n' ';')"
+  record INFO "${label}: entries for the installed shim: $(printf '%s' "${entries}" | tr '\n' ';')"
+  record INFO "${label}: every Fedora entry: $(grep -aE '^Boot[0-9A-F]{4}[* ] Fedora' "${file}" | tr '\t\n' ' ;' | cut -c1-400)"
   roasd="$(printf '%s\n' "${entries}" | grep -c ' Ro-ASD$' || true)"
   fedora="$(printf '%s\n' "${entries}" | grep -ciE ' fedora( linux)?$' || true)"
   if [[ ${want} == fedora ]]; then
@@ -1585,57 +1590,126 @@ t5_check() {
   fi
   [[ ${roasd} == 1 ]] && record PASS "${label}: exactly one Ro-ASD entry for \\EFI\\fedora\\shimx64.efi" ||
     record FAIL "${label}: ${roasd} Ro-ASD entries for \\EFI\\fedora\\shimx64.efi (nvram-${label}.txt)"
-  [[ ${fedora} == 0 ]] && record PASS "${label}: no Fedora firmware entry for the shim" ||
-    record FAIL "${label}: ${fedora} Fedora firmware entries (nvram-${label}.txt)"
+  [[ ${fedora} == 0 ]] && record PASS "${label}: no Fedora entry for the installed shim" ||
+    record FAIL "${label}: ${fedora} Fedora entries for the installed shim (nvram-${label}.txt)"
 }
 
-# One-time start of the removable path \EFI\BOOT\BOOTX64.EFI (shim -> fbx64.efi ->
-# EFI/*/BOOTX64.CSV) through a create-only entry: it never joins BootOrder, the
-# only entries the fallback compares with.
-T5_REMOVABLE_NEXT=$(cat <<'SH'
+t5_live() {
+  # t5_live LABEL SCRIPT: boot the live ISO beside the installed disk (/dev/vda there), run
+  # SCRIPT as root (enforcing=0, unconfined guest agent), output to LABEL.txt, power off.
+  local label="$1" serial="${RUN_DIR}/serial-$1.log" rc=0
+  info "Booting the live ISO (${label})."
+  # The variable store already starts Ro-ASD first and OVMF ignores -boot once=d:
+  # the CD needs its own bootindex, and the disk one too, or OVMF prunes its entries.
+  DISK_BOOTINDEX=1 start_qemu "${serial}" -drive "file=${ISO_PATH},media=cdrom,if=none,id=cd,readonly=on" \
+    -device ide-cd,drive=cd,bus=ide.1,bootindex=0
+  if ! wait_serial "${serial}" 'Start (Ro-ASD|Fedora)' 90; then
+    record FAIL "${label}: live GRUB menu not seen on serial"
+    qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true
+    return 1
+  fi
+  sleep 2
+  keys --combo c; sleep 1
+  keys --text "linux (\$root)/boot/x86_64/loader/linux quiet root=live:CDLABEL=${ISO_LABEL} rd.live.image enforcing=0" --enter; sleep 1
+  keys --text 'initrd ($root)/boot/x86_64/loader/initrd' --enter; sleep 1
+  keys --text 'boot' --enter
+  if qga --timeout 420 ready >> "${QGA_LOG}" 2>&1; then
+    printf '\n### guest %s (%s)\n%s\n' "$(date '+%T')" "${label}" "$2" >> "${QGA_LOG}"
+    guest_to "${RUN_DIR}/${label}.txt" 120 "$2" || rc=1
+  else
+    record FAIL "${label}: live guest agent not ready"; rc=1
+  fi
+  power_off
+  (( rc == 0 )) || record FAIL "${label}: the live step failed (${label}.txt)"
+  return "${rc}"
+}
+
+# Live steps. The installed ESP is /dev/vda1 there; the removable path \EFI\BOOT\BOOTX64.EFI
+# (shim -> fbx64.efi -> EFI/*/BOOTX64.CSV) starts once through a create-only entry: it never
+# joins BootOrder, the only entries the fallback compares with.
+T5_MOUNT=$(cat <<'SH'
 set -e
-src=$(findmnt -no SOURCE /boot/efi)
-disk=/dev/$(lsblk -no PKNAME "$src")
-part=$(cat "/sys/class/block/${src#/dev/}/partition")
-pick() { efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* ro-removable-test$/\1/p' | head -n 1; }
+mkdir -p /run/t5esp
+mount /dev/vda1 /run/t5esp
+SH
+)
+T5_NEXT=$(cat <<'SH'
+umount /run/t5esp
+# efibootmgr 18 prints the path after a tab even without -v.
+pick() { efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* ro-removable-test\(\t.*\)\{0,1\}$/\1/p' | head -n 1; }
 n=$(pick)
-[ -n "$n" ] || { efibootmgr -C -d "$disk" -p "$part" -L ro-removable-test -l '\EFI\BOOT\BOOTX64.EFI' >/dev/null; n=$(pick); }
+[ -n "$n" ] || { efibootmgr -C -d /dev/vda -p 1 -L ro-removable-test -l '\EFI\BOOT\BOOTX64.EFI' >/dev/null; n=$(pick); }
 [ -n "$n" ]
 efibootmgr -n "$n"
+echo "### next $n"
+SH
+)
+T5_READ=$(cat <<'SH'
+echo '### csv'; iconv -f UTF-16 -t UTF-8 /run/t5esp/EFI/fedora/BOOTX64.CSV
+echo '### removable'; ls /run/t5esp/EFI/BOOT/
+SH
+)
+T5_STOCK=$(cat <<'SH'
+cp -f /run/t5esp/EFI/fedora/BOOTX64.CSV /run/t5esp/ro-t5-roasd.csv
+{ printf '\377\376'; printf 'shimx64.efi,Fedora,,This is the boot entry for Fedora\n' | iconv -f UTF-8 -t UTF-16LE; } > /run/t5esp/EFI/fedora/BOOTX64.CSV
+echo '### csv'; iconv -f UTF-16 -t UTF-8 /run/t5esp/EFI/fedora/BOOTX64.CSV
+SH
+)
+T5_LOSE=$(cat <<'SH'
+mv -f /run/t5esp/ro-t5-roasd.csv /run/t5esp/EFI/fedora/BOOTX64.CSV
+echo '### csv'; iconv -f UTF-16 -t UTF-8 /run/t5esp/EFI/fedora/BOOTX64.CSV
+for n in $(efibootmgr -v | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* \(Ro-ASD\|Fedora\)\tHD(.*$/\1/p'); do
+  efibootmgr -q -b "$n" -B; echo "### deleted $n"
+done
 SH
 )
 
+t5_kept() {
+  # The fallback boot that follows tests an existing Ro-ASD entry only when it is still there.
+  grep -aqE $'^Boot[0-9A-F]{4}\\* Ro-ASD\tHD\\(' "${RUN_DIR}/$1.txt" &&
+    record PASS "$1: the Ro-ASD entry is in NVRAM before the fallback boot" ||
+    record FAIL "$1: the Ro-ASD entry is gone before the fallback boot ($1.txt)"
+}
+
 scenario_t5() {
-  local csv=/boot/efi/EFI/fedora/BOOTX64.CSV
-  # boot1: t1's checks, then the entry and the CSV the install wrote.
+  # boot1: t1's checks, then the firmware entries the install left.
   if ! check_hidden_boot boot1; then power_off; return; fi
   t5_check boot1 roasd
-  grep -aqxF 'shimx64.efi,Ro-ASD,,This is the boot entry for Ro-ASD' "${RUN_DIR}/nvram-boot1.txt" &&
-    record PASS "boot1: EFI/fedora/BOOTX64.CSV names Ro-ASD" ||
-    record FAIL "boot1: EFI/fedora/BOOTX64.CSV does not name Ro-ASD (nvram-boot1.txt)"
-  grep -aqix 'fbx64.efi' "${RUN_DIR}/nvram-boot1.txt" && record PASS "boot1: EFI/BOOT has shim's fallback (fbx64.efi)" ||
-    record FAIL "boot1: no EFI/BOOT/fbx64.efi, the fallback checks below prove nothing"
-  guest 60 "${T5_REMOVABLE_NEXT}" || record FAIL "boot1: could not set BootNext to the removable path"
   power_off
+  # live1: the CSV the install wrote; BootNext -> the removable path.
+  t5_live live1 "${T5_MOUNT}
+${T5_READ}
+${T5_NEXT}" || return
+  grep -aqxF 'shimx64.efi,Ro-ASD,,This is the boot entry for Ro-ASD' "${RUN_DIR}/live1.txt" &&
+    record PASS "live1: EFI/fedora/BOOTX64.CSV names Ro-ASD" ||
+    record FAIL "live1: EFI/fedora/BOOTX64.CSV does not name Ro-ASD (live1.txt)"
+  grep -aqix 'fbx64.efi' "${RUN_DIR}/live1.txt" && record PASS "live1: EFI/BOOT has shim's fallback (fbx64.efi)" ||
+    record FAIL "live1: no EFI/BOOT/fbx64.efi, the fallback checks prove nothing"
+  t5_kept live1
   # boot2: the fallback with the Ro-ASD CSV finds the Ro-ASD entry and adds nothing.
   boot_installed boot2
   if ! wait_booted boot2; then power_off; return; fi
   t5_check boot2 roasd
-  guest 60 "cp -f ${csv} /root/roasd-bootx64.csv && { printf '\\377\\376'; printf 'shimx64.efi,Fedora,,This is the boot entry for Fedora\\n' | iconv -f UTF-8 -t UTF-16LE; } > ${csv}.stock && mv -f ${csv}.stock ${csv}" ||
-    record FAIL "boot2: could not write the stock CSV"
-  guest 60 "${T5_REMOVABLE_NEXT}" || record FAIL "boot2: could not set BootNext to the removable path"
+  grep -aq 'BdsDxe: starting Boot.*ro-removable-test' "${BOOT_SERIAL}" &&
+    record PASS "boot2: the firmware started the removable path (shim fallback)" ||
+    record FAIL "boot2: the removable path was not started (serial-boot2.log)"
   power_off
-  # boot3 (control): the stock CSV adds "Fedora". Then the Ro-ASD CSV comes back and the
-  # OS entries go, as when the firmware loses them.
+  # live2 -> boot3 (control): the stock CSV makes the fallback add "Fedora".
+  t5_live live2 "${T5_MOUNT}
+${T5_STOCK}
+${T5_NEXT}" || return
+  t5_kept live2
   boot_installed boot3
   if ! wait_booted boot3; then power_off; return; fi
   t5_check boot3 fedora
-  guest 60 "cp -f /root/roasd-bootx64.csv ${csv}.new && mv -f ${csv}.new ${csv}
-    for n in \$(efibootmgr | sed -n 's/^Boot\\([0-9A-F]\\{4\\}\\)\\* \\(Ro-ASD\\|Fedora\\)\$/\\1/p'); do efibootmgr -q -b \$n -B || exit 1; done" ||
-    record FAIL "boot3: could not restore the CSV or drop the OS entries"
-  guest 60 "${T5_REMOVABLE_NEXT}" || record FAIL "boot3: could not set BootNext to the removable path"
   power_off
-  # boot4: the fallback recreates the lost entry from the CSV: "Ro-ASD".
+  # live3 -> boot4: the Ro-ASD CSV back, the OS entries gone (as when the firmware loses
+  # them): the fallback recreates the entry as "Ro-ASD".
+  t5_live live3 "${T5_MOUNT}
+${T5_LOSE}
+${T5_NEXT}" || return
+  grep -aq '^### deleted' "${RUN_DIR}/live3.txt" && record PASS "live3: the OS entries were deleted (as when the firmware loses them)" ||
+    record FAIL "live3: no OS entry was there to delete (live3.txt)"
   boot_installed boot4
   if ! wait_booted boot4; then power_off; return; fi
   t5_check boot4 roasd
