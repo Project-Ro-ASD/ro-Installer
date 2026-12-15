@@ -40,7 +40,7 @@ class Classify(unittest.TestCase):
         found = self.classify('EFI/MICROSOFT/BOOT/BOOTMGFW.EFI')
         self.assertEqual(found[0]['loaderPath'], '/EFI/MICROSOFT/BOOT/BOOTMGFW.EFI')
         self.assertEqual(found[0]['kind'], 'windows')
-        self.assertEqual(self.classify('efi/FEDORA/SHIMx64.efi')[0]['label'], 'Fedora')
+        self.assertEqual(self.classify('efi/FEDORA/SHIMx64.efi')[0]['label'], 'Ro-ASD / Fedora')
 
     def test_boot_and_vendor_dirs_ignored(self):
         self.assertEqual(self.classify('EFI/BOOT/BOOTX64.EFI', 'EFI/Dell/x.efi'), [])
@@ -70,7 +70,7 @@ class Classify(unittest.TestCase):
     def test_systemd_boot_and_fedora(self):
         found = self.classify('EFI/systemd/systemd-bootx64.efi', 'EFI/fedora/shimx64.efi', 'EFI/fedora/grubx64.efi')
         self.assertEqual([(s['label'], s['loaderPath']) for s in found], [
-            ('Fedora', '/EFI/fedora/shimx64.efi'),
+            ('Ro-ASD / Fedora', '/EFI/fedora/shimx64.efi'),
             ('Linux (systemd-boot)', '/EFI/systemd/systemd-bootx64.efi')])
 
     def test_first_matching_loader_wins(self):
