@@ -3,6 +3,7 @@ import '../../models/manual_v2_luks.dart';
 import 'kernel_install_config.dart';
 import 'other_systems_menu.dart';
 import 'prepared_kernel_artifacts.dart';
+import 'firmware_boot_entry.dart';
 import 'leftover_cleanup.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
@@ -622,6 +623,16 @@ EOF
     if (failure != null) return failure;
     ctx.log('✓ EFI grub.cfg yönlendirme stub dosyası yazıldı.');
 
+    // shim's fallback recreates a lost firmware entry from this file; with
+    // the stock "Fedora" label it would also add a "Fedora" entry next to
+    // the Ro-ASD one whenever the firmware starts the removable path.
+    failure = await _requireCommand(ctx, 'sh', [
+      '-c',
+      fallbackCsvScript('/mnt/boot/efi/EFI/fedora'),
+    ], 'EFI BOOTX64.CSV dosyası yazılamadı.');
+    if (failure != null) return failure;
+    ctx.log('✓ shim fallback girdisi (BOOTX64.CSV) Ro-ASD olarak yazıldı.');
+
     // ── 7.6: GRUB Konfigürasyon Dosyası Üretimi — DRACUT'DAN SONRA ──
     ctx.progress(
       0.96,
@@ -698,6 +709,8 @@ EOF
         ? '1'
         : efiDevice!.partition;
     await _removeLeftoverBootEntries(ctx);
+    // Mock runs list nothing: the cleanup below never runs there.
+    final entriesBefore = ctx.isMock ? null : await _firmwareEntries(ctx);
     failure = await _requireCommand(ctx, 'efibootmgr', [
       '-c',
       '-d',
@@ -705,12 +718,13 @@ EOF
       '-p',
       efiPartNum,
       '-L',
-      'Ro-ASD',
+      roAsdBootLabel,
       '-l',
-      r'\EFI\fedora\shimx64.efi',
+      roAsdLoaderPath,
     ], 'EFI boot kaydı oluşturulamadı.');
     if (failure != null) return failure;
     ctx.log('✓ UEFI firmware kaydı shimx64.efi için oluşturuldu.');
+    await _removeSupersededBootEntries(ctx, entriesBefore, efiPartNum);
 
     ctx.log('[AŞAMA 7] Bootloader kurulumu tamamlandı.');
     return StageResult.ok(
@@ -763,6 +777,55 @@ EOF
         'UYARI: Eski sistemin firmware girdisi silinemedi; kurulum devam ediyor.',
       );
       ctx.leftoverCleanup = LeftoverCleanup.failed;
+    }
+  }
+
+  /// `efibootmgr -v`; null when it cannot be read.
+  Future<String?> _firmwareEntries(StageContext ctx) async {
+    try {
+      final list = await ctx.commandRunner.run(
+        'efibootmgr',
+        ['-v'],
+        isMock: ctx.isMock,
+        timeout: const Duration(seconds: 30),
+      );
+      return list.started && list.exitCode == 0 ? list.stdout : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// After the Ro-ASD entry exists: deletes the older entries that start the
+  /// same shim from the same ESP under a Fedora or Ro-ASD label (an old
+  /// Fedora's, shim fallback's, an earlier install's). Only an entry this
+  /// call provably created is the reference; anything unclear deletes
+  /// nothing. Failures are warnings: the new entry already boots.
+  Future<void> _removeSupersededBootEntries(
+    StageContext ctx,
+    String? before,
+    String espNumber,
+  ) async {
+    if (ctx.isMock) return;
+    final after = before == null ? null : await _firmwareEntries(ctx);
+    final number = int.tryParse(espNumber);
+    final created = after == null || number == null
+        ? null
+        : createdRoAsdEntry(before!, after, espNumber: number);
+    if (created == null) {
+      ctx.log(
+        'UYARI: Yeni Ro-ASD firmware girdisi listede doğrulanamadı; '
+        'eski Fedora girdileri silinmedi.',
+      );
+      return;
+    }
+    for (final old in supersededBootEntries(after!, created: created)) {
+      if (await ctx.runCmd('efibootmgr', ['-b', old, '-B'], ctx.log)) {
+        ctx.log(
+          '✓ Aynı yükleyiciyi gösteren eski firmware girdisi silindi: Boot$old',
+        );
+      } else {
+        ctx.log('UYARI: Eski firmware girdisi silinemedi: Boot$old');
+      }
     }
   }
 
