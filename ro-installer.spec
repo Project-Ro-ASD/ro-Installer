@@ -1,5 +1,5 @@
 Name:           ro-installer
-Version:        %{?app_version}%{!?app_version:3.0.1}
+Version:        %{?app_version}%{!?app_version:3.0.2}
 Release:        %{?app_release}%{!?app_release:1}%{?dist}
 Summary:        Ro-ASD Installer
 License:        MIT
@@ -163,6 +163,10 @@ install -Dm644 linux/90-ro-installer-luks.rules \
 %attr(0644,root,root) %{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules
 
 %changelog
+* Wed Dec 16 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.0.2-1
+- Ro-ASD kullanıcıya görünen metinleri düzeltildi.
+- UEFI kurulumunda Ro-ASD önyükleme girdisi NVRAM'e yazılıyor.
+
 * Thu Dec 10 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.0.1-1
 - Require libsystemd and libntfs-3g by soname instead of by file path, so dnf5
   resolves them without filelists metadata.
