@@ -12,6 +12,10 @@ set -Eeuo pipefail
 #   t3  fake Windows ESP + free space       -> free-space install, same as t2
 #   t4  t1 system: interrupted boot -> menu shown next boot; normal boot with a
 #       desktop session (>=150 s) -> menu hidden again
+#   t5  t1 + firmware entry (Faz 1 F1-H): one "Ro-ASD" entry for \EFI\fedora\shimx64.efi, no
+#       "Fedora" entry, EFI/fedora/BOOTX64.CSV says Ro-ASD; shim's fallback (the removable path
+#       \EFI\BOOT\BOOTX64.EFI through BootNext) keeps it so, the stock "Fedora" CSV adds a
+#       "Fedora" entry (control), and with the OS entries gone the fallback recreates "Ro-ASD"
 #   v1  t1 with the live ISO on a built-in disk (as Ventoy does): menu shown
 #   w1  real Windows disk (RO_DISK1_FROM, SATA, TPM): free-space install beside it,
 #       menu shown, the Windows entry starts Windows (it writes RO_WINDOWS_UP to COM1)
@@ -125,13 +129,16 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t4|v1|w1|r1..r5|s1..s6|l1..l5|u1..u15 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t5|v1|w1|r1..r5|s1..s6|l1..l5|u1..u15 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u15 (see header of this script).
+  --scenario NAME        t1..t5, v1, w1, r1..r5, s1..s6, l1..l5, u1..u15 (see header of this script).
   --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
                          stop (no ISO, RPM or KVM needed; for u1..u15).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
+  --iso-label LABEL      Volume label for root=live:CDLABEL= when the live entry is
+                         typed at the GRUB prompt; or set RO_ISO_LABEL. Default: the
+                         ISO's own label (blkid), else Ro-ASD-44 (older ISOs: Fedora_Linux).
   --rpm PATH             ro-installer RPM to install into the live overlay.
                          Default: rpm-outputs/latest-rpm-path.txt.
   --extra-rpm PATH       Dependency RPM (e.g. gdisk) the live ISO lacks; it is
@@ -157,6 +164,7 @@ fail() { info "[FATAL] $*"; exit 1; }
 
 SCENARIO=""
 ISO_PATH="${RO_ASD_TEST_ISO:-}"
+ISO_LABEL="${RO_ISO_LABEL:-}"
 RPM_PATH=""
 EXTRA_RPMS=()
 MEMORY_MB=3072
@@ -173,6 +181,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --scenario) [[ $# -ge 2 ]] || fail "--scenario needs a value."; SCENARIO="$2"; shift 2 ;;
     --iso) [[ $# -ge 2 ]] || fail "--iso needs a value."; ISO_PATH="$2"; shift 2 ;;
+    --iso-label) [[ $# -ge 2 ]] || fail "--iso-label needs a value."; ISO_LABEL="$2"; shift 2 ;;
     --rpm) [[ $# -ge 2 ]] || fail "--rpm needs a value."; RPM_PATH="$2"; shift 2 ;;
     --extra-rpm) [[ $# -ge 2 ]] || fail "--extra-rpm needs a value."; EXTRA_RPMS+=("$2"); shift 2 ;;
     --memory) [[ $# -ge 2 ]] || fail "--memory needs a value."; MEMORY_MB="$2"; shift 2 ;;
@@ -188,8 +197,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14|u15|u16|u17) ;;
-  *) fail "--scenario must be one of t1..t4, v1, w1, r1..r5, s1..s6, l1..l5, u1..u17. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|t5|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14|u15|u16|u17) ;;
+  *) fail "--scenario must be one of t1..t5, v1, w1, r1..r5, s1..s6, l1..l5, u1..u17. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -254,6 +263,11 @@ if (( ! PREPARE_ONLY )); then
   fail "An external Compose-produced test ISO is required. Pass --iso PATH or set RO_ASD_TEST_ISO."
 [[ -f "${ISO_PATH}" && -r "${ISO_PATH}" ]] || fail "ISO not found or unreadable: ${ISO_PATH}"
 ISO_PATH="$(cd "$(dirname "${ISO_PATH}")" && pwd)/$(basename "${ISO_PATH}")"
+# Typed at the GRUB prompt as root=live:CDLABEL=: Compose ISOs say Ro-ASD-44
+# since Ro-image-compose PR #36, older ones Fedora_Linux.
+[[ -n "${ISO_LABEL}" ]] || ISO_LABEL="$(blkid -p -o value -s LABEL "${ISO_PATH}" 2>/dev/null || true)"
+[[ -n "${ISO_LABEL}" ]] || ISO_LABEL=Ro-ASD-44
+[[ "${ISO_LABEL}" =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || fail "--iso-label must be [A-Za-z0-9_.-]{1,32}. Got: ${ISO_LABEL}"
 if [[ -z "${RPM_PATH}" && -f "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt" ]]; then
   RPM_PATH="$(head -n 1 "${REPO_ROOT}/rpm-outputs/latest-rpm-path.txt")"
 fi
@@ -1139,7 +1153,7 @@ boot_live_and_install() {
   # Boot the default live entry from the GRUB prompt with enforcing=0: the
   # Fedora qemu-ga SELinux domain cannot run mount/rpm/the helper otherwise.
   keys --combo c; sleep 1
-  keys --text 'linux ($root)/boot/x86_64/loader/linux quiet root=live:CDLABEL=Fedora_Linux rd.live.image enforcing=0' --enter; sleep 1
+  keys --text "linux (\$root)/boot/x86_64/loader/linux quiet root=live:CDLABEL=${ISO_LABEL} rd.live.image enforcing=0" --enter; sleep 1
   keys --text 'initrd ($root)/boot/x86_64/loader/initrd' --enter; sleep 1
   keys --text 'boot' --enter
   qga --timeout 420 ready >> "${QGA_LOG}" 2>&1 || fail "Live guest agent not ready."
@@ -1541,6 +1555,91 @@ check_windows_entry() {
   fi
   qmp quit >/dev/null 2>&1 || true
   wait_qemu_exit 30 || true
+}
+
+t5_entries() {
+  # t5_entries FILE: "<Boot####> <label>" of every entry that starts exactly \EFI\fedora\shimx64.efi.
+  python3 - "$1" <<'PY'
+import re, sys
+for line in open(sys.argv[1], 'rb').read().decode('utf-8', 'replace').splitlines():
+    m = re.match(r'^Boot([0-9A-F]{4})[* ] (.*?)\t(.*)$', line.rstrip())
+    if m and re.search(r'HD\([^)]*\)/(File\()?\\EFI\\fedora\\shimx64\.efi\)?$', m.group(3), re.I):
+        print(m.group(1), m.group(2))
+PY
+}
+
+t5_check() {
+  # t5_check LABEL WANT: roasd = one Ro-ASD entry and no Fedora entry for the shim;
+  # fedora = the control: a Fedora entry exists.
+  local label="$1" want="$2" file="${RUN_DIR}/nvram-$1.txt" entries roasd fedora
+  guest_to "${file}" 60 "efibootmgr -v; echo '### csv'; iconv -f UTF-16 -t UTF-8 /boot/efi/EFI/fedora/BOOTX64.CSV; echo '### removable'; ls /boot/efi/EFI/BOOT/" ||
+    { record FAIL "${label}: efibootmgr -v failed in the guest"; return 1; }
+  entries="$(t5_entries "${file}")"
+  record INFO "${label}: shim entries: $(printf '%s' "${entries}" | tr '\n' ';')"
+  roasd="$(printf '%s\n' "${entries}" | grep -c ' Ro-ASD$' || true)"
+  fedora="$(printf '%s\n' "${entries}" | grep -ciE ' fedora( linux)?$' || true)"
+  if [[ ${want} == fedora ]]; then
+    (( fedora >= 1 )) && record PASS "${label}: control: the stock CSV made shim's fallback add a Fedora entry" ||
+      record FAIL "${label}: control: no Fedora entry, the fallback did not run (nvram-${label}.txt)"
+    return 0
+  fi
+  [[ ${roasd} == 1 ]] && record PASS "${label}: exactly one Ro-ASD entry for \\EFI\\fedora\\shimx64.efi" ||
+    record FAIL "${label}: ${roasd} Ro-ASD entries for \\EFI\\fedora\\shimx64.efi (nvram-${label}.txt)"
+  [[ ${fedora} == 0 ]] && record PASS "${label}: no Fedora firmware entry for the shim" ||
+    record FAIL "${label}: ${fedora} Fedora firmware entries (nvram-${label}.txt)"
+}
+
+# One-time start of the removable path \EFI\BOOT\BOOTX64.EFI (shim -> fbx64.efi ->
+# EFI/*/BOOTX64.CSV) through a create-only entry: it never joins BootOrder, the
+# only entries the fallback compares with.
+T5_REMOVABLE_NEXT=$(cat <<'SH'
+set -e
+src=$(findmnt -no SOURCE /boot/efi)
+disk=/dev/$(lsblk -no PKNAME "$src")
+part=$(cat "/sys/class/block/${src#/dev/}/partition")
+pick() { efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* ro-removable-test$/\1/p' | head -n 1; }
+n=$(pick)
+[ -n "$n" ] || { efibootmgr -C -d "$disk" -p "$part" -L ro-removable-test -l '\EFI\BOOT\BOOTX64.EFI' >/dev/null; n=$(pick); }
+[ -n "$n" ]
+efibootmgr -n "$n"
+SH
+)
+
+scenario_t5() {
+  local csv=/boot/efi/EFI/fedora/BOOTX64.CSV
+  # boot1: t1's checks, then the entry and the CSV the install wrote.
+  if ! check_hidden_boot boot1; then power_off; return; fi
+  t5_check boot1 roasd
+  grep -aqxF 'shimx64.efi,Ro-ASD,,This is the boot entry for Ro-ASD' "${RUN_DIR}/nvram-boot1.txt" &&
+    record PASS "boot1: EFI/fedora/BOOTX64.CSV names Ro-ASD" ||
+    record FAIL "boot1: EFI/fedora/BOOTX64.CSV does not name Ro-ASD (nvram-boot1.txt)"
+  grep -aqix 'fbx64.efi' "${RUN_DIR}/nvram-boot1.txt" && record PASS "boot1: EFI/BOOT has shim's fallback (fbx64.efi)" ||
+    record FAIL "boot1: no EFI/BOOT/fbx64.efi, the fallback checks below prove nothing"
+  guest 60 "${T5_REMOVABLE_NEXT}" || record FAIL "boot1: could not set BootNext to the removable path"
+  power_off
+  # boot2: the fallback with the Ro-ASD CSV finds the Ro-ASD entry and adds nothing.
+  boot_installed boot2
+  if ! wait_booted boot2; then power_off; return; fi
+  t5_check boot2 roasd
+  guest 60 "cp -f ${csv} /root/roasd-bootx64.csv && { printf '\\377\\376'; printf 'shimx64.efi,Fedora,,This is the boot entry for Fedora\\n' | iconv -f UTF-8 -t UTF-16LE; } > ${csv}.stock && mv -f ${csv}.stock ${csv}" ||
+    record FAIL "boot2: could not write the stock CSV"
+  guest 60 "${T5_REMOVABLE_NEXT}" || record FAIL "boot2: could not set BootNext to the removable path"
+  power_off
+  # boot3 (control): the stock CSV adds "Fedora". Then the Ro-ASD CSV comes back and the
+  # OS entries go, as when the firmware loses them.
+  boot_installed boot3
+  if ! wait_booted boot3; then power_off; return; fi
+  t5_check boot3 fedora
+  guest 60 "cp -f /root/roasd-bootx64.csv ${csv}.new && mv -f ${csv}.new ${csv}
+    for n in \$(efibootmgr | sed -n 's/^Boot\\([0-9A-F]\\{4\\}\\)\\* \\(Ro-ASD\\|Fedora\\)\$/\\1/p'); do efibootmgr -q -b \$n -B || exit 1; done" ||
+    record FAIL "boot3: could not restore the CSV or drop the OS entries"
+  guest 60 "${T5_REMOVABLE_NEXT}" || record FAIL "boot3: could not set BootNext to the removable path"
+  power_off
+  # boot4: the fallback recreates the lost entry from the CSV: "Ro-ASD".
+  boot_installed boot4
+  if ! wait_booted boot4; then power_off; return; fi
+  t5_check boot4 roasd
+  power_off
 }
 
 scenario_t4() {
@@ -2598,7 +2697,7 @@ fi
 foreign_hash before
 install_ok=0
 boot_live_and_install && install_ok=1
-[[ ${SCENARIO} =~ ^(t[14]|v1)$ ]] || (( TWO_PHASE )) || foreign_hash after-install
+[[ ${SCENARIO} =~ ^(t[145]|v1)$ ]] || (( TWO_PHASE )) || foreign_hash after-install
 if (( install_ok )) && [[ ${SCENARIO} =~ ^r[1245]$ ]]; then check_replace_range; fi
 if (( install_ok )) && (( TWO_PHASE )); then
   # Phase 1 ended at the table write; the second live boot reinstalls and must resume (u7: re-plan).
@@ -2679,6 +2778,7 @@ if (( install_ok )); then
       live_has boot_success=1 && record PASS "install: boot_success=1" ||
         record FAIL "install: boot_success=1 missing"
       check_hidden_boot boot1 && power_off ;;
+    t5) scenario_t5 ;;
     v1)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record FAIL "install: menu_auto_hide set although the live ISO ran from an internal disk" ||
