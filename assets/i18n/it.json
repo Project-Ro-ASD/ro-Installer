@@ -537,7 +537,7 @@
   "m2_req_boot_warn": "Nessun /boot separato",
   "m2_req_boot_warn_d": "I kernel e i file di avvio restano sulla partizione radice; funziona lo stesso. È comunque consigliato un /boot ext4 separato di circa 2 GB, è la disposizione più provata. Con una radice Btrfs, gli snapshot di / includono anche i kernel.",
   "m2_req_bootmenu_warn": "Il menu di avvio comparirà a ogni avvio",
-  "m2_req_bootmenu_warn_d": "Con una radice Btrfs senza /boot separato, gli strumenti di Fedora non riescono a nascondere il menu in modo affidabile, quindi viene mostrato per 5 secondi a ogni avvio. Aggiungi un /boot separato per tenerlo nascosto.",
+  "m2_req_bootmenu_warn_d": "Con una radice Btrfs senza /boot separato, gli strumenti di sistema non riescono a nascondere il menu in modo affidabile, quindi viene mostrato per 5 secondi a ogni avvio. Aggiungi un /boot separato per tenerlo nascosto.",
   "m2_req_kept_err": "Una vecchia partizione ridimensionata non può essere /, /boot o /var",
   "m2_req_kept_err_d": "{parts}: ingrandire o ridurre una vecchia partizione e usarla qui non è supportato. Lascia la dimensione com’è oppure attiva «Formatta».",
   "m2_req_keptsys_warn": "Una vecchia partizione diventa /, /boot o /var senza formattazione",

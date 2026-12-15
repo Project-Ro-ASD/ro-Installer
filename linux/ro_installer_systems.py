@@ -138,7 +138,9 @@ def classify_esp_tree(root):
         elif key == 'systemd':
             kind, label, candidates = 'linux', 'Linux (systemd-boot)', ('systemd-bootx64.efi',)
         elif key == 'fedora':
-            kind, label, candidates = 'linux', 'Fedora', ('shimx64.efi',)
+            # Ro-ASD keeps the signed shim in EFI/fedora, so this folder can be
+            # Ro-ASD as well as Fedora.
+            kind, label, candidates = 'linux', 'Ro-ASD / Fedora', ('shimx64.efi',)
         elif key in LINUX_NAMES:
             kind, label, candidates = 'linux', LINUX_NAMES[key], LINUX_LOADERS
         else:
