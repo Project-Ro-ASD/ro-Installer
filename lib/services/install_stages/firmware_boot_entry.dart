@@ -17,21 +17,23 @@ final _entryLine = RegExp(r'^Boot([0-9A-Fa-f]{4})[* ] (.*?)\t(.*)$');
 /// efibootmgr path styles, with nothing after it: an entry with load options
 /// (arguments) is never taken for one of ours.
 final _ownLoader = RegExp(
-  r'(?:^|/)HD\(([0-9]+),GPT,([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-'
-  r'[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}),[^)]*\)'
+  r'(?:^|/)(HD\(([0-9]+),GPT,([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-'
+  r'[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}),[^)]*\))'
   r'/(?:File\(\\EFI\\fedora\\shimx64\.efi\)|\\EFI\\fedora\\shimx64\.efi)$',
   caseSensitive: false,
 );
 
 class _Entry {
-  const _Entry(this.number, this.label, this.partition, this.guid);
+  const _Entry(this.number, this.label, this.partition, this.guid, this.disk);
   final String number;
   final String label;
 
-  /// Partition number and GUID when the entry starts exactly
-  /// [roAsdLoaderPath] from one GPT partition; null otherwise.
+  /// Partition number, GUID and the whole `HD(...)` node (start and size
+  /// included, lower case) when the entry starts exactly [roAsdLoaderPath]
+  /// from one GPT partition; null otherwise.
   final int? partition;
   final String? guid;
+  final String? disk;
 }
 
 List<_Entry> _entries(String efibootmgrVerbose) {
@@ -40,15 +42,18 @@ List<_Entry> _entries(String efibootmgrVerbose) {
     final line = _entryLine.firstMatch(raw.trimRight());
     if (line == null) continue;
     final path = line.group(3)!.trim();
-    final loader = 'HD('.allMatches(path.toUpperCase()).length == 1
+    // A second tab: the label holds one, so where it ends is unclear.
+    final loader =
+        !path.contains('\t') && 'HD('.allMatches(path.toUpperCase()).length == 1
         ? _ownLoader.firstMatch(path)
         : null;
     entries.add(
       _Entry(
         line.group(1)!.toUpperCase(),
         line.group(2)!,
-        loader == null ? null : int.tryParse(loader.group(1)!),
-        loader?.group(2)!.toLowerCase(),
+        loader == null ? null : int.tryParse(loader.group(2)!),
+        loader?.group(3)!.toLowerCase(),
+        loader?.group(1)!.toLowerCase(),
       ),
     );
   }
@@ -77,7 +82,8 @@ String? createdRoAsdEntry(
 }
 
 /// Entries of [after] other than [created] that start the same loader from
-/// the same ESP (partition number and GUID as [created] shows them) under a
+/// the same ESP (the same `HD(...)` node as [created]: partition number,
+/// GUID, start and size) under a
 /// Fedora or Ro-ASD label: the new entry replaces them. Entries of other
 /// systems, other ESPs or disks, other files, other labels and entries with
 /// load options are never returned.
@@ -89,8 +95,7 @@ List<String> supersededBootEntries(String after, {required String created}) {
   return {
     for (final e in entries)
       if (e.number != target.number &&
-          e.partition == target.partition &&
-          e.guid == target.guid &&
+          e.disk == target.disk &&
           _ownLabels.contains(e.label.trim().toLowerCase()))
         e.number,
   }.toList();
@@ -122,6 +127,7 @@ String fallbackCsvScript(String espFedoraDirectory) {
   return '''
 set -e
 tmp='$target.ro-new'
+trap 'rm -f "\$tmp"' EXIT
 rm -f "\$tmp"
 printf '$escaped' > "\$tmp"
 mv -f "\$tmp" '$target'

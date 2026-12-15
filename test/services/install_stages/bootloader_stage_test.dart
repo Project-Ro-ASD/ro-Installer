@@ -1301,6 +1301,11 @@ void main() {
         // Another ESP (GUID, partition), another file or folder.
         entry('0010', 'Fedora', shim.replaceFirst(guid, otherGuid)),
         entry('0011', 'Fedora', shim.replaceFirst('HD(1', 'HD(2')),
+        // The same GUID with another start or size (a cloned disk), and a
+        // label holding a tab, so where it ends is unclear.
+        entry('001D', 'Fedora', shim.replaceFirst('0x800,', '0x1000,')),
+        entry('001E', 'Fedora', shim.replaceFirst('0x12c000', '0x12d000')),
+        entry('001F', 'Fedora', 'x\tPciRoot(0x0)/Pci(0x4,0x0)/$shim'),
         entry('0012', 'Fedora', '$hd/\\EFI\\fedora\\grubx64.efi'),
         entry('0013', 'Fedora', '$hd/\\EFI\\fedora2\\shimx64.efi'),
         entry('0014', 'Fedora', '$hd/\\EFI\\BOOT\\BOOTX64.EFI'),
@@ -1423,8 +1428,7 @@ void main() {
         );
         final lines = fake.commandLog.map((c) => c.commandLine).toList();
         final csv = fake.commandLog.indexWhere(
-          (c) =>
-              c.args.contains(fallbackCsvScript('/mnt/boot/efi/EFI/fedora')),
+          (c) => c.args.contains(fallbackCsvScript('/mnt/boot/efi/EFI/fedora')),
         );
         expect(
           csv,
@@ -1440,7 +1444,7 @@ void main() {
     );
 
     test(
-      'a CSV that cannot be written fails before any NVRAM change',
+      'a CSV that cannot be written is a warning, the entry is still made',
       () async {
         final fake = FakeCommandRunner();
         mountResponses(fake);
@@ -1448,13 +1452,20 @@ void main() {
           '-c',
           fallbackCsvScript('/mnt/boot/efi/EFI/fedora'),
         ], exitCode: 1);
-        expect(
-          (await const BootloaderStage().execute(
-            makeContext({}, fake),
-          )).success,
-          false,
+        final logs = <String>[];
+        final ctx = makeContext({}, fake);
+        final result = await const BootloaderStage().execute(
+          StageContext(
+            state: ctx.state,
+            log: logs.add,
+            onProgress: (_, _) {},
+            commandRunner: fake,
+            runCmd: ctx.runCmd,
+          ),
         );
-        expect(fake.wasCommandCalled('efibootmgr'), false);
+        expect(result.success, true);
+        expect(logs.join('\n'), contains('UYARI: EFI BOOTX64.CSV'));
+        expect(fake.wasCalledWith('efibootmgr', createArgs), true);
       },
     );
 

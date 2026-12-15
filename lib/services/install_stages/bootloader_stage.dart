@@ -625,13 +625,19 @@ EOF
 
     // shim's fallback recreates a lost firmware entry from this file; with
     // the stock "Fedora" label it would also add a "Fedora" entry next to
-    // the Ro-ASD one whenever the firmware starts the removable path.
-    failure = await _requireCommand(ctx, 'sh', [
+    // the Ro-ASD one whenever the firmware starts the removable path. Only
+    // the label is at stake: a failure keeps the stock file and is a warning.
+    if (await ctx.runCmd('sh', [
       '-c',
       fallbackCsvScript('/mnt/boot/efi/EFI/fedora'),
-    ], 'EFI BOOTX64.CSV dosyası yazılamadı.');
-    if (failure != null) return failure;
-    ctx.log('✓ shim fallback girdisi (BOOTX64.CSV) Ro-ASD olarak yazıldı.');
+    ], ctx.log, isMock: ctx.isMock)) {
+      ctx.log('✓ shim fallback girdisi (BOOTX64.CSV) Ro-ASD olarak yazıldı.');
+    } else {
+      ctx.log(
+        'UYARI: EFI BOOTX64.CSV yazılamadı; shim fallback "Fedora" '
+        'girdisi ekleyebilir.',
+      );
+    }
 
     // ── 7.6: GRUB Konfigürasyon Dosyası Üretimi — DRACUT'DAN SONRA ──
     ctx.progress(
