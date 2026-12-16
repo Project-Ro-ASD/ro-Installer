@@ -1,5 +1,4 @@
 import '../../services/copy_progress.dart';
-import '../format.dart';
 
 /// Something the installation did that the screen may report in its short
 /// activity list. The run controller records them from the helper's
@@ -53,50 +52,3 @@ String userStageKey(int stage, {bool shrink = false}) => switch (stage) {
   5 => 'install_u_boot',
   _ => 'install_u_final',
 };
-
-/// The last [max] lines of what the installation did, oldest first. Engine
-/// stages that share a user stage read as one (no "started" twice, no "done"
-/// before the next one of the same user stage), and a run of copy
-/// measurements reads as the latest one.
-List<String> installLines(
-  List<InstallEvent> events,
-  String Function(String, [Map<String, String>]) t, {
-  int max = 3,
-  bool shrink = false,
-}) {
-  String name(int engine) =>
-      t(userStageKey(userStageOf(engine), shrink: shrink));
-  final lines = <String>[];
-  var lastWasCopy = false;
-  int? startedUser;
-  for (var i = 0; i < events.length; i++) {
-    final event = events[i];
-    switch (event) {
-      case StageStarted(:final stage):
-        final user = userStageOf(stage);
-        if (user == startedUser) continue;
-        startedUser = user;
-        lines.add(t('install_line_started', {'stage': name(stage)}));
-        lastWasCopy = false;
-      case StageDone(:final stage):
-        final next = i + 1 < events.length ? events[i + 1] : null;
-        if (next is StageStarted &&
-            userStageOf(next.stage) == userStageOf(stage)) {
-          continue;
-        }
-        lines.add(t('install_line_done', {'stage': name(stage)}));
-        lastWasCopy = false;
-      case Copy(:final progress):
-        final line = t('install_line_copy', {
-          'bytes': formatGb(progress.bytesProcessed),
-        });
-        if (lastWasCopy) {
-          lines.last = line;
-        } else {
-          lines.add(line);
-        }
-        lastWasCopy = true;
-    }
-  }
-  return lines.length <= max ? lines : lines.sublist(lines.length - max);
-}

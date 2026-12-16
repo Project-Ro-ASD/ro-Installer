@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../services/command_runner.dart';
-import '../../services/copy_progress.dart';
 import '../../services/helper_client.dart';
 import '../../services/install_log_export_service.dart';
 import '../../state/installer_state.dart';
@@ -170,19 +169,15 @@ class _InstallStepState extends State<InstallStep> {
                   ),
                 ),
                 const SizedBox(height: 14),
+                // Live while the installation runs: new lines appear as the
+                // helper reports them, and the view follows the tail unless
+                // the user scrolled up to read.
                 Expanded(
-                  child: _run.technicalLogs.isEmpty
-                      ? Text(
-                          _state.t('install_logs_empty'),
-                          style: const TextStyle(color: RoColors.muted),
-                        )
-                      : SingleChildScrollView(
-                          child: SelectableText(
-                            _run.technicalLogs.join('\n'),
-                            textDirection: TextDirection.ltr,
-                            style: _mono(12),
-                          ),
-                        ),
+                  child: _LiveLog(
+                    run: _run,
+                    empty: _state.t('install_logs_empty'),
+                    style: _mono(12),
+                  ),
                 ),
                 const SizedBox(height: 14),
                 Align(
@@ -296,27 +291,23 @@ class _InstallStepState extends State<InstallStep> {
   }
 
   Widget _runningBody(BuildContext context) {
-    final lines = installLines(_run.events, _state.t, shrink: _shrink);
+    // The stage list and the ring's percentage say where the installation is;
+    // the log is one click away for whoever wants the detail.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         for (var i = 0; i < installUserStages; i++) _stageRow(context, i),
         SizedBox(height: RehberDensity.compactOf(context) ? 8 : 14),
-        // Nothing to follow once the run is over.
         if (!_finished)
-          for (final line in lines)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Text(
-                _ltr(line),
-                key: const ValueKey('install-line'),
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  height: 1.3,
-                  color: RoColors.muted,
-                ),
-              ),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              key: const ValueKey('install-live-logs'),
+              onPressed: _showLogs,
+              icon: const Icon(Icons.terminal_rounded, size: 16),
+              label: Text(_state.t('install_inspect_logs')),
             ),
+          ),
       ],
     );
   }
@@ -482,35 +473,6 @@ class _InstallStepState extends State<InstallStep> {
     );
   }
 
-  /// A short job line under the ring: the copy measurement while files are
-  /// copied, else the stage.
-  String _job() {
-    if (_finished) {
-      // A failure is explained once, on the left (stage, program, lines).
-      return '';
-    }
-    final copy = _run.copy;
-    if (copy != null) {
-      return _state.t('install_copy_measurement', {
-        'phase': _state.t(
-          copy.phase == 'main' ? 'install_copy_main' : 'install_copy_efi',
-        ),
-        'bytes': formatGb(copy.bytesProcessed),
-        'rate': copy.bytesPerSecond == null
-            ? '—'
-            : '${formatGb(copy.bytesPerSecond!)}/s',
-        'eta': _eta(copy),
-      });
-    }
-    return _stageName(_run.stage);
-  }
-
-  static String _eta(CopyProgress copy) {
-    final eta = copy.etaSeconds;
-    if (eta == null) return '—';
-    return '~${eta ~/ 60}:${(eta % 60).toString().padLeft(2, '0')}';
-  }
-
   /// The helper named a shrink failure: [_terminalNote] says what happened to
   /// the volume.
   bool get _shrinkFailure =>
@@ -558,17 +520,6 @@ class _InstallStepState extends State<InstallStep> {
     return underRingBlock(
       width: 440,
       children: [
-        Text(
-          _ltr(_job()),
-          key: const ValueKey('install-job'),
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            fontSize: 14,
-            height: 1.35,
-            color: RoColors.text,
-          ),
-        ),
-        const SizedBox(height: 6),
         if (!_finished)
           Text(
             _run.shrinkRunning
@@ -716,6 +667,79 @@ class _InstallStepState extends State<InstallStep> {
       // The spinner never stops turning: with reduced motion the running
       // button is just disabled.
       primaryBusy: !_finished && !MotionScope.reducedOf(context),
+    );
+  }
+}
+
+/// The technical log of [run], redrawn whenever a line arrives. It keeps to
+/// the newest line while the user is at the bottom and stays put after they
+/// scroll up.
+class _LiveLog extends StatefulWidget {
+  const _LiveLog({required this.run, required this.empty, required this.style});
+
+  final InstallRunController run;
+  final String empty;
+  final TextStyle style;
+
+  @override
+  State<_LiveLog> createState() => _LiveLogState();
+}
+
+class _LiveLogState extends State<_LiveLog> {
+  final ScrollController _scroll = ScrollController();
+  late int _revision;
+  bool _follow = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _revision = widget.run.logRevision;
+    widget.run.addListener(_changed);
+    _scroll.addListener(_scrolled);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _toEnd());
+  }
+
+  @override
+  void dispose() {
+    widget.run.removeListener(_changed);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _scrolled() {
+    final position = _scroll.position;
+    _follow = position.pixels >= position.maxScrollExtent - 24;
+  }
+
+  void _changed() {
+    if (!mounted || widget.run.logRevision == _revision) return;
+    setState(() => _revision = widget.run.logRevision);
+    if (_follow) WidgetsBinding.instance.addPostFrameCallback((_) => _toEnd());
+  }
+
+  void _toEnd() {
+    if (mounted && _scroll.hasClients) {
+      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final logs = widget.run.technicalLogs;
+    if (logs.isEmpty) {
+      return Text(widget.empty, style: const TextStyle(color: RoColors.muted));
+    }
+    return Scrollbar(
+      controller: _scroll,
+      child: SingleChildScrollView(
+        key: const ValueKey('install-live-log'),
+        controller: _scroll,
+        child: SelectableText(
+          logs.join('\n'),
+          textDirection: TextDirection.ltr,
+          style: widget.style,
+        ),
+      ),
     );
   }
 }

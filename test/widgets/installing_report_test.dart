@@ -150,17 +150,16 @@ void main() {
       expect(find.byWidgetPredicate(
           (w) =>
               w is Text &&
-              w.key == const ValueKey('install-job') &&
               (w.data ?? '').contains(formatGb(4096)),
-        ), findsOneWidget);
-      expect(find.textContaining('~0:12'), findsOneWidget);
+        ), findsNothing);
+      // No size, rate or estimate under the ring: the percentage is the report.
+      expect(find.textContaining('~0:12'), findsNothing);
       expect(find.text(state.t('install_step_title')), findsOneWidget);
       expect(jsonDecode(process.sent)['includeCopyProgress'], true);
       await tester.pump(const Duration(seconds: 3));
       expect(find.byWidgetPredicate(
           (w) =>
               w is Text &&
-              w.key == const ValueKey('install-job') &&
               (w.data ?? '').contains(formatGb(4096)),
         ), findsNothing);
       send(value.toJson(version: 2));
@@ -169,9 +168,8 @@ void main() {
       expect(find.byWidgetPredicate(
           (w) =>
               w is Text &&
-              w.key == const ValueKey('install-job') &&
               (w.data ?? '').contains(formatGb(4096)),
-        ), findsOneWidget);
+        ), findsNothing);
       send({
         'protocolVersion': 2,
         'type': 'progress',
@@ -184,7 +182,6 @@ void main() {
       expect(find.byWidgetPredicate(
           (w) =>
               w is Text &&
-              w.key == const ValueKey('install-job') &&
               (w.data ?? '').contains(formatGb(4096)),
         ), findsNothing);
       send(v2.terminal());
