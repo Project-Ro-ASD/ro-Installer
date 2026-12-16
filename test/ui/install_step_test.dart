@@ -224,27 +224,41 @@ void main() {
     await _finish(t);
   });
 
-  testWidgets('the last three lines follow the helper', (t) async {
+  testWidgets('no copy measurement; the live log follows the helper', (
+    t,
+  ) async {
     final gate = Completer<void>();
-    Future<void> run(
-      void Function(double, String) progress,
-      void Function(CopyProgress) copy,
-      void Function(FailureDetail) failure,
-    ) async {
-      progress(.1, 'install_stage_disk_preparation');
-      progress(.3, 'install_stage_formatting');
+    final pumped = await _pump(t, (progress, copy, failure) async {
       progress(.5, 'install_stage_file_copy');
-      copy(const CopyProgress(phase: 'main', bytesProcessed: 3 * 1073741824));
+      copy(
+        const CopyProgress(
+          phase: 'main',
+          bytesProcessed: 3 * 1073741824,
+          bytesPerSecond: 1073741824,
+          etaSeconds: 12,
+        ),
+      );
       await gate.future;
-    }
+    });
+    await t.pump();
+    // The stage list and the percentage are the whole report: no size, rate
+    // or estimate, and no activity lines.
+    expect(find.textContaining(formatGb(3 * 1073741824)), findsNothing);
+    expect(find.textContaining('~0:12'), findsNothing);
+    expect(find.byKey(const ValueKey('install-line')), findsNothing);
 
-    await _pump(t, run);
-    final lines = [
-      for (final e in find.byKey(const ValueKey('install-line')).evaluate())
-        (e.widget as Text).data,
-    ];
-    expect(lines, hasLength(3));
-    expect(lines.last, contains(formatGb(3 * 1073741824)));
+    await t.tap(find.byKey(const ValueKey('install-live-logs')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.text(pumped.state.t('install_logs_title')), findsOneWidget);
+    // A line that arrives while the dialog is open shows up in it.
+    debugInstallRunOf(pumped.state)!.pushLog('[TEST] canli satir');
+    await t.pump();
+    expect(find.byKey(const ValueKey('install-live-log')), findsOneWidget);
+    expect(find.textContaining('[TEST] canli satir'), findsOneWidget);
+
+    await t.tap(find.text(pumped.state.t('close')));
+    await t.pump(const Duration(milliseconds: 300));
     gate.complete();
     await _finish(t);
   });
