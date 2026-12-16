@@ -265,6 +265,43 @@ GRUB_DISABLE_OS_PROBER=true
 EOF
       ''';
 
+/// The block markers of ro-theme's `ro-grub-theme`, so that on the installed
+/// system `ro-grub-theme status` reports the theme on and `ro-grub-theme
+/// disable` removes it. Unlike `ro-grub-theme enable`, the installer's block
+/// sets only the theme and the graphical terminal: the hidden menu (grubenv
+/// menu_auto_hide; shown again after a failed boot through Fedora's
+/// boot_success) and the UEFI firmware entry stay the installer's decisions.
+const roGrubThemeBegin =
+    '# BEGIN ro-theme (ro-grub-theme tarafından yönetilir; '
+    'kaldırmak için: ro-grub-theme disable)';
+const roGrubThemeEnd = '# END ro-theme';
+
+/// Puts ro-theme's GRUB theme where GRUB reads it at boot ($1 is the target
+/// root, $2 and $3 the block markers). The package installs it under
+/// /usr/share; GRUB needs it under /boot, and grub2-mkconfig turns the path
+/// into the right device and path (separate /boot, Btrfs subvolume). No
+/// theme in the target, or a copy that fails, leaves the plain console menu.
+const grubThemeScript = r'''
+root="$1"
+src="$root/usr/share/grub/themes/ro"
+dst="$root/boot/grub2/themes/ro"
+if [ ! -f "$src/theme.txt" ]; then
+  echo "Ro GRUB teması yok ($src); menü düz metin kalır."
+  exit 0
+fi
+rm -rf "$dst"
+if ! { mkdir -p "$root/boot/grub2/themes" && cp -a "$src" "$dst" \
+       && [ -f "$dst/theme.txt" ]; }; then
+  rm -rf "$dst"
+  echo "UYARI: Ro GRUB teması /boot'a kopyalanamadı; menü düz metin kalır."
+  exit 0
+fi
+printf '\n%s\n%s\n%s\n%s\n' "$2" \
+  'GRUB_THEME="/boot/grub2/themes/ro/theme.txt"' \
+  'GRUB_TERMINAL_OUTPUT="gfxterm"' "$3" >> "$root/etc/default/grub" || exit 1
+echo "Ro GRUB teması /boot/grub2/themes/ro altına kuruldu."
+''';
+
 /// AŞAMA 7: Bootloader (Önyükleyici Kurulumu)
 ///
 /// Fedora UEFI boot zincirini kurar ve yapılandırır:
@@ -473,6 +510,17 @@ class BootloaderStage {
       if (missing != null) return missing;
     }
 
+    // The Ro theme for the menu (hidden or not); without it, the plain menu.
+    final themeWrite = await _requireCommand(ctx, 'sh', [
+      '-c',
+      grubThemeScript,
+      'sh',
+      '/mnt',
+      roGrubThemeBegin,
+      roGrubThemeEnd,
+    ], '/etc/default/grub içine GRUB teması yazılamadı.');
+    if (themeWrite != null) return themeWrite;
+
     // Static chainload entries for retained systems; os-prober stays disabled.
     final otherSystemsWrite = ctx.retainedSystems.isEmpty
         ? await _removeOtherSystemsScript(ctx)
@@ -662,6 +710,11 @@ EOF
       if (!cfg.started || cfg.exitCode != 0) {
         return StageResult.fail('Üretilen grub.cfg okunamadı.');
       }
+      ctx.log(
+        cfg.stdout.contains('set theme=')
+            ? '✓ GRUB menüsü Ro temasıyla açılacak.'
+            : 'GRUB menüsü düz metin (tema yok).',
+      );
       final errors = verifyOtherSystemsInGrubCfg(
         cfg.stdout,
         ctx.retainedSystems,

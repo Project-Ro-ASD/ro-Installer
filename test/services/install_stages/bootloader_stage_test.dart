@@ -749,6 +749,26 @@ void main() {
       expect(commandLines(fake), contains('$editenv unset menu_auto_hide'));
     });
 
+    test('the Ro GRUB theme is written after the defaults, before '
+        'grub2-mkconfig, and leaves the hidden menu alone', () async {
+      final fake = FakeCommandRunner();
+      mountResponses(fake, grubenv: 'menu_auto_hide=1\nboot_success=1\n');
+      expect(await run(fake, hidden: true), true);
+      final lines = commandLines(fake);
+      final defaults = lines.indexWhere(
+        (c) => c.contains('cat > /mnt/etc/default/grub'),
+      );
+      final theme = lines.indexWhere((c) => c.contains('themes/ro'));
+      final mkconfig = lines.indexWhere((c) => c.contains('grub2-mkconfig'));
+      expect(defaults, greaterThanOrEqualTo(0));
+      expect(theme, greaterThan(defaults));
+      expect(mkconfig, greaterThan(theme));
+      expect(lines[theme], endsWith('/mnt $roGrubThemeBegin $roGrubThemeEnd'));
+      final joined = lines.join('\n');
+      expect(joined, isNot(contains('GRUB_TIMEOUT_STYLE')));
+      expect(joined, contains('$editenv set menu_auto_hide=1'));
+    });
+
     test('an invalid grubenv file fails with specific message', () async {
       final fake = FakeCommandRunner();
       fake.addResponse('sh', ['-c', grubenvCheck], exitCode: 1);
@@ -1489,6 +1509,114 @@ void main() {
       expect(dir.listSync().map((e) => e.path.split('/').last), [
         'BOOTX64.CSV',
       ]);
+    });
+  });
+
+  group('Ro GRUB theme script (issue #97)', () {
+    late String root;
+    setUp(() {
+      root = Directory.systemTemp.createTempSync('ro-grub-theme-').path;
+      Directory('$root/etc/default').createSync(recursive: true);
+      Directory('$root/boot/grub2').createSync(recursive: true);
+      File(
+        '$root/etc/default/grub',
+      ).writeAsStringSync('GRUB_TIMEOUT=5\nGRUB_TERMINAL_OUTPUT="console"\n');
+    });
+    tearDown(() => Directory(root).deleteSync(recursive: true));
+
+    Future<ProcessResult> apply() => Process.run('sh', [
+      '-c',
+      grubThemeScript,
+      'sh',
+      root,
+      roGrubThemeBegin,
+      roGrubThemeEnd,
+    ]);
+
+    // What grub2-mkconfig reads: /etc/default/grub is sourced by sh.
+    String sourced(String name) =>
+        (Process.runSync('sh', [
+              '-c',
+              '. "\$1"; printf %s "\$$name"',
+              'sh',
+              '$root/etc/default/grub',
+            ]).stdout
+            as String);
+
+    void addTheme() {
+      final dir = Directory('$root/usr/share/grub/themes/ro/icons')
+        ..createSync(recursive: true);
+      File(
+        '${dir.parent.path}/theme.txt',
+      ).writeAsStringSync('title-text: ""\n');
+      File('${dir.path}/ro.png').writeAsStringSync('png');
+    }
+
+    test('without the theme the menu stays plain', () async {
+      final result = await apply();
+      expect(result.exitCode, 0);
+      expect(Directory('$root/boot/grub2/themes/ro').existsSync(), false);
+      expect(sourced('GRUB_TERMINAL_OUTPUT'), 'console');
+      expect(sourced('GRUB_THEME'), '');
+    });
+
+    test('the theme is copied to /boot and selected in a ro-grub-theme '
+        'block, without touching the menu hiding', () async {
+      addTheme();
+      final result = await apply();
+      expect(result.exitCode, 0);
+      expect(File('$root/boot/grub2/themes/ro/theme.txt').existsSync(), true);
+      expect(
+        File('$root/boot/grub2/themes/ro/icons/ro.png').existsSync(),
+        true,
+      );
+      expect(sourced('GRUB_TERMINAL_OUTPUT'), 'gfxterm');
+      expect(sourced('GRUB_THEME'), '/boot/grub2/themes/ro/theme.txt');
+      final text = File('$root/etc/default/grub').readAsStringSync();
+      // ro-grub-theme finds (status) and removes (disable) exactly this block.
+      expect(
+        text.split('\n'),
+        containsAllInOrder([
+          roGrubThemeBegin,
+          'GRUB_THEME="/boot/grub2/themes/ro/theme.txt"',
+          'GRUB_TERMINAL_OUTPUT="gfxterm"',
+          roGrubThemeEnd,
+        ]),
+      );
+      expect(text, isNot(contains('GRUB_TIMEOUT_STYLE')));
+      expect(text, isNot(contains('menu_auto_hide')));
+    });
+
+    test('a stale copy is replaced', () async {
+      addTheme();
+      Directory('$root/boot/grub2/themes/ro').createSync(recursive: true);
+      File('$root/boot/grub2/themes/ro/old.png').writeAsStringSync('old');
+      expect((await apply()).exitCode, 0);
+      expect(File('$root/boot/grub2/themes/ro/old.png').existsSync(), false);
+      expect(File('$root/boot/grub2/themes/ro/theme.txt').existsSync(), true);
+    });
+
+    test(
+      'a copy that fails leaves the plain menu and no partial copy',
+      () async {
+        addTheme();
+        // /boot/grub2/themes is a file: the copy cannot happen.
+        File('$root/boot/grub2/themes').writeAsStringSync('not a directory');
+        final result = await apply();
+        expect(result.exitCode, 0);
+        expect(result.stdout, contains('UYARI'));
+        expect(sourced('GRUB_TERMINAL_OUTPUT'), 'console');
+        expect(sourced('GRUB_THEME'), '');
+      },
+    );
+
+    test('the markers are ro-grub-theme\'s', () {
+      expect(
+        roGrubThemeBegin,
+        '# BEGIN ro-theme (ro-grub-theme tarafından yönetilir; '
+        'kaldırmak için: ro-grub-theme disable)',
+      );
+      expect(roGrubThemeEnd, '# END ro-theme');
     });
   });
 }
