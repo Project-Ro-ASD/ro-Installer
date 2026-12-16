@@ -8,6 +8,22 @@ import 'manual_v2_identities.dart';
 import 'stage_context.dart';
 import 'stage_result.dart';
 
+/// Hides the installed system's /boot from Dolphin's "Devices" and the device
+/// notifier: udisks marks the file system HintIgnore, which KDE's Solid
+/// honours. The ESP needs no rule (udisks already ignores its type GUID).
+/// Mounting, GRUB and partition tools are untouched.
+const bootHideRulePath = '/etc/udev/rules.d/90-ro-asd-gizli-boot.rules';
+
+final _ruleUuid = RegExp(r'^[A-Za-z0-9-]{1,64}$');
+
+/// The rule for the /boot file system [uuid], or null when [uuid] is not a
+/// plain identifier (never written into a rule unchecked).
+String? bootHideRule(String uuid) => _ruleUuid.hasMatch(uuid)
+    ? '# ro-Installer: sistem /boot bölümü dosya yöneticisinde görünmesin.\n'
+          'SUBSYSTEM=="block", ENV{ID_FS_UUID}=="$uuid", '
+          'ENV{UDISKS_IGNORE}="1"\n'
+    : null;
+
 const targetLiveCleanupScript = r'''
 set -e
 for service in livesys.service livesys-late.service ro-live-session-compat.service; do
@@ -371,6 +387,7 @@ class TargetFinalizationStage {
       'Fstab ve hedef handoff hazırlanıyor...',
     );
     final String fstab;
+    String? bootUuid;
     if (v2) {
       // Every row's identity, read after mkfs; stages 7 and 8 use these.
       final identities = await readManualV2Identities(ctx);
@@ -379,9 +396,12 @@ class TargetFinalizationStage {
       }
       ctx.manualV2Identities = identities;
       fstab = ctx.manualV2Target!.fstab(identities);
+      bootUuid = ctx.manualV2Target!.separateBoot
+          ? identities[ctx.manualV2Target!.boot.number]?.uuid
+          : null;
     } else {
       final rootUuid = await _lookupUuid(ctx, ctx.rootPartition);
-      final bootUuid = await _lookupUuid(ctx, ctx.bootPartition);
+      bootUuid = await _lookupUuid(ctx, ctx.bootPartition);
       final espUuid = await _lookupUuid(ctx, ctx.espPartition);
       if (rootUuid == null || bootUuid == null || espUuid == null) {
         return StageResult.fail('/etc/fstab için UUID okunamadı.');
@@ -406,6 +426,7 @@ class TargetFinalizationStage {
       ctx.log('HATA: $message');
       return StageResult.fail(message);
     }
+    await _hideBoot(ctx, bootUuid);
     // Phase 2a / F: the encrypted rows' LUKS devices (only when there are any;
     // otherwise /etc/crypttab stays the copied one).
     if (v2) {
@@ -517,6 +538,21 @@ EOF
       );
     }
     return null;
+  }
+
+  /// Cosmetic: a failure is logged and the install goes on.
+  Future<void> _hideBoot(StageContext ctx, String? bootUuid) async {
+    if (bootUuid == null) return; // /boot lives inside the root.
+    final rule = bootHideRule(bootUuid);
+    if (rule == null ||
+        await _writeTargetFile(ctx, '/mnt$bootHideRulePath', rule) != null) {
+      ctx.log(
+        'UYARI: /boot gizleme kuralı yazılamadı; dosya yöneticisinde '
+        'görünebilir.',
+      );
+      return;
+    }
+    ctx.log('/boot dosya yöneticisinde gizlendi ($bootHideRulePath).');
   }
 
   Future<StageResult?> _writeTargetFile(

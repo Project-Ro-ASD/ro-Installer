@@ -33,6 +33,10 @@ class StandardStorageLayout {
   static const bootName = 'RoASD_Boot';
   static const rootName = 'RoASD_Root';
 
+  /// The root Btrfs's file-system label: what Dolphin and other file managers
+  /// show for it. The GPT name above stays an internal handle.
+  static const rootLabel = 'Ro-ASD';
+
   static const Map<String, String> subvolumes = {
     'root': '/',
     'home': '/home',

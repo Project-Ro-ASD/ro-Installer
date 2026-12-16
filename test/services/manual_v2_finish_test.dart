@@ -657,6 +657,26 @@ void main() {
       },
     );
 
+    test(
+      'a separate /boot is hidden by its UUID; none inside the root',
+      () async {
+        for (final name in ['mixed', 'ext4Root', 'ext4NoBoot']) {
+          final t = Target(approvalOf(name));
+          final ctx = contextFor(t);
+          final result = await const TargetFinalizationStage().execute(ctx);
+          expect(result.success, true, reason: '$name: ${result.message}');
+          final target = ctx.manualV2Target!;
+          expect(
+            t.writes['/mnt$bootHideRulePath'],
+            target.separateBoot
+                ? bootHideRule(expectedIds(t)[target.boot.number]!.uuid)
+                : null,
+            reason: name,
+          );
+        }
+      },
+    );
+
     test('fstab is verified inside the target, not against the live root '
         '(VM fm9b: /data exists only under /mnt)', () async {
       final t = Target(approvalOf('mixed'));

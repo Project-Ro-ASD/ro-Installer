@@ -334,7 +334,10 @@ void main() {
         g.wasCalledWith('mkfs.ext4', ['-F', '-L', 'RoASD_Boot', '/dev/vda3']),
         true,
       );
-      expect(g.wasCalledWith('mkfs.btrfs', ['-f', '/dev/vda4']), true);
+      expect(
+        g.wasCalledWith('mkfs.btrfs', ['-f', '-L', 'Ro-ASD', '/dev/vda4']),
+        true,
+      );
       // Each new file system is the only signature on its partition.
       for (final dev in ['/dev/vda3', '/dev/vda4']) {
         expect(

@@ -170,7 +170,7 @@ void main() {
         [
           'mkfs.fat -F32 /dev/vda3',
           'mkfs.ext4 -F -L RoASD_Boot /dev/vda4',
-          'mkfs.btrfs -f /dev/vda5',
+          'mkfs.btrfs -f -L Ro-ASD /dev/vda5',
         ],
       );
       expect(graph.wasCalledWith('mount', ['/dev/vda4', '/mnt/boot']), true);

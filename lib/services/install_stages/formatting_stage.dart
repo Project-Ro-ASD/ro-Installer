@@ -227,7 +227,7 @@ class FormattingStage {
       case 'btrfs':
         return ctx.runCmd(
           'mkfs.btrfs',
-          ['-f', partition],
+          ['-f', '-L', StandardStorageLayout.rootLabel, partition],
           ctx.log,
           isMock: ctx.isMock,
         );

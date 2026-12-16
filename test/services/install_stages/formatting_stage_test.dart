@@ -59,7 +59,7 @@ void main() {
         [
           'mkfs.fat -F32 /dev/sda1',
           'mkfs.ext4 -F -L RoASD_Boot /dev/sda2',
-          'mkfs.btrfs -f /dev/sda3',
+          'mkfs.btrfs -f -L Ro-ASD /dev/sda3',
         ],
       );
       final storagePlan =
@@ -158,7 +158,15 @@ void main() {
         ]),
         true,
       );
-      expect(fake.wasCalledWith('mkfs.btrfs', ['-f', '/dev/nvme0n1p3']), true);
+      expect(
+        fake.wasCalledWith('mkfs.btrfs', [
+          '-f',
+          '-L',
+          'Ro-ASD',
+          '/dev/nvme0n1p3',
+        ]),
+        true,
+      );
     });
 
     test('mkfs.ext4 başarısız olursa root biçimlendirilmez', () async {
