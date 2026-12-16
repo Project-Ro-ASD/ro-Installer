@@ -519,7 +519,7 @@ with open(sys.argv[2],'rb') as image:
     final formats = [
       'mkfs.fat -F32 /dev/vda1',
       'mkfs.ext4 -F -L RoASD_Boot /dev/vda2',
-      'mkfs.btrfs -f /dev/vda3',
+      'mkfs.btrfs -f -L Ro-ASD /dev/vda3',
     ];
     Future<(FakeCommandRunner, IdentitySession, StageContext)> created() async {
       final runner = FakeCommandRunner();

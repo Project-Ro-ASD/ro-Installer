@@ -222,9 +222,7 @@ void main() {
         true,
       );
       expect(
-        graph.commandLog.any(
-          (c) => c.command == 'mkfs.btrfs' && c.args.last == '/dev/vda3',
-        ),
+        graph.wasCalledWith('mkfs.btrfs', ['-f', '-L', 'Ro-ASD', '/dev/vda3']),
         true,
       );
       pipeline.empty(graph);

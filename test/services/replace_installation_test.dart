@@ -324,7 +324,10 @@ void main() {
         g.wasCalledWith('mkfs.ext4', ['-F', '-L', 'RoASD_Boot', '/dev/vda3']),
         true,
       );
-      expect(g.wasCalledWith('mkfs.btrfs', ['-f', '/dev/vda2']), true);
+      expect(
+        g.wasCalledWith('mkfs.btrfs', ['-f', '-L', 'Ro-ASD', '/dev/vda2']),
+        true,
+      );
       // The proven folder goes while the full ESP view is writable, before
       // the space check and before any boot file is written.
       expect(

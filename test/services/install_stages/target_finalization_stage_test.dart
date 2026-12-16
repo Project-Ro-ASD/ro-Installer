@@ -380,6 +380,42 @@ Session=keep-nested-group
     });
   }
 
+  test(
+    'the installed /boot is hidden from file managers by its UUID',
+    () async {
+      final runner = RecordingWriter();
+      final result = await const TargetFinalizationStage().execute(
+        context(runner),
+      );
+      expect(result.success, isTrue);
+      expect(runner.writes['/mnt$bootHideRulePath'], bootHideRule('boot-uuid'));
+      expect(
+        bootHideRule('boot-uuid'),
+        contains('ENV{ID_FS_UUID}=="boot-uuid", ENV{UDISKS_IGNORE}="1"'),
+      );
+    },
+  );
+
+  test('a /boot UUID that is no plain identifier never enters a rule', () {
+    for (final bad in ['', 'a"b', 'x", RUN+="/bin/sh', 'a b', 'a\nb']) {
+      expect(bootHideRule(bad), isNull, reason: bad);
+    }
+  });
+
+  test('a failed hide rule write is cosmetic: the install goes on', () async {
+    final runner = RecordingWriter()
+      ..addResponse('sh', [
+        '-c',
+        r'cat > "$1"',
+        'ro-installer-write',
+        '/mnt$bootHideRulePath',
+      ], exitCode: 1);
+    final result = await const TargetFinalizationStage().execute(
+      context(runner),
+    );
+    expect(result.success, isTrue, reason: result.message);
+  });
+
   test('a missing /boot UUID stops before fstab is written', () async {
     final runner = RecordingWriter()
       ..addResponse('blkid', [

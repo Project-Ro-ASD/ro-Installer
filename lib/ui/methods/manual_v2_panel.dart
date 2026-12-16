@@ -904,7 +904,7 @@ class _ManualV2PanelState extends State<ManualV2Panel> {
                 TextField(
                   key: const ValueKey('m2-label'),
                   controller: _label,
-                  decoration: _field('RoASD'),
+                  decoration: _field('Ro-ASD'),
                   onChanged: (v) {
                     p.label = v;
                     setState(() {});
