@@ -184,6 +184,27 @@ class RoStageProgress extends StatelessWidget {
                           ),
                         ),
                       ),
+                      // The head's glow is a radial gradient inside a
+                      // circle, not a blurred shadow: on the first real
+                      // hardware test a blurred shadow showed as a dark
+                      // square around the head.
+                      PositionedDirectional(
+                        start: inset + rail * value - 20,
+                        top: -14,
+                        width: 40,
+                        height: 40,
+                        child: const IgnorePointer(
+                          child: DecoratedBox(
+                            key: ValueKey('stage-head-glow'),
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: RadialGradient(
+                                colors: [Color(0xB39B7BFF), Color(0x009B7BFF)],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                       PositionedDirectional(
                         start: inset + rail * value - 6,
                         top: 0,
@@ -193,14 +214,11 @@ class RoStageProgress extends StatelessWidget {
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
                             color: Colors.white,
+                            // A spread without blur is a plain circle.
                             boxShadow: [
                               BoxShadow(
                                 color: Color(0x409B7BFF),
                                 spreadRadius: 4,
-                              ),
-                              BoxShadow(
-                                color: Color(0xE69B7BFF),
-                                blurRadius: 16,
                               ),
                             ],
                           ),
@@ -228,15 +246,46 @@ class _Mark extends StatelessWidget {
     if (done) {
       return const Icon(Icons.check_rounded, size: 14, color: RoColors.muted);
     }
-    return Container(
+    final dot = Container(
       width: current ? 10 : 7,
       height: current ? 10 : 7,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
         color: current ? RoColors.accentSoft : RoColors.faint,
-        boxShadow: current
-            ? const [BoxShadow(color: RoColors.accent, blurRadius: 10)]
-            : null,
+      ),
+    );
+    if (!current) return dot;
+    // The glow is a radial gradient inside a circle, not a blurred shadow
+    // (a blurred shadow showed as a dark square on real hardware). It
+    // overflows the dot without changing the row's layout.
+    return SizedBox(
+      width: 10,
+      height: 10,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            left: -10,
+            top: -10,
+            width: 30,
+            height: 30,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                key: const ValueKey('stage-mark-glow'),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      RoColors.accent.withValues(alpha: .7),
+                      RoColors.accent.withValues(alpha: 0),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          dot,
+        ],
       ),
     );
   }

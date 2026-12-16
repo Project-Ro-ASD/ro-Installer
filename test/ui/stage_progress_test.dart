@@ -323,4 +323,49 @@ void main() {
       AlignmentDirectional.centerStart,
     );
   });
+
+  testWidgets('rail glows are gradients, never blurred shadows', (
+    tester,
+  ) async {
+    // On the first real hardware test (integration-0004) a blurred shadow
+    // around the current mark and the rail head showed as a dark square.
+    await tester.pumpWidget(
+      MotionScope(
+        policy: MotionPolicy(environment: const {}),
+        child: const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 600,
+              child: RoStageProgress(stage: 3, within: .5, labels: five),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('stage-head-glow')), findsOneWidget);
+    expect(find.byKey(const ValueKey('stage-mark-glow')), findsOneWidget);
+    final decorations = [
+      for (final e in find
+          .descendant(
+            of: find.byType(RoStageProgress),
+            matching: find.byWidgetPredicate(
+              (w) => w is DecoratedBox || w is Container,
+            ),
+          )
+          .evaluate())
+        switch (e.widget) {
+          DecoratedBox(:final decoration) => decoration,
+          Container(:final decoration) => decoration,
+          _ => null,
+        },
+    ].whereType<BoxDecoration>();
+    final blurred = [
+      for (final d in decorations)
+        for (final shadow in d.boxShadow ?? const <BoxShadow>[])
+          if (shadow.blurRadius > 0) shadow,
+    ];
+    expect(decorations, isNotEmpty);
+    expect(blurred, isEmpty);
+  });
 }
