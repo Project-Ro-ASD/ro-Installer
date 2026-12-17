@@ -1,5 +1,5 @@
 Name:           ro-installer
-Version:        %{?app_version}%{!?app_version:3.0.2}
+Version:        %{?app_version}%{!?app_version:3.1.0}
 Release:        %{?app_release}%{!?app_release:1}%{?dist}
 Summary:        Ro-ASD Installer
 License:        MIT
@@ -163,6 +163,14 @@ install -Dm644 linux/90-ro-installer-luks.rules \
 %attr(0644,root,root) %{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules
 
 %changelog
+* Thu Dec 17 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.1.0-1
+- Kurulum ekranı yalnız yüzdeyi ve canlı logu gösteriyor.
+- Aşama çizgisinde parlamalar renk geçişiyle çiziliyor.
+- Kurulu sistemde GRUB menüsü Ro temasıyla açılıyor.
+- Kurulu sistemin /boot bölümü dosya yöneticisinde gizli; kök Btrfs
+  etiketi "Ro-ASD".
+- Görünen ad "Ro-ASD'yi Kur" / "Install Ro-ASD".
+
 * Wed Dec 16 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.0.2-1
 - Ro-ASD kullanıcıya görünen metinleri düzeltildi.
 - UEFI kurulumunda Ro-ASD önyükleme girdisi NVRAM'e yazılıyor.
