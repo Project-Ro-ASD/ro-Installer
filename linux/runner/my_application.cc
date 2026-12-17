@@ -7,12 +7,45 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
+// Fallback window title until Dart sends the translated one (app_title in
+// assets/i18n). English, as the application naming rule specifies.
+static constexpr char kDefaultWindowTitle[] = "Install Ro-ASD";
+static constexpr char kWindowChannelName[] = "ro_installer/window";
+
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  GtkWindow* window;
+  GtkHeaderBar* header_bar;
+  FlMethodChannel* window_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void set_window_title(MyApplication* self, const gchar* title) {
+  if (self->window == nullptr) {
+    return;
+  }
+  gtk_window_set_title(self->window, title);
+  if (self->header_bar != nullptr) {
+    gtk_header_bar_set_title(self->header_bar, title);
+  }
+}
+
+// Dart sets the window title in the session language: setTitle(String).
+static void window_method_call_cb(FlMethodChannel* channel,
+                                  FlMethodCall* method_call,
+                                  gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  FlValue* args = fl_method_call_get_args(method_call);
+  if (g_strcmp0(fl_method_call_get_name(method_call), "setTitle") == 0 &&
+      args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_STRING) {
+    set_window_title(self, fl_value_get_string(args));
+    fl_method_call_respond_success(method_call, nullptr, nullptr);
+    return;
+  }
+  fl_method_call_respond_not_implemented(method_call, nullptr);
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -48,12 +81,12 @@ static void my_application_activate(GApplication* application) {
   if (use_header_bar) {
     GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
     gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "Ro-Installer");
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
-  } else {
-    gtk_window_set_title(window, "Ro-Installer");
+    self->header_bar = header_bar;
   }
+  self->window = window;
+  set_window_title(self, kDefaultWindowTitle);
 
   gtk_window_set_default_size(window, 1280, 720);
   gtk_window_fullscreen(window);
@@ -83,6 +116,14 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  g_clear_object(&self->window_channel);
+  self->window_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      kWindowChannelName, FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->window_channel, window_method_call_cb, self, nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
@@ -130,6 +171,9 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_object(&self->window_channel);
+  self->window = nullptr;
+  self->header_bar = nullptr;
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 

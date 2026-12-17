@@ -8,6 +8,7 @@ import 'models/install_profile.dart';
 import 'services/command_runner.dart';
 import 'services/install_log_export_service.dart';
 import 'services/install_service.dart';
+import 'services/window_title.dart';
 import 'theme/app_theme.dart';
 import 'state/installer_state.dart';
 import 'widgets/installer_layout.dart';
@@ -121,8 +122,11 @@ class RoInstallerApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return Consumer<InstallerState>(
       builder: (context, state, child) {
+        // User-visible application name in the session language (naming v1).
+        final title = state.t('app_title');
+        WindowTitle.instance.update(title);
         return MaterialApp(
-          title: 'Ro-Installer',
+          title: title,
           locale: _flutterLocaleFromInstaller(state.selectedLocale),
           supportedLocales: state.availableLocales
               .map(_flutterLocaleFromInstaller)

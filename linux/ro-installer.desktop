@@ -1,11 +1,21 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Ro-ASD Yükleyici
-Name[en]=Ro-ASD Installer
-Name[tr]=Ro-ASD Yükleyici
-Comment=Ro-ASD işletim sistemini bilgisayarınıza kurun
-Comment[en]=Install Ro-ASD Operating System to your computer
+# Kullanıcıya görünen ad: Project-Ro-ASD/.github docs/application-naming-v1-tr.md
+# Name[xx] değerleri assets/i18n/<dil>.json "app_title" ile aynı tutulur.
+Name=Install Ro-ASD
+Name[ar]=تثبيت Ro-ASD
+Name[de]=Ro-ASD installieren
+Name[es]=Instalar Ro-ASD
+Name[fa]=نصب Ro-ASD
+Name[fr]=Installer Ro-ASD
+Name[it]=Installa Ro-ASD
+Name[ja]=Ro-ASD をインストール
+Name[pt_BR]=Instalar Ro-ASD
+Name[ru]=Установить Ro-ASD
+Name[tr]=Ro-ASD'yi Kur
+Name[zh_CN]=安装 Ro-ASD
+Comment=Install the Ro-ASD operating system on your computer
 Comment[tr]=Ro-ASD işletim sistemini bilgisayarınıza kurun
 # Launcher paketleme asamasinda /usr/libexec altina kurulur.
 # GUI mevcut grafik kullanici oturumunda baslatilir.
@@ -13,7 +23,8 @@ Exec=/usr/libexec/ro-installer-launcher.sh
 Icon=ro-installer
 Terminal=false
 Categories=System;
-Keywords=install;installer;setup;os;roasd;
+Keywords=install;installer;setup;os;roasd;ro-Installer;Yükleyici;Installer;
+Keywords[tr]=kur;kurulum;yükle;yükleyici;sistem;roasd;ro-Installer;Yükleyici;Installer;
 StartupNotify=true
 StartupWMClass=ro_installer
 # Destructive installation uses only the helper-specific polkit action.
