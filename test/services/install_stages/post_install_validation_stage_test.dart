@@ -188,6 +188,7 @@ FakeCommandRunner healthyRunner({
     fake.addResponse('test', ['!', '-L', '/mnt$path']);
   }
   fake.addResponse('chroot', ['/mnt', 'sh', '-c', noLiveUser]);
+  fake.addResponse('sh', ['-c', postInstallLiveStateValidationScript]);
   fake.addResponse('sh', ['-c', postInstallNoLiveUserSddmValidationScript]);
   fake.addResponse('chroot', [
     '/mnt',
@@ -794,6 +795,7 @@ void main() {
     }
     for (final entry in [
       ['chroot', '/mnt', 'sh', '-c', noLiveUser],
+      ['sh', '-c', postInstallLiveStateValidationScript],
       ['sh', '-c', postInstallNoLiveUserSddmValidationScript],
       [
         'chroot',
@@ -1083,6 +1085,49 @@ void main() {
         (await target.run(postInstallMachineIdentityValidationScript)).exitCode,
         isNot(0),
       );
+    });
+    group('live session state', () {
+      const locked = 'root:!:20000:0:99999:7:::\nbin:*:20000:0:99999:7:::\n';
+      setUp(() {
+        target.write('etc/shadow', locked);
+        for (final path in ['etc/fstab', 'etc/kernel/cmdline']) {
+          Process.runSync('chmod', ['0644', target.file(path).path]);
+        }
+      });
+      Future<int> check() async =>
+          (await target.run(postInstallLiveStateValidationScript)).exitCode;
+
+      test('a locked root, no leftovers and 0644 files pass', () async {
+        expect(await check(), 0);
+        target.write('etc/shadow', locked.replaceFirst('!', r'!$y$hash'));
+        expect(await check(), 0);
+      });
+      final cases = <String, void Function()>{
+        'empty root password': () =>
+            target.write('etc/shadow', locked.replaceFirst('!', '')),
+        'usable root password': () =>
+            target.write('etc/shadow', locked.replaceFirst('!', r'$y$hash')),
+        'no root row': () => target.write('etc/shadow', 'bin:*:1::::::\n'),
+        'two root rows': () =>
+            target.write('etc/shadow', '${locked}root::1::::::\n'),
+        'no shadow file': () => target.file('etc/shadow').deleteSync(),
+        'Ro-Store first-boot state': () => Directory(
+          '${target.root.path}/var/lib/ro-store/firstboot',
+        ).createSync(recursive: true),
+        'livesys marker': () => target.write('.liveimg-configured', ''),
+        'fstab at the umask': () =>
+            Process.runSync('chmod', ['0600', target.file('etc/fstab').path]),
+        'cmdline at the umask': () => Process.runSync('chmod', [
+          '0600',
+          target.file('etc/kernel/cmdline').path,
+        ]),
+      };
+      for (final entry in cases.entries) {
+        test('${entry.key} fails', () async {
+          entry.value();
+          expect(await check(), isNot(0));
+        });
+      }
     });
     test('normal RPM absence status 1 passes', () async {
       expect(

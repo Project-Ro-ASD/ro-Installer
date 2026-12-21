@@ -60,10 +60,11 @@ class LiveCleanupFixture {
 
   LiveCleanupFixture() {
     for (final entry in {
-      'systemctl': 'exit 0',
+      'systemctl': r'echo "systemctl $*" >> "$(dirname "$0")/calls"',
       'rpm': 'exit 1',
       'getent': 'exit 1',
       'userdel': 'exit 99',
+      'usermod': r'echo "usermod $*" >> "$(dirname "$0")/calls"',
     }.entries) {
       write('bin/${entry.key}', '#!/bin/sh\n${entry.value}\n');
       expect(
@@ -88,7 +89,7 @@ class LiveCleanupFixture {
     [
       '-c',
       script.replaceAllMapped(
-        RegExp(r'/(?:etc|usr|var)/'),
+        RegExp(r'/(?:etc/|usr/|var/|\.liveimg)'),
         (match) => '${root.path}${match[0]}',
       ),
     ],
@@ -406,8 +407,9 @@ Session=keep-nested-group
     final runner = RecordingWriter()
       ..addResponse('sh', [
         '-c',
-        r'cat > "$1"',
+        targetFileWriteScript,
         'ro-installer-write',
+        '0644',
         '/mnt$bootHideRulePath',
       ], exitCode: 1);
     final result = await const TargetFinalizationStage().execute(
@@ -544,13 +546,11 @@ Session=keep-nested-group
       expect(jsonEncode(seed), isNot(contains('password')));
       expect(jsonEncode(metadata), isNot(contains('username')));
       for (final path in [installerSeedPath, installMetadataPath]) {
-        expect(runner.wasCalledWith('chmod', ['0644', '/mnt$path']), isTrue);
-        expect(
-          runner.commandLog
-              .firstWhere((c) => c.args.last == '/mnt$path')
-              .stdinTextProvided,
-          isTrue,
+        final write = runner.commandLog.firstWhere(
+          (c) => c.args.last == '/mnt$path',
         );
+        expect(write.args[3], '0644');
+        expect(write.stdinTextProvided, isTrue);
       }
     },
   );
@@ -575,7 +575,7 @@ Session=keep-nested-group
         runner.commandLog.where(
           (c) => c.command == 'chroot' && c.args.contains('-qa'),
         ),
-        hasLength(2),
+        hasLength(3), // before, after, and the live-only packages
       );
     },
   );
@@ -628,6 +628,144 @@ Session=keep-nested-group
       );
     });
   }
+  group('live-session changes copied by stage 5', () {
+    // Fedora chrony 4.9's own lines, before livesys-main edits them.
+    const chrony =
+        '# Use NTP servers from DHCP.\nsourcedir /run/chrony-dhcp\n\n'
+        '# Enable kernel synchronization of the real-time clock (RTC).\n'
+        'rtcsync\n\n'
+        '# Enable hardware timestamping on all interfaces that support it.\n'
+        '#hwtimestamp *\n';
+
+    late LiveCleanupFixture target;
+    setUp(() => target = LiveCleanupFixture());
+    tearDown(() => target.root.deleteSync(recursive: true));
+    List<String> calls() => target.file('bin/calls').readAsLinesSync();
+
+    Future<void> clean() async {
+      final result = await target.run(targetLiveCleanupScript);
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+    }
+
+    test('root is locked; a failing lock fails the cleanup', () async {
+      await clean();
+      expect(calls(), contains('usermod -p ! root'));
+      target.write('bin/usermod', '#!/bin/sh\nexit 6\n');
+      expect((await target.run(targetLiveCleanupScript)).exitCode, isNot(0));
+    });
+
+    test('Ro-Store first-boot state and livesys leftovers go', () async {
+      const gone = [
+        'var/lib/ro-store/firstboot/finished',
+        'var/lib/ro-store/firstboot/status-v1.json',
+        '.liveimg-configured',
+        '.liveimg-late-configured',
+        'etc/sysconfig/livesys',
+        'etc/sysconfig/livesys.rpmsave',
+        'var/lib/livesys/livesys-session-extra',
+      ];
+      for (final path in gone) {
+        target.write(path, 'live');
+      }
+      target.write('var/lib/ro-store/catalog', 'kept');
+      await clean();
+      for (final path in gone) {
+        expect(target.file(path).existsSync(), isFalse, reason: path);
+      }
+      expect(
+        Directory(
+          '${target.root.path}/var/lib/ro-store/firstboot',
+        ).existsSync(),
+        isFalse,
+      );
+      expect(target.file('var/lib/ro-store/catalog').existsSync(), isTrue);
+    });
+
+    test(
+      'services return to the image presets; a failure only warns',
+      () async {
+        for (final unit in ['crond', 'atd', 'abrtd', 'mdmonitor']) {
+          target.write('usr/lib/systemd/system/$unit.service', '');
+        }
+        await clean();
+        expect(calls().where((c) => c.contains('preset')), [
+          for (final unit in ['crond', 'atd', 'abrtd', 'mdmonitor'])
+            'systemctl preset $unit.service',
+        ]);
+        target.write('bin/systemctl', '#!/bin/sh\nexit 1\n');
+        final result = await target.run(targetLiveCleanupScript);
+        expect(result.exitCode, 0);
+        expect(result.stdout, contains('UYARI: crond.service'));
+      },
+    );
+
+    test('chrony.conf gets exactly its rtcsync line back', () async {
+      // livesys-main: sed -i 's/rtcsync//' /etc/chrony.conf
+      target.write('etc/chrony.conf', chrony.replaceFirst('rtcsync', ''));
+      for (var pass = 0; pass < 2; pass++) {
+        await clean();
+        expect(target.file('etc/chrony.conf').readAsStringSync(), chrony);
+      }
+      target.write('etc/chrony.conf', 'pool example.org\n');
+      await clean();
+      expect(
+        target.file('etc/chrony.conf').readAsStringSync(),
+        'pool example.org\nrtcsync\n',
+      );
+    });
+
+    const erase = ['/mnt', 'rpm', '-e', 'livesys-scripts', 'dracut-live'];
+    for (final fails in [false, true]) {
+      test('live-only packages are erased (rpm fails: $fails)', () async {
+        // One answer for the installer's own query, one for the live packages.
+        final runner = RecordingWriter()
+          ..addResponse(
+            'chroot',
+            rpmQuery,
+            stdout: 'dracut\ndracut-live\nlivesys-scripts\n',
+          )
+          ..addResponse(
+            'chroot',
+            rpmQuery,
+            stdout: 'dracut\ndracut-live\nlivesys-scripts\n',
+          )
+          ..addResponse('chroot', erase, exitCode: fails ? 1 : 0);
+        final result = await const TargetFinalizationStage().execute(
+          context(runner),
+        );
+        expect(result.success, isTrue, reason: result.message);
+        expect(runner.wasCalledWith('chroot', erase), isTrue);
+      });
+    }
+
+    test('written files get their mode whatever the umask', () async {
+      final runner = RecordingWriter();
+      await const TargetFinalizationStage().execute(context(runner));
+      for (final path in ['/mnt/etc/fstab', '/mnt$bootHideRulePath']) {
+        final write = runner.commandLog.firstWhere((c) => c.args.last == path);
+        expect(write.args, [
+          '-c',
+          targetFileWriteScript,
+          'ro-installer-write',
+          '0644',
+          path,
+        ]);
+      }
+      final file = target.file('fstab');
+      for (final mode in ['644', '600']) {
+        final result = await Process.run('sh', [
+          '-c',
+          'umask 077; echo x | sh -c "\$1" w "\$2" "\$3"; stat -c %a "\$3"',
+          'test',
+          targetFileWriteScript,
+          '0$mode',
+          file.path,
+        ]);
+        expect(result.stdout, '$mode\n');
+      }
+    });
+  });
+
   test('QEMU smoke service contract is retained', () async {
     final runner = RecordingWriter();
     expect(

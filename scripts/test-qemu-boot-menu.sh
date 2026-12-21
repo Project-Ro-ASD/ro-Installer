@@ -1327,7 +1327,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     return 0
   fi
   if [[ ${SCENARIO} =~ ^u ]]; then live_probe_v2 "after-install" || true; u_live_checks; [[ -z ${U_LUKS} ]] || u_luks_console
-  else live_grubenv "after-install" || true; fi
+  else live_grubenv "after-install" || true; check_live_leftovers "after-install"; fi
   if [[ ${SCENARIO} =~ ^(u[1-79]|u1[0-5])$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
@@ -1452,6 +1452,32 @@ check_secure_boot() {
 power_off() {
   qga --timeout 30 submit /bin/sh -c 'sleep 1; /usr/bin/systemctl poweroff' >> "${QGA_LOG}" 2>&1 || qmp system_powerdown >/dev/null
   wait_qemu_exit 240 || { qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true; }
+}
+
+check_live_leftovers() {
+  # What the live session changed must not reach the installed system (beta audit B-01, B-03, B-11, B-12, B-26).
+  # Read from the live guest (permissive) on the fresh root: in the booted system SELinux confines the guest agent,
+  # which then has no systemctl or rpm, and every "is not there" check would pass for nothing.
+  # One "ok|bad NAME" line per check; NAMES must all be there, so a script that died early never passes.
+  local label="$1" out="${RUN_DIR}/live-leftovers-$1.txt" name
+  local names=(readable root-locked firstboot services rtcsync chrony-verify markers packages modes)
+  guest_to "${out}" 90 "say() { if [ \$1 = 0 ]; then echo \"ok \$2\"; else echo \"bad \$2\"; fi; }
+    t=/run/ro-left-probe; mkdir -p \$t; root=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Root\"{print \$1}')
+    mount -o ro,subvol=root \"\$root\" \$t || exit 1
+    rpm --root \$t -q systemd chrony && [ -d \$t/var/lib/systemd ] && [ -s \$t/etc/chrony.conf ]; say \$? readable
+    [ \"\$(awk -F: '\$1==\"root\"{print substr(\$2,1,1)}' \$t/etc/shadow)\" = '!' ] && grep -q '^root:x:' \$t/etc/passwd; say \$? root-locked
+    [ ! -e \$t/var/lib/ro-store/firstboot ]; say \$? firstboot
+    r=0; for u in crond atd abrtd mdmonitor; do s=\$(systemctl --root=\$t is-enabled \$u.service); echo \"\$u \$s\"; [ \"\$s\" = enabled ] || r=1; done; say \$r services
+    grep -qx rtcsync \$t/etc/chrony.conf; say \$? rtcsync
+    ! rpm --root \$t -V chrony | grep -E '^..5.* /etc/chrony.conf'; say \$? chrony-verify
+    r=0; for f in /.liveimg-configured /.liveimg-late-configured /etc/sysconfig/livesys /etc/sysconfig/livesys.rpmsave /var/lib/livesys; do [ ! -e \$t\$f ] || { r=1; echo \"left \$f\"; }; done; say \$r markers
+    ! rpm --root \$t -q livesys-scripts && ! rpm --root \$t -q dracut-live; say \$? packages
+    [ \"\$(stat -c %a \$t/etc/fstab \$t/etc/kernel/cmdline | sort -u)\" = 644 ]; say \$? modes
+    umount \$t" || true
+  for name in "${names[@]}"; do
+    if grep -qx "ok ${name}" "${out}"; then record PASS "${label}: live leftovers: ${name}"
+    else record FAIL "${label}: live leftovers: ${name} (see ${out})"; fi
+  done
 }
 
 check_hidden_boot() {

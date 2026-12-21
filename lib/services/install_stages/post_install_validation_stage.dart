@@ -34,6 +34,28 @@ $candidates
 CANDIDATES
 ''';
 
+/// Stage 6 must have undone the live session's changes that open the installed
+/// system or break its first boot: root's password is locked (never empty),
+/// Ro-Store's first-boot state and the livesys marker are gone, and the files
+/// everyone may read are not left at the session's umask.
+const postInstallLiveStateValidationScript = r'''
+set -e
+awk -F: '
+  $1 == "root" { rows++; if ($2 ~ /^[!*]/) locked++ }
+  END { exit !(rows == 1 && locked == 1) }
+' /mnt/etc/shadow || { echo "root parolası kilitli değil" >&2; exit 1; }
+for path in /mnt/var/lib/ro-store/firstboot /mnt/.liveimg-configured; do
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    echo "Canlı oturum kalıntısı: $path" >&2
+    exit 1
+  fi
+done
+for path in /mnt/etc/fstab /mnt/etc/kernel/cmdline; do
+  mode="$(stat -c %a "$path")"
+  [ "$mode" = 644 ] || { echo "Beklenmeyen izin: $path $mode" >&2; exit 1; }
+done
+''';
+
 const postInstallNoLiveUserSddmValidationScript = r'''
 set -e
 for path in /mnt/etc/sddm.conf /mnt/etc/sddm.conf.d /mnt/var/lib/sddm /mnt/var/lib/AccountsService; do
@@ -736,6 +758,11 @@ class PostInstallValidationStage {
       '-c',
       'status=0; getent passwd liveuser >/dev/null || status=\$?; [ "\$status" -eq 2 ]',
     ], 'liveuser hesabı kalmış veya hesap veritabanı okunamadı.');
+    if (failure != null) return failure;
+    failure = await _requireCommand(ctx, 'sh', [
+      '-c',
+      postInstallLiveStateValidationScript,
+    ], 'Root parolası kilitli değil veya canlı oturum kalıntısı var.');
     if (failure != null) return failure;
     failure = await _requireCommand(ctx, 'sh', [
       '-c',
