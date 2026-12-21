@@ -24,8 +24,25 @@ String? bootHideRule(String uuid) => _ruleUuid.hasMatch(uuid)
           'ENV{UDISKS_IGNORE}="1"\n'
     : null;
 
+/// Writes stdin to `$2` and sets the mode `$1`.
+const targetFileWriteScript = r'cat > "$2" && chmod "$1" "$2"';
+
+/// Live-only packages of the image. Nothing requires them, no dracut
+/// configuration names their modules, and stage 7 builds the target's
+/// initramfs after they are gone.
+const liveOnlyPackages = ['livesys-scripts', 'dracut-live'];
+
+/// Undoes what the live session did to the copied root (stage 5 copies the
+/// RUNNING system). The root lock and the Ro-Store state must succeed; the
+/// service and chrony defaults only warn.
 const targetLiveCleanupScript = r'''
 set -e
+# livesys-main ran `passwd -d root`; the image ships root locked. Without this
+# every local user becomes root with an empty password.
+usermod -p '!' root
+# The live session already "finished" Ro-Store's first boot: with that state
+# the apps chosen on the installed system would never be installed.
+rm -rf /var/lib/ro-store/firstboot
 for service in livesys.service livesys-late.service ro-live-session-compat.service; do
   systemctl disable "$service" 2>/dev/null || true
 done
@@ -77,6 +94,28 @@ if getent passwd liveuser >/dev/null 2>&1; then
 fi
 # Live OOBE state must not suppress Plasma Setup on the fresh target's first boot.
 rm -f /etc/plasma-setup-done
+# livesys markers and settings (also what rpm saved of an edited config file).
+rm -f /.liveimg-configured /.liveimg-late-configured
+rm -f /etc/sysconfig/livesys /etc/sysconfig/livesys.rpmsave
+rm -rf /var/lib/livesys
+# livesys-main turned these off; the image's own presets decide again.
+for service in crond.service atd.service abrtd.service mdmonitor.service mdmonitor-takeover.service; do
+  [ -f "/usr/lib/systemd/system/$service" ] || continue
+  systemctl preset "$service" || echo "UYARI: $service varsayılan durumuna döndürülemedi."
+done
+# livesys-main blanked the `rtcsync` line (the clock is never written back).
+file=/etc/chrony.conf
+if [ -f "$file" ] && ! grep -Eq '^[[:space:]]*rtcsync[[:space:]]*$' "$file"; then
+  if restored=$(awk '
+    !done && after && /^[[:space:]]*$/ { print "rtcsync"; done = 1; after = 0; next }
+    { print; after = ($0 ~ /^# Enable kernel synchronization of the real-time clock/) }
+    END { if (!done) print "rtcsync" }
+  ' "$file") && [ -n "$restored" ]; then
+    printf '%s\n' "$restored" > "$file"
+  else
+    echo "UYARI: $file içindeki rtcsync ayarı geri konamadı."
+  fi
+fi
 # Clean only the main PLM config; KDE owns the temporary Plasma Setup override.
 file=/etc/plasmalogin.conf
 if [ -f "$file" ]; then
@@ -361,6 +400,7 @@ class TargetFinalizationStage {
     );
     failure = await _removeInstallerPackage(ctx);
     if (failure != null) return failure;
+    await _removeLiveOnlyPackages(ctx);
     failure = await _requireCommand(ctx, 'chroot', [
       '/mnt',
       'sh',
@@ -432,7 +472,12 @@ class TargetFinalizationStage {
     if (v2) {
       final crypttab = ctx.manualV2Target!.crypttab(ctx.manualV2Identities!);
       if (crypttab != null) {
-        failure = await _writeTargetFile(ctx, '/mnt/etc/crypttab', crypttab);
+        failure = await _writeTargetFile(
+          ctx,
+          '/mnt/etc/crypttab',
+          crypttab,
+          mode: '0600',
+        );
         if (failure != null) return failure;
       }
     }
@@ -457,11 +502,6 @@ class TargetFinalizationStage {
         '/mnt${entry.key}',
         '${jsonEncode(entry.value)}\n',
       );
-      if (failure != null) return failure;
-      failure = await _requireCommand(ctx, 'chmod', [
-        '0644',
-        '/mnt${entry.key}',
-      ], 'Handoff dosya izinleri ayarlanamadı.');
       if (failure != null) return failure;
     }
     if (ctx.state['vmTestMode'] == true) {
@@ -508,16 +548,37 @@ EOF
     );
   }
 
+  /// Enumerating the DB distinguishes an unreadable DB from an absent package.
+  Future<CommandResult> _targetPackages(StageContext ctx) =>
+      ctx.commandRunner.run('chroot', [
+        '/mnt',
+        'rpm',
+        '-qa',
+        '--qf',
+        '%{NAME}\n',
+      ], isMock: ctx.isMock);
+
+  /// A leftover live package is untidy, not harmful (its services are off):
+  /// a failure is logged and the install goes on.
+  Future<void> _removeLiveOnlyPackages(StageContext ctx) async {
+    final before = await _targetPackages(ctx);
+    final names = before.stdout.split('\n');
+    final present = liveOnlyPackages.where(names.contains).toList();
+    if (before.started && before.exitCode == 0) {
+      if (present.isEmpty) return;
+      final erased = await ctx.runCmd(
+        'chroot',
+        ['/mnt', 'rpm', '-e', ...present],
+        ctx.log,
+        isMock: ctx.isMock,
+      );
+      if (erased) return;
+    }
+    ctx.log('UYARI: Canlı oturum paketleri kaldırılamadı.');
+  }
+
   Future<StageResult?> _removeInstallerPackage(StageContext ctx) async {
-    // Enumerating the DB distinguishes an unreadable DB from an absent package.
-    Future<CommandResult> query() => ctx.commandRunner.run('chroot', [
-      '/mnt',
-      'rpm',
-      '-qa',
-      '--qf',
-      '%{NAME}\n',
-    ], isMock: ctx.isMock);
-    final before = await query();
+    final before = await _targetPackages(ctx);
     if (!before.started || before.exitCode != 0) {
       return StageResult.fail('Hedef RPM veritabanı okunamadı.');
     }
@@ -529,7 +590,7 @@ EOF
       'ro-installer',
     ], 'ro-installer RPM kaldırma başarısız.');
     if (failure != null) return failure;
-    final after = await query();
+    final after = await _targetPackages(ctx);
     if (!after.started ||
         after.exitCode != 0 ||
         after.stdout.split('\n').contains('ro-installer')) {
@@ -555,15 +616,18 @@ EOF
     ctx.log('/boot dosya yöneticisinde gizlendi ($bootHideRulePath).');
   }
 
+  /// The session runs with umask 077, so the mode is always set explicitly;
+  /// until then a new file is readable by root only.
   Future<StageResult?> _writeTargetFile(
     StageContext ctx,
     String path,
-    String content,
-  ) async {
-    // Fixed command and separate path argument; all content travels over stdin.
+    String content, {
+    String mode = '0644',
+  }) async {
+    // Fixed command and separate arguments; all content travels over stdin.
     final result = await ctx.commandRunner.run(
       'sh',
-      ['-c', r'cat > "$1"', 'ro-installer-write', path],
+      ['-c', targetFileWriteScript, 'ro-installer-write', mode, path],
       stdinText: content,
       isMock: ctx.isMock,
       onLog: (event) => ctx.log(event.displayMessage),

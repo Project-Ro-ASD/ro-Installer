@@ -482,6 +482,12 @@ class BootloaderStage {
       'echo "$cmdline" > /mnt/etc/kernel/cmdline',
     ], '/etc/kernel/cmdline yazılamadı.');
     if (cmdlineWrite != null) return cmdlineWrite;
+    // The session's umask is 077; Fedora ships this file world-readable.
+    final cmdlineMode = await _requireCommand(ctx, 'chmod', [
+      '0644',
+      '/mnt/etc/kernel/cmdline',
+    ], '/etc/kernel/cmdline izinleri ayarlanamadı.');
+    if (cmdlineMode != null) return cmdlineMode;
 
     // ── 7.2: GRUB Yapılandırma Dosyası ──
     ctx.progress(

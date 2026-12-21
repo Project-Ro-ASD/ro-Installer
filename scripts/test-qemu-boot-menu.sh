@@ -1454,12 +1454,34 @@ power_off() {
   wait_qemu_exit 240 || { qmp quit >/dev/null 2>&1 || true; wait_qemu_exit 30 || true; }
 }
 
+check_live_leftovers() {
+  # What the live session changed must not reach the installed system (beta audit B-01, B-03, B-11, B-12, B-26).
+  # One "ok|bad NAME" line per check; NAMES must all be there, so a script that died early never passes.
+  local label="$1" out="${RUN_DIR}/live-leftovers-$1.txt" name
+  local names=(root-locked su-refused firstboot services rtcsync chrony-verify markers packages modes)
+  guest_to "${out}" 90 "say() { if [ \$1 = 0 ]; then echo \"ok \$2\"; else echo \"bad \$2\"; fi; }
+    passwd -S root | grep -qE '^root (L|LK) '; say \$? root-locked
+    ! echo | setpriv --reuid=65534 --regid=65534 --clear-groups su -c true root >/dev/null 2>&1; say \$? su-refused
+    ! grep -qs nothing /var/lib/ro-store/firstboot/status-v1.json && [ ! -e /var/lib/ro-store/firstboot/finished ]; say \$? firstboot
+    r=0; for u in crond atd abrtd mdmonitor; do systemctl is-enabled -q \$u.service || { r=1; echo \"disabled \$u\"; }; done; say \$r services
+    grep -qx rtcsync /etc/chrony.conf; say \$? rtcsync
+    ! rpm -V chrony | grep -E '^..5.* /etc/chrony.conf'; say \$? chrony-verify
+    r=0; for f in /.liveimg-configured /.liveimg-late-configured /etc/sysconfig/livesys /etc/sysconfig/livesys.rpmsave /var/lib/livesys; do [ ! -e \$f ] || { r=1; echo \"left \$f\"; }; done; say \$r markers
+    ! rpm -q livesys-scripts >/dev/null && ! rpm -q dracut-live >/dev/null; say \$? packages
+    [ \"\$(stat -c %a /etc/fstab /etc/kernel/cmdline | sort -u)\" = 644 ]; say \$? modes" || true
+  for name in "${names[@]}"; do
+    if grep -qx "ok ${name}" "${out}"; then record PASS "${label}: live leftovers: ${name}"
+    else record FAIL "${label}: live leftovers: ${name} (see ${out})"; fi
+  done
+}
+
 check_hidden_boot() {
   local label="$1"
   # u11..u13 have no /boot partition to read offline; live_probe_v2 read the file on the root.
   (( U_NOBOOT )) || read_grubenv "before-${label}" || true
   boot_installed "${label}"
   wait_booted "${label}" || return 1
+  check_live_leftovers "${label}"
   guest_to "${RUN_DIR}/grubenv-guest-${label}.txt" 60 "stat -c '%F %s %n' /boot/grub2/grubenv; findmnt -rn -o SOURCE,FSTYPE,TARGET --mountpoint /boot; echo \"### devs \$(stat -c %d /) \$(stat -c %d /boot)\"; echo '### file'; tr -d '#' < /boot/grub2/grubenv; echo '### grub2-editenv list'; grub2-editenv - list" || true
   BOOTED_ENV_VALUES="$(parse_env_values "${RUN_DIR}/grubenv-guest-${label}.txt")"
   record INFO "grubenv ${label} (booted guest: file + grub2-editenv list): ${BOOTED_ENV_VALUES}"
