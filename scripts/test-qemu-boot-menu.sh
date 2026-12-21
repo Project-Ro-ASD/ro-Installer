@@ -873,7 +873,9 @@ check_new_boot() {
   # r6: the running system uses its own new /boot (slot 4), and EFI/fedora names that one, not the old slot 2.
   local out="${RUN_DIR}/r6-boot.txt"
   guest_to "${out}" 60 "echo \"mounted \$(findmnt -rno SOURCE --mountpoint /boot)\"; echo \"new \$(findmnt -rno UUID --mountpoint /boot)\"
-    echo \"old \$(blkid -p -o value -s UUID /dev/vda2)\"; sed 's/^/stub /' /boot/efi/EFI/fedora/grub.cfg; efibootmgr | sed 's/^/nvram /'" || true
+    echo \"old \$(blkid -p -o value -s UUID /dev/vda2)\"; efibootmgr | sed 's/^/nvram /'" || true
+  # The guest agent may not read the ESP (SELinux): the stub is read from the disk image (the ESP is slot 1).
+  MTOOLS_SKIP_CHECK=1 mtype -i "${DISK1}@@$(( $(part_geom "${DISK1}" 1 | cut -d' ' -f1) * 512 ))" ::/EFI/fedora/grub.cfg | sed 's/^/stub /' >> "${out}" || true
   local new old
   new="$(sed -n 's/^new //p' "${out}")"; old="$(sed -n 's/^old //p' "${out}")"
   if [[ -n ${new} && -n ${old} && ${new} != "${old}" ]] && grep -qx 'mounted /dev/vda4' "${out}" &&
