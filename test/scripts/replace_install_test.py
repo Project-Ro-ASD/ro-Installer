@@ -854,11 +854,52 @@ class EvidenceWorkerTests(unittest.TestCase):
         self.tree = tree; self.mount_number = '252:2'
         return self.run_worker({'boot': 2, **request}, worker.probe_replace_boot)
 
+    OTHER_SYSTEM = '7c1e3a52-5d7e-4c9a-8d21-9a4c7e5b1f31'
+    # The grub.cfg of a real Ro-ASD install (3.1.0, a VM) with this file's UUIDs.
+    MENU = (Path(__file__).resolve().parents[1] / 'fixtures/grub/ro-asd-grub.cfg').read_text().replace(
+        '@ROOT@', BOOT_UUID).replace('@BOOT@', UUID2).encode()
+
+    def test_the_boot_menu_must_start_no_other_system(self):
+        # Review: a second Linux that only this menu starts (os-prober, 40_custom) would lose its way to boot.
+        env = b'# GRUB Environment Block\nboot_success=1\n'
+        good = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode(),
+                'grub2/grub.cfg': self.MENU, 'grub2/grubenv': env}
+        self.assertEqual(self.boot(good)['roots'], [BOOT_UUID])
+        windows = (b"menuentry 'Windows' --class windows --class os --id ro-os-%s {\n\tinsmod part_gpt\n\tinsmod fat\n\tunset ro_esp\n"
+                   b"\tsearch --no-floppy --fs-uuid --set=ro_esp 1234-ABCD\n\tchainloader ($ro_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n}\n"
+                   % self.OTHER_SYSTEM.encode())
+        for name, tree in {'Windows, by its own loader': {'grub2/grub.cfg': self.MENU + windows},
+                           'password file': {'grub2/user.cfg': b'GRUB2_PASSWORD=grub.pbkdf2.sha512.10000.AB.CD\n'},
+                           'empty custom.cfg': {'grub2/custom.cfg': b'# nothing\n'}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.boot({**good, **tree})['roots'], [BOOT_UUID])
+        prober = b"menuentry 'Fedora 42' {\n\tsearch --no-floppy --fs-uuid --set=root %s\n\tlinux /vmlinuz root=UUID=%s ro\n}\n"
+        refused = {
+            'os-prober entry': {'grub2/grub.cfg': self.MENU + prober % (self.OTHER_SYSTEM.encode(), self.OTHER_SYSTEM.encode())},
+            'entry by device': {'grub2/grub.cfg': self.MENU + b"menuentry 'x' {\n linux /vmlinuz root=/dev/mapper/vg-root\n}\n"},
+            'on one line': {'grub2/grub.cfg': self.MENU + b"menuentry 'x' { linux /vmlinuz root=/dev/sdb1; }\n"},
+            'custom.cfg entry': {'grub2/custom.cfg': b"menuentry 'x' {\n linuxefi /vmlinuz\n}\n"},
+            'other menu': {'grub2/custom.cfg': b'menuentry x {\n configfile (hd1,gpt2)/grub2/grub.cfg\n}\n'},
+            'other script': {'grub2/custom.cfg': b'source /extra.cfg\n'},
+            'chainloaded boot sector': {'grub2/custom.cfg': b'menuentry x {\n chainloader +1\n}\n'},
+            'chainloaded EFI/fedora': {'grub2/custom.cfg': b'menuentry x {\n chainloader ($e)/EFI/fedora/shimx64.efi\n}\n'},
+            'entries of another file system': {'grub2/grub.cfg': self.MENU.replace(UUID2.encode(), self.OTHER_SYSTEM.encode())},
+            'other BLS folder': {'grub2/grub.cfg': self.MENU + b'blscfg (hd1,gpt2)/loader/entries\n'},
+            'blsdir': {'grub2/grubenv': env + b'blsdir=/x\n'},
+            'too long': {'grub2/grub.cfg': self.MENU + b'#' * worker.MENU_LIMIT},
+            'not text': {'grub2/custom.cfg': b'\xff\xfe'},
+        }
+        for name, tree in refused.items():
+            with self.subTest(name):
+                self.assertIsNone(self.boot({**good, **tree})['roots'])
+        del good['grub2/grub.cfg']
+        self.assertIsNone(self.boot(good)['roots'])
+
     def test_boot_entries_name_their_roots(self):
         entry = lambda root, extra='': ('title x\nlinux /vmlinuz\noptions root=%s ro rootflags=subvol=root %s\n' % (root, extra)).encode()
         name = 'loader/entries/%s.conf'
         good = {name % 'a-6.1': entry('UUID=' + BOOT_UUID), name % 'a-0-rescue': entry('UUID=' + BOOT_UUID.upper()),
-                name % 'a-6.2': entry('UUID=' + BOOT_UUID, '$tuned_params')}
+                name % 'a-6.2': entry('UUID=' + BOOT_UUID, '$tuned_params'), 'grub2/grub.cfg': self.MENU}
         result = self.boot(good)
         self.assertEqual(result, {'tableFingerprint': self.snapshot['tableFingerprint'],
                                   'boot': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True}, 'roots': [BOOT_UUID]})
@@ -874,11 +915,13 @@ class EvidenceWorkerTests(unittest.TestCase):
             with self.subTest(entry=label):
                 self.assertIsNone(self.boot({**good, name % 'odd': odd})['roots'])
         self.assertIsNone(self.boot({'grub2/grub.cfg': b'x'})['roots'])
-        self.assertIsNone(self.boot({'loader/entries/notes.txt': b'x'})['roots'])
-        self.assertIsNone(self.boot({name % i: entry('UUID=' + BOOT_UUID) for i in range(worker.MAX_BOOT_ENTRIES + 1)})['roots'])
+        self.assertIsNone(self.boot({'loader/entries/notes.txt': b'x', 'grub2/grub.cfg': self.MENU})['roots'])
+        self.assertIsNone(self.boot({'grub2/grub.cfg': self.MENU, **{name % i: entry('UUID=' + BOOT_UUID)
+                                                                    for i in range(worker.MAX_BOOT_ENTRIES + 1)}})['roots'])
 
     def test_a_boot_that_cannot_be_mounted_or_read_proves_nothing(self):
-        tree = {'loader/entries/a.conf': b'options root=UUID=%s\n' % BOOT_UUID.encode()}
+        tree = {'loader/entries/a.conf': b'options root=UUID=%s\n' % BOOT_UUID.encode(), 'grub2/grub.cfg': self.MENU}
+        self.assertEqual(self.boot(tree)['roots'], [BOOT_UUID])
         self.mount_code = 32
         self.assertIsNone(self.boot(tree)['roots'])
         self.mount_code = 0; self.signature = b'UUID=x\nTYPE=crypto_LUKS\nUSAGE=crypto\n'

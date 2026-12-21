@@ -55,6 +55,7 @@ ESP_EVIDENCE_HARD_LIMIT = 40
 MAX_LEFTOVER_DIRECTORIES = 16
 # --replace-boot: one mount of a separate /boot, its signature and two UUID searches; the ESP evidence's limits.
 MAX_BOOT_ENTRIES = 64
+MENU_LIMIT = 65536
 SAFE_DIRECTORY = re.compile(r'[A-Za-z0-9._-]{1,32}')
 RAW_UUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|[0-9A-Fa-f]{16}')
 MAX_SYSTEM_NAME = 64
@@ -403,7 +404,7 @@ def open_directory(parent, name):
     return os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
 
 
-def read_small(root, *names):
+def read_small(root, *names, limit=None):
     """A regular file below `root`, no symlink followed anywhere; None when absent or odd."""
     handle = os.dup(root)
     try:
@@ -414,7 +415,7 @@ def read_small(root, *names):
         try:
             if not stat.S_ISREG(os.fstat(file_fd).st_mode):
                 return None
-            return os.read(file_fd, READ_LIMIT)
+            return os.read(file_fd, READ_LIMIT if limit is None else limit)
         finally:
             os.close(file_fd)
     except OSError:
@@ -1312,9 +1313,62 @@ def entry_root(raw):
     return roots[0][5:].lower()
 
 
+# GRUB commands that start, or read, something this check cannot follow.
+MENU_REFUSED = re.compile(r'(?:linux|initrd|kernel|module|multiboot|xen_|legacy_|syslinux_|extract_)\w*|configfile|normal|eval|boot|\.')
+MENU_SOURCES = ('$prefix/user.cfg', '$prefix/custom.cfg', '$config_directory/custom.cfg')
+# Another system's own loader on an ESP: this install never touches its folder. EFI/fedora is the folder in question.
+MENU_CHAINLOAD = re.compile(r'(?:\(\$\w+\))?/EFI/(?!fedora/)[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.efi', re.I)
+MENU_UUID = re.compile(r'(?<![0-9a-f])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-f])', re.I)
+
+
+def menu_is_own(raw, own):
+    """True when a GRUB script (grub.cfg, custom.cfg, user.cfg) starts nothing but the BLS entries beside it and
+    other systems' own loaders on an ESP, and searches no file system outside `own` (lower-case UUIDs).
+    A system that only this menu starts, by os-prober or by hand, makes it False; so does any doubt."""
+    if raw is None or len(raw) >= MENU_LIMIT:
+        return False
+    try:
+        lines = raw.decode('utf-8').splitlines()
+    except UnicodeDecodeError:
+        return False
+    for line in (line.strip() for line in lines):
+        if not line or line.startswith('#'):
+            continue
+        words = re.sub(r'[{};\'"]', ' ', re.sub(r'\$\{(\w+)\}', r'$\1', line)).split()
+        if not words or words[0] == 'insmod' and len(words) == 2 or words[0] == 'echo' and ';' not in line:
+            continue
+        if any(MENU_REFUSED.fullmatch(word) for word in words) or 'blsdir' in line or line.endswith('\\'):
+            return False
+        if 'blscfg' in words and words != ['blscfg']:
+            return False
+        if 'source' in words and (len(words) != 2 or words[0] != 'source' or words[1] not in MENU_SOURCES):
+            return False
+        if 'chainloader' in words and (len(words) != 2 or words[0] != 'chainloader' or not MENU_CHAINLOAD.fullmatch(words[1])):
+            return False
+        if ('search' in words or 'root=' in line) and any(uuid.lower() not in own for uuid in MENU_UUID.findall(line)):
+            return False
+    return True
+
+
+def boot_menu_is_own(root, own):
+    """menu_is_own for the menu of a mounted /boot: grub2/grub.cfg must exist, custom.cfg and user.cfg may."""
+    grub = open_directory(root, 'grub2')
+    try:
+        with os.scandir(grub) as found:
+            names = {entry.name for _, entry in zip(range(SCAN_LIMIT), found)}
+        for name in ('grub.cfg', 'custom.cfg', 'user.cfg'):
+            if (name == 'grub.cfg' or name in names) and not menu_is_own(read_small(grub, name, limit=MENU_LIMIT), own):
+                return False
+        # blsdir in the environment block sends blscfg to entries that were not read here.
+        return 'grubenv' not in names or b'blsdir=' not in (read_small(grub, 'grubenv') or b'blsdir=')
+    finally:
+        os.close(grub)
+
+
 def read_boot_roots(target, kind, row, until=None):
     """row['roots']: the sorted file-system UUIDs the BLS entries of a mounted /boot start. It stays None unless
-    there is at least one entry and every one names exactly one root by UUID. Reads, never writes."""
+    there is at least one entry, every one names exactly one root by UUID, and the GRUB menu starts no other
+    system through this /boot (menu_is_own). Reads, never writes."""
     root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         loader = open_directory(root, 'loader')
@@ -1333,10 +1387,10 @@ def read_boot_roots(target, kind, row, until=None):
                 roots.add(entry_root(read_small(entries, name)))
         finally:
             os.close(entries)
+        if roots and None not in roots and boot_menu_is_own(root, roots | {(row['fsUuid'] or '').lower()}):
+            row['roots'] = sorted(roots)
     finally:
         os.close(root)
-    if roots and None not in roots:
-        row['roots'] = sorted(roots)
 
 
 def probe_replace_boot(path, expected, request):
