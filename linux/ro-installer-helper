@@ -1065,6 +1065,30 @@ def replace_evidence(system, device, snapshot, request):
     return evidence
 
 
+def replaced_boot_proven(system, device, snapshot, rows, row, esp_number):
+    """True when the separate /boot of the replaced system `row` (its fstab's UUID, linkedBoot) serves that system
+    alone: exactly one other partition of this disk holds that file system, its UUID and the replaced root's exist
+    nowhere else in the computer, no other partition's system uses it as /boot, and every boot entry on it starts
+    the replaced root. A stub naming it is then the replaced system's own. Any doubt is False."""
+    linked = row['linkedBoot']; root = row['fsUuid']
+    if linked is None or root is None:return False
+    boots = [item['number'] for item in rows if item['fsUuid'] == linked]
+    if (len(boots) != 1 or boots[0] in (row['number'], esp_number)
+            or any(item['linkedBoot'] == linked for item in rows if item is not row)):
+        return False
+    try:value = system.replace_boot(device, {'boot':boots[0]})
+    except HelperError as error:
+        if error.code == 'DEVICE_CHANGED':raise
+        return False
+    try:
+        if set(value) != {'tableFingerprint','boot','roots'} or set(value['boot']) != {'fsUuid','fsUnique','partUnique'}:return False
+        fresh = value['tableFingerprint'] == snapshot['tableFingerprint']
+        proven = value['boot']['fsUuid'] == linked and value['boot']['fsUnique'] is True and value['roots'] == [root]
+    except (ValueError, TypeError, KeyError, AttributeError):return False
+    if not fresh:fail('DEVICE_CHANGED', 'Partition table changed during /boot inspection.')
+    return proven
+
+
 def replace_esp_choice(snapshot):
     """(the disk's only ESP or None, None) or (None, 'two_esps'). Same disk only."""
     esps = [p for p in snapshot['partitions'] if p['typeGuid'] == gpt_module().ESP_TYPE]
@@ -1148,14 +1172,22 @@ def replace_plan_for(request, system, device, snapshot, scan):
         stub = stubs.get(directory)
         return (stub is not None and isinstance(stub[1], str) and isinstance(replaced_ids[stub[0]], str)
                 and stub[1].lower() == replaced_ids[stub[0]].lower() and unique[stub[0]] is True)
+    def linked_stub(directory):
+        stub = stubs.get(directory)
+        return (stub is not None and stub[0] == 'fs' and row['linkedBoot'] is not None
+                and stub[1].lower() == row['linkedBoot'].lower())
     for item in leftovers:
         if item['action'] == 'delete' and unique[stubs[item['directory']][0]] is not True:
             item['action'] = 'keep'
         # 'hide' of Ro-ASD's own folder lets the install rewrite it: only when the
-        # stub points at N's own UUID and that UUID is nowhere else (a linked /boot
-        # or any doubt keeps it, so another living Fedora is never overwritten).
+        # stub points at N's own UUID and that UUID is nowhere else, or at N's
+        # separate /boot that provably starts N alone (Ro-ASD's and Fedora's
+        # default layout). Any doubt keeps it, so another living Fedora is never
+        # overwritten.
         if (item['directory'].lower() == systems.RO_ASD_DIR and item['action'] == 'hide'
-                and not unique_stub(item['directory'])):
+                and not unique_stub(item['directory'])
+                and not (unique['fs'] is True and linked_stub(item['directory'])
+                         and replaced_boot_proven(system, device, snapshot, rows, row, esp['number']))):
             item['action'] = 'keep'
     space = True; freed = 0
     if esp is not None:
@@ -2036,6 +2068,11 @@ class System:
     def replace_evidence(self, device, request):
         public = json.dumps(device.public(), separators=(',',':'))
         return self.replace_worker(('--replace-evidence', device.path, public, json.dumps(request, separators=(',',':'))),
+                                   manual_module().ESP_EVIDENCE_HARD_LIMIT)
+
+    def replace_boot(self, device, request):
+        public = json.dumps(device.public(), separators=(',',':'))
+        return self.replace_worker(('--replace-boot', device.path, public, json.dumps(request, separators=(',',':'))),
                                    manual_module().ESP_EVIDENCE_HARD_LIMIT)
 
     def swaps(self):

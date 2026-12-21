@@ -24,6 +24,7 @@ GIB = 1024 * MIB
 ESP = gpt.ESP_TYPE
 NTFS = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
 UUID2 = '0a1b2c3d-1111-4222-8333-444455556666'
+BOOT_UUID = '9f8e7d6c-1111-4222-8333-444455556666'
 ESP_GUID = '22222222-2222-2222-2222-222222222222'
 PART2_GUID = '33333333-3333-3333-3333-333333333333'
 
@@ -114,6 +115,13 @@ class System(legacy.FakeSystem):
         if request['replaced'] is not None:
             replaced = {'fsUuid': self.evidence_uuid, 'fsUnique': self.fs_unique, 'partUnique': self.part_unique}
         return {'tableFingerprint': self.snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
+
+    def replace_boot(self, device, request):
+        self.tick('boot')
+        self.calls.append(('boot', copy.deepcopy(request)))
+        if isinstance(self.boot_evidence, Exception):
+            raise self.boot_evidence
+        return copy.deepcopy(self.boot_evidence)
 
 
 def identity(s):
@@ -397,9 +405,8 @@ class ValidateTests(Base):
         cases = [
             lambda s: setattr(s, 'fs_unique', False),
             lambda s: s.stubs.update(fedora={'kind': 'part', 'uuid': PART2_GUID}) or setattr(s, 'part_unique', False),
-            # Stub on N's separate /boot (linkedBoot): no uniqueness evidence for that UUID.
-            lambda s: setattr(s, 'second', {'linkedBoot': '9f8e7d6c-1111-4222-8333-444455556666'})
-                      or s.stubs.update(fedora={'kind': 'fs', 'uuid': '9f8e7d6c-1111-4222-8333-444455556666'}),
+            # Stub on N's separate /boot (linkedBoot) that no partition of this disk holds.
+            lambda s: setattr(s, 'second', {'linkedBoot': BOOT_UUID}) or s.stubs.update(fedora={'kind': 'fs', 'uuid': BOOT_UUID}),
         ]
         for index, setup in enumerate(cases):
             system = System(); system.systems = legacy.systems_output([fedora, WINDOWS])
@@ -412,6 +419,70 @@ class ValidateTests(Base):
         system.stubs = {'fedora': {'kind': 'part', 'uuid': PART2_GUID}}; system.available = 64 * MIB
         plan = self.handle(validate_request(system), system)[0]['plan']
         self.assertEqual(plan['leftovers'][1], {'directory': 'fedora', 'kind': 'linux', 'action': 'hide'})
+
+    def linked(self):
+        """Ro-ASD's own default layout: EFI/fedora names #7, the separate /boot of the root on #2."""
+        fedora = system_row('fedora', 'shimx64.efi', label='Ro-ASD')
+        system = System(); system.systems = legacy.systems_output([fedora, WINDOWS]); system.available = 64 * MIB
+        system.second = {'linkedBoot': BOOT_UUID}
+        system.seventh = {'fileSystem': 'ext4', 'fsUuid': BOOT_UUID, 'system': None, 'label': 'RoASD_Boot'}
+        system.stubs = {'fedora': {'kind': 'fs', 'uuid': BOOT_UUID}}
+        system.boot_evidence = {'tableFingerprint': system.snapshot['tableFingerprint'],
+                                'boot': {'fsUuid': BOOT_UUID, 'fsUnique': True, 'partUnique': True}, 'roots': [UUID2]}
+        return system
+
+    def fedora_action(self, system):
+        plan = self.handle(validate_request(system), system)[0]['plan']
+        return plan, next(r['action'] for r in plan['leftovers'] if r['directory'] == 'fedora')
+
+    def test_fedora_behind_the_replaced_systems_own_boot_is_hidden(self):
+        system = self.linked()
+        plan, action = self.fedora_action(system)
+        self.assertEqual(action, 'hide')
+        self.assertIn(('boot', {'boot': 7}), system.calls)
+        # The old /boot is not part of the plan: only N changes, a new /boot is made inside its range.
+        self.assertEqual((plan['replaced']['number'], plan['root']['number']), (2, 2))
+        self.assertNotIn(7, (plan['boot']['number'], plan['esp']['number']))
+        result, backend = self.handle(install_request(system, plan), system)
+        self.assertEqual(result, {'installed': True})
+        payload = json.loads(helper.backend_payload(*backend.call_args.args[:2]))
+        self.assertEqual(payload['retainedSystems'], [WINDOWS])
+
+    def test_fedora_behind_a_boot_that_is_not_proven_is_kept(self):
+        OTHER = '7c7c7c7c-1111-4222-8333-444455556666'
+        cases = {
+            'boot UUID elsewhere too': lambda s: s.boot_evidence['boot'].update(fsUnique=False),
+            'boot truthy, not True': lambda s: s.boot_evidence['boot'].update(fsUnique=1),
+            'another boot file system': lambda s: s.boot_evidence['boot'].update(fsUuid=OTHER),
+            'root UUID elsewhere too': lambda s: setattr(s, 'fs_unique', False),
+            'entries of a second system': lambda s: s.boot_evidence.update(roots=sorted([UUID2, OTHER])),
+            'entries of another system only': lambda s: s.boot_evidence.update(roots=[OTHER]),
+            'entries not proven': lambda s: s.boot_evidence.update(roots=None),
+            'no entries': lambda s: s.boot_evidence.update(roots=[]),
+            'odd answer': lambda s: setattr(s, 'boot_evidence', {'roots': [UUID2]}),
+            'not an answer': lambda s: setattr(s, 'boot_evidence', None),
+            'unreadable': lambda s: setattr(s, 'boot_evidence', helper.HelperError('AMBIGUOUS_TOPOLOGY', 'x')),
+            'timeout': lambda s: setattr(s, 'boot_evidence', helper.HelperError('SYSTEM_ERROR', 'x')),
+            'another system shares it': lambda s: s.seventh.update(linkedBoot=BOOT_UUID),
+            'boot not on this disk': lambda s: s.seventh.update(fsUuid=OTHER),
+            'stub names a third partition': lambda s: s.stubs.update(fedora={'kind': 'fs', 'uuid': OTHER}),
+            'stub by partition GUID': lambda s: s.stubs.update(fedora={'kind': 'part', 'uuid': '44444444-4444-4444-4444-444444444444'}),
+            'no stub': lambda s: s.stubs.clear(),
+            'the root names no /boot': lambda s: s.second.update(linkedBoot=None),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                system = self.linked(); change(system)
+                self.assertEqual(self.fedora_action(system)[1], 'keep')
+
+    def test_boot_proof_is_repeated_at_install_and_table_changes_stop_it(self):
+        system = self.linked(); plan, _ = self.fedora_action(system)
+        system.boot_evidence['roots'] = None
+        self.error('DEVICE_CHANGED', self.handle, install_request(system, plan), system)
+        system = self.linked(); system.boot_evidence['tableFingerprint'] = 'b' * 64
+        self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
+        system = self.linked(); system.boot_evidence = helper.HelperError('DEVICE_CHANGED', 'x')
+        self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
 
     def test_new_esp_when_disk_has_none(self):
         system = System(esp=False)
@@ -592,10 +663,12 @@ class TransportTests(Base):
         with mock.patch.object(system, 'replace_worker', return_value={'x': 1}) as call:
             system.replace_candidates(device)
             system.replace_evidence(device, {'replaced': 2, 'esp': 1, 'directories': ['ubuntu']})
+            system.replace_boot(device, {'boot': 7})
         public = json.dumps(device.public(), separators=(',', ':'))
         self.assertEqual(call.call_args_list[0].args, (('--replace-candidates', '/dev/vda', public), worker.REPLACE_CANDIDATES_HARD_LIMIT))
         self.assertEqual(call.call_args_list[1].args, (('--replace-evidence', '/dev/vda', public,
                                                          '{"replaced":2,"esp":1,"directories":["ubuntu"]}'), worker.ESP_EVIDENCE_HARD_LIMIT))
+        self.assertEqual(call.call_args_list[2].args, (('--replace-boot', '/dev/vda', public, '{"boot":7}'), worker.ESP_EVIDENCE_HARD_LIMIT))
         self.assertEqual(worker.REPLACE_CANDIDATES_HARD_LIMIT, 30)
 
     def test_real_worker_transport_limits(self):
@@ -632,7 +705,7 @@ class EvidenceWorkerTests(unittest.TestCase):
         self.snapshot = snapshot(); self.log = []; self.mounted = {}; self.tree = {}
         self.signature = ('UUID=%s\nTYPE=ext4\nUSAGE=filesystem\n' % UUID2).encode()
         self.devices = {('UUID', UUID2): ['/dev/vda2'], ('PARTUUID', PART2_GUID): ['/dev/vda2']}
-        self.mount_code = 0; self.umount_code = 0; self.drift = False
+        self.mount_code = 0; self.umount_code = 0; self.drift = False; self.mount_number = '252:1'
 
     def tool(self, argv, timeout):
         self.log.append(argv)
@@ -659,10 +732,12 @@ class EvidenceWorkerTests(unittest.TestCase):
         n = binding['number']; yield f'/dev/vda{n}', 100 + n, ()
 
     def probe(self, kind, fd, inherited, uuid=None):
-        assert kind == 'signature' and fd == 102
+        assert kind in ('signature', 'label') and fd == 102
+        if kind == 'label':
+            return b'ID_FS_LABEL_ENC=boot\n'
         return self.signature
 
-    def run_worker(self, request):
+    def run_worker(self, request, entry=None):
         calls = {'probe': 0}
         def probe_device(*args, **kwargs):
             calls['probe'] += 1
@@ -678,13 +753,13 @@ class EvidenceWorkerTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(worker, 'opened_partition', side_effect=self.opened))
             stack.enter_context(mock.patch.object(worker, 'run_probe', side_effect=self.probe))
             stack.enter_context(mock.patch.object(worker, 'run_tool', side_effect=self.tool))
-            stack.enter_context(mock.patch.object(worker, 'mount_matches', side_effect=lambda t, n: t in self.mounted and n == '252:1'))
+            stack.enter_context(mock.patch.object(worker, 'mount_matches', side_effect=lambda t, n: t in self.mounted and n == self.mount_number))
             stack.enter_context(mock.patch.object(worker, 'target_is_mounted', side_effect=lambda t: t in self.mounted))
             stack.enter_context(mock.patch.object(worker, 'devices_with', side_effect=lambda tag, value: self.devices.get((tag, value), [])))
             stack.enter_context(mock.patch.object(worker, 'esp_budget', side_effect=lambda fd, device: {
                 'requiredBytes': 30 * MIB, 'availableBytes': 10 * MIB, 'sourceBytes': 1, 'fileCount': 2, 'clusterBytes': 4096, 'sufficient': False}))
             try:
-                return worker.probe_replace_evidence('/dev/vda', self.snapshot['device'], request)
+                return (entry or worker.probe_replace_evidence)('/dev/vda', self.snapshot['device'], request)
             finally:
                 self.leftover = list(Path(base).iterdir())
                 if not self.umount_code:
@@ -775,6 +850,49 @@ class EvidenceWorkerTests(unittest.TestCase):
             with self.subTest(request=request), self.assertRaises((ValueError, TypeError, KeyError)):
                 self.run_worker(request)
 
+    def boot(self, tree, **request):
+        self.tree = tree; self.mount_number = '252:2'
+        return self.run_worker({'boot': 2, **request}, worker.probe_replace_boot)
+
+    def test_boot_entries_name_their_roots(self):
+        entry = lambda root, extra='': ('title x\nlinux /vmlinuz\noptions root=%s ro rootflags=subvol=root %s\n' % (root, extra)).encode()
+        name = 'loader/entries/%s.conf'
+        good = {name % 'a-6.1': entry('UUID=' + BOOT_UUID), name % 'a-0-rescue': entry('UUID=' + BOOT_UUID.upper()),
+                name % 'a-6.2': entry('UUID=' + BOOT_UUID, '$tuned_params')}
+        result = self.boot(good)
+        self.assertEqual(result, {'tableFingerprint': self.snapshot['tableFingerprint'],
+                                  'boot': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True}, 'roots': [BOOT_UUID]})
+        mount = next(argv for argv in self.log if argv[0] == worker.MOUNT)
+        self.assertEqual(mount[1:7], ('-t', 'ext4', '-o', 'ro,nosuid,nodev,noexec,noatime,noload', '--', '/dev/vda2'))
+        self.assertEqual(self.leftover, [])
+        self.assertEqual(self.boot({**good, name % 'b': entry('UUID=' + UUID2)})['roots'], sorted([BOOT_UUID, UUID2]))
+        self.assertEqual(self.boot({**good, 'loader/entries/notes.txt': b'x'})['roots'], [BOOT_UUID])
+        for label, odd in {'device path': entry('/dev/sda3'), 'label': entry('LABEL=x'), 'variable': b'options $kernelopts\n',
+                           'variable beside': entry('UUID=' + BOOT_UUID, '${tuned_params}x'), 'no options': b'title x\n',
+                           'two roots': entry('UUID=' + BOOT_UUID, 'root=UUID=' + BOOT_UUID), 'binary': b'\xff\xfe',
+                           'cut off': entry('UUID=' + BOOT_UUID) + b'#' * worker.READ_LIMIT}.items():
+            with self.subTest(entry=label):
+                self.assertIsNone(self.boot({**good, name % 'odd': odd})['roots'])
+        self.assertIsNone(self.boot({'grub2/grub.cfg': b'x'})['roots'])
+        self.assertIsNone(self.boot({'loader/entries/notes.txt': b'x'})['roots'])
+        self.assertIsNone(self.boot({name % i: entry('UUID=' + BOOT_UUID) for i in range(worker.MAX_BOOT_ENTRIES + 1)})['roots'])
+
+    def test_a_boot_that_cannot_be_mounted_or_read_proves_nothing(self):
+        tree = {'loader/entries/a.conf': b'options root=UUID=%s\n' % BOOT_UUID.encode()}
+        self.mount_code = 32
+        self.assertIsNone(self.boot(tree)['roots'])
+        self.mount_code = 0; self.signature = b'UUID=x\nTYPE=crypto_LUKS\nUSAGE=crypto\n'
+        self.assertIsNone(self.boot(tree)['roots'])
+        self.signature = b'UUID=1234-ABCD\nTYPE=vfat\nUSAGE=filesystem\n'
+        self.assertIsNone(self.boot(tree)['roots'])
+        self.setUp(); self.drift = True
+        with self.assertRaises(ValueError):
+            self.boot(tree)
+        self.drift = False
+        for request in (None, {}, {'boot': 5}, {'boot': True}, {'boot': 2, 'x': 1}):
+            with self.subTest(request=request), self.assertRaises((ValueError, TypeError, KeyError)):
+                self.run_worker(request, worker.probe_replace_boot)
+
     def test_cli_and_answer_cap(self):
         out = io.StringIO()
         with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, 'probe_replace_evidence', return_value={'ok': 1}) as probe, \
@@ -784,6 +902,7 @@ class EvidenceWorkerTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {'ok': 1})
         # The worker answer is capped at 8191 bytes: a larger one is exit 2, nothing printed.
         for name, argv in (('probe_replace_evidence', ['w', '--replace-evidence', '/dev/vda', '{}', '{}']),
+                           ('probe_replace_boot', ['w', '--replace-boot', '/dev/vda', '{}', '{}']),
                            ('probe_replace_candidates', ['w', '--replace-candidates', '/dev/vda', '{}'])):
             out = io.StringIO()
             with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, name, return_value={'x': 'y' * 8200}), \

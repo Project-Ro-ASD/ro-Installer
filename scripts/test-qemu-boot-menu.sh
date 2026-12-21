@@ -26,6 +26,9 @@ set -Eeuo pipefail
 #   r3  LUKS partition: refused with reason "encrypted", the whole disk unchanged
 #   r4  Ubuntu with an embedded GRUB (EFI/ubuntu without grub.cfg): folder kept, still in the menu
 #   r5  disk without an ESP and one ext4 partition: a new ESP comes first in the range
+#   r6  a disk Ro-ASD is already installed on (RO_DISK1_FROM: disk1.img of a t1 run): replace its Btrfs root (slot 3).
+#       EFI/fedora names the old separate /boot (slot 2), which provably starts only that root: the folder is taken
+#       over, the old /boot stays byte-identical, the new system has its own /boot and boots with a hidden menu
 #   s1  Windows disk with a grown C: (scripts/qemu-prepare-windows.sh): "shrink an NTFS
 #       partition" on C: -> Ro-ASD in the freed tail; C: keeps start/type/GUID/name/attributes
 #       and ends where planned, its NTFS volume is the planned size, every other partition is
@@ -129,10 +132,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/test-qemu-boot-menu.sh --scenario t1..t5|v1|w1|r1..r5|s1..s6|l1..l5|u1..u15 --iso PATH [options]
+  scripts/test-qemu-boot-menu.sh --scenario t1..t5|v1|w1|r1..r6|s1..s6|l1..l5|u1..u15 --iso PATH [options]
 
 Options:
-  --scenario NAME        t1..t5, v1, w1, r1..r5, s1..s6, l1..l5, u1..u15 (see header of this script).
+  --scenario NAME        t1..t5, v1, w1, r1..r6, s1..s6, l1..l5, u1..u15 (see header of this script).
   --prepare-only         build the disk image and the plan, resolve the plan with the helper's own planner and
                          stop (no ISO, RPM or KVM needed; for u1..u15).
   --iso PATH             External Compose test ISO; or set RO_ASD_TEST_ISO.
@@ -197,8 +200,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "${SCENARIO}" in
-  t1|t2|t3|t4|t5|v1|w1|r1|r2|r3|r4|r5|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14|u15|u16|u17) ;;
-  *) fail "--scenario must be one of t1..t5, v1, w1, r1..r5, s1..s6, l1..l5, u1..u17. Got: ${SCENARIO:-<none>}" ;;
+  t1|t2|t3|t4|t5|v1|w1|r1|r2|r3|r4|r5|r6|s1|s2|s3|s4|s5|s6|l1|l2|l3|l4|l5|u1|u2|u3|u4|u5|u6|u7|u8|u9|u10|u11|u12|u13|u14|u15|u16|u17) ;;
+  *) fail "--scenario must be one of t1..t5, v1, w1, r1..r6, s1..s6, l1..l5, u1..u17. Got: ${SCENARIO:-<none>}" ;;
 esac
 # u scenarios: the variant, checked here so a typo never runs half a campaign.
 U_CASE="${RO_U_CASE:-}"
@@ -233,7 +236,10 @@ case "${SCENARIO}" in
   r3) REPL_DRIVER="--replace-number 2 --expect-reason encrypted" ;;
   r4) REPL_N=2; REPL_SYSTEMS=any; REPL_DRIVER="--replace-number 2 --expect-leftover ubuntu=keep" ;;
   r5) REPL_N=1; REPL_DRIVER="--replace-number 1" ;;
+  r6) REPL_N=3; REPL_SYSTEMS=linux; REPL_DRIVER="--replace-number 3 --expect-leftover fedora=hide" ;;
 esac
+# Partitions named RoASD_Boot after the install: r6 keeps the old one (slot 2), the new one has the highest slot.
+BOOT_PARTS=1; [[ ${SCENARIO} != r6 ]] || BOOT_PARTS=2
 # Shrink scenarios reuse the same three variables: the shrunk slot, the driver arguments
 # and the systems the live probe must find. s5 kills QEMU during the copy by default.
 SHRINK_SIZE="${RO_SHRINK_SIZE:-default}"
@@ -679,13 +685,13 @@ parse_env_values() {
 }
 
 boot_offset() {
-  # Byte offset of the one partition named RoASD_Boot on the disk 1 image.
-  python3 - "${DISK1}" <<'PY'
+  # Byte offset of the installed system's RoASD_Boot (the last one, see BOOT_PARTS) on the disk 1 image.
+  python3 - "${DISK1}" "${BOOT_PARTS}" <<'PY'
 import json, os, subprocess, sys
 table = json.loads(subprocess.run(['sfdisk', '--sector-size', os.environ.get('RO_DISK_SECTOR', '512'), '-J', sys.argv[1]], capture_output=True, check=True, text=True).stdout)
 parts = [p for p in table['partitiontable']['partitions'] if p.get('name') == 'RoASD_Boot']
-if len(parts) == 1 and parts[0]['type'].upper() == '0FC63DAF-8483-4772-8E79-3D69D8477DE4':
-    print(parts[0]['start'] * table['partitiontable'].get('sectorsize', 512))
+if len(parts) == int(sys.argv[2]) and parts[-1]['type'].upper() == '0FC63DAF-8483-4772-8E79-3D69D8477DE4':
+    print(parts[-1]['start'] * table['partitiontable'].get('sectorsize', 512))
 PY
 }
 
@@ -727,7 +733,8 @@ live_grubenv() {
   guest_to "${out}" 120 "t=/run/ro-env-probe; mkdir -p \$t
     echo '### layout'; lsblk -nrpo NAME,PARTLABEL,PARTTYPE,FSTYPE,SIZE ${LIVE_TARGET}
     boot=\$(lsblk -nrpo NAME,PARTLABEL ${LIVE_TARGET} | awk '\$2==\"RoASD_Boot\"{print \$1}')
-    [ \$(printf '%s\n' \"\$boot\" | grep -c .) -eq 1 ] || exit 1
+    [ \$(printf '%s\n' \"\$boot\" | grep -c .) -eq ${BOOT_PARTS} ] || exit 1
+    boot=\$(printf '%s\n' \"\$boot\" | sort -V | tail -n 1)
     echo '### ext4 features'; dumpe2fs -h \"\$boot\" 2>/dev/null | grep -E '^Filesystem (volume name|features):'
     mount -o ro \"\$boot\" \$t || exit 1
     echo '### stat'; stat -c '%F %s %n' \$t/grub2/grubenv
@@ -751,7 +758,7 @@ live_grubenv() {
   fi
   local esp_row='RoASD_EFI c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat 512M'
   # The replace scenarios reuse the disk's ESP (any size) except r5, which gets a new one.
-  [[ ! ${SCENARIO} =~ ^(r[124]|s[15]|l1)$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
+  [[ ! ${SCENARIO} =~ ^(r[1246]|s[15]|l1)$ ]] || esp_row="[^ ]+ c12a7328-f81f-11d2-ba4b-00a0c93ec93b vfat [0-9.]+[MG]"
   if grep -aqE " ${esp_row}\$" "${out}" &&
       grep -aqE ' RoASD_Boot 0fc63daf-8483-4772-8e79-3d69d8477de4 ext4 2G$' "${out}" &&
       grep -aqE ' RoASD_Root 0fc63daf-8483-4772-8e79-3d69d8477de4 btrfs ' "${out}"; then
@@ -862,6 +869,19 @@ check_replace_install_log() {
   else record FAIL "${SCENARIO}: no REPLACE_PLAN line in the driver log"; fi
 }
 
+check_new_boot() {
+  # r6: the running system uses its own new /boot (slot 4), and EFI/fedora names that one, not the old slot 2.
+  local out="${RUN_DIR}/r6-boot.txt"
+  guest_to "${out}" 60 "echo \"mounted \$(findmnt -rno SOURCE --mountpoint /boot)\"; echo \"new \$(findmnt -rno UUID --mountpoint /boot)\"
+    echo \"old \$(blkid -p -o value -s UUID /dev/vda2)\"; sed 's/^/stub /' /boot/efi/EFI/fedora/grub.cfg; efibootmgr | sed 's/^/nvram /'" || true
+  local new old
+  new="$(sed -n 's/^new //p' "${out}")"; old="$(sed -n 's/^old //p' "${out}")"
+  if [[ -n ${new} && -n ${old} && ${new} != "${old}" ]] && grep -qx 'mounted /dev/vda4' "${out}" &&
+      grep -q "^stub search .*${new}" "${out}" && ! grep -q "^stub .*${old}" "${out}"; then
+    record PASS "r6: the new system runs from its own /boot and EFI/fedora names it"
+  else record FAIL "r6: /boot or the EFI/fedora stub is not the new one (r6-boot.txt)"; fi
+}
+
 check_replace_range() {
   # Offline, on the disk image: the new partitions lie inside the replaced range, in order.
   local line verdict
@@ -873,7 +893,8 @@ old = json.load(open(keep))
 repl = [p for p in old if p['node'].endswith('img' + n)]
 if len(repl) != 1: print('FAIL replaced partition %s not in the saved table' % n); sys.exit()
 lo, hi = repl[0]['start'], repl[0]['start'] + repl[0]['size']
-by = {p.get('name'): p for p in now}
+kept = {(p['start'], p['size']) for p in old if p is not repl[0]}
+by = {p.get('name'): p for p in now if (p['start'], p['size']) not in kept}
 boot, root, esp = by.get('RoASD_Boot'), by.get('RoASD_Root'), by.get('RoASD_EFI')
 if not boot or not root: print('FAIL RoASD_Boot / RoASD_Root missing'); sys.exit()
 new = [p for p in (esp, boot, root) if p]
@@ -1213,7 +1234,7 @@ while :; do
 done
 WATCH
 nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 || true
-  if [[ ${SCENARIO} =~ ^(r[1-5]|s[1346]|l[125]|u[1-79]|u1[0-5])$ && ${PHASE} == 1 ]]; then
+  if [[ ${SCENARIO} =~ ^(r[1-6]|s[1346]|l[125]|u[1-79]|u1[0-5])$ && ${PHASE} == 1 ]]; then
     esp_manifest before || record FAIL "${SCENARIO}: the ESP could not be listed before the install"
   fi
   if [[ ${SCENARIO} =~ ^(s6|l5)$ && ${PHASE} == 1 ]]; then
@@ -1333,7 +1354,7 @@ nohup sh ${GUEST_STAGE}/mount-watch.sh >/dev/null 2>&1 &" >> "${QGA_LOG}" 2>&1 |
     check_esp_manifest
     save_driver_serial "phase${PHASE}"
   fi
-  if [[ ${SCENARIO} =~ ^r[1-5]$ ]]; then
+  if [[ ${SCENARIO} =~ ^r[1-6]$ ]]; then
     esp_manifest after || record FAIL "${SCENARIO}: the ESP could not be listed after the install"
     check_esp_manifest
     check_replace_install_log
@@ -2678,6 +2699,8 @@ case "${SCENARIO}" in
         sha256sum "${DISK1}" > "${RUN_DIR}/whole-before.txt"
       fi
     fi ;;
+  r6) [[ -f "${RO_DISK1_FROM:-}" ]] || fail "r6 needs RO_DISK1_FROM (disk1.img of a t1 run)."
+    cp --reflink=auto --sparse=always "${RO_DISK1_FROM}" "${DISK1}"; chmod u+w "${DISK1}" ;;
   s3|s4|s6) make_ntfs_data_disk ;;
   u16|u17) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
   u1|u2|u3|u11|u12|u13|u14) truncate -s "${DISK_SIZE}" "${DISK1}" ;;
@@ -2772,7 +2795,7 @@ foreign_hash before
 install_ok=0
 boot_live_and_install && install_ok=1
 [[ ${SCENARIO} =~ ^(t[145]|v1)$ ]] || (( TWO_PHASE )) || foreign_hash after-install
-if (( install_ok )) && [[ ${SCENARIO} =~ ^r[1245]$ ]]; then check_replace_range; fi
+if (( install_ok )) && [[ ${SCENARIO} =~ ^r[12456]$ ]]; then check_replace_range; fi
 if (( install_ok )) && (( TWO_PHASE )); then
   # Phase 1 ended at the table write; the second live boot reinstalls and must resume (u7: re-plan).
   foreign_hash after-interrupt
@@ -2804,11 +2827,11 @@ if (( install_ok )); then
       cmp -s "${RUN_DIR}/whole-before.txt" "${RUN_DIR}/whole-after.txt" &&
         record PASS "${SCENARIO}: the whole disk is byte-identical after the refusal" ||
         record FAIL "${SCENARIO}: the disk changed although the partition was refused" ;;
-    r2|r5|s3|s4|s6|l2|l5)
+    r2|r5|r6|s3|s4|s6|l2|l5)
       read_grubenv "after-install" || true
       live_has menu_auto_hide=1 && record PASS "install: menu_auto_hide=1 (hidden policy)" ||
         record FAIL "install: menu_auto_hide=1 missing although no other system is kept"
-      check_hidden_boot boot1 && power_off ;;
+      if check_hidden_boot boot1; then [[ ${SCENARIO} != r6 ]] || check_new_boot; power_off; fi ;;
     l1)
       # Ubuntu stays: the menu is visible, lists Ro-ASD and the shrunk Ubuntu, and Ro-ASD (the default entry) boots.
       read_grubenv "after-install" || true

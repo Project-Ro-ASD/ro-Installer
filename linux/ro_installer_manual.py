@@ -53,6 +53,8 @@ ESP_EVIDENCE_TIMEOUT = 20
 UNIQUE_TIMEOUT = 4
 ESP_EVIDENCE_HARD_LIMIT = 40
 MAX_LEFTOVER_DIRECTORIES = 16
+# --replace-boot: one mount of a separate /boot, its signature and two UUID searches; the ESP evidence's limits.
+MAX_BOOT_ENTRIES = 64
 SAFE_DIRECTORY = re.compile(r'[A-Za-z0-9._-]{1,32}')
 RAW_UUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}|[0-9A-Fa-f]{16}')
 MAX_SYSTEM_NAME = 64
@@ -1291,6 +1293,77 @@ def probe_replace_evidence(path, expected, request):
     return {'tableFingerprint': snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
 
 
+def entry_root(raw):
+    """The file-system UUID a BLS entry's only `root=` names, or None (no root=, two, unknown $variables, a device path)."""
+    if raw is None or len(raw) >= READ_LIMIT:  # read_small cuts there: a second root= could be missing
+        return None
+    try:
+        lines = raw.decode('utf-8').splitlines()
+    except UnicodeDecodeError:
+        return None
+    options = [line.split()[1:] for line in lines if line.split()[:1] == ['options']]
+    # tuned's kernel-install plug-in adds `$tuned_params` (tuning only) to every entry; any other GRUB variable
+    # ($kernelopts) may hide the root.
+    if any('$' in word and word != '$tuned_params' for words in options for word in words):
+        return None
+    roots = [word[5:] for words in options for word in words if word.startswith('root=')]
+    if len(roots) != 1 or not roots[0].startswith('UUID=') or not RAW_UUID.fullmatch(roots[0][5:]):
+        return None
+    return roots[0][5:].lower()
+
+
+def read_boot_roots(target, kind, row, until=None):
+    """row['roots']: the sorted file-system UUIDs the BLS entries of a mounted /boot start. It stays None unless
+    there is at least one entry and every one names exactly one root by UUID. Reads, never writes."""
+    root = os.open(target, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        loader = open_directory(root, 'loader')
+        try:
+            entries = open_directory(loader, 'entries')
+        finally:
+            os.close(loader)
+        try:
+            with os.scandir(entries) as found:
+                names = [entry.name for _, entry in zip(range(MAX_BOOT_ENTRIES + 1), found)]
+            names = [name for name in names if name.endswith('.conf')] if len(names) <= MAX_BOOT_ENTRIES else []
+            roots = set()
+            for name in names:
+                if until is not None and time.monotonic() > until:
+                    raise ValueError('Read deadline')
+                roots.add(entry_root(read_small(entries, name)))
+        finally:
+            os.close(entries)
+    finally:
+        os.close(root)
+    if roots and None not in roots:
+        row['roots'] = sorted(roots)
+
+
+def probe_replace_boot(path, expected, request):
+    """A separate /boot partition: its identity (unique among every block device) and which roots its boot
+    entries start (None: could not be proven). Reads only."""
+    if not isinstance(request, dict) or set(request) != {'boot'}:
+        raise ValueError('Invalid boot request')
+    gpt.integer(request['boot'], 1, 4096)
+    deadline = time.monotonic() + ESP_EVIDENCE_TIMEOUT
+    snapshot = probe_device(path, expected)
+    part = {p['number']: p for p in snapshot['partitions']}[request['boot']]
+    device, number = partition_descriptor(snapshot, part)
+    row = {'fileSystem': None, 'fsUuid': None, 'label': None, 'roots': None}
+    with opened_partition(snapshot, part) as (_, fd, inherited):
+        reason, kind = read_signature(fd, inherited, row)
+    identity = replaced_identity(snapshot, part)
+    if reason is None and kind in ('ext4', 'xfs', 'btrfs'):
+        try:
+            if mount_and_read(snapshot, part, device, number, kind, row, deadline, read_boot_roots) is not None:
+                row['roots'] = None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            row['roots'] = None
+    if probe_device(path, expected) != snapshot:
+        raise ValueError('GPT changed during boot probe')
+    return {'tableFingerprint': snapshot['tableFingerprint'], 'boot': identity, 'roots': row['roots']}
+
+
 def probe_layout(path, expected, slots, *, shrunk=None):
     """Preservation proof of everything but `slots`; with `shrunk`, that slot (one of
     them) is masked only in its endSector, so a fourth slot is allowed."""
@@ -1750,6 +1823,8 @@ def main():
             result=probe_shrink_candidates(sys.argv[2],json.loads(sys.argv[3]),shrink_facts_argument(sys.argv[4]))
         elif len(sys.argv)==5 and sys.argv[1]=='--replace-evidence':
             result=probe_replace_evidence(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
+        elif len(sys.argv)==5 and sys.argv[1]=='--replace-boot':
+            result=probe_replace_boot(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]))
         elif len(sys.argv)==4 and sys.argv[1]=='--efi-budget':
             result=mounted_esp_budget(sys.argv[2],sys.argv[3])
         elif len(sys.argv) in (5,6) and sys.argv[1]=='--layout':
