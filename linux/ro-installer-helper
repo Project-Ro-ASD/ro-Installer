@@ -1067,11 +1067,12 @@ def replace_evidence(system, device, snapshot, request):
     return evidence
 
 
-def replaced_boot_proven(system, device, snapshot, rows, row, esp_number):
+def replaced_boot_proven(system, device, snapshot, rows, row, esp_number, found):
     """True when the separate /boot of the replaced system `row` (its fstab's UUID, linkedBoot) serves that system
     alone: exactly one other partition of this disk holds that file system, its UUID and the replaced root's exist
     nowhere else in the computer, no other partition's system uses it as /boot, and every boot entry on it starts
-    the replaced root. A stub naming it is then the replaced system's own. Any doubt is False. A /boot that was not
+    the replaced root. Other systems' loaders its menu starts must be among the scan's rows `found` (the new menu
+    lists those again). A stub naming it is then the replaced system's own. Any doubt is False. A /boot that was not
     unmounted cleanly is refused with its own message: starting that system once is all the user has to do."""
     linked = row['linkedBoot']; root = row['fsUuid']
     if linked is None or root is None:return False
@@ -1084,10 +1085,12 @@ def replaced_boot_proven(system, device, snapshot, rows, row, esp_number):
         if error.code == 'DEVICE_CHANGED':raise
         return False
     try:
-        if set(value) != {'tableFingerprint','boot','roots','needsRecovery'} or set(value['boot']) != {'fsUuid','fsUnique','partUnique'}:return False
+        if set(value) != {'tableFingerprint','boot','roots','needsRecovery','loaders'} or set(value['boot']) != {'fsUuid','fsUnique','partUnique'}:return False
         fresh = value['tableFingerprint'] == snapshot['tableFingerprint']
         own = value['boot']['fsUuid'] == linked and value['boot']['fsUnique'] is True
-        proven = own and value['needsRecovery'] is False and value['roots'] == [root]
+        known = {(item['espUuid'].lower(), systems_module().system_directory(item).lower()) for item in found}
+        proven = (own and value['needsRecovery'] is False and value['roots'] == [root]
+                  and all((uuid, folder) in known for uuid, folder in value['loaders']))
     except (ValueError, TypeError, KeyError, AttributeError):return False
     if not fresh:fail('DEVICE_CHANGED', 'Partition table changed during /boot inspection.')
     if own and value['needsRecovery'] is True:fail('INVALID_REQUEST', BOOT_NEEDS_RECOVERY)
@@ -1193,7 +1196,7 @@ def replace_plan_for(request, system, device, snapshot, scan):
         if (item['directory'].lower() == systems.RO_ASD_DIR and item['action'] == 'hide'
                 and not unique_stub(item['directory'])
                 and not (unique['fs'] is True and linked_stub(item['directory'])
-                         and replaced_boot_proven(system, device, snapshot, rows, row, esp['number']))):
+                         and replaced_boot_proven(system, device, snapshot, rows, row, esp['number'], scan['systems']))):
             item['action'] = 'keep'
     space = True; freed = 0
     if esp is not None:

@@ -431,7 +431,7 @@ class ValidateTests(Base):
         system.stubs = {'fedora': {'kind': 'fs', 'uuid': BOOT_UUID}}
         system.boot_evidence = {'tableFingerprint': system.snapshot['tableFingerprint'],
                                 'boot': {'fsUuid': BOOT_UUID, 'fsUnique': True, 'partUnique': True}, 'roots': [UUID2],
-                                'needsRecovery': False}
+                                'needsRecovery': False, 'loaders': []}
         return system
 
     def fedora_action(self, system):
@@ -479,12 +479,25 @@ class ValidateTests(Base):
                 system = self.linked(); change(system)
                 self.assertEqual(self.fedora_action(system)[1], 'keep')
 
+    def test_loaders_in_the_old_menu_must_be_in_the_scan(self):
+        esp = WINDOWS['espUuid'].lower()
+        def action(*loaders):
+            system = self.linked(); system.boot_evidence['loaders'] = list(loaders)
+            return self.fedora_action(system)[1]
+        self.assertEqual(action([esp, 'microsoft']), 'hide')
+        # Not found by the scan (an MBR disk, an unreadable ESP): the new menu would not list it.
+        for loaders in ([[esp, 'microsoft'], [esp, 'ubuntu']], [['9999-9999', 'microsoft']], [['', 'microsoft']], ['x'], [[esp]], [None]):
+            with self.subTest(loaders=loaders):
+                self.assertEqual(action(*loaders), 'keep')
+        system = self.linked(); del system.boot_evidence['loaders']
+        self.assertEqual(self.fedora_action(system)[1], 'keep')
+
     def test_the_boot_is_a_third_partition(self):
         # The worker would call any of these proven: the helper must not even ask about the ESP or the replaced partition.
         system = self.linked(); s = system.snapshot; device = SimpleNamespace(path='/dev/vda')
         rows = candidates(s, {'linkedBoot': BOOT_UUID}, {'fsUuid': BOOT_UUID})['candidates']
         root = next(r for r in rows if r['number'] == 2); esp = next(r for r in rows if r['number'] == 1); boot = next(r for r in rows if r['number'] == 7)
-        proven = lambda: helper.replaced_boot_proven(system, device, s, rows, root, 1)
+        proven = lambda: helper.replaced_boot_proven(system, device, s, rows, root, 1, [])
         self.assertTrue(proven())
         for name, holder in {'the ESP': esp, 'the replaced partition': root}.items():
             with self.subTest(name):
@@ -995,16 +1008,20 @@ class EvidenceWorkerTests(unittest.TestCase):
     def test_unknown_menu_lines_are_refused(self):
         """menu_is_own is an allow list: each line alone, before the blscfg Fedora's menu ends with."""
         own = {UUID2, BOOT_UUID}; other = self.OTHER_SYSTEM
-        verdict = lambda text: worker.menu_is_own((text + '\nblscfg\n').encode(), own)
+        # The end of Fedora's 10_linux; the echo keeps a device name in `text` away from its search.
+        end = '\necho end\nsearch --no-floppy --fs-uuid --set=root %s\nblscfg\n' % UUID2
+        verdict = lambda text: worker.menu_is_own((text + end).encode(), own, UUID2, set())
         entry = lambda text: "menuentry 'x' --class os {\n %s\n}" % text
-        self.assertIs(worker.menu_is_own(self.MENU, own), True)
+        esp = 'search --no-floppy --fs-uuid --set=root 565B-AA82\n search --no-floppy --fs-uuid --set=ro_esp 565B-AA82\n '
+        self.assertIs(worker.menu_is_own(self.MENU, own, UUID2, set()), True)
         accepted = ['', '# linux /x', 'set timeout=5', "GRUB2_PASSWORD='a'", 'search --no-floppy --fs-uuid --set=root ' + UUID2,
                     'search --no-floppy --fs-uuid --set=root --hint-efi=hd0,gpt2 ' + UUID2.upper(),
                     'search --no-floppy --fs-uuid --set=boot 565B-AA82', 'set kernelopts="root=UUID=%s ro"' % BOOT_UUID,
                     'if [ -f $prefix/custom.cfg ]; then source $prefix/custom.cfg; fi', 'echo "normal boot"; set a=b',
                     'menuentry "UEFI" $menuentry_id_option "f" { fwsetup; }',
                     entry('search --no-floppy --fs-uuid --set=root 565B-AA82\n chainloader /EFI/ubuntu/shimx64.efi'),
-                    entry('chainloader ($ro_esp)/EFI/MICROSOFT/Boot/BOOTMGFW.EFI'), entry('chainloader /EFI/systemd/systemd-bootx64.efi')]
+                    entry(esp + 'chainloader ($ro_esp)/EFI/MICROSOFT/Boot/BOOTMGFW.EFI'),
+                    entry(esp + 'chainloader ($ro_esp)/EFI/systemd/systemd-bootx64.efi')]
         for text in accepted:
             with self.subTest(accepted=text):
                 self.assertIs(verdict(text), True)
@@ -1035,14 +1052,79 @@ class EvidenceWorkerTests(unittest.TestCase):
             'search --part-uuid --set=root ' + UUID2, 'search --fs-uuid --set=root %s %s' % (UUID2, other), 'search --fs-uuid --label --set=root ' + UUID2]
         refused += ["echo '$x'", 'set a="${b}c"', 'menuentry x{\n}', 'menuentry x {echo\n}', 'set a=b c', 'set a', 'save_env', 'save_env -f $env_block',
                     'set kernelopts="root=UUID=%s x=%s"' % (BOOT_UUID, other), 'set kernelopts="x=%s"' % other, 'menuentry x --other {\n}', 'menuentry {\n}']
+        refused += ['search --no-floppy --set=root ' + UUID2, entry('source $prefix/custom.cfg'), 'menuentry x {\n echo', 'function load_video {',
+                    'function load_video {\n search --no-floppy --fs-uuid --set=root %s\n}' % UUID2]
+        # A loader of a partition that this entry did not search by its UUID.
+        refused += [entry('chainloader /EFI/ubuntu/shimx64.efi'), entry(esp + 'chainloader ($x)/EFI/ubuntu/shimx64.efi'),
+                    entry(esp + 'set ro_esp=hd1,gpt1\n chainloader ($ro_esp)/EFI/ubuntu/shimx64.efi'),
+                    entry(esp + 'unset ro_esp\n chainloader ($ro_esp)/EFI/ubuntu/shimx64.efi'),
+                    entry(esp) + '\n' + entry('chainloader ($ro_esp)/EFI/ubuntu/shimx64.efi'),
+                    entry('search --fs-uuid --set=root %s\n chainloader /EFI/ubuntu/shimx64.efi' % UUID2)]
         for text in refused:
             with self.subTest(refused=text):
                 self.assertIs(verdict(text), False)
+        # Every loader check above fails for its own reason, not for a missing search.
+        for path in ('BOOT/../fedora/shimx64.efi', 'fedora/shimx64.efi', 'fedora./shimx64.efi', 'Linux/arch.efi', 'arch/vmlinuz.efi', 'BOOT/BOOTX64.EFI',
+                     'tools/shimx64.efi', 'BOOT/grubx64.efi', 'Microsoft/grubx64.efi', 'ubuntu/shimx64.efi extra'):
+            with self.subTest(loader=path):
+                self.assertIs(verdict(entry(esp + 'chainloader /EFI/' + path)), False)
         environment = lambda text: worker.menu_environment_is_own(text.encode(), own)
         self.assertIs(environment('# GRUB Environment Block\n# WARNING: x\nboot_success=1\nsaved_entry=a-7.3\nx=\n####'), True)
         for text in ('a=b\\', 'a=$b', 'word', '=x', 'a b=c', '#x\nword', 'dev=hd1', 'menuentry_id_option=x'):
             with self.subTest(environment=text):
                 self.assertIs(environment(text), False)
+
+    def test_the_menu_of_a_sata_disk(self):
+        # The grub.cfg of a real Ro-ASD install on /dev/sda (3.1.0, a VM with a SATA disk).
+        menu = (Path(__file__).resolve().parents[1] / 'fixtures/grub/ro-asd-grub-sda.cfg').read_text().replace(
+            '@ROOT@', BOOT_UUID).replace('@BOOT@', UUID2)
+        self.assertEqual(menu.count("set root='hd0,gpt"), 3)
+        tree = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode()}
+        result = self.boot({**tree, 'grub2/grub.cfg': menu.encode()})
+        self.assertEqual((result['roots'], result['loaders']), ([BOOT_UUID], []))
+        # os-prober's Windows entry, as 30_os-prober writes it for such a disk (not taken from a real one).
+        search = '  search --no-floppy --fs-uuid --set=root --hint-bios=hd0,gpt1 --hint-efi=hd0,gpt1 --hint-baremetal=ahci0,gpt1  1234-ABCD\n'
+        windows = ("menuentry 'Windows Boot Manager (on /dev/sda1)' --class windows --class os $menuentry_id_option 'osprober-efi-1234-ABCD' {\n"
+                   "\tinsmod part_gpt\n\tinsmod fat\n\tset root='hd0,gpt1'\n\tif [ x$feature_platform_search_hint = xy ]; then\n\t" + search +
+                   "\telse\n\t  search --no-floppy --fs-uuid --set=root 1234-ABCD\n\tfi\n\tchainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}\n")
+        begin = '### BEGIN /etc/grub.d/30_os-prober ###\n'
+        self.assertEqual(menu.count(begin), 1)
+        result = self.boot({**tree, 'grub2/grub.cfg': menu.replace(begin, begin + windows).encode()})
+        self.assertEqual((result['roots'], result['loaders']), ([BOOT_UUID], [['1234-abcd', 'microsoft']]))
+        # A device name that lost its search, and another system's Linux entry, are still refused.
+        for bad in (menu.replace('--set=boot F22C-CC6B', '--set=root ' + BOOT_UUID), menu.replace("set boot='hd0,gpt1'", "set root='hd0,gpt1'"),
+                    menu.replace(begin, begin + "menuentry 'x' {\n\tset root='hd0,gpt5'\n\tlinux /vmlinuz root=/dev/sda5\n}\n")):
+            self.assertIsNone(self.boot({**tree, 'grub2/grub.cfg': bad.encode()})['roots'])
+
+    def test_a_device_name_counts_only_with_its_search(self):
+        """grub2-mkconfig on a /dev/sdX disk: "set root='hd0,gpt2'", then the search by UUID with and without hints."""
+        own = {UUID2, BOOT_UUID}; esp = '565B-AA82'; loaders = set()
+        verdict = lambda text: worker.menu_is_own(text.encode(), own, UUID2, loaders)
+        hints = "--hint-ieee1275='ieee1275//disk@0,gpt2' --hint-bios=hd0,gpt2 --hint-efi=hd0,gpt2 --hint-baremetal=ahci0,gpt2 "
+        def form(uuid, name='root', second=None, hints=hints):
+            return ("if [ x$feature_platform_search_hint = xy ]; then\n  search --no-floppy --fs-uuid --set=%s %s %s\nelse\n"
+                    "  search --no-floppy --fs-uuid --set=%s %s\nfi\n" % (name, hints, uuid, name, second or uuid))
+        root = "set root='hd0,gpt2'\n"; boot = "set boot='hd0,gpt1'\n"; one = 'search --no-floppy --fs-uuid --set=root %s\n' % UUID2
+        for text in (root + form(UUID2) + boot + form(esp, 'boot') + 'blscfg\n', form(UUID2) + 'blscfg\n', root + one + 'blscfg\n',
+                     "set root='hd1,msdos1'\n" + form(BOOT_UUID) + root + form(UUID2) + 'blscfg\n'):
+            with self.subTest(accepted=text):
+                self.assertIs(verdict(text), True)
+        windows = ("menuentry 'Windows Boot Manager (on /dev/sda1)' --class windows --class os $menuentry_id_option 'osprober-efi-%s' {\n"
+                   "insmod part_gpt\ninsmod fat\nset root='hd0,gpt1'\n%schainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}\n" % (esp, form(esp)))
+        self.assertIs(verdict(root + form(UUID2) + 'blscfg\n' + windows), True)
+        self.assertEqual(loaders, {(esp.lower(), 'microsoft')})
+        for text in (root, root + 'blscfg\n', one + root + 'blscfg\n', one + root + 'echo\n' + one + 'blscfg\n', root + boot + one + form(esp, 'boot'),
+                     root + form(esp, 'boot'), root + form(self.OTHER_SYSTEM), root + form(UUID2, second=self.OTHER_SYSTEM),
+                     root + form(UUID2, second=BOOT_UUID), root + form(UUID2).replace('else\n', 'else\nblscfg\n'),
+                     root + form(UUID2).replace('platform', 'other'), root + 'if [ a ]; then\n' + one + 'fi\nblscfg\n',
+                     "set root='hd0,gpt2/x'\n" + one, "set root='(hd0,gpt2)'\n" + one, "set root='lvm/vg-boot'\n" + one, "set prefix='hd0,gpt2'\n" + one,
+                     "root='hd0,gpt2'\n" + one + 'blscfg\n', windows.replace(form(esp), ''),
+                     # blscfg reads the entries of $root: only this /boot, searched last and for certain.
+                     'blscfg\n', 'search --no-floppy --fs-uuid --set=boot %s\nblscfg\n' % esp, form(BOOT_UUID) + 'blscfg\n',
+                     one + form(BOOT_UUID) + 'blscfg\n', 'if [ a ]; then\n' + one + 'fi\nblscfg\n', one + 'if [ a ]; then\n' + form(BOOT_UUID) + 'fi\nblscfg\n',
+                     one + 'source $prefix/custom.cfg\nblscfg\n', "menuentry 'x' {\n" + one + '}\nblscfg\n'):
+            with self.subTest(refused=text):
+                self.assertIs(verdict(text), False)
 
     def test_short_reads_and_long_folders_prove_nothing(self):
         good = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode(), 'grub2/grub.cfg': self.MENU}
@@ -1077,7 +1159,8 @@ class EvidenceWorkerTests(unittest.TestCase):
                 name % 'a-6.2': entry('UUID=' + BOOT_UUID, '$tuned_params'), 'grub2/grub.cfg': self.MENU}
         result = self.boot(good)
         self.assertEqual(result, {'tableFingerprint': self.snapshot['tableFingerprint'],
-                                  'boot': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True}, 'roots': [BOOT_UUID], 'needsRecovery': False})
+                                  'boot': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True}, 'roots': [BOOT_UUID], 'needsRecovery': False,
+                                  'loaders': []})
         mount = next(argv for argv in self.log if argv[0] == worker.MOUNT)
         self.assertEqual(mount[1:7], ('-t', 'ext4', '-o', 'ro,nosuid,nodev,noexec,noatime,noload', '--', '/dev/vda2'))
         self.assertEqual(self.leftover, [])

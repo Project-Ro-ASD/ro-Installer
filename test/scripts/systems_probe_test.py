@@ -192,6 +192,7 @@ class StubTarget(unittest.TestCase):
                      (ours % (UBUNTU_FS, '/grub2')).replace('$prefix/grub.cfg', '$prefix/b/grub.cfg'),
                      (ours % (UBUNTU_FS, '/grub2')).replace('$prefix/grub.cfg', '($dev)/x/grub.cfg'),
                      (ours % (UBUNTU_FS, '/grub2')).replace('export $prefix', 'set prefix=($dev)/x'),
+                     (ours % (UBUNTU_FS, '/grub2')).replace('set prefix', 'set prefix=($dev)/x\nset prefix'),
                      'search --fs-uuid --set=root %s\nconfigfile ($root)/grub2/grub.cfg\n' % UBUNTU_FS, 'boot\n', '',
                      'search --fs-uuid --set=d %s\nset e=($d)/x\nset prefix=($e)/grub2\n' % UBUNTU_FS,
                      # Two targets: parse_stub itself proves nothing.

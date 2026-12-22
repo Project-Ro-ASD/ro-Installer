@@ -221,6 +221,13 @@ esac
 # Real Windows hardware model (SATA, TPM, 4 MiB OVMF): w1 and r1.
 WINHW=0
 [[ ${SCENARIO} =~ ^(w1|r1|s1|s2|s5|u4)$ || ${SCENARIO}:${U_CASE} == u8:hiber ]] && WINHW=1
+# RO_SATA=1 (t1, r6): the target is a SATA disk, /dev/sda. grub2-mkconfig writes other lines for it than for virtio
+# or NVMe ("set root='hd0,gpt2'" and a search with hints), so r6 must start from a t1 disk that was installed this way.
+SATA=${RO_SATA:-0}
+if [[ ${SATA} != 0 ]]; then
+  [[ ${SATA} == 1 && ${SCENARIO} =~ ^(t1|r6)$ ]] || fail "RO_SATA=1 is for t1 and r6 only."
+  LIVE_TARGET=/dev/sda
+fi
 # 4096-byte logical sectors (u9:4k): the disk is a virtio-blk device with that block size; offline readers get the size.
 DISK_SECTOR=512
 [[ ${SCENARIO}:${U_CASE} == u9:4k ]] && DISK_SECTOR=4096
@@ -588,6 +595,7 @@ start_qemu() {
   # Windows has no virtio driver: its disk stays on SATA, as it was installed.
   (( ! WINHW )) || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe"
     -device ide-hd,drive=d1,bus=ide.0,bootindex=1)
+  (( ! SATA )) || drives=(-drive "file=${DISK1},format=raw,if=none,id=d1,cache=unsafe" -device ide-hd,drive=d1,bus=ide.0)
   if [[ -d "${RUN_DIR}/tpm" ]]; then
     # A Unix socket path must stay short; the state itself stays in the run directory.
     local tpm_socket="${XDG_RUNTIME_DIR:-/tmp}/ro-tpm-$$.sock"
@@ -873,12 +881,12 @@ check_new_boot() {
   # r6: the running system uses its own new /boot (slot 4), and EFI/fedora names that one, not the old slot 2.
   local out="${RUN_DIR}/r6-boot.txt"
   guest_to "${out}" 60 "echo \"mounted \$(findmnt -rno SOURCE --mountpoint /boot)\"; echo \"new \$(findmnt -rno UUID --mountpoint /boot)\"
-    echo \"old \$(blkid -p -o value -s UUID /dev/vda2)\"; efibootmgr | sed 's/^/nvram /'" || true
+    echo \"old \$(blkid -p -o value -s UUID ${LIVE_TARGET}2)\"; efibootmgr | sed 's/^/nvram /'" || true
   # The guest agent may not read the ESP (SELinux): the stub is read from the disk image (the ESP is slot 1).
   MTOOLS_SKIP_CHECK=1 mtype -i "${DISK1}@@$(( $(part_geom "${DISK1}" 1 | cut -d' ' -f1) * 512 ))" ::/EFI/fedora/grub.cfg | sed 's/^/stub /' >> "${out}" || true
   local new old
   new="$(sed -n 's/^new //p' "${out}")"; old="$(sed -n 's/^old //p' "${out}")"
-  if [[ -n ${new} && -n ${old} && ${new} != "${old}" ]] && grep -qx 'mounted /dev/vda4' "${out}" &&
+  if [[ -n ${new} && -n ${old} && ${new} != "${old}" ]] && grep -qx "mounted ${LIVE_TARGET}4" "${out}" &&
       grep -q "^stub search .*${new}" "${out}" && ! grep -q "^stub .*${old}" "${out}"; then
     record PASS "r6: the new system runs from its own /boot and EFI/fedora names it"
   else record FAIL "r6: /boot or the EFI/fedora stub is not the new one (r6-boot.txt)"; fi
