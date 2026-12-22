@@ -905,8 +905,8 @@ def normalize_replace_evidence(value, snapshot, request):
             raise ValueError('Invalid ESP evidence')
         for row, directory in zip(esp['directories'], request['directories']):
             stub = row.get('stub') if isinstance(row, dict) else None
-            if (not isinstance(row, dict) or set(row) != {'directory','stub','bytes'} or row['directory'] != directory
-                    or not count(row['bytes'])
+            if (not isinstance(row, dict) or set(row) != {'directory','stub','stubOnBoot','bytes'} or row['directory'] != directory
+                    or not count(row['bytes']) or type(row['stubOnBoot']) is not bool or row['stubOnBoot'] and stub is None
                     or stub is not None and (not isinstance(stub, dict) or set(stub) != {'kind','uuid'} or stub['kind'] not in ('fs','part')
                                              or not isinstance(stub['uuid'], str) or not STUB_UUID.fullmatch(stub['uuid']))):
                 raise ValueError('Invalid leftover folder evidence')
@@ -1174,7 +1174,8 @@ def replace_plan_for(request, system, device, snapshot, scan):
                 and stub[1].lower() == replaced_ids[stub[0]].lower() and unique[stub[0]] is True)
     def linked_stub(directory):
         stub = stubs.get(directory)
-        return (stub is not None and stub[0] == 'fs' and row['linkedBoot'] is not None
+        # The menu it reads is /grub2 there, the only one the /boot proof looks at.
+        return (stub is not None and stub[0] == 'fs' and folders[directory]['stubOnBoot'] and row['linkedBoot'] is not None
                 and stub[1].lower() == row['linkedBoot'].lower())
     for item in leftovers:
         if item['action'] == 'delete' and unique[stubs[item['directory']][0]] is not True:

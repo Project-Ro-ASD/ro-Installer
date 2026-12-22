@@ -405,7 +405,8 @@ def open_directory(parent, name):
 
 
 def read_small(root, *names, limit=None):
-    """A regular file below `root`, no symlink followed anywhere; None when absent or odd."""
+    """A regular file below `root`, its first `limit` bytes, no symlink followed anywhere; None when absent, odd or
+    when fewer bytes come back than the file has."""
     handle = os.dup(root)
     try:
         for name in names[:-1]:
@@ -413,9 +414,16 @@ def read_small(root, *names, limit=None):
             os.close(handle); handle = child
         file_fd = os.open(names[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=handle)
         try:
-            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode):
                 return None
-            return os.read(file_fd, READ_LIMIT if limit is None else limit)
+            want = min(info.st_size, READ_LIMIT if limit is None else limit); data = b''
+            while len(data) < want:
+                part = os.read(file_fd, want - len(data))
+                if not part:
+                    return None
+                data += part
+            return data
         finally:
             os.close(file_fd)
     except OSError:
@@ -1251,6 +1259,7 @@ def read_esp_evidence(snapshot, part, directories, deadline, presence=False):
             for directory in directories:
                 found = systems.stub_target(target, directory)
                 rows.append({'directory': directory, 'stub': None if found is None else {'kind': found[0], 'uuid': found[1]},
+                             'stubOnBoot': found is not None and systems.stub_reads(target, directory, '/grub2'),
                              'bytes': leftover_bytes(fd, directory, budget['clusterBytes'])})
                 if presence:
                     rows[-1]['present'] = esp_folder_present(fd, directory)
@@ -1313,54 +1322,227 @@ def entry_root(raw):
     return roots[0][5:].lower()
 
 
-# GRUB commands that start, or read, something this check cannot follow.
-MENU_REFUSED = re.compile(r'(?:linux|initrd|kernel|module|multiboot|xen_|legacy_|syslinux_|extract_)\w*|configfile|normal|eval|boot|\.')
+# The GRUB menu of a separate /boot (menu_is_own) is read with allow lists: a command, option, name or path that is not
+# below may start another system, so it refuses the whole menu.
+#
+# Commands that can neither start anything nor read another script or file system, whatever their arguments are.
+MENU_HARMLESS = frozenset(('echo', '[', 'loadfont', 'terminal_output', 'terminal_input', 'password_pbkdf2', 'increment', 'decrement',
+                           'fwsetup', 'export', 'load_video', 'savedefault'))
+MENU_FUNCTIONS = ('load_video', 'savedefault')  # the two 00_header defines; their bodies are checked like any other line
+# Variables that decide where GRUB reads scripts, kernels and boot entries. Only the forms below may set them.
+MENU_LOCATIONS = frozenset(('root', 'boot', 'prefix', 'config_directory', 'config_file', 'cmdpath', 'blsdir', 'env_block', 'dev'))
+MENU_ENV_BLOCK = ('($dev)$env_block', '($root)$env_block')
+# Variables GRUB puts into the kernel command line of the boot entries.
+MENU_KERNEL_WORDS = ('kernelopts', 'default_kernelopts', 'tuned_params', 'tuned_initrd', 'early_initrd')
 MENU_SOURCES = ('$prefix/user.cfg', '$prefix/custom.cfg', '$config_directory/custom.cfg')
-# Another system's own loader on an ESP: this install never touches its folder. EFI/fedora is the folder in question.
-MENU_CHAINLOAD = re.compile(r'(?:\(\$\w+\))?/EFI/(?!fedora/)[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.efi', re.I)
+MENU_ENV_FILES = ('$env_block', '$config_directory/grubenv')
+MENU_ENTRY_OPTIONS = ('--class', '--id', '--users', '--unrestricted', '--hotkey')
+MENU_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+MENU_HINT = re.compile(r'--hint(?:-bios|-efi|-baremetal|-ieee1275|-arc)?=[A-Za-z0-9_,/-]+')
+MENU_PLAIN_UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
+MENU_FAT_UUID = re.compile(r'[0-9a-f]{4}-[0-9a-f]{4}', re.I)
 MENU_UUID = re.compile(r'(?<![0-9a-f])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-f])', re.I)
+# Another system's own loader, in the only forms the ESP scan finds (ro_installer_systems.classify_esp_tree): this install
+# never touches its folder and the new menu lists it again. EFI/fedora is the folder in question.
+MENU_CHAINLOAD = re.compile(r'(?:\(\$[A-Za-z_][A-Za-z0-9_]*\))?/EFI/(?:Microsoft/Boot/bootmgfw\.efi|systemd/systemd-bootx64\.efi'
+                            r'|(?P<folder>[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,30}[A-Za-z0-9_-])?)/(?:shimx64|grubx64)\.efi)', re.I)
+
+
+def menu_words(line):
+    """The words of one GRUB script line, quotes removed and ${x} written $x; ';', '{' and '}' that stand alone are
+    ('op', c), every other word is ('word', text). ValueError for anything beyond this plain subset."""
+    found = []; word = None; quote = None; i = 0
+    while i < len(line):
+        c = line[i]
+        if c == '\\' or ord(c) < 32 and c != '\t' or ord(c) == 127:
+            raise ValueError('Escape or control character')
+        if quote == "'":
+            if c == "'":
+                quote = None
+            elif c == '$':  # literal here, a variable everywhere else
+                raise ValueError('Literal $')
+            else:
+                word += c
+        elif c == '$':
+            match = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))').match(line, i)
+            if match is None:
+                raise ValueError('Unknown expansion')
+            word = (word or '') + '$' + (match[1] or match[2])
+            i = match.end()
+            # `${a}b` must not read as the variable `ab`.
+            if match[1] and re.match('[A-Za-z0-9_]', line[i:i + 1]):
+                raise ValueError('Joined variable')
+            continue
+        elif quote == '"':
+            if c == '"':
+                quote = None
+            else:
+                word += c
+        elif c in '\'"':
+            quote = c; word = word or ''
+        elif c in ' \t;':
+            if word is not None:
+                found.append(('word', word)); word = None
+            if c == ';':
+                found.append(('op', c))
+        elif c in '{}':
+            if word is not None or line[i + 1:i + 2] not in ('', ' ', '\t', ';'):
+                raise ValueError('Joined brace')
+            found.append(('op', c))
+        elif c == '#' and word is None:
+            break
+        elif c in '&|<>`':
+            raise ValueError('Unknown operator')
+        else:
+            word = (word or '') + c
+        i += 1
+    if quote is not None:
+        raise ValueError('Open quote')
+    if word is not None:
+        found.append(('word', word))
+    return found
+
+
+def menu_value_is_own(name, value, own):
+    """Whether a menu or its environment block may give `name` this value."""
+    if name in MENU_LOCATIONS:
+        return name == 'env_block' and value in MENU_ENV_BLOCK
+    if name == 'menuentry_id_option':
+        return value in ('', '--id')
+    if name in MENU_KERNEL_WORDS and '$' in value:
+        return False
+    if 'root=' in value or name in MENU_KERNEL_WORDS:
+        roots = re.findall(r'root=(\S*)', value)
+        return (all(root.startswith('UUID=') and root[5:].lower() in own for root in roots)
+                and all(uuid.lower() in own for uuid in MENU_UUID.findall(value)))
+    return True
+
+
+def menu_search_is_own(args, own, in_entry):
+    """`search` by the UUID of a file system in `own`. A FAT UUID names an ESP: Fedora's own `--set=boot`, or the
+    partition of a chainloader inside one menu entry."""
+    names = []; uuids = []; by_uuid = 0
+    for word in args:
+        if word == '--fs-uuid':
+            by_uuid += 1
+        elif word == '--set':
+            names.append('root')
+        elif word.startswith('--set='):
+            names.append(word[6:])
+        elif word.startswith('-'):
+            if word != '--no-floppy' and not MENU_HINT.fullmatch(word):
+                return False
+        else:
+            uuids.append(word)
+    if by_uuid != 1 or len(names) != 1 or len(uuids) != 1 or not MENU_NAME.fullmatch(names[0]):
+        return False
+    if names[0] in MENU_LOCATIONS - {'root', 'boot'}:
+        return False
+    if MENU_PLAIN_UUID.fullmatch(uuids[0]):
+        return uuids[0].lower() in own
+    return MENU_FAT_UUID.fullmatch(uuids[0]) is not None and (in_entry or names[0] == 'boot')
+
+
+def menu_command_is_own(words, own, in_entry):
+    name, args = words[0], words[1:]
+    if name in MENU_HARMLESS:
+        return True
+    if name == 'insmod':
+        return len(args) == 1 and re.fullmatch(r'[a-z0-9_]+', args[0]) is not None
+    if name == 'unset':
+        return all(MENU_NAME.fullmatch(arg) and arg not in MENU_LOCATIONS for arg in args)
+    if name == 'search':
+        return menu_search_is_own(args, own, in_entry)
+    if name == 'chainloader':
+        match = MENU_CHAINLOAD.fullmatch(args[0]) if in_entry and len(args) == 1 else None
+        folder = match and (match['folder'] or '').lower()
+        return match is not None and folder not in {systems_module().RO_ASD_DIR, 'microsoft', 'systemd'} | systems_module().IGNORED_DIRS
+    if name == 'blscfg':
+        return not args and not in_entry
+    if name == 'source':
+        return len(args) == 1 and args[0] in MENU_SOURCES and not in_entry
+    if name == 'load_env':
+        return not args or len(args) == 2 and args[0] == '-f' and args[1] in MENU_ENV_FILES
+    if name == 'save_env':
+        if args[:1] == ['-f']:
+            if args[1:2] != ['$env_block']:
+                return False
+            args = args[2:]
+        return bool(args) and all(MENU_NAME.fullmatch(arg) for arg in args)
+    if name == 'set':
+        if len(args) != 1:
+            return False
+        name, args = args[0], []
+    target, separator, value = name.partition('=')
+    return bool(separator) and not args and MENU_NAME.fullmatch(target) is not None and menu_value_is_own(target, value, own)
 
 
 def menu_is_own(raw, own):
-    """True when a GRUB script (grub.cfg, custom.cfg, user.cfg) starts nothing but the BLS entries beside it and
-    other systems' own loaders on an ESP, and searches no file system outside `own` (lower-case UUIDs).
-    A system that only this menu starts, by os-prober or by hand, makes it False; so does any doubt."""
+    """True when a GRUB script (grub.cfg, custom.cfg, user.cfg) starts nothing but the BLS entries beside it and other
+    systems' own loaders that the ESP scan finds again, and searches no file system outside `own` (lower-case UUIDs).
+    Only what Fedora's and Ro-ASD's generated menus use is known here; anything else makes it False."""
     if raw is None or len(raw) >= MENU_LIMIT:
         return False
     try:
-        lines = raw.decode('utf-8').splitlines()
+        blocks = []; ifs = 0
+        for line in raw.decode('utf-8').split('\n'):
+            words = []
+            for kind, text in menu_words(line) + [('op', ';')]:
+                if kind == 'word':
+                    words.append(text); continue
+                if text == '{':
+                    if words[:1] == ['function'] and len(words) == 2 and words[1] in MENU_FUNCTIONS and not blocks:
+                        blocks.append('function')
+                    elif words[:1] == ['menuentry'] and len(words) > 1 and not blocks and all(
+                            word in MENU_ENTRY_OPTIONS or word == '$menuentry_id_option' or word[:1] != '-' and '$' not in word
+                            for word in words[1:]):
+                        blocks.append('menuentry')
+                    else:
+                        return False
+                    words = []; continue
+                while words and words[0] in ('if', 'then', 'elif', 'else', 'fi'):
+                    ifs += {'if': 1, 'fi': -1}.get(words.pop(0), 0)
+                if ifs < 0 or words and not menu_command_is_own(words, own, 'menuentry' in blocks):
+                    return False
+                words = []
+                if text == '}':
+                    if not blocks:
+                        return False
+                    blocks.pop()
+        return not blocks and not ifs
+    except (UnicodeDecodeError, ValueError):
+        return False
+
+
+def menu_environment_is_own(raw, own):
+    """The same for GRUB's environment block: load_env sets every variable in it."""
+    if raw is None or len(raw) >= READ_LIMIT:
+        return False
+    try:
+        for line in raw.decode('utf-8').split('\n'):
+            if not line.strip('#') or line.startswith('# '):  # padding and the header
+                continue
+            name, separator, value = line.partition('=')
+            if ('\\' in line or '$' in value or not separator or not MENU_NAME.fullmatch(name)
+                    or not menu_value_is_own(name, value, own)):
+                return False
     except UnicodeDecodeError:
         return False
-    for line in (line.strip() for line in lines):
-        if not line or line.startswith('#'):
-            continue
-        words = re.sub(r'[{};\'"]', ' ', re.sub(r'\$\{(\w+)\}', r'$\1', line)).split()
-        if not words or words[0] == 'insmod' and len(words) == 2 or words[0] == 'echo' and ';' not in line:
-            continue
-        if any(MENU_REFUSED.fullmatch(word) for word in words) or 'blsdir' in line or line.endswith('\\'):
-            return False
-        if 'blscfg' in words and words != ['blscfg']:
-            return False
-        if 'source' in words and (len(words) != 2 or words[0] != 'source' or words[1] not in MENU_SOURCES):
-            return False
-        if 'chainloader' in words and (len(words) != 2 or words[0] != 'chainloader' or not MENU_CHAINLOAD.fullmatch(words[1])):
-            return False
-        if ('search' in words or 'root=' in line) and any(uuid.lower() not in own for uuid in MENU_UUID.findall(line)):
-            return False
     return True
 
 
 def boot_menu_is_own(root, own):
-    """menu_is_own for the menu of a mounted /boot: grub2/grub.cfg must exist, custom.cfg and user.cfg may."""
+    """menu_is_own for the menu of a mounted /boot: grub2/grub.cfg must exist, custom.cfg, user.cfg and grubenv may."""
     grub = open_directory(root, 'grub2')
     try:
         with os.scandir(grub) as found:
-            names = {entry.name for _, entry in zip(range(SCAN_LIMIT), found)}
+            names = {entry.name for _, entry in zip(range(SCAN_LIMIT + 1), found)}
+        if len(names) > SCAN_LIMIT:  # one of the files below could be among the rest
+            return False
         for name in ('grub.cfg', 'custom.cfg', 'user.cfg'):
             if (name == 'grub.cfg' or name in names) and not menu_is_own(read_small(grub, name, limit=MENU_LIMIT), own):
                 return False
-        # blsdir in the environment block sends blscfg to entries that were not read here.
-        return 'grubenv' not in names or b'blsdir=' not in (read_small(grub, 'grubenv') or b'blsdir=')
+        return 'grubenv' not in names or menu_environment_is_own(read_small(grub, 'grubenv'), own)
     finally:
         os.close(grub)
 
