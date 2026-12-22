@@ -1,0 +1,27 @@
+#!/bin/bash
+# Live session only: put the installer's own menu entry on the desktop.
+# Runs from /etc/xdg/autostart as the session user. The installed system never
+# has this file: ro-installer is removed from the target.
+set -eu
+
+CMDLINE="${RO_LIVE_ICON_CMDLINE:-/proc/cmdline}"
+SOURCE="${RO_LIVE_ICON_SOURCE:-/usr/share/applications/ro-installer.desktop}"
+
+live=0
+for word in $(<"$CMDLINE"); do
+    case "$word" in rd.live.image|rd.live.image=1) live=1 ;; esac
+done
+[ "$live" = 1 ] || exit 0
+
+# The folder name follows the session language ("Desktop", "Masaüstü"). On the
+# first login xdg-user-dirs may still be running, so settle it here; a second
+# run changes nothing.
+xdg-user-dirs-update || true
+desktop="$(xdg-user-dir DESKTOP)"
+# xdg-user-dirs points a disabled folder at the home directory.
+case "$desktop" in ''|/|"$HOME"|"$HOME/") exit 0 ;; esac
+
+mkdir -p -- "$desktop"
+# A plain copy keeps every Name[xx]; Plasma picks the session language.
+# The executable bit is what makes Plasma open it without a trust question.
+install -m 0755 -- "$SOURCE" "$desktop/ro-installer.desktop"

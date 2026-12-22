@@ -73,6 +73,8 @@ done <<'LIVE_PATHS'
 /usr/bin/ro-installer
 /usr/bin/ro_installer
 /usr/share/applications/ro-installer.desktop
+/etc/xdg/autostart/ro-installer-live-icon.desktop
+/usr/libexec/ro-installer-live-icon
 /usr/libexec/ro-installer-launcher.sh
 /usr/libexec/ro-installer-helper
 /usr/libexec/ro-installer-session
