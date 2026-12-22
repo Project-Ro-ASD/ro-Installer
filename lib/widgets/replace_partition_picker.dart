@@ -76,6 +76,10 @@ List<String> replaceLeftoverLines(
     state.t(
       switch (leftover.action) {
         ReplaceLeftoverAction.delete => 'replace_leftover_delete',
+        // Proven to be the erased system's own: the install rewrites it.
+        ReplaceLeftoverAction.hide
+            when leftover.directory.toLowerCase() == 'fedora' =>
+          'replace_leftover_reuse',
         ReplaceLeftoverAction.hide => 'replace_leftover_hide',
         ReplaceLeftoverAction.keep => 'replace_leftover_keep',
       },
@@ -108,6 +112,7 @@ List<String> replaceNoteLines(InstallerState state, ReplaceSelection s) {
   final old = [
     for (final o in s.others)
       if (o.number != s.candidate.number &&
+          o.number != boot?.number && // named by the line above it
           (o.label?.startsWith('RoASD_') ?? false))
         '#${o.number} ${o.label}',
   ];

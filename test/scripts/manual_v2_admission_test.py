@@ -143,7 +143,8 @@ class V2System:
             request['replaced'], {'fsUuid': None, 'fsUnique': False, 'partUnique': True})
         esp = None if request['esp'] is None else {
             'availableBytes': 400 * MIB, 'requiredBytes': 100 * MIB,
-            'directories': [{'directory': d, 'stub': self.stubs.get((request['esp'], d)), 'bytes': 0} for d in request['directories']]}
+            'directories': [{'directory': d, 'stub': self.stubs.get((request['esp'], d)),
+                             'stubOnBoot': False, 'bytes': 0} for d in request['directories']]}
         return {'tableFingerprint': snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
 
     def inspect_ntfs(self, snapshot, source):

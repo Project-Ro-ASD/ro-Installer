@@ -300,9 +300,8 @@ def parse_stub(text):
     return targets.pop() if len(targets) == 1 else None
 
 
-def stub_target(esp_root, directory):
-    """('fs'|'part', lower-case uuid) proven by EFI/<directory>/grub.cfg on the ESP
-    mounted at esp_root, or None (no stub, unreadable, unsafe, ambiguous). Read-only."""
+def stub_text(esp_root, directory):
+    """EFI/<directory>/grub.cfg on the ESP mounted at esp_root as text, or None. Read-only."""
     if (not isinstance(directory, str) or not SAFE_DIR.fullmatch(directory)
             or directory in ('.', '..')):
         return None
@@ -310,10 +309,51 @@ def stub_target(esp_root, directory):
     if data is None:
         return None
     try:
-        text = data.decode('utf-8')
+        return data.decode('utf-8')
     except UnicodeDecodeError:
         return None
-    return parse_stub(text)
+
+
+def stub_target(esp_root, directory):
+    """('fs'|'part', lower-case uuid) proven by EFI/<directory>/grub.cfg on the ESP
+    mounted at esp_root, or None (no stub, unreadable, unsafe, ambiguous). Read-only."""
+    text = stub_text(esp_root, directory)
+    return None if text is None else parse_stub(text)
+
+
+def stub_prefix_is(text, folder):
+    """True when a stub parse_stub accepts sets `prefix` to `folder` on the searched file
+    system, once, and reads no menu but `folder`/grub.cfg there. Another folder may
+    hold another system's menu."""
+    if parse_stub(text) is None:
+        return False
+    paths, menus = {}, []
+
+    def expand(value):
+        device = VAR_DEVICE.match(value)
+        if device:
+            if device[0].strip('(${})') in paths:  # not the searched device itself
+                return '?'
+            value = value[device.end():]
+        match = VAR_REF.match(value)
+        if match:
+            value = paths.get(match[0].strip('${}'), '?') + value[match.end():]
+        return value if '$' not in value else '?'
+    for line in text.splitlines():
+        tokens = shlex.split(line, comments=True)
+        if tokens[:1] == ['set']:
+            name, value = tokens[1].split('=', 1)
+            if name in paths:
+                return False
+            paths[name] = expand(value)
+        elif tokens[:1] in (['configfile'], ['source']):
+            menus.append(expand(tokens[1]))
+    return paths.get('prefix') == folder and all(menu == folder + '/grub.cfg' for menu in menus)
+
+
+def stub_reads(esp_root, directory, folder):
+    text = stub_text(esp_root, directory)
+    return text is not None and stub_prefix_is(text, folder)
 
 
 def system_directory(system):

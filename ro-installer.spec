@@ -1,5 +1,5 @@
 Name:           ro-installer
-Version:        %{?app_version}%{!?app_version:3.1.0}
+Version:        %{?app_version}%{!?app_version:3.2.0}
 Release:        %{?app_release}%{!?app_release:1}%{?dist}
 Summary:        Ro-ASD Installer
 License:        MIT
@@ -172,6 +172,15 @@ install -Dm644 linux/90-ro-installer-luks.rules \
 %attr(0644,root,root) %{_prefix}/lib/udev/rules.d/90-ro-installer-luks.rules
 
 %changelog
+* Tue Dec 22 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.2.0-1
+- Kurulu sistemde root parolası kilitli; canlı oturumun ayarları, servis
+  değişiklikleri ve canlı paketleri kurulu sisteme geçmiyor.
+- İlk açılışta seçilen uygulamalar kurulabiliyor (Ro-Store ilk açılış durumu
+  kopyalanmıyor); fstab ve kernel cmdline herkesçe okunabilir.
+- "Bölüm değiştir" kurulu bir Ro-ASD'nin yerine kurabiliyor. Eski /boot
+  bölümünün yalnız ona ait olduğu kanıtlanamazsa reddediyor ve nedenini yazıyor.
+- Canlı oturumda masaüstünde kurulum simgesi.
+
 * Thu Dec 17 2026 Semih Murat <arslansemihmurat@gmail.com> - 3.1.0-1
 - Kurulum ekranı yalnız yüzdeyi ve canlı logu gösteriyor.
 - Aşama çizgisinde parlamalar renk geçişiyle çiziliyor.
