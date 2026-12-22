@@ -1575,9 +1575,29 @@ def read_boot_roots(target, kind, row, until=None):
         os.close(root)
 
 
+def boot_needs_recovery(kind, fd):
+    """The replay state of a /boot, on the exclusively opened partition before its read-only mount: False when nothing
+    waits in its journal or log, True when it was not unmounted cleanly, None when that cannot be told. The mount
+    replays nothing (noload, norecovery, nologreplay), so an entry that is only in the journal would not be seen."""
+    linuxfs = linuxfs_module()
+    try:
+        if kind == 'ext4':
+            linuxfs.ext4_header(fd)
+        elif kind == 'btrfs':
+            linuxfs.btrfs_super(fd)
+        else:
+            return {'clean': False, 'unclean': True}.get(linuxfs.xfs_clean(fd, EMPTY_CHECK_TIMEOUT)[0])
+        return False
+    except linuxfs.LinuxFsRefusal as error:
+        return True if error.reason == 'dirty' else None
+    except Exception:
+        return None
+
+
 def probe_replace_boot(path, expected, request):
     """A separate /boot partition: its identity (unique among every block device) and which roots its boot
-    entries start (None: could not be proven). Reads only."""
+    entries start (None: could not be proven; always so unless its journal is known to be empty). `needsRecovery`: it
+    was not unmounted cleanly. Reads only."""
     if not isinstance(request, dict) or set(request) != {'boot'}:
         raise ValueError('Invalid boot request')
     gpt.integer(request['boot'], 1, 4096)
@@ -1588,8 +1608,10 @@ def probe_replace_boot(path, expected, request):
     row = {'fileSystem': None, 'fsUuid': None, 'label': None, 'roots': None}
     with opened_partition(snapshot, part) as (_, fd, inherited):
         reason, kind = read_signature(fd, inherited, row)
+        readable = reason is None and kind in ('ext4', 'xfs', 'btrfs')
+        recovery = boot_needs_recovery(kind, fd) if readable else None
     identity = replaced_identity(snapshot, part)
-    if reason is None and kind in ('ext4', 'xfs', 'btrfs'):
+    if recovery is False:
         try:
             if mount_and_read(snapshot, part, device, number, kind, row, deadline, read_boot_roots) is not None:
                 row['roots'] = None
@@ -1597,7 +1619,8 @@ def probe_replace_boot(path, expected, request):
             row['roots'] = None
     if probe_device(path, expected) != snapshot:
         raise ValueError('GPT changed during boot probe')
-    return {'tableFingerprint': snapshot['tableFingerprint'], 'boot': identity, 'roots': row['roots']}
+    return {'tableFingerprint': snapshot['tableFingerprint'], 'boot': identity, 'roots': row['roots'],
+            'needsRecovery': recovery is True}
 
 
 def probe_layout(path, expected, slots, *, shrunk=None):

@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "Le dossier de démarrage du système effacé (EFI/{name}) sera utilisé par le nouveau système",
   "replace_leftover_keep": "Impossible de savoir si {name} dépend de cette partition ; il restera dans le menu",
   "replace_fedora_taken": "Impossible de prouver que le dossier de démarrage Fedora/Ro-ASD de la partition EFI appartient uniquement au système de cette partition. L'écraser pourrait empêcher un autre système de démarrer. Utilise le disque entier (tout son contenu est effacé) ou installe sur un autre disque.",
+  "replace_boot_unclean": "La partition de démarrage (/boot) de l'ancien système n'a pas été fermée correctement ; impossible de vérifier si un autre système en a besoin. Démarre une fois l'ancien système, éteins-le normalement et réessaie. Ou utilise le disque entier (tout son contenu est effacé).",
   "replace_os_warning": "{system} se trouve sur cette partition ; {system} et tout son contenu seront effacés.",
   "replace_windows_firmware_note": "Le gestionnaire de démarrage de Windows n'est pas supprimé ; le menu de démarrage du firmware peut encore afficher « Windows Boot Manager ».",
   "replace_confirm_check": "Je comprends que tout sur {label} ({size}) sera effacé",

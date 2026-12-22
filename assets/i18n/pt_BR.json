@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "A pasta de inicialização do sistema apagado (EFI/{name}) será usada pelo novo sistema",
   "replace_leftover_keep": "Não foi possível saber se {name} depende desta partição; ele continuará no menu",
   "replace_fedora_taken": "Não foi possível provar que a pasta de inicialização do Fedora/Ro-ASD na partição EFI pertence só ao sistema desta partição. Sobrescrevê-la poderia impedir outro sistema de iniciar. Use o disco inteiro (tudo nele é apagado) ou instale em outro disco.",
+  "replace_boot_unclean": "A partição de inicialização (/boot) do sistema antigo não foi encerrada corretamente, por isso não foi possível verificar se outro sistema precisa dela. Inicie o sistema antigo uma vez, desligue-o normalmente e tente de novo. Ou use o disco inteiro (tudo nele é apagado).",
   "replace_os_warning": "{system} está nesta partição; {system} e tudo nela serão apagados.",
   "replace_windows_firmware_note": "O gerenciador de inicialização do Windows não é removido; o menu de inicialização do firmware ainda pode mostrar \"Windows Boot Manager\".",
   "replace_confirm_check": "Entendo que tudo em {label} ({size}) será apagado",

@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "Der Bootordner des gelöschten Systems (EFI/{name}) wird vom neuen System verwendet",
   "replace_leftover_keep": "Es ließ sich nicht feststellen, ob {name} von dieser Partition abhängt; der Eintrag bleibt im Menü",
   "replace_fedora_taken": "Es ließ sich nicht nachweisen, dass der Fedora/Ro-ASD-Bootordner auf der EFI-Partition nur zum System auf dieser Partition gehört. Ihn zu überschreiben könnte ein anderes System am Starten hindern. Nutze den ganzen Datenträger (alles darauf wird gelöscht) oder installiere auf einem anderen Datenträger.",
+  "replace_boot_unclean": "Die Bootpartition (/boot) des alten Systems wurde nicht sauber ausgehängt. Deshalb ließ sich nicht prüfen, ob ein anderes System sie braucht. Starte das alte System einmal, fahre es normal herunter und versuche es erneut. Oder nutze den ganzen Datenträger (alles darauf wird gelöscht).",
   "replace_os_warning": "{system} befindet sich auf dieser Partition; {system} und alles darauf wird gelöscht.",
   "replace_windows_firmware_note": "Der Windows-Bootmanager wird nicht entfernt; das Firmware-Bootmenü zeigt möglicherweise weiterhin „Windows Boot Manager“ an.",
   "replace_confirm_check": "Ich habe verstanden, dass alles auf {label} ({size}) gelöscht wird",

@@ -88,6 +88,8 @@ REPLACE_REASONS = frozenset({'esp','msr','recovery','required','busy','live','en
 REPLACE_FILESYSTEMS = frozenset({'ext4','xfs','btrfs','ntfs','vfat','swap'})
 REPLACE_PLAN_ERRORS = frozenset({'Range too small','No unused GPT slot','Not replaceable type','Ambiguous ESP',
                                  'Insufficient ESP space','Replaced partition missing','Manual inventory exceeds probe limit'})
+# The app shows its own text for this one (lib/widgets/helper_error_text.dart).
+BOOT_NEEDS_RECOVERY = 'The old /boot was not unmounted cleanly.'
 SHRINK_ROW_KEYS = frozenset({'number','sizeBytes','label','usedBytes','system','fileSystem','shrinkable','reason','state','minimumBytes',
                              'keepFloorBytes','roMinBytes','roMaxBytes','roDefaultBytes','inspectionFingerprint'})
 SHRINK_REASONS = frozenset({'bitlocker','hibernated','dirty','unreadable','busy','live','too_small','no_slot','two_esps',
@@ -1069,7 +1071,8 @@ def replaced_boot_proven(system, device, snapshot, rows, row, esp_number):
     """True when the separate /boot of the replaced system `row` (its fstab's UUID, linkedBoot) serves that system
     alone: exactly one other partition of this disk holds that file system, its UUID and the replaced root's exist
     nowhere else in the computer, no other partition's system uses it as /boot, and every boot entry on it starts
-    the replaced root. A stub naming it is then the replaced system's own. Any doubt is False."""
+    the replaced root. A stub naming it is then the replaced system's own. Any doubt is False. A /boot that was not
+    unmounted cleanly is refused with its own message: starting that system once is all the user has to do."""
     linked = row['linkedBoot']; root = row['fsUuid']
     if linked is None or root is None:return False
     boots = [item['number'] for item in rows if item['fsUuid'] == linked]
@@ -1081,11 +1084,13 @@ def replaced_boot_proven(system, device, snapshot, rows, row, esp_number):
         if error.code == 'DEVICE_CHANGED':raise
         return False
     try:
-        if set(value) != {'tableFingerprint','boot','roots'} or set(value['boot']) != {'fsUuid','fsUnique','partUnique'}:return False
+        if set(value) != {'tableFingerprint','boot','roots','needsRecovery'} or set(value['boot']) != {'fsUuid','fsUnique','partUnique'}:return False
         fresh = value['tableFingerprint'] == snapshot['tableFingerprint']
-        proven = value['boot']['fsUuid'] == linked and value['boot']['fsUnique'] is True and value['roots'] == [root]
+        own = value['boot']['fsUuid'] == linked and value['boot']['fsUnique'] is True
+        proven = own and value['needsRecovery'] is False and value['roots'] == [root]
     except (ValueError, TypeError, KeyError, AttributeError):return False
     if not fresh:fail('DEVICE_CHANGED', 'Partition table changed during /boot inspection.')
+    if own and value['needsRecovery'] is True:fail('INVALID_REQUEST', BOOT_NEEDS_RECOVERY)
     return proven
 
 
@@ -1210,7 +1215,11 @@ def replace_admission(request, system, device, scan, confirmed):
     snapshot = system.gpt_snapshot(device)
     try:snapshot = v1_snapshot(snapshot, device.public())
     except (ValueError, TypeError, KeyError):fail('AMBIGUOUS_TOPOLOGY', 'Invalid GPT snapshot.')
-    plan = replace_plan_for(request, system, device, snapshot, scan)
+    try:plan = replace_plan_for(request, system, device, snapshot, scan)
+    except HelperError as error:
+        # It was clean when the plan was confirmed.
+        if error.message == BOOT_NEEDS_RECOVERY:fail('DEVICE_CHANGED', error.message)
+        raise
     if not same_plan_value(plan, confirmed):fail('DEVICE_CHANGED', 'Replace plan changed since confirmation.')
     proof = system.gpt_snapshot(device, layout_slots=gpt_module().replace_slots(plan))
     if not same_plan_value(proof['snapshot'], snapshot):fail('DEVICE_CHANGED', 'GPT changed during replace admission.')

@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "The erased system's boot folder (EFI/{name}) will be used by the new system",
   "replace_leftover_keep": "Could not tell whether {name} depends on this partition; it will stay in the menu",
   "replace_fedora_taken": "It could not be proven that the Fedora/Ro-ASD boot folder on the EFI partition belongs only to the system on this partition. Overwriting it could stop another system from starting. Use the full disk (everything on it is erased) or install on another disk.",
+  "replace_boot_unclean": "The old system's boot partition (/boot) was not shut down cleanly, so it could not be checked whether another system needs it. Start the old system once, shut it down normally and try again. Or use the full disk (everything on it is erased).",
   "replace_os_warning": "{system} is on this partition; {system} and everything in it will be erased.",
   "replace_windows_firmware_note": "The Windows boot manager is not removed; the firmware boot menu may still show \"Windows Boot Manager\".",
   "replace_confirm_check": "I understand that everything on {label} ({size}) will be erased",

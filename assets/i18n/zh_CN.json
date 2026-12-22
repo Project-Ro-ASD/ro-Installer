@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "被删除系统的引导文件夹（EFI/{name}）将由新系统使用",
   "replace_leftover_keep": "无法确定 {name} 是否依赖此分区;它将保留在菜单中",
   "replace_fedora_taken": "无法证明 EFI 分区中的 Fedora/Ro-ASD 引导文件夹只属于此分区上的系统。覆盖它可能导致其他系统无法启动。请使用整个磁盘（其中所有内容都会被清除），或安装到其他磁盘。",
+  "replace_boot_unclean": "旧系统的引导分区（/boot）未正常关闭，因此无法检查是否有其他系统需要它。请启动一次旧系统，正常关机后重试。或者使用整个磁盘（其中所有内容都会被清除）。",
   "replace_os_warning": "此分区上有 {system};{system} 及其中的所有内容都将被清除。",
   "replace_windows_firmware_note": "Windows 启动管理器不会被删除;固件启动菜单中可能仍显示“Windows Boot Manager”。",
   "replace_confirm_check": "我明白 {label}({size})上的所有内容都将被清除",

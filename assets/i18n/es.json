@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "La carpeta de arranque del sistema borrado (EFI/{name}) la usará el nuevo sistema",
   "replace_leftover_keep": "No se pudo saber si {name} depende de esta partición; seguirá en el menú",
   "replace_fedora_taken": "No se pudo demostrar que la carpeta de arranque de Fedora/Ro-ASD de la partición EFI pertenezca solo al sistema de esta partición. Sobrescribirla podría impedir que otro sistema arranque. Usa el disco completo (se borra todo su contenido) o instala en otro disco.",
+  "replace_boot_unclean": "La partición de arranque (/boot) del sistema antiguo no se cerró correctamente, así que no se pudo comprobar si otro sistema la necesita. Inicia una vez el sistema antiguo, apágalo con normalidad e inténtalo de nuevo. O usa el disco completo (se borra todo su contenido).",
   "replace_os_warning": "{system} está en esta partición; {system} y todo su contenido se borrarán.",
   "replace_windows_firmware_note": "El gestor de arranque de Windows no se elimina; el menú de arranque del firmware puede seguir mostrando «Windows Boot Manager».",
   "replace_confirm_check": "Entiendo que se borrará todo en {label} ({size})",

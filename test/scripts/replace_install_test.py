@@ -430,7 +430,8 @@ class ValidateTests(Base):
         system.seventh = {'fileSystem': 'ext4', 'fsUuid': BOOT_UUID, 'system': None, 'label': 'RoASD_Boot'}
         system.stubs = {'fedora': {'kind': 'fs', 'uuid': BOOT_UUID}}
         system.boot_evidence = {'tableFingerprint': system.snapshot['tableFingerprint'],
-                                'boot': {'fsUuid': BOOT_UUID, 'fsUnique': True, 'partUnique': True}, 'roots': [UUID2]}
+                                'boot': {'fsUuid': BOOT_UUID, 'fsUnique': True, 'partUnique': True}, 'roots': [UUID2],
+                                'needsRecovery': False}
         return system
 
     def fedora_action(self, system):
@@ -505,6 +506,27 @@ class ValidateTests(Base):
         self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
         system = self.linked(); system.boot_evidence = helper.HelperError('DEVICE_CHANGED', 'x')
         self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
+
+    def test_a_boot_that_was_not_unmounted_cleanly_is_refused_with_its_own_message(self):
+        message = 'The old /boot was not unmounted cleanly.'
+        dart = (Path(__file__).resolve().parents[2] / 'lib/widgets/helper_error_text.dart').read_text()
+        self.assertIn("case '%s':" % message, dart)
+        dirty = lambda s: s.boot_evidence.update(roots=None, needsRecovery=True)
+        system = self.linked(); plan, _ = self.fedora_action(system); dirty(system)
+        self.assertEqual(self.error('INVALID_REQUEST', self.handle, validate_request(system), system).message, message)
+        # Dirty since the approval: the disk changed.
+        self.error('DEVICE_CHANGED', self.handle, install_request(system, plan), system)
+        # Entries that look proven change nothing, and an odd answer is no proof.
+        system = self.linked(); system.boot_evidence['needsRecovery'] = True
+        self.error('INVALID_REQUEST', self.handle, validate_request(system), system)
+        for odd in (None, 0, 'no'):
+            system = self.linked(); system.boot_evidence['needsRecovery'] = odd
+            self.assertEqual(self.fedora_action(system)[1], 'keep')
+        system = self.linked(); del system.boot_evidence['needsRecovery']
+        self.assertEqual(self.fedora_action(system)[1], 'keep')
+        # Another file system than the linked one: starting the old system would not help.
+        system = self.linked(); dirty(system); system.boot_evidence['boot']['fsUnique'] = False
+        self.assertEqual(self.fedora_action(system)[1], 'keep')
 
     def test_new_esp_when_disk_has_none(self):
         system = System(esp=False)
@@ -676,6 +698,37 @@ print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),fl
         self.error('DEVICE_CHANGED', self.run_child, system)
 
 
+class BootRecoveryTests(unittest.TestCase):
+    def state(self, kind, image):
+        fd = os.open(image, os.O_RDONLY)
+        try:
+            return worker.boot_needs_recovery(kind, fd)
+        finally:
+            os.close(fd)
+
+    def test_real_ext4(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            image = Path(td) / 'boot.img'; image.touch(); os.truncate(image, 64 * MIB)
+            subprocess.run(['mkfs.ext4', '-q', '-F', str(image)], check=True, capture_output=True)
+            self.assertIs(self.state('ext4', image), False)
+            subprocess.run(['debugfs', '-w', '-R', 'feature needs_recovery', str(image)], check=True, capture_output=True)
+            self.assertIs(self.state('ext4', image), True)
+            image.write_bytes(bytes(MIB))
+            self.assertIsNone(self.state('ext4', image))
+
+    def test_btrfs_and_xfs(self):
+        linuxfs = worker.linuxfs_module()
+        patch = mock.patch.object(worker, 'linuxfs_module', return_value=linuxfs); patch.start(); self.addCleanup(patch.stop)
+        for effect, want in ((None, False), (linuxfs.LinuxFsRefusal('dirty'), True),
+                             (linuxfs.LinuxFsRefusal('multi_device'), None), (ValueError('x'), None), (OSError('x'), None)):
+            with self.subTest(effect=effect), mock.patch.object(linuxfs, 'btrfs_super', side_effect=effect):
+                self.assertIs(worker.boot_needs_recovery('btrfs', 9), want)
+        for verdict, want in (('clean', False), ('unclean', True), ('timeout', None), ('error', None)):
+            with self.subTest(verdict=verdict), mock.patch.object(linuxfs, 'xfs_clean', return_value=(verdict, '')):
+                self.assertIs(worker.boot_needs_recovery('xfs', 9), want)
+
+
 class TransportTests(Base):
     def test_workers_run_in_a_private_mount_namespace_with_their_hard_limits(self):
         self.assertEqual(helper.REPLACE_ARGV, ('/usr/bin/unshare', '--mount', '--propagation', 'private',
@@ -727,7 +780,7 @@ class EvidenceWorkerTests(unittest.TestCase):
         self.snapshot = snapshot(); self.log = []; self.mounted = {}; self.tree = {}
         self.signature = ('UUID=%s\nTYPE=ext4\nUSAGE=filesystem\n' % UUID2).encode()
         self.devices = {('UUID', UUID2): ['/dev/vda2'], ('PARTUUID', PART2_GUID): ['/dev/vda2']}
-        self.mount_code = 0; self.umount_code = 0; self.drift = False; self.mount_number = '252:1'
+        self.recovery = False; self.mount_code = 0; self.umount_code = 0; self.drift = False; self.mount_number = '252:1'
 
     def tool(self, argv, timeout):
         self.log.append(argv)
@@ -775,6 +828,7 @@ class EvidenceWorkerTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(worker, 'opened_partition', side_effect=self.opened))
             stack.enter_context(mock.patch.object(worker, 'run_probe', side_effect=self.probe))
             stack.enter_context(mock.patch.object(worker, 'run_tool', side_effect=self.tool))
+            stack.enter_context(mock.patch.object(worker, 'boot_needs_recovery', side_effect=lambda kind, fd: self.recovery))
             stack.enter_context(mock.patch.object(worker, 'mount_matches', side_effect=lambda t, n: t in self.mounted and n == self.mount_number))
             stack.enter_context(mock.patch.object(worker, 'target_is_mounted', side_effect=lambda t: t in self.mounted))
             stack.enter_context(mock.patch.object(worker, 'devices_with', side_effect=lambda tag, value: self.devices.get((tag, value), [])))
@@ -880,6 +934,14 @@ class EvidenceWorkerTests(unittest.TestCase):
     # The grub.cfg of a real Ro-ASD install (3.1.0, a VM) with this file's UUIDs.
     MENU = (Path(__file__).resolve().parents[1] / 'fixtures/grub/ro-asd-grub.cfg').read_text().replace(
         '@ROOT@', BOOT_UUID).replace('@BOOT@', UUID2).encode()
+
+    def test_a_boot_with_a_pending_journal_is_not_read(self):
+        good = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode(), 'grub2/grub.cfg': self.MENU}
+        for recovery, want in ((False, ([BOOT_UUID], False)), (True, (None, True)), (None, (None, False))):
+            with self.subTest(recovery=recovery):
+                self.recovery = recovery
+                result = self.boot(good)
+                self.assertEqual((result['roots'], result['needsRecovery']), want)
 
     def test_the_boot_menu_must_start_no_other_system(self):
         # Review: a second Linux that only this menu starts (os-prober, 40_custom) would lose its way to boot.
@@ -1015,7 +1077,7 @@ class EvidenceWorkerTests(unittest.TestCase):
                 name % 'a-6.2': entry('UUID=' + BOOT_UUID, '$tuned_params'), 'grub2/grub.cfg': self.MENU}
         result = self.boot(good)
         self.assertEqual(result, {'tableFingerprint': self.snapshot['tableFingerprint'],
-                                  'boot': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True}, 'roots': [BOOT_UUID]})
+                                  'boot': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True}, 'roots': [BOOT_UUID], 'needsRecovery': False})
         mount = next(argv for argv in self.log if argv[0] == worker.MOUNT)
         self.assertEqual(mount[1:7], ('-t', 'ext4', '-o', 'ro,nosuid,nodev,noexec,noatime,noload', '--', '/dev/vda2'))
         self.assertEqual(self.leftover, [])

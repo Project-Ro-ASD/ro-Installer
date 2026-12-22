@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "Silinen sistemin açılış klasörü (EFI/{name}) yeni sistem için kullanılacak",
   "replace_leftover_keep": "{name} bu bölüme bağlı mı anlaşılamadı; menüde kalacak",
   "replace_fedora_taken": "EFI bölümündeki Fedora/Ro-ASD açılış klasörünün yalnız bu bölümdeki sisteme ait olduğu kanıtlanamadı. Üzerine yazmak başka bir sistemi açılmaz yapabilir. Tam diski kullan (diskteki her şey silinir) ya da başka bir diske kur.",
+  "replace_boot_unclean": "Eski sistemin açılış bölümü (/boot) düzgün kapatılmamış; bu yüzden başka bir sistemin ona ihtiyacı olup olmadığı denetlenemedi. Eski sistemi bir kez aç, normal şekilde kapat ve yeniden dene. Ya da tam diski kullan (diskteki her şey silinir).",
   "replace_os_warning": "{system} bu bölümde; {system} ve içindeki her şey silinecek.",
   "replace_windows_firmware_note": "Windows'un açılış yöneticisi silinmez; bellenim açılış menüsünde yine de \"Windows Boot Manager\" görünebilir.",
   "replace_confirm_check": "{label} ({size}) bölümündeki her şeyin silineceğini anladım",

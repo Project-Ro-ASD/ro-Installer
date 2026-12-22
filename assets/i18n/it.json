@@ -181,6 +181,7 @@
   "replace_leftover_reuse": "La cartella di avvio del sistema cancellato (EFI/{name}) sarà usata dal nuovo sistema",
   "replace_leftover_keep": "Impossibile stabilire se {name} dipenda da questa partizione; resterà nel menu",
   "replace_fedora_taken": "Impossibile dimostrare che la cartella di avvio Fedora/Ro-ASD nella partizione EFI appartenga solo al sistema di questa partizione. Sovrascriverla potrebbe impedire l'avvio di un altro sistema. Usa il disco intero (tutto il contenuto viene cancellato) oppure installa su un altro disco.",
+  "replace_boot_unclean": "La partizione di avvio (/boot) del vecchio sistema non è stata chiusa correttamente, quindi non è stato possibile verificare se serve a un altro sistema. Avvia una volta il vecchio sistema, spegnilo normalmente e riprova. Oppure usa il disco intero (tutto il contenuto viene cancellato).",
   "replace_os_warning": "{system} si trova su questa partizione; {system} e tutto il suo contenuto verranno cancellati.",
   "replace_windows_firmware_note": "Il boot manager di Windows non viene rimosso; il menu di avvio del firmware potrebbe mostrare ancora «Windows Boot Manager».",
   "replace_confirm_check": "Ho capito che tutto su {label} ({size}) verrà cancellato",

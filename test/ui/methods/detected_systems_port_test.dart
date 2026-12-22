@@ -336,6 +336,16 @@ void main() {
       state.t('manual_esp_unreadable'),
     );
     expect(
+      helperErrorText(
+        state,
+        const HelperException(
+          'INVALID_REQUEST',
+          'The old /boot was not unmounted cleanly.',
+        ),
+      ),
+      state.t('replace_boot_unclean'),
+    );
+    expect(
       helperErrorText(state, const HelperException('INVALID_REQUEST')),
       '${state.t('helper_error')} (INVALID_REQUEST)',
     );
