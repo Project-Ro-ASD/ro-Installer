@@ -734,6 +734,8 @@ class PostInstallValidationStage {
       '/usr/lib64/ro-installer',
       '/usr/lib/ro-installer',
       '/usr/share/applications/ro-installer.desktop',
+      '/etc/xdg/autostart/ro-installer-live-icon.desktop',
+      '/usr/libexec/ro-installer-live-icon',
       '/usr/share/polkit-1/actions/org.roasd.installer.helper.policy',
       '/usr/share/polkit-1/actions/org.roasd.installer.policy',
       '/etc/polkit-1/rules.d/49-ro-installer-live.rules',

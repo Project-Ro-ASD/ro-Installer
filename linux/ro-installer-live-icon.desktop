@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ro-Installer live desktop icon
+Comment=Puts the installer on the desktop of the live session
+Exec=/usr/libexec/ro-installer-live-icon
+OnlyShowIn=KDE;
+NoDisplay=true
+Terminal=false

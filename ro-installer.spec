@@ -54,6 +54,7 @@ Requires:       %{_sbindir}/ntfsresize
 Requires:       libntfs-3g.so.89()(64bit)
 Requires:       rsync
 Requires:       NetworkManager
+Requires:       xdg-user-dirs
 Requires:       %{_bindir}/udevadm
 Requires:       dracut
 Requires:       efibootmgr
@@ -101,6 +102,12 @@ cp -a linux/icons/hicolor %{buildroot}%{_datadir}/icons/
 install -Dm755 linux/ro-installer-launcher.sh \
     %{buildroot}%{_libexecdir}/ro-installer-launcher.sh
 
+# Live session only: the installer icon on the desktop.
+install -Dm755 linux/ro-installer-live-icon \
+    %{buildroot}%{_libexecdir}/ro-installer-live-icon
+install -Dm644 linux/ro-installer-live-icon.desktop \
+    %{buildroot}%{_sysconfdir}/xdg/autostart/ro-installer-live-icon.desktop
+
 install -Dm755 ro-installer-backend \
     %{buildroot}%{_libexecdir}/ro-installer-backend
 
@@ -147,6 +154,8 @@ install -Dm644 linux/90-ro-installer-luks.rules \
 %{_datadir}/applications/ro-installer.desktop
 %{_datadir}/icons/hicolor/*/apps/ro-installer.png
 %{_libexecdir}/ro-installer-launcher.sh
+%attr(0755,root,root) %{_libexecdir}/ro-installer-live-icon
+%{_sysconfdir}/xdg/autostart/ro-installer-live-icon.desktop
 %attr(0755,root,root) %{_libexecdir}/ro-installer-backend
 %attr(0755,root,root) %{_libexecdir}/ro-installer-session
 %attr(0755,root,root) %{_libexecdir}/ro-installer-export

@@ -85,6 +85,9 @@ run_check "GitHub release-state tests" \
 run_check "privileged helper protocol, device safety, locking and packaging" \
   python3 -B test/scripts/installer_helper_test.py
 
+run_check "live session desktop icon" \
+  python3 -B test/scripts/live_icon_test.py
+
 run_check "isolated session and inherited child lease regressions" \
   python3 -B test/scripts/installer_session_test.py
 
