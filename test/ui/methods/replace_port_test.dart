@@ -357,6 +357,43 @@ void main() {
     },
   );
 
+  testWidgets('an old Ro-ASD: its proven boot folder is reused, its /boot '
+      'stays and is named once', (tester) async {
+    final state = await show(
+      tester,
+      Probe(
+        rows: h.rows(
+          changes: {
+            2: {'linkedBoot': '0b0b0b0b-1111-4222-8333-444455556666'},
+            7: {
+              'label': 'RoASD_Boot',
+              'fsUuid': '0b0b0b0b-1111-4222-8333-444455556666',
+            },
+          },
+        ),
+        leftovers: [
+          {'action': 'hide', 'directory': 'fedora', 'kind': 'linux'},
+        ],
+      ),
+    );
+    await pick(tester, 2);
+    expect(
+      find.text(state.t('replace_leftover_reuse', {'name': 'fedora'})),
+      findsOneWidget,
+    );
+    expect(
+      find.text(state.t('replace_linked_boot', {'n': '7'})),
+      findsOneWidget,
+    );
+    // Not again in the list of kept Ro-ASD partitions.
+    expect(
+      find.text(state.t('replace_kept_roasd', {'list': '#7 RoASD_Boot'})),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('replace-fedora-taken')), findsNothing);
+    expect(nextEnabled(tester, state), isTrue);
+  });
+
   testWidgets('a /boot partition that is not on this disk is said so', (
     tester,
   ) async {

@@ -184,6 +184,22 @@ class StubTarget(unittest.TestCase):
             write_stub(tmp, directory, text, name)
             return systems.stub_target(Path(tmp), directory)
 
+    def test_the_folder_a_stub_reads_its_menu_from(self):
+        ours = 'search --no-floppy --root-dev-only --fs-uuid --set=dev %s\nset prefix=($dev)%s\nexport $prefix\nconfigfile $prefix/grub.cfg\n'
+        is_boot = lambda text: systems.stub_prefix_is(text, '/grub2')
+        self.assertTrue(is_boot(ours % (UBUNTU_FS, '/grub2')))
+        for text in (ours % (UBUNTU_FS, '/other/grub2'), ours % (UBUNTU_FS, '/boot/grub2'), ours % (UBUNTU_FS, '/grub2/../x'), UBUNTU_STUB,
+                     (ours % (UBUNTU_FS, '/grub2')).replace('$prefix/grub.cfg', '$prefix/b/grub.cfg'),
+                     (ours % (UBUNTU_FS, '/grub2')).replace('$prefix/grub.cfg', '($dev)/x/grub.cfg'),
+                     (ours % (UBUNTU_FS, '/grub2')).replace('export $prefix', 'set prefix=($dev)/x'),
+                     (ours % (UBUNTU_FS, '/grub2')).replace('set prefix', 'set prefix=($dev)/x\nset prefix'),
+                     'search --fs-uuid --set=root %s\nconfigfile ($root)/grub2/grub.cfg\n' % UBUNTU_FS, 'boot\n', '',
+                     'search --fs-uuid --set=d %s\nset e=($d)/x\nset prefix=($e)/grub2\n' % UBUNTU_FS,
+                     # Two targets: parse_stub itself proves nothing.
+                     (ours % (UBUNTU_FS, '/grub2')) + 'search --fs-uuid --set=x 1234-ABCD\n'):
+            with self.subTest(text=text):
+                self.assertFalse(is_boot(text))
+
     def test_ubuntu_stub(self):
         self.assertEqual(self.target(UBUNTU_STUB), ('fs', UBUNTU_FS))
 

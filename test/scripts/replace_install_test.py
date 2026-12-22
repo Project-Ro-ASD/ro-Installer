@@ -24,6 +24,7 @@ GIB = 1024 * MIB
 ESP = gpt.ESP_TYPE
 NTFS = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
 UUID2 = '0a1b2c3d-1111-4222-8333-444455556666'
+BOOT_UUID = '9f8e7d6c-1111-4222-8333-444455556666'
 ESP_GUID = '22222222-2222-2222-2222-222222222222'
 PART2_GUID = '33333333-3333-3333-3333-333333333333'
 
@@ -79,6 +80,7 @@ class System(legacy.FakeSystem):
         self.stubs = {'ubuntu': {'kind': 'fs', 'uuid': UUID2}}
         self.dir_bytes = {'ubuntu': 25 * MIB, 'arch': 40 * MIB}
         self.available = 10 * MIB; self.required = 30 * MIB
+        self.other_menu = set()  # folders whose stub reads another menu than /grub2
         self.fs_unique = True; self.part_unique = True; self.evidence_uuid = UUID2
         self.calls = []; self.after = {}
 
@@ -108,12 +110,20 @@ class System(legacy.FakeSystem):
         esp = None
         if request['esp'] is not None:
             esp = {'availableBytes': self.available, 'requiredBytes': self.required,
-                   'directories': [{'directory': d, 'stub': copy.deepcopy(self.stubs.get(d)), 'bytes': self.dir_bytes.get(d, 0)}
+                   'directories': [{'directory': d, 'stub': copy.deepcopy(self.stubs.get(d)),
+                                    'stubOnBoot': d in self.stubs and d not in self.other_menu, 'bytes': self.dir_bytes.get(d, 0)}
                                    for d in request['directories']]}
         replaced = None
         if request['replaced'] is not None:
             replaced = {'fsUuid': self.evidence_uuid, 'fsUnique': self.fs_unique, 'partUnique': self.part_unique}
         return {'tableFingerprint': self.snapshot['tableFingerprint'], 'replaced': replaced, 'esp': esp}
+
+    def replace_boot(self, device, request):
+        self.tick('boot')
+        self.calls.append(('boot', copy.deepcopy(request)))
+        if isinstance(self.boot_evidence, Exception):
+            raise self.boot_evidence
+        return copy.deepcopy(self.boot_evidence)
 
 
 def identity(s):
@@ -397,9 +407,8 @@ class ValidateTests(Base):
         cases = [
             lambda s: setattr(s, 'fs_unique', False),
             lambda s: s.stubs.update(fedora={'kind': 'part', 'uuid': PART2_GUID}) or setattr(s, 'part_unique', False),
-            # Stub on N's separate /boot (linkedBoot): no uniqueness evidence for that UUID.
-            lambda s: setattr(s, 'second', {'linkedBoot': '9f8e7d6c-1111-4222-8333-444455556666'})
-                      or s.stubs.update(fedora={'kind': 'fs', 'uuid': '9f8e7d6c-1111-4222-8333-444455556666'}),
+            # Stub on N's separate /boot (linkedBoot) that no partition of this disk holds.
+            lambda s: setattr(s, 'second', {'linkedBoot': BOOT_UUID}) or s.stubs.update(fedora={'kind': 'fs', 'uuid': BOOT_UUID}),
         ]
         for index, setup in enumerate(cases):
             system = System(); system.systems = legacy.systems_output([fedora, WINDOWS])
@@ -412,6 +421,125 @@ class ValidateTests(Base):
         system.stubs = {'fedora': {'kind': 'part', 'uuid': PART2_GUID}}; system.available = 64 * MIB
         plan = self.handle(validate_request(system), system)[0]['plan']
         self.assertEqual(plan['leftovers'][1], {'directory': 'fedora', 'kind': 'linux', 'action': 'hide'})
+
+    def linked(self):
+        """Ro-ASD's own default layout: EFI/fedora names #7, the separate /boot of the root on #2."""
+        fedora = system_row('fedora', 'shimx64.efi', label='Ro-ASD')
+        system = System(); system.systems = legacy.systems_output([fedora, WINDOWS]); system.available = 64 * MIB
+        system.second = {'linkedBoot': BOOT_UUID}
+        system.seventh = {'fileSystem': 'ext4', 'fsUuid': BOOT_UUID, 'system': None, 'label': 'RoASD_Boot'}
+        system.stubs = {'fedora': {'kind': 'fs', 'uuid': BOOT_UUID}}
+        system.boot_evidence = {'tableFingerprint': system.snapshot['tableFingerprint'],
+                                'boot': {'fsUuid': BOOT_UUID, 'fsUnique': True, 'partUnique': True}, 'roots': [UUID2],
+                                'needsRecovery': False, 'loaders': []}
+        return system
+
+    def fedora_action(self, system):
+        plan = self.handle(validate_request(system), system)[0]['plan']
+        return plan, next(r['action'] for r in plan['leftovers'] if r['directory'] == 'fedora')
+
+    def test_fedora_behind_the_replaced_systems_own_boot_is_hidden(self):
+        system = self.linked()
+        plan, action = self.fedora_action(system)
+        self.assertEqual(action, 'hide')
+        self.assertIn(('boot', {'boot': 7}), system.calls)
+        # The old /boot is not part of the plan: only N changes, a new /boot is made inside its range.
+        self.assertEqual((plan['replaced']['number'], plan['root']['number']), (2, 2))
+        self.assertNotIn(7, (plan['boot']['number'], plan['esp']['number']))
+        result, backend = self.handle(install_request(system, plan), system)
+        self.assertEqual(result, {'installed': True})
+        payload = json.loads(helper.backend_payload(*backend.call_args.args[:2]))
+        self.assertEqual(payload['retainedSystems'], [WINDOWS])
+
+    def test_fedora_behind_a_boot_that_is_not_proven_is_kept(self):
+        OTHER = '7c7c7c7c-1111-4222-8333-444455556666'
+        cases = {
+            'boot UUID elsewhere too': lambda s: s.boot_evidence['boot'].update(fsUnique=False),
+            'boot truthy, not True': lambda s: s.boot_evidence['boot'].update(fsUnique=1),
+            'another boot file system': lambda s: s.boot_evidence['boot'].update(fsUuid=OTHER),
+            'root UUID elsewhere too': lambda s: setattr(s, 'fs_unique', False),
+            'entries of a second system': lambda s: s.boot_evidence.update(roots=sorted([UUID2, OTHER])),
+            'entries of another system only': lambda s: s.boot_evidence.update(roots=[OTHER]),
+            'entries not proven': lambda s: s.boot_evidence.update(roots=None),
+            'no entries': lambda s: s.boot_evidence.update(roots=[]),
+            'odd answer': lambda s: setattr(s, 'boot_evidence', {'roots': [UUID2]}),
+            'not an answer': lambda s: setattr(s, 'boot_evidence', None),
+            'unreadable': lambda s: setattr(s, 'boot_evidence', helper.HelperError('AMBIGUOUS_TOPOLOGY', 'x')),
+            'timeout': lambda s: setattr(s, 'boot_evidence', helper.HelperError('SYSTEM_ERROR', 'x')),
+            'another system shares it': lambda s: s.seventh.update(linkedBoot=BOOT_UUID),
+            'boot not on this disk': lambda s: s.seventh.update(fsUuid=OTHER),
+            'stub names a third partition': lambda s: s.stubs.update(fedora={'kind': 'fs', 'uuid': OTHER}),
+            'stub by partition GUID': lambda s: s.stubs.update(fedora={'kind': 'part', 'uuid': '44444444-4444-4444-4444-444444444444'}),
+            'stub reads another menu': lambda s: s.other_menu.add('fedora'),
+            'no stub': lambda s: s.stubs.clear(),
+            'the root names no /boot': lambda s: s.second.update(linkedBoot=None),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                system = self.linked(); change(system)
+                self.assertEqual(self.fedora_action(system)[1], 'keep')
+
+    def test_loaders_in_the_old_menu_must_be_in_the_scan(self):
+        esp = WINDOWS['espUuid'].lower()
+        def action(*loaders):
+            system = self.linked(); system.boot_evidence['loaders'] = list(loaders)
+            return self.fedora_action(system)[1]
+        self.assertEqual(action([esp, 'microsoft']), 'hide')
+        # Not found by the scan (an MBR disk, an unreadable ESP): the new menu would not list it.
+        for loaders in ([[esp, 'microsoft'], [esp, 'ubuntu']], [['9999-9999', 'microsoft']], [['', 'microsoft']], ['x'], [[esp]], [None]):
+            with self.subTest(loaders=loaders):
+                self.assertEqual(action(*loaders), 'keep')
+        system = self.linked(); del system.boot_evidence['loaders']
+        self.assertEqual(self.fedora_action(system)[1], 'keep')
+
+    def test_the_boot_is_a_third_partition(self):
+        # The worker would call any of these proven: the helper must not even ask about the ESP or the replaced partition.
+        system = self.linked(); s = system.snapshot; device = SimpleNamespace(path='/dev/vda')
+        rows = candidates(s, {'linkedBoot': BOOT_UUID}, {'fsUuid': BOOT_UUID})['candidates']
+        root = next(r for r in rows if r['number'] == 2); esp = next(r for r in rows if r['number'] == 1); boot = next(r for r in rows if r['number'] == 7)
+        proven = lambda: helper.replaced_boot_proven(system, device, s, rows, root, 1, [])
+        self.assertTrue(proven())
+        for name, holder in {'the ESP': esp, 'the replaced partition': root}.items():
+            with self.subTest(name):
+                saved = [(r, r['fsUuid']) for r in rows]; system.calls = []
+                boot['fsUuid'] = None; holder['fsUuid'] = BOOT_UUID
+                if holder is root:
+                    system.boot_evidence['roots'] = [BOOT_UUID]
+                self.assertFalse(proven()); self.assertNotIn('boot', system.calls)
+                for r, value in saved:
+                    r['fsUuid'] = value
+                system.boot_evidence['roots'] = [UUID2]
+        self.assertTrue(proven())
+
+    def test_boot_proof_is_repeated_at_install_and_table_changes_stop_it(self):
+        system = self.linked(); plan, _ = self.fedora_action(system)
+        system.boot_evidence['roots'] = None
+        self.error('DEVICE_CHANGED', self.handle, install_request(system, plan), system)
+        system = self.linked(); system.boot_evidence['tableFingerprint'] = 'b' * 64
+        self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
+        system = self.linked(); system.boot_evidence = helper.HelperError('DEVICE_CHANGED', 'x')
+        self.error('DEVICE_CHANGED', self.handle, validate_request(system), system)
+
+    def test_a_boot_that_was_not_unmounted_cleanly_is_refused_with_its_own_message(self):
+        message = 'The old /boot was not unmounted cleanly.'
+        dart = (Path(__file__).resolve().parents[2] / 'lib/widgets/helper_error_text.dart').read_text()
+        self.assertIn("case '%s':" % message, dart)
+        dirty = lambda s: s.boot_evidence.update(roots=None, needsRecovery=True)
+        system = self.linked(); plan, _ = self.fedora_action(system); dirty(system)
+        self.assertEqual(self.error('INVALID_REQUEST', self.handle, validate_request(system), system).message, message)
+        # Dirty since the approval: the disk changed.
+        self.error('DEVICE_CHANGED', self.handle, install_request(system, plan), system)
+        # Entries that look proven change nothing, and an odd answer is no proof.
+        system = self.linked(); system.boot_evidence['needsRecovery'] = True
+        self.error('INVALID_REQUEST', self.handle, validate_request(system), system)
+        for odd in (None, 0, 'no'):
+            system = self.linked(); system.boot_evidence['needsRecovery'] = odd
+            self.assertEqual(self.fedora_action(system)[1], 'keep')
+        system = self.linked(); del system.boot_evidence['needsRecovery']
+        self.assertEqual(self.fedora_action(system)[1], 'keep')
+        # Another file system than the linked one: starting the old system would not help.
+        system = self.linked(); dirty(system); system.boot_evidence['boot']['fsUnique'] = False
+        self.assertEqual(self.fedora_action(system)[1], 'keep')
 
     def test_new_esp_when_disk_has_none(self):
         system = System(esp=False)
@@ -583,6 +711,37 @@ print(json.dumps({'protocolVersion':1,'type':'result','ok':True,'code':'OK'}),fl
         self.error('DEVICE_CHANGED', self.run_child, system)
 
 
+class BootRecoveryTests(unittest.TestCase):
+    def state(self, kind, image):
+        fd = os.open(image, os.O_RDONLY)
+        try:
+            return worker.boot_needs_recovery(kind, fd)
+        finally:
+            os.close(fd)
+
+    def test_real_ext4(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            image = Path(td) / 'boot.img'; image.touch(); os.truncate(image, 64 * MIB)
+            subprocess.run(['mkfs.ext4', '-q', '-F', str(image)], check=True, capture_output=True)
+            self.assertIs(self.state('ext4', image), False)
+            subprocess.run(['debugfs', '-w', '-R', 'feature needs_recovery', str(image)], check=True, capture_output=True)
+            self.assertIs(self.state('ext4', image), True)
+            image.write_bytes(bytes(MIB))
+            self.assertIsNone(self.state('ext4', image))
+
+    def test_btrfs_and_xfs(self):
+        linuxfs = worker.linuxfs_module()
+        patch = mock.patch.object(worker, 'linuxfs_module', return_value=linuxfs); patch.start(); self.addCleanup(patch.stop)
+        for effect, want in ((None, False), (linuxfs.LinuxFsRefusal('dirty'), True),
+                             (linuxfs.LinuxFsRefusal('multi_device'), None), (ValueError('x'), None), (OSError('x'), None)):
+            with self.subTest(effect=effect), mock.patch.object(linuxfs, 'btrfs_super', side_effect=effect):
+                self.assertIs(worker.boot_needs_recovery('btrfs', 9), want)
+        for verdict, want in (('clean', False), ('unclean', True), ('timeout', None), ('error', None)):
+            with self.subTest(verdict=verdict), mock.patch.object(linuxfs, 'xfs_clean', return_value=(verdict, '')):
+                self.assertIs(worker.boot_needs_recovery('xfs', 9), want)
+
+
 class TransportTests(Base):
     def test_workers_run_in_a_private_mount_namespace_with_their_hard_limits(self):
         self.assertEqual(helper.REPLACE_ARGV, ('/usr/bin/unshare', '--mount', '--propagation', 'private',
@@ -592,10 +751,12 @@ class TransportTests(Base):
         with mock.patch.object(system, 'replace_worker', return_value={'x': 1}) as call:
             system.replace_candidates(device)
             system.replace_evidence(device, {'replaced': 2, 'esp': 1, 'directories': ['ubuntu']})
+            system.replace_boot(device, {'boot': 7})
         public = json.dumps(device.public(), separators=(',', ':'))
         self.assertEqual(call.call_args_list[0].args, (('--replace-candidates', '/dev/vda', public), worker.REPLACE_CANDIDATES_HARD_LIMIT))
         self.assertEqual(call.call_args_list[1].args, (('--replace-evidence', '/dev/vda', public,
                                                          '{"replaced":2,"esp":1,"directories":["ubuntu"]}'), worker.ESP_EVIDENCE_HARD_LIMIT))
+        self.assertEqual(call.call_args_list[2].args, (('--replace-boot', '/dev/vda', public, '{"boot":7}'), worker.ESP_EVIDENCE_HARD_LIMIT))
         self.assertEqual(worker.REPLACE_CANDIDATES_HARD_LIMIT, 30)
 
     def test_real_worker_transport_limits(self):
@@ -632,7 +793,7 @@ class EvidenceWorkerTests(unittest.TestCase):
         self.snapshot = snapshot(); self.log = []; self.mounted = {}; self.tree = {}
         self.signature = ('UUID=%s\nTYPE=ext4\nUSAGE=filesystem\n' % UUID2).encode()
         self.devices = {('UUID', UUID2): ['/dev/vda2'], ('PARTUUID', PART2_GUID): ['/dev/vda2']}
-        self.mount_code = 0; self.umount_code = 0; self.drift = False
+        self.recovery = False; self.mount_code = 0; self.umount_code = 0; self.drift = False; self.mount_number = '252:1'
 
     def tool(self, argv, timeout):
         self.log.append(argv)
@@ -659,10 +820,12 @@ class EvidenceWorkerTests(unittest.TestCase):
         n = binding['number']; yield f'/dev/vda{n}', 100 + n, ()
 
     def probe(self, kind, fd, inherited, uuid=None):
-        assert kind == 'signature' and fd == 102
+        assert kind in ('signature', 'label') and fd == 102
+        if kind == 'label':
+            return b'ID_FS_LABEL_ENC=boot\n'
         return self.signature
 
-    def run_worker(self, request):
+    def run_worker(self, request, entry=None):
         calls = {'probe': 0}
         def probe_device(*args, **kwargs):
             calls['probe'] += 1
@@ -678,13 +841,14 @@ class EvidenceWorkerTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(worker, 'opened_partition', side_effect=self.opened))
             stack.enter_context(mock.patch.object(worker, 'run_probe', side_effect=self.probe))
             stack.enter_context(mock.patch.object(worker, 'run_tool', side_effect=self.tool))
-            stack.enter_context(mock.patch.object(worker, 'mount_matches', side_effect=lambda t, n: t in self.mounted and n == '252:1'))
+            stack.enter_context(mock.patch.object(worker, 'boot_needs_recovery', side_effect=lambda kind, fd: self.recovery))
+            stack.enter_context(mock.patch.object(worker, 'mount_matches', side_effect=lambda t, n: t in self.mounted and n == self.mount_number))
             stack.enter_context(mock.patch.object(worker, 'target_is_mounted', side_effect=lambda t: t in self.mounted))
             stack.enter_context(mock.patch.object(worker, 'devices_with', side_effect=lambda tag, value: self.devices.get((tag, value), [])))
             stack.enter_context(mock.patch.object(worker, 'esp_budget', side_effect=lambda fd, device: {
                 'requiredBytes': 30 * MIB, 'availableBytes': 10 * MIB, 'sourceBytes': 1, 'fileCount': 2, 'clusterBytes': 4096, 'sufficient': False}))
             try:
-                return worker.probe_replace_evidence('/dev/vda', self.snapshot['device'], request)
+                return (entry or worker.probe_replace_evidence)('/dev/vda', self.snapshot['device'], request)
             finally:
                 self.leftover = list(Path(base).iterdir())
                 if not self.umount_code:
@@ -697,9 +861,9 @@ class EvidenceWorkerTests(unittest.TestCase):
         self.assertEqual(result, {'tableFingerprint': self.snapshot['tableFingerprint'],
                                   'replaced': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True},
                                   'esp': {'availableBytes': 10 * MIB, 'requiredBytes': 30 * MIB, 'directories': [
-                                      {'directory': 'Microsoft', 'stub': None, 'bytes': 0},
-                                      {'directory': 'arch', 'stub': None, 'bytes': 4096},
-                                      {'directory': 'ubuntu', 'stub': {'kind': 'fs', 'uuid': UUID2}, 'bytes': 3 * 4096}]}})
+                                      {'directory': 'Microsoft', 'stub': None, 'stubOnBoot': False, 'bytes': 0},
+                                      {'directory': 'arch', 'stub': None, 'stubOnBoot': False, 'bytes': 4096},
+                                      {'directory': 'ubuntu', 'stub': {'kind': 'fs', 'uuid': UUID2}, 'stubOnBoot': False, 'bytes': 3 * 4096}]}})
         mount = next(argv for argv in self.log if argv[0] == worker.MOUNT)
         self.assertEqual(mount[:5], (worker.MOUNT, '-t', 'vfat', '-o', 'ro,nosuid,nodev,noexec,noatime,umask=077'))
         self.assertEqual(mount[5:7], ('--', '/dev/vda1'))
@@ -775,6 +939,261 @@ class EvidenceWorkerTests(unittest.TestCase):
             with self.subTest(request=request), self.assertRaises((ValueError, TypeError, KeyError)):
                 self.run_worker(request)
 
+    def boot(self, tree, **request):
+        self.tree = tree; self.mount_number = '252:2'
+        return self.run_worker({'boot': 2, **request}, worker.probe_replace_boot)
+
+    OTHER_SYSTEM = '7c1e3a52-5d7e-4c9a-8d21-9a4c7e5b1f31'
+    # The grub.cfg of a real Ro-ASD install (3.1.0, a VM) with this file's UUIDs.
+    MENU = (Path(__file__).resolve().parents[1] / 'fixtures/grub/ro-asd-grub.cfg').read_text().replace(
+        '@ROOT@', BOOT_UUID).replace('@BOOT@', UUID2).encode()
+
+    def test_a_boot_with_a_pending_journal_is_not_read(self):
+        good = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode(), 'grub2/grub.cfg': self.MENU}
+        for recovery, want in ((False, ([BOOT_UUID], False)), (True, (None, True)), (None, (None, False))):
+            with self.subTest(recovery=recovery):
+                self.recovery = recovery
+                result = self.boot(good)
+                self.assertEqual((result['roots'], result['needsRecovery']), want)
+
+    def test_the_boot_menu_must_start_no_other_system(self):
+        # Review: a second Linux that only this menu starts (os-prober, 40_custom) would lose its way to boot.
+        env = b'# GRUB Environment Block\nboot_success=1\n'
+        good = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode(),
+                'grub2/grub.cfg': self.MENU, 'grub2/grubenv': env}
+        self.assertEqual(self.boot(good)['roots'], [BOOT_UUID])
+        windows = (b"menuentry 'Windows' --class windows --class os --id ro-os-%s {\n\tinsmod part_gpt\n\tinsmod fat\n\tunset ro_esp\n"
+                   b"\tsearch --no-floppy --fs-uuid --set=ro_esp 1234-ABCD\n\tchainloader ($ro_esp)/EFI/Microsoft/Boot/bootmgfw.efi\n}\n"
+                   % self.OTHER_SYSTEM.encode())
+        for name, tree in {'Windows, by its own loader': {'grub2/grub.cfg': self.MENU + windows},
+                           'password file': {'grub2/user.cfg': b'GRUB2_PASSWORD=grub.pbkdf2.sha512.10000.AB.CD\n'},
+                           'empty custom.cfg': {'grub2/custom.cfg': b'# nothing\n'}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.boot({**good, **tree})['roots'], [BOOT_UUID])
+        prober = b"menuentry 'Fedora 42' {\n\tsearch --no-floppy --fs-uuid --set=root %s\n\tlinux /vmlinuz root=UUID=%s ro\n}\n"
+        refused = {
+            'os-prober entry': {'grub2/grub.cfg': self.MENU + prober % (self.OTHER_SYSTEM.encode(), self.OTHER_SYSTEM.encode())},
+            'entry by device': {'grub2/grub.cfg': self.MENU + b"menuentry 'x' {\n linux /vmlinuz root=/dev/mapper/vg-root\n}\n"},
+            'on one line': {'grub2/grub.cfg': self.MENU + b"menuentry 'x' { linux /vmlinuz root=/dev/sdb1; }\n"},
+            'custom.cfg entry': {'grub2/custom.cfg': b"menuentry 'x' {\n linuxefi /vmlinuz\n}\n"},
+            'other menu': {'grub2/custom.cfg': b'menuentry x {\n configfile (hd1,gpt2)/grub2/grub.cfg\n}\n'},
+            'other script': {'grub2/custom.cfg': b'source /extra.cfg\n'},
+            'chainloaded boot sector': {'grub2/custom.cfg': b'menuentry x {\n chainloader +1\n}\n'},
+            'chainloaded EFI/fedora': {'grub2/custom.cfg': b'menuentry x {\n chainloader ($e)/EFI/fedora/shimx64.efi\n}\n'},
+            'entries of another file system': {'grub2/grub.cfg': self.MENU.replace(UUID2.encode(), self.OTHER_SYSTEM.encode())},
+            'other BLS folder': {'grub2/grub.cfg': self.MENU + b'blscfg (hd1,gpt2)/loader/entries\n'},
+            'blsdir': {'grub2/grubenv': env + b'blsdir=/x\n'},
+            'environment moves the prefix': {'grub2/grubenv': env + b'prefix=(hd1,gpt2)/grub2\n'},
+            'environment moves the root': {'grub2/grubenv': env + b'root=hd1,gpt2\n'},
+            'environment in raw blocks': {'grub2/grubenv': env + b'env_block=512+1\n'},
+            'environment with another root': {'grub2/grubenv': env + b'kernelopts=root=UUID=%s ro\n' % self.OTHER_SYSTEM.encode()},
+            'environment continued': {'grub2/grubenv': env + b'a=b\\\nblsdir=/x\n'},
+            'environment not text': {'grub2/grubenv': b'\xff'},
+            'environment cut off': {'grub2/grubenv': env + b'#' * worker.READ_LIMIT},
+            'user.cfg entry': {'grub2/user.cfg': b"menuentry 'x' {\n linux /vmlinuz\n}\n"},
+            'user.cfg moves the entries': {'grub2/user.cfg': b'set blsdir=/x\n'},
+            'too long': {'grub2/grub.cfg': self.MENU + b'#' * worker.MENU_LIMIT},
+            'not text': {'grub2/custom.cfg': b'\xff\xfe'},
+        }
+        for name, tree in refused.items():
+            with self.subTest(name):
+                self.assertIsNone(self.boot({**good, **tree})['roots'])
+        # A grubenv that is there but cannot be read: a directory, a link (older Fedora's points into the ESP).
+        self.assertIsNone(self.boot({**{k: v for k, v in good.items() if k != 'grub2/grubenv'}, 'grub2/grubenv/x': b''})['roots'])
+        del good['grub2/grubenv']
+        self.assertEqual(self.boot(good)['roots'], [BOOT_UUID])  # none at all is fine
+        del good['grub2/grub.cfg']
+        self.assertIsNone(self.boot(good)['roots'])
+
+    def test_unknown_menu_lines_are_refused(self):
+        """menu_is_own is an allow list: each line alone, before the blscfg Fedora's menu ends with."""
+        own = {UUID2, BOOT_UUID}; other = self.OTHER_SYSTEM
+        # The end of Fedora's 10_linux; the echo keeps a device name in `text` away from its search.
+        end = '\necho end\nsearch --no-floppy --fs-uuid --set=root %s\nblscfg\n' % UUID2
+        verdict = lambda text: worker.menu_is_own((text + end).encode(), own, UUID2, set())
+        entry = lambda text: "menuentry 'x' --class os {\n %s\n}" % text
+        esp = 'search --no-floppy --fs-uuid --set=root 565B-AA82\n search --no-floppy --fs-uuid --set=ro_esp 565B-AA82\n '
+        self.assertIs(worker.menu_is_own(self.MENU, own, UUID2, set()), True)
+        accepted = ['', '# linux /x', 'set timeout=5', "GRUB2_PASSWORD='a'", 'search --no-floppy --fs-uuid --set=root ' + UUID2,
+                    'search --no-floppy --fs-uuid --set=root --hint-efi=hd0,gpt2 ' + UUID2.upper(),
+                    'search --no-floppy --fs-uuid --set=boot 565B-AA82', 'set kernelopts="root=UUID=%s ro"' % BOOT_UUID,
+                    'if [ -f $prefix/custom.cfg ]; then source $prefix/custom.cfg; fi', 'echo "normal boot"; set a=b',
+                    'menuentry "UEFI" $menuentry_id_option "f" { fwsetup; }',
+                    entry('search --no-floppy --fs-uuid --set=root 565B-AA82\n chainloader /EFI/ubuntu/shimx64.efi'),
+                    entry(esp + 'chainloader ($ro_esp)/EFI/MICROSOFT/Boot/BOOTMGFW.EFI'),
+                    entry(esp + 'chainloader ($ro_esp)/EFI/systemd/systemd-bootx64.efi')]
+        for text in accepted:
+            with self.subTest(accepted=text):
+                self.assertIs(verdict(text), True)
+        refused = [
+            # The review's list.
+            'search --label --set=root boot_b', 'set root=(hd1,gpt2)', "set root='hd1,gpt2'", 'root=hd1,gpt2', 'search.fs_uuid %s root' % other,
+            'search.fs_uuid %s root' % UUID2, 'search --file --set=root /vmlinuz', 'set root=(lvm/vg-boot)',
+            'set u=%s\nsearch --fs-uuid --set=root $u' % other, 'search --no-floppy --fs-uuid --set=root 565B-AA82',
+            'set prefix=(hd1,gpt2)/grub2\nsource $prefix/custom.cfg', 'set config_directory=(hd1,gpt2)/grub2',
+            entry('kfreebsd /kernel'), entry('kopenbsd /bsd'), entry('xnu_kernel64 /mach_kernel'), 'uki', 'bls_import',
+            entry('chainloader /EFI/BOOT/../fedora/shimx64.efi'), entry('chainloader /EFI/fedora/shimx64.efi'), entry('chainloader /EFI/fedora./shimx64.efi'),
+            # Loaders the ESP scan does not list: they would be missing from the new menu.
+            entry('chainloader /EFI/Linux/arch.efi'), entry('chainloader /EFI/arch/vmlinuz.efi'), entry('chainloader /EFI/BOOT/BOOTX64.EFI'),
+            entry('chainloader /EFI/tools/shimx64.efi'), entry('chainloader /EFI/BOOT/grubx64.efi'), entry('chainloader (hd1,gpt1)/EFI/ubuntu/shimx64.efi'),
+            entry('chainloader /EFI/Microsoft/grubx64.efi'), entry('chainloader /EFI/ubuntu/shimx64.efi extra'), 'chainloader /EFI/ubuntu/shimx64.efi',
+            # Commands.
+            'normal', 'normal /x.cfg', 'eval "x"', 'boot', '. /x.cfg', 'configfile /x.cfg', 'source /x.cfg', 'source $x/custom.cfg',
+            entry('linux /vmlinuz'), entry('linux16 /vmlinuz'), entry('initrd /x'), entry('multiboot2 /xen'), 'unknown', '$cmd /vmlinuz',
+            'linux\\\n16 /vmlinuz', 'echo a \\', 'echo a | boot', 'echo a && boot', 'echo "$(x)"', "echo 'open", 'echo a; boot', 'echo a\x0cb',
+            'for x in a b; do echo; done', 'while true; do echo; done', 'submenu x {\n}', 'function blscfg {\n echo\n}', '}', 'if [ a ]; then', 'fi',
+            'menuentry x {', 'menuentry x --source "linux /x"', 'menuentry $x {\n}', 'function load_video {\n linux /x\n}',
+            'insmod /x/bls.mod', 'insmod $x', 'load_env -f /x', 'load_env -f $x', 'save_env -f /x a',
+            # Where the entries and scripts are read, and what the entries are started with.
+            'set blsdir=/x', 'blsdir=/x', 'blscfg /x', entry('blscfg'), 'set boot=hd1,gpt1', 'unset prefix', 'set env_block=(hd1)1+1',
+            'set kernelopts="root=UUID=%s"' % other, 'set kernelopts="root=/dev/sdb1"', 'set tuned_params="root=UUID=%s"' % other,
+            'set tuned_params="$x"', 'set a=ro\nset tuned_params="${a}ot=UUID=%s"' % other, 'set menuentry_id_option=--source=x',
+            'search --no-floppy --fs-uuid --set=root ' + other, 'search --fs-uuid ' + UUID2, 'search --fs-uuid --set=prefix ' + UUID2,
+            'search --part-uuid --set=root ' + UUID2, 'search --fs-uuid --set=root %s %s' % (UUID2, other), 'search --fs-uuid --label --set=root ' + UUID2]
+        refused += ["echo '$x'", 'set a="${b}c"', 'menuentry x{\n}', 'menuentry x {echo\n}', 'set a=b c', 'set a', 'save_env', 'save_env -f $env_block',
+                    'set kernelopts="root=UUID=%s x=%s"' % (BOOT_UUID, other), 'set kernelopts="x=%s"' % other, 'menuentry x --other {\n}', 'menuentry {\n}']
+        refused += ['search --no-floppy --set=root ' + UUID2, entry('source $prefix/custom.cfg'), 'menuentry x {\n echo', 'function load_video {',
+                    'function load_video {\n search --no-floppy --fs-uuid --set=root %s\n}' % UUID2]
+        # A loader of a partition that this entry did not search by its UUID.
+        refused += [entry('chainloader /EFI/ubuntu/shimx64.efi'), entry(esp + 'chainloader ($x)/EFI/ubuntu/shimx64.efi'),
+                    entry(esp + 'set ro_esp=hd1,gpt1\n chainloader ($ro_esp)/EFI/ubuntu/shimx64.efi'),
+                    entry(esp + 'unset ro_esp\n chainloader ($ro_esp)/EFI/ubuntu/shimx64.efi'),
+                    entry(esp) + '\n' + entry('chainloader ($ro_esp)/EFI/ubuntu/shimx64.efi'),
+                    entry('search --fs-uuid --set=root %s\n chainloader /EFI/ubuntu/shimx64.efi' % UUID2)]
+        for text in refused:
+            with self.subTest(refused=text):
+                self.assertIs(verdict(text), False)
+        # Every loader check above fails for its own reason, not for a missing search.
+        for path in ('BOOT/../fedora/shimx64.efi', 'fedora/shimx64.efi', 'fedora./shimx64.efi', 'Linux/arch.efi', 'arch/vmlinuz.efi', 'BOOT/BOOTX64.EFI',
+                     'tools/shimx64.efi', 'BOOT/grubx64.efi', 'Microsoft/grubx64.efi', 'ubuntu/shimx64.efi extra'):
+            with self.subTest(loader=path):
+                self.assertIs(verdict(entry(esp + 'chainloader /EFI/' + path)), False)
+        environment = lambda text: worker.menu_environment_is_own(text.encode(), own)
+        self.assertIs(environment('# GRUB Environment Block\n# WARNING: x\nboot_success=1\nsaved_entry=a-7.3\nx=\n####'), True)
+        for text in ('a=b\\', 'a=$b', 'word', '=x', 'a b=c', '#x\nword', 'dev=hd1', 'menuentry_id_option=x'):
+            with self.subTest(environment=text):
+                self.assertIs(environment(text), False)
+
+    def test_the_menu_of_a_sata_disk(self):
+        # The grub.cfg of a real Ro-ASD install on /dev/sda (3.1.0, a VM with a SATA disk).
+        menu = (Path(__file__).resolve().parents[1] / 'fixtures/grub/ro-asd-grub-sda.cfg').read_text().replace(
+            '@ROOT@', BOOT_UUID).replace('@BOOT@', UUID2)
+        self.assertEqual(menu.count("set root='hd0,gpt"), 3)
+        tree = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode()}
+        result = self.boot({**tree, 'grub2/grub.cfg': menu.encode()})
+        self.assertEqual((result['roots'], result['loaders']), ([BOOT_UUID], []))
+        # os-prober's Windows entry, as 30_os-prober writes it for such a disk (not taken from a real one).
+        search = '  search --no-floppy --fs-uuid --set=root --hint-bios=hd0,gpt1 --hint-efi=hd0,gpt1 --hint-baremetal=ahci0,gpt1  1234-ABCD\n'
+        windows = ("menuentry 'Windows Boot Manager (on /dev/sda1)' --class windows --class os $menuentry_id_option 'osprober-efi-1234-ABCD' {\n"
+                   "\tinsmod part_gpt\n\tinsmod fat\n\tset root='hd0,gpt1'\n\tif [ x$feature_platform_search_hint = xy ]; then\n\t" + search +
+                   "\telse\n\t  search --no-floppy --fs-uuid --set=root 1234-ABCD\n\tfi\n\tchainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}\n")
+        begin = '### BEGIN /etc/grub.d/30_os-prober ###\n'
+        self.assertEqual(menu.count(begin), 1)
+        result = self.boot({**tree, 'grub2/grub.cfg': menu.replace(begin, begin + windows).encode()})
+        self.assertEqual((result['roots'], result['loaders']), ([BOOT_UUID], [['1234-abcd', 'microsoft']]))
+        # A device name that lost its search, and another system's Linux entry, are still refused.
+        for bad in (menu.replace('--set=boot F22C-CC6B', '--set=root ' + BOOT_UUID), menu.replace("set boot='hd0,gpt1'", "set root='hd0,gpt1'"),
+                    menu.replace(begin, begin + "menuentry 'x' {\n\tset root='hd0,gpt5'\n\tlinux /vmlinuz root=/dev/sda5\n}\n")):
+            self.assertIsNone(self.boot({**tree, 'grub2/grub.cfg': bad.encode()})['roots'])
+
+    def test_a_device_name_counts_only_with_its_search(self):
+        """grub2-mkconfig on a /dev/sdX disk: "set root='hd0,gpt2'", then the search by UUID with and without hints."""
+        own = {UUID2, BOOT_UUID}; esp = '565B-AA82'; loaders = set()
+        verdict = lambda text: worker.menu_is_own(text.encode(), own, UUID2, loaders)
+        hints = "--hint-ieee1275='ieee1275//disk@0,gpt2' --hint-bios=hd0,gpt2 --hint-efi=hd0,gpt2 --hint-baremetal=ahci0,gpt2 "
+        def form(uuid, name='root', second=None, hints=hints):
+            return ("if [ x$feature_platform_search_hint = xy ]; then\n  search --no-floppy --fs-uuid --set=%s %s %s\nelse\n"
+                    "  search --no-floppy --fs-uuid --set=%s %s\nfi\n" % (name, hints, uuid, name, second or uuid))
+        root = "set root='hd0,gpt2'\n"; boot = "set boot='hd0,gpt1'\n"; one = 'search --no-floppy --fs-uuid --set=root %s\n' % UUID2
+        for text in (root + form(UUID2) + boot + form(esp, 'boot') + 'blscfg\n', form(UUID2) + 'blscfg\n', root + one + 'blscfg\n',
+                     "set root='hd1,msdos1'\n" + form(BOOT_UUID) + root + form(UUID2) + 'blscfg\n'):
+            with self.subTest(accepted=text):
+                self.assertIs(verdict(text), True)
+        windows = ("menuentry 'Windows Boot Manager (on /dev/sda1)' --class windows --class os $menuentry_id_option 'osprober-efi-%s' {\n"
+                   "insmod part_gpt\ninsmod fat\nset root='hd0,gpt1'\n%schainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}\n" % (esp, form(esp)))
+        self.assertIs(verdict(root + form(UUID2) + 'blscfg\n' + windows), True)
+        self.assertEqual(loaders, {(esp.lower(), 'microsoft')})
+        for text in (root, root + 'blscfg\n', one + root + 'blscfg\n', one + root + 'echo\n' + one + 'blscfg\n', root + boot + one + form(esp, 'boot'),
+                     root + form(esp, 'boot'), root + form(self.OTHER_SYSTEM), root + form(UUID2, second=self.OTHER_SYSTEM),
+                     root + form(UUID2, second=BOOT_UUID), root + form(UUID2).replace('else\n', 'else\nblscfg\n'),
+                     root + form(UUID2).replace('platform', 'other'), root + 'if [ a ]; then\n' + one + 'fi\nblscfg\n',
+                     "set root='hd0,gpt2/x'\n" + one, "set root='(hd0,gpt2)'\n" + one, "set root='lvm/vg-boot'\n" + one, "set prefix='hd0,gpt2'\n" + one,
+                     "root='hd0,gpt2'\n" + one + 'blscfg\n', windows.replace(form(esp), ''),
+                     # blscfg reads the entries of $root: only this /boot, searched last and for certain.
+                     'blscfg\n', 'search --no-floppy --fs-uuid --set=boot %s\nblscfg\n' % esp, form(BOOT_UUID) + 'blscfg\n',
+                     one + form(BOOT_UUID) + 'blscfg\n', 'if [ a ]; then\n' + one + 'fi\nblscfg\n', one + 'if [ a ]; then\n' + form(BOOT_UUID) + 'fi\nblscfg\n',
+                     one + 'source $prefix/custom.cfg\nblscfg\n', "menuentry 'x' {\n" + one + '}\nblscfg\n'):
+            with self.subTest(refused=text):
+                self.assertIs(verdict(text), False)
+
+    def test_short_reads_and_long_folders_prove_nothing(self):
+        good = {'loader/entries/a.conf': b'options root=UUID=%s ro\n' % BOOT_UUID.encode(), 'grub2/grub.cfg': self.MENU}
+        real = os.read
+        with mock.patch.object(worker.os, 'read', side_effect=lambda fd, size: real(fd, min(size, 100))):
+            self.assertEqual(self.boot(good)['roots'], [BOOT_UUID])  # short reads are continued
+        ends = {}
+        def cut(fd, size):  # the file ends before its size says so
+            ends[fd] = ends.get(fd, 0) + 1
+            return real(fd, 20) if ends[fd] == 1 else b''
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, 'a').write_bytes(b'x' * 50); Path(td, 'empty').touch(); os.mkfifo(Path(td, 'pipe')); Path(td, 'link').symlink_to('a')
+            fd = os.open(td, os.O_RDONLY)
+            try:
+                self.assertEqual(worker.read_small(fd, 'a'), b'x' * 50)
+                self.assertEqual(worker.read_small(fd, 'a', limit=10), b'x' * 10)
+                self.assertEqual(worker.read_small(fd, 'empty'), b'')
+                for odd in ('pipe', 'link', 'missing', '.'):
+                    self.assertIsNone(worker.read_small(fd, odd))
+                with mock.patch.object(worker.os, 'read', side_effect=cut):
+                    self.assertIsNone(worker.read_small(fd, 'a'))
+            finally:
+                os.close(fd)
+        with mock.patch.object(worker, 'SCAN_LIMIT', 2):
+            self.assertEqual(self.boot({**good, 'grub2/a': b''})['roots'], [BOOT_UUID])
+            self.assertIsNone(self.boot({**good, 'grub2/a': b'', 'grub2/b': b''})['roots'])
+
+    def test_boot_entries_name_their_roots(self):
+        entry = lambda root, extra='': ('title x\nlinux /vmlinuz\noptions root=%s ro rootflags=subvol=root %s\n' % (root, extra)).encode()
+        name = 'loader/entries/%s.conf'
+        good = {name % 'a-6.1': entry('UUID=' + BOOT_UUID), name % 'a-0-rescue': entry('UUID=' + BOOT_UUID.upper()),
+                name % 'a-6.2': entry('UUID=' + BOOT_UUID, '$tuned_params'), 'grub2/grub.cfg': self.MENU}
+        result = self.boot(good)
+        self.assertEqual(result, {'tableFingerprint': self.snapshot['tableFingerprint'],
+                                  'boot': {'fsUuid': UUID2, 'fsUnique': True, 'partUnique': True}, 'roots': [BOOT_UUID], 'needsRecovery': False,
+                                  'loaders': []})
+        mount = next(argv for argv in self.log if argv[0] == worker.MOUNT)
+        self.assertEqual(mount[1:7], ('-t', 'ext4', '-o', 'ro,nosuid,nodev,noexec,noatime,noload', '--', '/dev/vda2'))
+        self.assertEqual(self.leftover, [])
+        self.assertEqual(self.boot({**good, name % 'b': entry('UUID=' + UUID2)})['roots'], sorted([BOOT_UUID, UUID2]))
+        self.assertEqual(self.boot({**good, 'loader/entries/notes.txt': b'x'})['roots'], [BOOT_UUID])
+        for label, odd in {'device path': entry('/dev/sda3'), 'label': entry('LABEL=x'), 'variable': b'options $kernelopts\n',
+                           'variable beside': entry('UUID=' + BOOT_UUID, '${tuned_params}x'), 'no options': b'title x\n',
+                           'two roots': entry('UUID=' + BOOT_UUID, 'root=UUID=' + BOOT_UUID), 'binary': b'\xff\xfe',
+                           'cut off': entry('UUID=' + BOOT_UUID) + b'#' * worker.READ_LIMIT}.items():
+            with self.subTest(entry=label):
+                self.assertIsNone(self.boot({**good, name % 'odd': odd})['roots'])
+        self.assertIsNone(self.boot({'grub2/grub.cfg': b'x'})['roots'])
+        self.assertIsNone(self.boot({'loader/entries/notes.txt': b'x', 'grub2/grub.cfg': self.MENU})['roots'])
+        self.assertIsNone(self.boot({'grub2/grub.cfg': self.MENU, **{name % i: entry('UUID=' + BOOT_UUID)
+                                                                    for i in range(worker.MAX_BOOT_ENTRIES + 1)}})['roots'])
+
+    def test_a_boot_that_cannot_be_mounted_or_read_proves_nothing(self):
+        tree = {'loader/entries/a.conf': b'options root=UUID=%s\n' % BOOT_UUID.encode(), 'grub2/grub.cfg': self.MENU}
+        self.assertEqual(self.boot(tree)['roots'], [BOOT_UUID])
+        self.mount_code = 32
+        self.assertIsNone(self.boot(tree)['roots'])
+        self.mount_code = 0; self.signature = b'UUID=x\nTYPE=crypto_LUKS\nUSAGE=crypto\n'
+        self.assertIsNone(self.boot(tree)['roots'])
+        self.signature = b'UUID=1234-ABCD\nTYPE=vfat\nUSAGE=filesystem\n'
+        self.assertIsNone(self.boot(tree)['roots'])
+        self.setUp(); self.drift = True
+        with self.assertRaises(ValueError):
+            self.boot(tree)
+        self.drift = False
+        for request in (None, {}, {'boot': 5}, {'boot': True}, {'boot': 2, 'x': 1}):
+            with self.subTest(request=request), self.assertRaises((ValueError, TypeError, KeyError)):
+                self.run_worker(request, worker.probe_replace_boot)
+
     def test_cli_and_answer_cap(self):
         out = io.StringIO()
         with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, 'probe_replace_evidence', return_value={'ok': 1}) as probe, \
@@ -784,6 +1203,7 @@ class EvidenceWorkerTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {'ok': 1})
         # The worker answer is capped at 8191 bytes: a larger one is exit 2, nothing printed.
         for name, argv in (('probe_replace_evidence', ['w', '--replace-evidence', '/dev/vda', '{}', '{}']),
+                           ('probe_replace_boot', ['w', '--replace-boot', '/dev/vda', '{}', '{}']),
                            ('probe_replace_candidates', ['w', '--replace-candidates', '/dev/vda', '{}'])):
             out = io.StringIO()
             with mock.patch.object(worker.os, 'geteuid', return_value=0), mock.patch.object(worker, name, return_value={'x': 'y' * 8200}), \
