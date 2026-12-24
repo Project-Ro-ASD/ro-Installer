@@ -10,6 +10,8 @@ import sys
 
 ALLOWED_MARKDOWN = frozenset({
     "README.md",
+    "README.tr.md",
+    "docs/engineering-reference.md",
     "docs/I01-kernel-index-permissions-20261021.md",
 })
 # Flutter/RPM checks create these after source extraction. They are not sources.
