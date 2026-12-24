@@ -12,6 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts/check-source-policy.py"
 REPORT = "docs/I01-kernel-index-permissions-20261021.md"
+GUIDES = ("README.md", "README.tr.md", "docs/engineering-reference.md")
 
 
 class SourcePolicyTests(unittest.TestCase):
@@ -25,7 +26,8 @@ class SourcePolicyTests(unittest.TestCase):
 
     def documents(self, root):
         (root / "docs").mkdir(parents=True)
-        (root / "README.md").write_text("architecture\n")
+        for guide in GUIDES:
+            (root / guide).write_text("architecture\n")
         (root / REPORT).write_text("retained I01 evidence\n")
 
     def git(self, *args):
@@ -34,7 +36,7 @@ class SourcePolicyTests(unittest.TestCase):
 
     def checkout(self):
         self.git("init", "-q")
-        self.git("add", "README.md", REPORT)
+        self.git("add", *GUIDES, REPORT)
 
     def run_check(self, root=None, mode="auto", environment=None):
         return subprocess.run([sys.executable, str(CHECKER), "--root", str(root or self.root),
@@ -65,6 +67,15 @@ class SourcePolicyTests(unittest.TestCase):
         self.checkout()
         self.git("rm", "--cached", REPORT)
         self.assertNotEqual(self.run_check().returncode, 0)
+
+    def test_each_missing_guide_is_rejected(self):
+        for guide in GUIDES:
+            with self.subTest(guide=guide):
+                (self.root / guide).unlink()
+                result = self.run_check()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(guide, result.stderr)
+                (self.root / guide).write_text("architecture\n")
 
     def test_empty_git_index_is_not_success(self):
         self.git("init", "-q")
